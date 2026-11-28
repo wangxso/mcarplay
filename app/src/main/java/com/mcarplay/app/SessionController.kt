@@ -4533,6 +4533,12 @@ object SessionController {
                                                 client.modes.phoneOwnsScreen &&
                                                     !(screenPolicy.rebuildScreenOnResourceReturn && client.modes.screenNeedsRebuild)
                                             },
+                                            transcodeOnGeometryMismatch =
+                                                client.receiverCompatibility().transcodeOnGeometryMismatch && setup.displayFromInfo,
+                                            // 宽高比自动转码同样受 Policy 约束：手动「通用」关闭，
+                                            // WinPlay/DiPlay 等软件接收端由 Policy 排除。
+                                            transcodeOnAspectMismatch =
+                                                client.receiverCompatibility().transcodeOnAspectMismatch && setup.displayFromInfo,
                                             hooks =
                                                 object : ScreenSenderHooks {
                                                     override fun onScreenOutputSuspended(suspended: Boolean) {
