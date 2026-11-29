@@ -12,7 +12,8 @@
   根因按两层处理：① 触摸改用 HID 描述符的 Logical Minimum/Maximum 映射到 CarWith，描述符缺失时才回退
   `displays[0]`（旧实现把视频表面尺寸当成 HID 范围，1280/1920 两轮都可能横向偏移）；
   ② 取得合法 `/info` 几何且源画面比车机流宽超过 10% 时，首个源帧自动启动手机端转码
-  （`1920×720 → 1280×720` 命中；`1920×1140 → 1280×720` 约 5%，保持原策略）。
+  （`1920×720 → 1280×720` 命中；`1920×1140 → 1280×720` 约 5%，保持原策略）。该自动路径由
+  `ReceiverCompatibility.Policy` 门控：手动「通用」关闭，WinPlay/DiPlay 软件接收端排除。
   默认关闭的「尺寸不符即转码」开关继续覆盖宽高比相同但需精确画布的严格接收端。离线通过 standard JVM
   2,005 项、remote bridge 25 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 0 失败；
   未实车复测，不能据此声明该车型已适配。

@@ -3,6 +3,7 @@ package com.mcarplay.app.carlife
 import com.mcarplay.app.input.TouchReports
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarLifeTouchTest {
@@ -52,5 +53,19 @@ class CarLifeTouchTest {
         // CarWith 调到 1920×720 时，触摸与视频使用同一物理范围，应接近恒等映射。
         assertEquals(960 to 360, mapCarLifeTouch(960, 360, physical, 1920, 720))
         assertEquals(1919 to 719, mapCarLifeTouch(1919, 719, physical, 1920, 720))
+    }
+
+    @Test
+    fun touchMappingDoesNotOverflowOnFullIntRange() {
+        val range = TouchReports.CoordinateRange(Int.MIN_VALUE, Int.MAX_VALUE, 0, 1)
+        val mapped = mapCarLifeTouch(0, 0, range, 100, 100)!!
+        assertTrue(mapped.first in 0..99)
+        assertEquals(0, mapped.second)
+    }
+
+    @Test
+    fun negativeHidRangeMapsSignedCoordinates() {
+        val range = TouchReports.CoordinateRange(-1000, -1, -1000, -1)
+        assertEquals(50 to 99, mapCarLifeTouch(-500, -1, range, 100, 100))
     }
 }

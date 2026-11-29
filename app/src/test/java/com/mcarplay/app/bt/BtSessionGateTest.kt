@@ -48,6 +48,28 @@ class BtSessionGateTest {
     }
 
     @Test
+    fun pendingsRegisteredAtBeginOutboundCanBePreemptedBeforeConnectStarts() {
+        val pending = AtomicBoolean(true)
+        var closed = false
+        val socket =
+            Closeable {
+                assertFalse(pending.get())
+                closed = true
+            }
+        assertTrue(BtSessionGate.beginOutbound(socket, pending))
+        try {
+            assertTrue(BtSessionGate.admitInbound())
+            assertTrue(closed)
+            assertFalse(pending.get())
+            assertTrue(BtSessionGate.outboundPaused)
+        } finally {
+            BtSessionGate.inboundFinished()
+            BtSessionGate.outboundFinished(socket)
+        }
+        assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
     fun inboundCanClaimGateAsSoonAsOutboundIsReleased() {
         val socket = Closeable {}
         assertTrue(BtSessionGate.beginOutbound(socket))

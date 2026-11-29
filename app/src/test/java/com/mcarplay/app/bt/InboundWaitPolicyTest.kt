@@ -151,6 +151,14 @@ class InboundWaitPolicyTest {
         assertFalse(policy.skipOutbound(ADDRESS, boundedDial = true))
     }
 
+    @Test
+    fun onlyOwnedCurrentGenerationCountsAsPostConnectDrop() {
+        assertTrue(countsAsPostConnectDrop(ownedChannel = true, running = true, sameGeneration = true))
+        assertFalse(countsAsPostConnectDrop(ownedChannel = false, running = true, sameGeneration = true))
+        assertFalse(countsAsPostConnectDrop(ownedChannel = true, running = false, sameGeneration = true))
+        assertFalse(countsAsPostConnectDrop(ownedChannel = true, running = true, sameGeneration = false))
+    }
+
     private companion object {
         const val ADDRESS = "AA:BB:CC:DD:EE:FF"
     }

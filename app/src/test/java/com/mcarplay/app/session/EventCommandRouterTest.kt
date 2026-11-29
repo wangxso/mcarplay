@@ -404,6 +404,21 @@ class EventCommandRouterTest {
     }
 
     @Test
+    fun h6TouchDescriptorFormatAndRangeAreParsedOncePerUuid() {
+        val inputs = FakeInputs()
+        inputs.contacts = listOf(TouchReports.Contact(0, 5, 6, true))
+        inputs.coordinateRange = TouchReports.CoordinateRange(0, 999, 0, 999)
+        val harness = Harness(descriptors = mapOf("touch" to byteArrayOf(1)), inputs = inputs)
+        harness.touchTarget = FakeTouchTarget()
+
+        repeat(3) { harness.send(hidCommand("touch", ByteArray(5))) }
+
+        assertEquals(1, inputs.touchFormatCalls)
+        assertEquals(1, inputs.touchRangeCalls)
+        assertEquals(3, inputs.touchParseCalls)
+    }
+
+    @Test
     fun h7TouchThrottleHappensBeforeIncrementAndClampAndEvidenceStayExact() {
         val expectedLogged = mapOf(0 to true, 30 to true, 31 to false, 49 to false, 50 to true)
         expectedLogged.forEach { (count, logged) ->

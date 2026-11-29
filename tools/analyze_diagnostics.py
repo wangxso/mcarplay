@@ -43,6 +43,26 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _merged_attempt_events(texts: list[str]) -> dict[tuple[str, str], list[dict]]:
+    """Merge the same (process, attempt) across cumulative exports before statistics."""
+    merged: dict[tuple[str, str], list[dict]] = {}
+    seen: dict[tuple[str, str], set[str]] = {}
+    for text in texts:
+        attempts, _, _ = _parse_attempts(text)
+        for key, events in attempts.items():
+            bucket = merged.setdefault(key, [])
+            markers = seen.setdefault(key, set())
+            for event in events:
+                marker = json.dumps(event, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                if marker in markers:
+                    continue
+                markers.add(marker)
+                bucket.append(event)
+    for events in merged.values():
+        events.sort(key=lambda event: event["elapsedMs"] if _is_number(event.get("elapsedMs")) else float("-inf"))
+    return merged
+
+
 def analyze_report(text: str) -> dict:
     attempts, processes, invalid_events = _parse_attempts(text)
     summaries = []
@@ -109,35 +129,33 @@ def align_attempts_to_end(
     excluded_benign = 0
     incomplete = 0
 
-    for text in texts:
-        attempts, _, _ = _parse_attempts(text)
-        for events in attempts.values():
-            last: dict = {}
-            for event in events:
-                last.update(event)
-            if last.get("track", "carplay") != track:
-                continue
-            ended = next((event for event in reversed(events) if event.get("event") == "END"), None)
-            if ended is None or not _is_number(ended.get("elapsedMs")):
-                incomplete += 1
-                continue
-            code = ended.get("code", last.get("code", "NONE"))
-            if not include_benign and code in BENIGN_END_CODES:
-                excluded_benign += 1
-                continue
+    for events in _merged_attempt_events(texts).values():
+        last: dict = {}
+        for event in events:
+            last.update(event)
+        if last.get("track", "carplay") != track:
+            continue
+        ended = next((event for event in reversed(events) if event.get("event") == "END"), None)
+        if ended is None or not _is_number(ended.get("elapsedMs")):
+            incomplete += 1
+            continue
+        code = ended.get("code", last.get("code", "NONE"))
+        if not include_benign and code in BENIGN_END_CODES:
+            excluded_benign += 1
+            continue
 
-            end_ms = float(ended["elapsedMs"])
-            qualifying += 1
-            anchors: dict[str, float] = {"BEGIN": 0.0}
-            for event in events:
-                milestone = event.get("milestone")
-                if isinstance(milestone, str) and _is_number(event.get("elapsedMs")):
-                    anchors.setdefault(f"MILESTONE:{milestone}", float(event["elapsedMs"]))
-                if event.get("event") == "STAGE" and isinstance(event.get("stage"), str) and _is_number(event.get("elapsedMs")):
-                    anchors.setdefault(f"STAGE:{event['stage']}", float(event["elapsedMs"]))
-            for anchor, anchor_ms in anchors.items():
-                if end_ms >= anchor_ms:
-                    deltas.setdefault(anchor, []).append(end_ms - anchor_ms)
+        end_ms = float(ended["elapsedMs"])
+        qualifying += 1
+        anchors: dict[str, float] = {"BEGIN": 0.0}
+        for event in events:
+            milestone = event.get("milestone")
+            if isinstance(milestone, str) and _is_number(event.get("elapsedMs")):
+                anchors.setdefault(f"MILESTONE:{milestone}", float(event["elapsedMs"]))
+            if event.get("event") == "STAGE" and isinstance(event.get("stage"), str) and _is_number(event.get("elapsedMs")):
+                anchors.setdefault(f"STAGE:{event['stage']}", float(event["elapsedMs"]))
+        for anchor, anchor_ms in anchors.items():
+            if end_ms >= anchor_ms:
+                deltas.setdefault(anchor, []).append(end_ms - anchor_ms)
 
     summaries = []
     for anchor, samples in deltas.items():

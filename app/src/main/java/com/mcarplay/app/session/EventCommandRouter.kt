@@ -35,9 +35,26 @@ internal class EventCommandRouter(
     /** 每台媒体键 HID 设备一个边沿判定器；随本条 event 通道重建，旧轮按住状态不残留。 */
     private val mediaKeyEdges = HashMap<String, MediaKeyEdge>()
     private val loggedTouchRangeUuids = HashSet<String>()
+    private val touchDescriptorCache = HashMap<String, TouchDescriptorInfo>()
     private val voiceButton = SiriButtonEdge()
     private val consoleBackMasks = setup.hidDescriptors.mapValues { (_, descriptor) -> HidNavigation.consoleBackMask(descriptor) }
     private val pressedBackDevices = HashSet<String>()
+
+    private data class TouchDescriptorInfo(
+        val format: TouchReports.Format?,
+        val range: TouchReports.CoordinateRange?,
+    )
+
+    private fun touchDescriptor(
+        uuid: String?,
+        descriptor: ByteArray,
+    ): TouchDescriptorInfo =
+        touchDescriptorCache.getOrPut(uuid.orEmpty()) {
+            TouchDescriptorInfo(
+                format = inputs.touchFormat(descriptor),
+                range = inputs.touchRange(descriptor),
+            )
+        }
 
     fun onCommand(command: Map<*, *>) {
         if (isStaleClient() || !scope.isActive) return
@@ -99,8 +116,7 @@ internal class EventCommandRouter(
                     if (consumerUsages == null && navKeys.isEmpty() && report != null) {
                         // 触摸格式按设备描述符判定（Digitizer 页 + 单指/多槽），
                         // 描述符不可用时按报文长度回退——不依赖车机型号或 uuid
-                        val touchFormat =
-                            descriptor?.let(inputs::touchFormat)
+                        val touchFormat = descriptor?.let { touchDescriptor(uuid, it).format }
                         inputs.parseTouch(report, touchFormat)
                     } else {
                         null
@@ -134,7 +150,7 @@ internal class EventCommandRouter(
                     val target = currentTouchTarget()
                     // 触摸坐标不一定覆盖 displays[0]：部分车机对外声明 1280×720 视频面，
                     // 数字化仪却按物理 1920×720 面板报绝对值。优先使用描述符逻辑范围。
-                    val hidRange = descriptor?.let(inputs::touchRange)
+                    val hidRange = descriptor?.let { touchDescriptor(uuid, it).range }
                     val sourceRange =
                         hidRange
                             ?: TouchReports.CoordinateRange(
@@ -143,6 +159,7 @@ internal class EventCommandRouter(
                                 minY = 0,
                                 maxY = (setup.displayHeight - 1).coerceAtLeast(1),
                             )
+                    val normalizedContacts = TouchReports.signedContacts(contacts, sourceRange)
                     if (target != null && loggedTouchRangeUuids.add(uuid.orEmpty())) {
                         output.appendLog(
                             "EVENT: 触摸坐标范围 ${sourceRange.describe()}" +
@@ -156,7 +173,7 @@ internal class EventCommandRouter(
                     if (counters.touchLogCount <= 30 || counters.touchLogCount % 50 == 0) {
                         output.appendLog(
                             "EVENT: 触摸 " +
-                                contacts.joinToString {
+                                normalizedContacts.joinToString {
                                     "#${it.slot}(${it.xPixels},${it.yPixels})${if (it.down) "↓" else "↑"}"
                                 },
                         )
@@ -164,8 +181,8 @@ internal class EventCommandRouter(
                     counters.touchLogCount++
                     if (target != null) {
                         val contact =
-                            contacts.firstOrNull { it.slot == 0 }
-                                ?: contacts.first()
+                            normalizedContacts.firstOrNull { it.slot == 0 }
+                                ?: normalizedContacts.first()
                         val point =
                             mapCarLifeTouch(
                                 x = contact.xPixels,

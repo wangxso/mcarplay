@@ -401,4 +401,274 @@ class TouchReportsTest {
         assertEquals(2, TouchReports.parse(ByteArray(12), null)!!.size)
         assertNull(TouchReports.parse(byteArrayOf(0x00, 0x00, 0x00, 0x00), null))
     }
+
+    @Test
+    fun compositeMouseDescriptorCannotOverrideDigitizerRange() {
+        val descriptor =
+            byteArrayOf(
+                // Mouse Application: 16-bit X/Y with a 0..127 logical range.
+                0x05,
+                0x01,
+                0x09,
+                0x02,
+                0xa1.toByte(),
+                0x01,
+                0x09,
+                0x01,
+                0xa1.toByte(),
+                0x00,
+                0x05,
+                0x01,
+                0x09,
+                0x30,
+                0x15,
+                0x00,
+                0x25,
+                0x7f,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0x09,
+                0x31,
+                0x15,
+                0x00,
+                0x25,
+                0x7f,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0xc0.toByte(),
+                0xc0.toByte(),
+                // Digitizer Application: physical panel 1920x720.
+                0x05,
+                0x0d,
+                0x09,
+                0x04,
+                0xa1.toByte(),
+                0x01,
+                0x05,
+                0x0d,
+                0x09,
+                0x22,
+                0xa1.toByte(),
+                0x02,
+                0x05,
+                0x01,
+                0x09,
+                0x30,
+                0x15,
+                0x00,
+                0x26,
+                0x7f,
+                0x07,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0x09,
+                0x31,
+                0x15,
+                0x00,
+                0x26,
+                0xcf.toByte(),
+                0x02,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0xc0.toByte(),
+                0xc0.toByte(),
+            )
+        val range = TouchReports.coordinateRange(descriptor)!!
+        assertEquals(0, range.minX)
+        assertEquals(1919, range.maxX)
+        assertEquals(0, range.minY)
+        assertEquals(719, range.maxY)
+        assertEquals(TouchReports.Format.SINGLE_ABSOLUTE, TouchReports.formatFromDescriptor(descriptor))
+    }
+
+    @Test
+    fun longItemIsSkippedInsteadOfDesynchronizingParser() {
+        val descriptor =
+            byteArrayOf(0xfe.toByte(), 0x03, 0x10, 0xaa.toByte(), 0xbb.toByte(), 0xcc.toByte()) +
+                physicalPanelTouchDescriptor
+        val range = TouchReports.coordinateRange(descriptor)!!
+        assertEquals(1919, range.maxX)
+        assertEquals(719, range.maxY)
+    }
+
+    @Test
+    fun usageMinimumAndMaximumIdentifyBothAxes() {
+        val descriptor =
+            byteArrayOf(
+                0x05,
+                0x0d,
+                0x09,
+                0x04,
+                0xa1.toByte(),
+                0x01,
+                0x05,
+                0x0d,
+                0x09,
+                0x22,
+                0xa1.toByte(),
+                0x02,
+                0x05,
+                0x01,
+                0x15,
+                0x00,
+                0x26,
+                0x7f,
+                0x07,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x19,
+                0x30,
+                0x29,
+                0x31,
+                0x81.toByte(),
+                0x02,
+                0xc0.toByte(),
+                0xc0.toByte(),
+            )
+        val range = TouchReports.coordinateRange(descriptor)!!
+        assertEquals(0, range.minX)
+        assertEquals(1919, range.maxX)
+        assertEquals(0, range.minY)
+        assertEquals(1919, range.maxY)
+        assertEquals(TouchReports.Format.SINGLE_ABSOLUTE, TouchReports.formatFromDescriptor(descriptor))
+    }
+
+    @Test
+    fun extendedUsageCarriesItsOwnPage() {
+        val descriptor =
+            byteArrayOf(
+                0x05,
+                0x0d,
+                0x09,
+                0x04,
+                0xa1.toByte(),
+                0x01,
+                0x05,
+                0x0d,
+                0x09,
+                0x22,
+                0xa1.toByte(),
+                0x02,
+                0x05,
+                0x00,
+                0x0b,
+                0x30,
+                0x00,
+                0x01,
+                0x00,
+                0x15,
+                0x00,
+                0x26,
+                0x7f,
+                0x07,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0x0b,
+                0x31,
+                0x00,
+                0x01,
+                0x00,
+                0x15,
+                0x00,
+                0x26,
+                0xcf.toByte(),
+                0x02,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0xc0.toByte(),
+                0xc0.toByte(),
+            )
+        val range = TouchReports.coordinateRange(descriptor)!!
+        assertEquals(1919, range.maxX)
+        assertEquals(719, range.maxY)
+    }
+
+    @Test
+    fun negativeLogicalRangeKeepsSignedMaximumAndReportValues() {
+        val descriptor =
+            byteArrayOf(
+                0x05,
+                0x0d,
+                0x09,
+                0x04,
+                0xa1.toByte(),
+                0x01,
+                0x05,
+                0x0d,
+                0x09,
+                0x22,
+                0xa1.toByte(),
+                0x02,
+                0x05,
+                0x01,
+                0x09,
+                0x30,
+                0x16,
+                0x18,
+                0xfc.toByte(),
+                0x26,
+                0xff.toByte(),
+                0xff.toByte(),
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0x09,
+                0x31,
+                0x16,
+                0x18,
+                0xfc.toByte(),
+                0x26,
+                0xff.toByte(),
+                0xff.toByte(),
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0xc0.toByte(),
+                0xc0.toByte(),
+            )
+        val range = TouchReports.coordinateRange(descriptor)!!
+        assertEquals(-1000, range.minX)
+        assertEquals(-1, range.maxX)
+        assertEquals(-1000, range.minY)
+        assertEquals(-1, range.maxY)
+        val signed =
+            TouchReports.signedContacts(
+                listOf(TouchReports.Contact(0, 0xfc18, 0xffff, true)),
+                range,
+            )
+        assertEquals(-1000, signed.single().xPixels)
+        assertEquals(-1, signed.single().yPixels)
+    }
 }

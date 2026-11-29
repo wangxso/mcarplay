@@ -71,8 +71,8 @@ private fun mapTouchAxis(
     sourceMax: Int,
     targetSize: Int,
 ): Int {
-    val span = (sourceMax - sourceMin).coerceAtLeast(1)
+    val span = (sourceMax.toLong() - sourceMin.toLong()).coerceAtLeast(1L)
     val clamped = value.coerceIn(sourceMin, sourceMax)
-    val scaled = (clamped - sourceMin).toLong() * (targetSize - 1)
+    val scaled = (clamped.toLong() - sourceMin.toLong()) * (targetSize - 1L)
     return ((scaled + span / 2) / span).toInt().coerceIn(0, targetSize - 1)
 }

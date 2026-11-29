@@ -730,7 +730,10 @@ class Iap2BluetoothClient(
         var dialed = false
         var failure: Exception? = null
         try {
-            if (running && generation.get() == myGeneration && BtSessionGate.beginOutbound(socket, wifiHandoffDetached())) {
+            if (running &&
+                generation.get() == myGeneration &&
+                BtSessionGate.beginOutbound(socket, pending, preempted, wifiHandoffDetached())
+            ) {
                 if (boundedDial) {
                     timeout =
                         dialTimer.schedule(
@@ -763,7 +766,13 @@ class Iap2BluetoothClient(
             if (!connected) closeOutbound(socket)
             timeout?.cancel(false)
 
-            if (dialed && target != null && running && generation.get() == myGeneration && targetServicesReported.add(device.address)) {
+            if (dialed &&
+                !preempted.get() &&
+                target != null &&
+                running &&
+                generation.get() == myGeneration &&
+                targetServicesReported.add(device.address)
+            ) {
                 reportTargetServices(device, name)
             }
         }
@@ -818,6 +827,7 @@ class Iap2BluetoothClient(
 
     @SuppressLint("MissingPermission")
     private fun runSession(socket: BluetoothSocket) {
+        val myGeneration = generation.get()
         val peerAddress = runCatching { socket.remoteDevice?.address }.getOrNull()
         val sessionStartedAt = SystemClock.elapsedRealtime()
         val endpointDelivered = AtomicBoolean(false)
@@ -828,6 +838,10 @@ class Iap2BluetoothClient(
                 runCatching { socket.close() }
             }
         val channel = createIap2BluetoothLinkChannel(stream, name = "iap2-bt-car", role = pairing.role, log = log)
+        if (!running || generation.get() != myGeneration) {
+            runCatching { channel.close() }
+            return
+        }
         activeChannel.set(channel)
         try {
             channel.runSenderSession(
@@ -857,12 +871,16 @@ class Iap2BluetoothClient(
         } catch (error: IOException) {
             log("BT-C: SESSION 失败 - ${error.message}")
         } finally {
-            activeChannel.compareAndSet(channel, null)
+            val ownedChannel = activeChannel.compareAndSet(channel, null)
             activeSession.get()?.takeIf { it.first === channel }?.let { activeSession.compareAndSet(it, null) }
             channel.close()
             val sessionElapsedMs = SystemClock.elapsedRealtime() - sessionStartedAt
-            if (!endpointDelivered.get() &&
-                running &&
+            if (countsAsPostConnectDrop(
+                    ownedChannel = ownedChannel,
+                    running = running,
+                    sameGeneration = generation.get() == myGeneration,
+                ) &&
+                !endpointDelivered.get() &&
                 peerAddress != null &&
                 inboundWait.postConnectDroppedBeforeEndpoint(peerAddress, sessionElapsedMs)
             ) {
@@ -923,6 +941,17 @@ class Iap2BluetoothClient(
 }
 
 /**
+ * 只有本代 [Iap2BluetoothClient] 仍拥有当前通道、仍在运行、且未被新的 start/stop
+ * 换代时，端点前断开才计入「对端秒断」退避。主动 [Iap2BluetoothClient.detachCurrentSession]
+ * 会把 activeChannel 取空，旧代 stop() 也会先取空再递增 generation，因此都不会误触发 30 秒暂停。
+ */
+internal fun countsAsPostConnectDrop(
+    ownedChannel: Boolean,
+    running: Boolean,
+    sameGeneration: Boolean,
+): Boolean = ownedChannel && running && sameGeneration
+
+/**
  * 只有一条 RFCOMM 通道进入 iAP2。
  * - 出站从调用 `connect()` 前持有登记；若 `connect()` 仍在途阻塞时收到真实入站连接，入站可抢占并关闭在途出站 socket；
  * - 一旦出站 `connect()` 已建立，后续入站照旧拒绝且不拆已建出站会话。
@@ -977,13 +1006,15 @@ object BtSessionGate {
 
     internal fun beginOutbound(
         socket: Closeable,
+        pending: AtomicBoolean? = null,
+        preempted: AtomicBoolean? = null,
         wifiHandoffDetached: Boolean = false,
     ): Boolean =
         synchronized(lock) {
             if (inbound || preemptingInbound || outbound != null || sessionActive || wifiHandoffDetached) return false
             outbound = socket
-            dialingPending = null
-            dialingPreempted = null
+            dialingPending = pending
+            dialingPreempted = preempted
             true
         }
 

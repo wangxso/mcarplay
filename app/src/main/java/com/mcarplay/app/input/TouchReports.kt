@@ -54,44 +54,7 @@ object TouchReports {
      * 单指 Collection（描述符里只有一个 0x22=Contact Identifier 的 Application）
      * 且报文为 5 字节布局 → SINGLE_ABSOLUTE。
      */
-    fun formatFromDescriptor(descriptor: ByteArray): Format? {
-        var page = 0
-        var sawDigitizer = false
-        var has16BitXy = false
-        // 单指/多槽都含 Contact ID(0x22) 的 Finger Collection；以「X 的 ReportSize=16」
-        // 作为两种格式共有的识别点，再用描述符长度与 bytes-per-finger 差异区分。
-        var index = 0
-        while (index < descriptor.size) {
-            val prefix = descriptor[index].toInt() and 0xFF
-            val size = prefix and 0x03
-            val type = (prefix shr 2) and 0x03
-            val tag = (prefix shr 4) and 0x0F
-            val dataBytes =
-                when (size) {
-                    0 -> 0
-                    1 -> 1
-                    2 -> 2
-                    else -> 4
-                }
-            if (index + 1 + dataBytes > descriptor.size) break
-            var value = 0
-            for (offset in 0 until dataBytes) {
-                value = value or ((descriptor[index + 1 + offset].toInt() and 0xFF) shl (8 * offset))
-            }
-            index += 1 + dataBytes
-            when {
-                type == 1 && tag == 0x0 -> if (value == 0x0D) sawDigitizer = true
-                // Report Size（全局项 tag=7）＝16 → X/Y 为 16bit（两种格式都是）
-                type == 1 && tag == 0x7 -> if (value == 16) has16BitXy = true
-            }
-        }
-        if (!sawDigitizer) return null
-        if (!has16BitXy) return null
-        // 奥迪单指描述符 62B、DiPlay 双指描述符更长（含两个 Finger Collection）。
-        // 单一手指 Collection 的判定：Contact Identifier(0x09 0x22) 出现次数。
-        val fingerCollections = countOccurrences(descriptor, byteArrayOf(0x09, 0x22))
-        return if (fingerCollections <= 1) Format.SINGLE_ABSOLUTE else Format.MULTI_SLOT
-    }
+    fun formatFromDescriptor(descriptor: ByteArray): Format? = inspect(descriptor).format
 
     /**
      * 读取描述符中 X/Y 的逻辑最小/最大值。仅对确认是 Digitizer 的描述符返回。
@@ -100,51 +63,229 @@ object TouchReports {
      * 收集本主项前的 Usage；遇到 Input 时若 Usage 含 Generic Desktop X(0x30)/Y(0x31)，保存其范围。
      * 多指描述符的多个 Finger Collection 通常声明相同范围，取第一条即可。
      */
-    fun coordinateRange(descriptor: ByteArray): CoordinateRange? {
-        if (formatFromDescriptor(descriptor) == null) return null
-        var logicalMin = 0
-        var logicalMax = 0
-        var usagePage = 0
-        var xRange: Pair<Int, Int>? = null
-        var yRange: Pair<Int, Int>? = null
-        val usages = ArrayList<Int>()
-        var index = 0
-        while (index < descriptor.size) {
-            val prefix = descriptor[index].toInt() and 0xFF
-            val size = prefix and 0x03
-            val type = (prefix shr 2) and 0x03
-            val tag = (prefix shr 4) and 0x0F
-            val dataBytes =
-                when (size) {
-                    0 -> 0
-                    1 -> 1
-                    2 -> 2
-                    else -> 4
-                }
-            if (index + 1 + dataBytes > descriptor.size) break
-            var value = 0
-            for (offset in 0 until dataBytes) {
-                value = value or ((descriptor[index + 1 + offset].toInt() and 0xFF) shl (8 * offset))
-            }
-            index += 1 + dataBytes
-            when {
-                type == 1 && tag == 0x0 -> usagePage = value
-                type == 1 && tag == 0x1 -> logicalMin = signedValue(value, dataBytes)
-                type == 1 && tag == 0x2 -> logicalMax = value
-                type == 2 && tag == 0x0 -> usages += value
-                type == 0 && tag == 0x8 -> {
-                    if (usagePage == 0x01) {
-                        if (xRange == null && usages.any { it == 0x30 }) xRange = logicalMin to logicalMax
-                        if (yRange == null && usages.any { it == 0x31 }) yRange = logicalMin to logicalMax
-                    }
-                    usages.clear()
-                }
-                type == 0 -> usages.clear()
-            }
+    fun coordinateRange(descriptor: ByteArray): CoordinateRange? = inspect(descriptor).range
+
+    /**
+     * 把 16 位无符号报文按描述符的负数逻辑范围还原为有符号值。
+     *
+     * HID 报文本身不带符号；Logical Minimum < 0 时，0xFFFF 应解释为 -1，而不是 65535。
+     */
+    fun signedContacts(
+        contacts: List<Contact>,
+        range: CoordinateRange,
+    ): List<Contact> {
+        if (range.minX >= 0 && range.minY >= 0) return contacts
+        return contacts.map { contact ->
+            contact.copy(
+                xPixels = signedAxis(contact.xPixels, range.minX),
+                yPixels = signedAxis(contact.yPixels, range.minY),
+            )
         }
-        val x = xRange ?: return null
-        val y = yRange ?: return null
-        return CoordinateRange(x.first, x.second, y.first, y.second).takeIf { it.isValid }
+    }
+
+    private data class Usage(
+        val page: Int,
+        val id: Int,
+    )
+
+    private data class UsageRange(
+        val page: Int,
+        val min: Int,
+        val max: Int,
+    )
+
+    private data class DescriptorInfo(
+        val format: Format?,
+        val range: CoordinateRange?,
+    )
+
+    private fun inspect(descriptor: ByteArray): DescriptorInfo = DescriptorScanner(descriptor).scan()
+
+    /**
+     * 单遍扫描 HID 描述符。只把 Digitizer Collection 内 Data/Variable/Absolute、16bit 的
+     * Generic Desktop X/Y 当作触摸坐标；复合描述符里的鼠标 X/Y 不会覆盖触摸范围。
+     */
+    private class DescriptorScanner(
+        private val descriptor: ByteArray,
+    ) {
+        private var usagePage = 0
+        private var reportSize = 0
+        private var logicalMinRaw = 0
+        private var logicalMinBytes = 0
+        private var logicalMaxRaw = 0
+        private var logicalMaxBytes = 0
+        private val usages = ArrayList<Usage>()
+        private val usageRanges = ArrayList<UsageRange>()
+        private var usageMinimum: Usage? = null
+        private var usageMaximum: Usage? = null
+        private val collections = java.util.ArrayDeque<Boolean>()
+        private var fingerCollections = 0
+        private var has16BitAbsoluteXy = false
+        private var xRange: Pair<Int, Int>? = null
+        private var yRange: Pair<Int, Int>? = null
+
+        fun scan(): DescriptorInfo {
+            var index = 0
+            while (index < descriptor.size) {
+                val prefix = descriptor[index].toInt() and 0xFF
+                if (prefix == 0xFE) {
+                    // Long Item: 0xFE, dataSize, longItemTag, data...
+                    if (index + 2 >= descriptor.size) break
+                    val longSize = descriptor[index + 1].toInt() and 0xFF
+                    val next = index + 3 + longSize
+                    if (next > descriptor.size) break
+                    index = next
+                    continue
+                }
+                val size = prefix and 0x03
+                val type = (prefix shr 2) and 0x03
+                val tag = (prefix shr 4) and 0x0F
+                val dataBytes =
+                    when (size) {
+                        0 -> 0
+                        1 -> 1
+                        2 -> 2
+                        else -> 4
+                    }
+                if (index + 1 + dataBytes > descriptor.size) break
+                val value = readValue(index + 1, dataBytes)
+                index += 1 + dataBytes
+                when (type) {
+                    0 ->
+                        when (tag) {
+                            0x8 -> {
+                                commitUsageRange()
+                                input(value)
+                                clearLocal()
+                            }
+                            0x9, 0xB -> clearLocal()
+                            0xA -> {
+                                commitUsageRange()
+                                collection()
+                                clearLocal()
+                            }
+                            0xC -> {
+                                if (collections.isNotEmpty()) collections.removeLast()
+                                clearLocal()
+                            }
+                            else -> clearLocal()
+                        }
+                    1 ->
+                        when (tag) {
+                            0x0 -> usagePage = value and 0xFFFF
+                            0x1 -> {
+                                logicalMinRaw = value
+                                logicalMinBytes = dataBytes
+                            }
+                            0x2 -> {
+                                logicalMaxRaw = value
+                                logicalMaxBytes = dataBytes
+                            }
+                            0x7 -> reportSize = value
+                        }
+                    2 ->
+                        when (tag) {
+                            0x0 -> addUsage(value, dataBytes)
+                            0x1 -> usageMinimum = usageOf(value, dataBytes)
+                            0x2 -> usageMaximum = usageOf(value, dataBytes)
+                        }
+                }
+            }
+            val format =
+                if (has16BitAbsoluteXy) {
+                    if (fingerCollections <= 1) Format.SINGLE_ABSOLUTE else Format.MULTI_SLOT
+                } else {
+                    null
+                }
+            val x = xRange
+            val y = yRange
+            val range =
+                if (format != null && x != null && y != null) {
+                    CoordinateRange(x.first, x.second, y.first, y.second).takeIf { it.isValid }
+                } else {
+                    null
+                }
+            return DescriptorInfo(format, range)
+        }
+
+        private fun collection() {
+            val parentDigitizer = collections.peekLast() ?: false
+            val insideDigitizer = parentDigitizer || hasUsagePage(0x0D)
+            collections.addLast(insideDigitizer)
+            if (insideDigitizer && hasUsage(0x0D, 0x22)) fingerCollections++
+        }
+
+        private fun input(flags: Int) {
+            if (!(collections.peekLast() ?: false)) return
+            val data = (flags and 0x01) == 0
+            val variable = (flags and 0x02) != 0
+            val absolute = (flags and 0x04) == 0
+            if (!data || !variable || !absolute || reportSize != 16) return
+            val min = signedValue(logicalMinRaw, logicalMinBytes)
+            val max = logicalMaxValue(min)
+            val hasX = hasUsage(0x01, 0x30)
+            val hasY = hasUsage(0x01, 0x31)
+            if (hasX || hasY) has16BitAbsoluteXy = true
+            if (hasX && xRange == null) xRange = min to max
+            if (hasY && yRange == null) yRange = min to max
+        }
+
+        private fun logicalMaxValue(min: Int): Int =
+            if (min < 0) {
+                signedValue(logicalMaxRaw, logicalMaxBytes)
+            } else {
+                unsignedValue(logicalMaxRaw, logicalMaxBytes)
+            }
+
+        private fun commitUsageRange() {
+            val min = usageMinimum ?: return
+            val max = usageMaximum ?: return
+            val page = if (min.page == max.page) min.page else usagePage
+            usageRanges += UsageRange(page, minOf(min.id, max.id), maxOf(min.id, max.id))
+        }
+
+        private fun clearLocal() {
+            usages.clear()
+            usageRanges.clear()
+            usageMinimum = null
+            usageMaximum = null
+        }
+
+        private fun addUsage(
+            value: Int,
+            dataBytes: Int,
+        ) {
+            usages += usageOf(value, dataBytes)
+        }
+
+        private fun usageOf(
+            value: Int,
+            dataBytes: Int,
+        ): Usage {
+            val extendedPage = if (dataBytes >= 4) (value ushr 16) and 0xFFFF else 0
+            val page = if (extendedPage != 0) extendedPage else usagePage
+            return Usage(page, value and 0xFFFF)
+        }
+
+        private fun hasUsage(
+            page: Int,
+            id: Int,
+        ): Boolean =
+            usages.any { it.page == page && it.id == id } ||
+                usageRanges.any { it.page == page && id in it.min..it.max }
+
+        private fun hasUsagePage(page: Int): Boolean = usages.any { it.page == page } || usageRanges.any { it.page == page }
+
+        private fun readValue(
+            offset: Int,
+            dataBytes: Int,
+        ): Int {
+            var value = 0
+            for (index in 0 until dataBytes) {
+                value = value or ((descriptor[offset + index].toInt() and 0xFF) shl (8 * index))
+            }
+            return value
+        }
     }
 
     private fun signedValue(
@@ -158,29 +299,20 @@ object TouchReports {
             else -> 0
         }
 
-    private fun countOccurrences(
-        haystack: ByteArray,
-        needle: ByteArray,
-    ): Int {
-        var count = 0
-        var index = 0
-        while (index <= haystack.size - needle.size) {
-            var match = true
-            for (offset in needle.indices) {
-                if (haystack[index + offset] != needle[offset]) {
-                    match = false
-                    break
-                }
-            }
-            if (match) {
-                count++
-                index += needle.size
-            } else {
-                index++
-            }
+    private fun unsignedValue(
+        value: Int,
+        dataBytes: Int,
+    ): Int =
+        when (dataBytes) {
+            1 -> value and 0xFF
+            2 -> value and 0xFFFF
+            else -> value
         }
-        return count
-    }
+
+    private fun signedAxis(
+        value: Int,
+        minimum: Int,
+    ): Int = if (minimum < 0 && value > 0x7FFF) value - 0x10000 else value
 
     /**
      * 解析触摸报文。

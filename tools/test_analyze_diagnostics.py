@@ -132,6 +132,19 @@ class AnalyzeDiagnosticsTest(unittest.TestCase):
         self.assertIsNone(single["bestAnchor"])
         self.assertIsNone(single["anchors"][0]["stddevMs"])
 
+    def test_align_end_deduplicates_the_same_attempt_across_cumulative_reports(self):
+        text = report(
+            {"process": "p1", "attempt": "a1", "event": "MILESTONE", "milestone": "RECORD", "elapsedMs": 2000},
+            {"process": "p1", "attempt": "a1", "event": "END", "status": "failed", "code": "STREAM_ENDED", "elapsedMs": 12000},
+        )
+        aligned = align_attempts_to_end([text, text])
+        self.assertEqual(2, aligned["reportsAnalyzed"])
+        self.assertEqual(1, aligned["qualifyingAttempts"])
+        record = next(entry for entry in aligned["anchors"] if entry["anchor"] == "MILESTONE:RECORD")
+        self.assertEqual(1, record["count"])
+        self.assertIsNone(record["stddevMs"])
+        self.assertIsNone(aligned["bestAnchor"])
+
     def test_cli_preserves_single_report_schema_and_supports_align_end(self):
         script = Path(__file__).resolve().with_name("analyze_diagnostics.py")
         with tempfile.TemporaryDirectory() as tmp:
