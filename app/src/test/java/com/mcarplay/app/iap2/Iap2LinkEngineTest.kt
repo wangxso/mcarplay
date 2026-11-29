@@ -568,6 +568,38 @@ class Iap2LinkEngineTest {
         assertTrue(retransmitted.any { it.sequence == sent[1].sequence })
     }
 
+    /** 普通可靠包每次到期只重传一次，下一次重传必须等到新的 4 秒 deadline。 */
+    @Test
+    fun normalRetryWaitsAnotherTimeoutInsteadOfImmediatePacerTick() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 50, maxOutgoing = 1), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), 10))
+        val original = parseFrames(phone.takeOutput()).single()
+
+        phone.advanceTime(4_010)
+        val firstRetry = parseFrames(phone.takeOutput())
+        assertEquals(1, firstRetry.size)
+        assertEquals(original.sequence, firstRetry.single().sequence)
+        assertEquals(original.control, firstRetry.single().control)
+
+        phone.advanceTime(4_040)
+        assertEquals("紧邻 pacer tick 不得连续重传", 0, parseFrames(phone.takeOutput()).size)
+
+        phone.advanceTime(8_011)
+        val secondRetry = parseFrames(phone.takeOutput())
+        assertEquals(1, secondRetry.size)
+        assertEquals(original.sequence, secondRetry.single().sequence)
+        assertFalse(phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
     /** 停等对端声明无重传时，普通 ACK 包也要保留槽位，直到首次到期或 ACK。 */
     @Test
     fun stopAndWaitTracksNormalPacketForZeroRetransmissionPeerUntilAckOrDeadline() {

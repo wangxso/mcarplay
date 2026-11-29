@@ -775,7 +775,7 @@ class Iap2LinkEngine(
             return
         }
         writePacket(next.payload, next.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
-        retransmitDeadline = nowMillis
+        retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
     }
 
     private fun sendSynchronization() {
