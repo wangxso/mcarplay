@@ -1044,12 +1044,13 @@ class Iap2SenderSessionTest {
     }
 
     /**
-     * 长城 B06（2026-11-27 车主报告）：纯旧协议（发 0xaa06/0x5703、收 0x5702/0x4e09..0x4e0e，
-     * 无 0x4300/0x4301、无 EA）。发送端必须在 0x5702 之前先发 0x4E0E（设备传输标识），
-     * 才能让依赖蓝牙 MAC 绑定的旧协议车机顺利下发 0x5703。
+     * 纯旧协议能力 shape（用户报告为长城 B06，未实车复测）：发 0xaa06/0x5703、
+     * 收 0x5702/0x4e09..0x4e0e，无 0x4300/0x4301、无 EA。发送端必须在 0x5702 之前
+     * 先发 0x4E0E（设备传输标识）。无 0x4301/handoff 的 shape 不会进入后续 0x4301
+     * 发送路径，因此整轮只发生这次 0x4E0E，避免重复风暴。
      */
     @Test
-    fun gwmB06ReceivesTransportIdentifierBeforeWifiRequest() {
+    fun pureLegacyShapeSendsTransportIdentifierBeforeWifiRequestWithoutDuplicateHandoffSend() {
         val pair = InMemoryStreamPair()
         val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone")
         val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory")
@@ -1074,6 +1075,7 @@ class Iap2SenderSessionTest {
 
         assertEquals("MockAP", endpoint.ssid)
         assertTrue(accessory.sawWifiRequest)
+        assertEquals(1, accessory.transportIdentifierCount)
         assertEquals(
             listOf(
                 Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
@@ -1360,6 +1362,11 @@ class Iap2SenderSessionTest {
         /** 收到的消息 ID 顺序（时序断言用；仅 SAIC 形态记录）。 */
         val receivedOrder = java.util.Collections.synchronizedList(ArrayList<Int>())
 
+        /** 发送端发出的 0x4E0E 次数（幂等断言用）。 */
+        @Volatile
+        var transportIdentifierCount: Int = 0
+            private set
+
         /** SAIC 形态下收到 0x4300 的次数（幂等断言：必须恰好 1 次）。 */
         @Volatile
         var carPlayAvailabilityCount: Int = 0
@@ -1404,7 +1411,7 @@ class Iap2SenderSessionTest {
             // 车机约在识别后 60 秒拆链；0x4300 必须在凭据窗口内发出才有意义。
             SAIC_AH4EM,
 
-            // 长城 B06（2026-11-27 车主报告）：发 {0xaa06, 0x5703}、
+            // 用户报告的长城 B06 形态：发 {0xaa06, 0x5703}、
             // 收 {0x5702, 0x4e09, 0x4e0a, 0x4e0b, 0x4e0c, 0x4e0d, 0x4e0e}，无 0x430x、无 EA。
             GWM_B06,
         }
@@ -1523,6 +1530,7 @@ class Iap2SenderSessionTest {
             if (shape == Shape.VW_PASSAT) {
                 // 纯旧协议且声明可收 0x4E0E：发送端在 0x5702 之前先发 0x4E0E
                 expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
+                transportIdentifierCount += 1
                 // 只收 0x5702、永不应答（链路层 ACK 由通道自动完成）
                 expect(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                 sawWifiRequest = true
@@ -1534,6 +1542,7 @@ class Iap2SenderSessionTest {
             }
             if (shape == Shape.GWM_B06) {
                 expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
+                transportIdentifierCount += 1
                 receivedOrder += Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER
                 expect(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                 receivedOrder += Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION
@@ -1547,6 +1556,7 @@ class Iap2SenderSessionTest {
                 )
                 expect(Iap2MessageIds.CARPLAY_AVAILABILITY)
                 expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
+                transportIdentifierCount += 1
                 return
             }
             if (answersWifiRequest) {
@@ -1581,6 +1591,7 @@ class Iap2SenderSessionTest {
             }
 
             expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
+            transportIdentifierCount += 1
             if (providesStartSession && lateStartSession) {
                 // 车机打开 CarPlay 窗口后补发（Phase 1 早已结束）
                 Thread.sleep(150)

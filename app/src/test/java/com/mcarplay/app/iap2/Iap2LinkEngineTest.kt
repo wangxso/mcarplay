@@ -466,49 +466,80 @@ class Iap2LinkEngineTest {
         val frameLength: Int,
     )
 
-    /** 解析一段输出里的所有 FF5A 帧（跳过前置 marker）。 */
+    private fun ParsedFrame.messageId(bytes: ByteArray): Int {
+        var frameOffset = 0
+        while (frameOffset + 9 <= bytes.size) {
+            if ((bytes[frameOffset].toInt() and 0xFF) == 0xFF &&
+                (bytes[frameOffset + 1].toInt() and 0xFF) == 0x5A &&
+                (bytes[frameOffset + 5].toInt() and 0xFF) == sequence
+            ) {
+                val payloadOffset = frameOffset + Iap2LinkEngine.HEADER_BYTES
+                return ((bytes[payloadOffset + 4].toInt() and 0xFF) shl 8) or
+                    (bytes[payloadOffset + 5].toInt() and 0xFF)
+            }
+            frameOffset++
+        }
+        error("未找到 sequence=$sequence 的 FF5A 帧")
+    }
+
+    /**
+     * 停等链路的 0x4E0E 顺序屏障：legacy-only 提前路径保留一个不重传的 ACK 槽。
+     * ACK 到达前 0x5702 不得进入同一 burst；槽超时释放，不因 0x4E0E 杀掉链路。
+     */
     @Test
-    fun peerMaxOutgoingOneEnforcesStopAndWaitAndEchoesOne() {
+    fun stopAndWaitSlotHoldsFireAndForgetUntilAckThenReleasesWithoutRetransmit() {
         val phone = Iap2LinkEngine()
         phone.start(0)
         phone.takeOutput()
 
-        phone.feed(synFrameWithMaxOutgoing(peerSequence = 25, maxOutgoing = 1), 1)
-        val echo = phone.takeOutput()
-        val synAck = parseFrames(echo).single()
-        val advertisedMaxOutgoing = echo[Iap2LinkEngine.HEADER_BYTES + 1].toInt() and 0xFF
-        assertEquals("对端声明 maxOutgoing=1 时回显必须保持 1", 1, advertisedMaxOutgoing)
-
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 20, maxOutgoing = 1), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
         phone.feed(ackFrame(ack = synAck.sequence), 2)
         assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
 
-        // 连续排入 3 个控制包：窗口为 1 时只能立即发出第 1 个
-        assertTrue(phone.sendControl(Iap2Csm.encode(0x1D02), 10))
-        assertTrue(phone.sendControl(Iap2Csm.encode(0xAA00), 10))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 10, awaitAck = false, holdStopAndWaitSlot = true))
         assertTrue(phone.sendControl(Iap2Csm.encode(0x5702), 10))
+        val heldBytes = phone.takeOutput()
+        val held = parseFrames(heldBytes)
+        assertEquals(1, held.size)
+        assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
+        val heldSequence = held.single().sequence
 
-        val firstBatch = parseFrames(phone.takeOutput())
-        assertEquals("停等模式下未收 ACK 前只能发出 1 帧", 1, firstBatch.size)
-        val seq1 = firstBatch.single().sequence
+        phone.advanceTime(4_010)
+        assertEquals("顺序屏障不得重传 0x4E0E", 0, parseFrames(phone.takeOutput()).size)
 
-        // 收到第 1 帧 ACK 后才放行第 2 帧
-        phone.feed(ackFrame(ack = seq1), 20)
-        val secondBatch = parseFrames(phone.takeOutput())
-        assertEquals(1, secondBatch.size)
-        val seq2 = secondBatch.single().sequence
-        assertEquals((seq1 + 1) and 0xFF, seq2)
+        phone.feed(ackFrame(ack = heldSequence), 8_020)
+        val releasedBytes = phone.takeOutput()
+        val released = parseFrames(releasedBytes)
+        assertEquals(1, released.size)
+        assertEquals(0x5702, released.single().messageId(bytes = releasedBytes))
+        assertEquals((heldSequence + 1) and 0xFF, released.single().sequence)
+    }
 
-        // 发后不管（awaitAck=false）不计入在途窗口，不会因为对端不 ACK 而永久锁死后续包
-        phone.feed(ackFrame(ack = seq2), 30)
-        val thirdBatch = parseFrames(phone.takeOutput())
-        assertEquals(1, thirdBatch.size)
-        val seq3 = thirdBatch.single().sequence
-        phone.feed(ackFrame(ack = seq3), 40)
+    /** 停等槽按对端重传策略超时：maxRetransmissions=0 时第一次到期即释放且保持链路。 */
+    @Test
+    fun stopAndWaitSlotReleasesOnFirstDeadlineForZeroRetransmissionPeer() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
 
-        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 50, awaitAck = false))
-        assertTrue(phone.sendControl(Iap2Csm.encode(0x5702), 50, awaitAck = true))
-        val afterFireAndForget = parseFrames(phone.takeOutput())
-        assertEquals(2, afterFireAndForget.size)
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 30, maxOutgoing = 1, maxRetransmissions = 0), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 10, awaitAck = false, holdStopAndWaitSlot = true))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5702), 10))
+        val heldBytes = phone.takeOutput()
+        val held = parseFrames(heldBytes)
+        assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
+
+        phone.advanceTime(4_010)
+        val releasedBytes = phone.takeOutput()
+        val released = parseFrames(releasedBytes)
+        assertEquals(0x5702, released.single().messageId(bytes = releasedBytes))
+        assertEquals("首个 deadline 只释放槽位，不得重传 0x4E0E", 1, released.size)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
     }
 
     @Test
@@ -535,6 +566,29 @@ class Iap2LinkEngineTest {
         phone.advanceTime(4_010)
         val retransmitted = parseFrames(phone.takeOutput())
         assertTrue(retransmitted.any { it.sequence == sent[1].sequence })
+    }
+
+    /**
+     * 累计 ACK 用模 256 半区间比较；ACK 保留阈值不得超过 127。
+     * 127 包突发可推进序号半圈，陈旧 ACK 若被误判为前方包，会保留成永久重传。
+     */
+    @Test
+    fun acknowledgementRetentionStaysInsideModuloHalfRangeForLargeBurst() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 10, maxOutgoing = 4), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        repeat(127) { index -> assertTrue(phone.sendControl(Iap2Csm.encode(0x5000 + index), 10)) }
+        val sent = parseFrames(phone.takeOutput())
+        assertEquals(127, sent.size)
+
+        phone.feed(ackFrame(ack = sent[126].sequence), 20)
+        assertEquals("ACK 以上的陈旧包都必须清除，不允许跨半区间回卷", 0, parseFrames(phone.takeOutput()).size)
     }
 
     private fun parseFrames(bytes: ByteArray): List<ParsedFrame> {
@@ -580,8 +634,9 @@ class Iap2LinkEngineTest {
     private fun synFrameWithMaxOutgoing(
         peerSequence: Int,
         maxOutgoing: Int,
+        maxRetransmissions: Int = 4,
     ): ByteArray {
-        val engine = Iap2LinkEngine(maxOutgoing = maxOutgoing)
+        val engine = Iap2LinkEngine(maxOutgoing = maxOutgoing, maxRetransmissions = maxRetransmissions)
         engine.start(0)
         val raw = engine.takeOutput()
         val synOffset = 6 // 前置 marker 6 字节

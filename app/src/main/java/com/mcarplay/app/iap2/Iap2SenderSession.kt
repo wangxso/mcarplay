@@ -457,9 +457,13 @@ class Iap2SenderSession(
                 eaProtocols.isEmpty() &&
                 !declaresAnyEaMessage()
         val legacyWifiExchange = wifiGen != ReceiverProfile.WifiGen.NEW
-        // 纯旧协议车机（声明可收 0x4E0E + 走 0x5702/0x5703、不声明 0x4300/0x4301 且无 EA，
-        // 如长城 B06 2026-11-27 实车日志）没有 0x4301 阶段，在 0x5702 之前先发一次 0x4E0E
-        // （发后不管），避免车机在回复 0x5703 前等待设备蓝牙传输标识。
+        // 能力谓词限定“纯旧协议 shape”：legacy Wi-Fi 交换，声明可收 0x5702、可发 0x5703
+        // 与可收 0x4E0E，且不声明 0x4300/0x4301 或 EA。这会改变 VW_PASSAT（声明收
+        // 0x4E0C/0x4E0D/0x4E0E/0x5702）这类 sparse-list/legacy 形态：新增 early 0x4E0E。
+        // 不影响 AUDI_3315（有 EA）和 SAIC_AH4EM/CT5/BMW（0x430x/NEW），也不影响 CHERY
+        // （0x4300 已声明）。用户报告长城 B06 属该形态，但本仓库无其 B06 能力清单记录。
+        // 该 shape 无 0x4301/handoff 阶段，早期这条就是本轮 0x4E0E；后续 0x4300/0x4301
+        // 路径会跳过，避免同轮重复。
         val earlyTransportIdentifier =
             legacyWifiExchange &&
                 accessoryDeclaresReceive(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER) == true &&
@@ -473,6 +477,7 @@ class Iap2SenderSession(
             sendFireAndForget(
                 Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
                 Iap2Csm.string(0, bluetoothMac),
+                holdStopAndWaitSlot = true,
             )
             log("iap2 tx=0x4e0e 设备传输标识（纯旧协议车机声明可收，提前于 0x5702 发送）")
         }
@@ -1238,13 +1243,20 @@ class Iap2SenderSession(
     private fun sendFireAndForget(
         messageId: Int,
         body: ByteArray,
+        holdStopAndWaitSlot: Boolean = false,
     ) {
         val frame = Iap2Csm.encode(messageId, body)
         val limit = channel.peerMaxControlPayload() ?: (frame.size - 1).coerceAtLeast(1)
         var offset = 0
         while (offset < frame.size) {
             val end = minOf(offset + limit, frame.size)
-            if (!channel.sendControl(frame.copyOfRange(offset, end), awaitAck = false)) {
+            if (
+                !channel.sendControl(
+                    frame.copyOfRange(offset, end),
+                    awaitAck = false,
+                    holdStopAndWaitSlot = holdStopAndWaitSlot,
+                )
+            ) {
                 throw IOException(sendFailureText(messageId))
             }
             offset = end
