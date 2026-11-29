@@ -747,11 +747,13 @@ class Iap2SenderSession(
         // 真机顺序：0x4301 之后回 0x4E0E（传输标识确认）。
         // Audi 实测：车机对该消息**接受但从不 ACK**（其余包毫秒级 ACK）——必须发后不管，
         // 否则重传看门狗在 +20s 把整条蓝牙链路杀掉（EA 会话/触摸载体随之丢失）。
-        sendBeforeHandoff(endpoint.hasCompleteWifiCredentials) {
-            sendFireAndForget(
-                Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
-                Iap2Csm.string(0, bluetoothMac),
-            )
+        if (!earlyTransportIdentifier) {
+            sendBeforeHandoff(endpoint.hasCompleteWifiCredentials) {
+                sendFireAndForget(
+                    Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
+                    Iap2Csm.string(0, bluetoothMac),
+                )
+            }
         }
         log("iap2 0x4e0d/0x4e0e/0x4300 —— Phase 1 完成：拿到热点凭据与（可能的）AirPlay 端点")
 

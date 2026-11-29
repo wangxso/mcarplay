@@ -1075,6 +1075,7 @@ class Iap2SenderSessionTest {
 
         assertEquals("MockAP", endpoint.ssid)
         assertTrue(accessory.sawWifiRequest)
+        assertTrue("mock 未及时完成纯旧协议消息序列", accessory.processingComplete.await(5, TimeUnit.SECONDS))
         assertEquals(1, accessory.transportIdentifierCount)
         assertEquals(
             listOf(
@@ -1367,6 +1368,9 @@ class Iap2SenderSessionTest {
         var transportIdentifierCount: Int = 0
             private set
 
+        /** 纯旧协议 mock 已处理完本轮最后一个必收消息，避免主线程过早断言。 */
+        val processingComplete = CountDownLatch(1)
+
         /** SAIC 形态下收到 0x4300 的次数（幂等断言：必须恰好 1 次）。 */
         @Volatile
         var carPlayAvailabilityCount: Int = 0
@@ -1555,8 +1559,7 @@ class Iap2SenderSessionTest {
                     Iap2Csm.u8(4, wifiConfiguration.channel),
                 )
                 expect(Iap2MessageIds.CARPLAY_AVAILABILITY)
-                expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
-                transportIdentifierCount += 1
+                processingComplete.countDown()
                 return
             }
             if (answersWifiRequest) {
