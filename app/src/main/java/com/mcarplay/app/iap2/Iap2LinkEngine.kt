@@ -758,11 +758,7 @@ class Iap2LinkEngine(
             return
         }
         val maxRetries =
-            if (next.holdStopAndWaitSlot) {
-                peerSynchronization?.maxRetransmissions ?: maxRetransmissions
-            } else {
-                maxRetransmissions
-            }
+            peerSynchronization?.maxRetransmissions ?: maxRetransmissions
         if (maxRetries == 0) {
             unacknowledged.remove(next)
             packetsInFlight = unacknowledged.size

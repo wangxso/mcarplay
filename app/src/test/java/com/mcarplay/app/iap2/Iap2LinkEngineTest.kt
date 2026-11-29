@@ -612,22 +612,33 @@ class Iap2LinkEngineTest {
         phone.feed(ackFrame(ack = synAck.sequence), 2)
         assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
 
-        repeat(5) { index -> assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0D + index), 10)) }
-        val firstWrite = parseFrames(phone.takeOutput())
-        assertEquals(1, firstWrite.size)
-        val firstSequence = firstWrite.single().sequence
+        val ids = List(5) { 20029 + it }
+        repeat(5) { index -> assertTrue(phone.sendControl(Iap2Csm.encode(ids[index]), 10)) }
 
-        phone.feed(ackFrame(ack = firstSequence), 20)
-        val ackReleased = parseFrames(phone.takeOutput())
-        assertEquals(1, ackReleased.size)
-        assertEquals((firstSequence + 1) and 0xFF, ackReleased.single().sequence)
+        val firstBytes = phone.takeOutput()
+        val first = parseFrames(firstBytes).single()
+        assertEquals(1, parseFrames(firstBytes).size)
+        assertEquals(ids[0], first.messageId(bytes = firstBytes))
 
-        val lastSequence = ackReleased.single().sequence
-        phone.feed(ackFrame(ack = lastSequence), 30)
-        assertEquals(1, parseFrames(phone.takeOutput()).size)
+        phone.feed(ackFrame(ack = first.sequence), 20)
+        val secondBytes = phone.takeOutput()
+        val second = parseFrames(secondBytes).single()
+        assertEquals(ids[1], second.messageId(bytes = secondBytes))
+        assertEquals((first.sequence + 1) and 0xFF, second.sequence)
+
+        phone.feed(ackFrame(ack = second.sequence), 30)
+        val thirdBytes = phone.takeOutput()
+        val third = parseFrames(thirdBytes).single()
+        assertEquals(ids[2], third.messageId(bytes = thirdBytes))
+        assertEquals((first.sequence + 2) and 0xFF, third.sequence)
 
         phone.advanceTime(4_040)
-        assertEquals(1, parseFrames(phone.takeOutput()).size)
+        val expiredBytes = phone.takeOutput()
+        val expired = parseFrames(expiredBytes).single()
+        assertEquals(ids[3], expired.messageId(bytes = expiredBytes))
+        assertEquals((third.sequence + 1) and 0xFF, expired.sequence)
+        assertTrue("旧帧不得重传", expired.sequence != third.sequence)
+        assertFalse(phone.isDead)
         assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
     }
 
