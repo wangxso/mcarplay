@@ -727,7 +727,7 @@ class Iap2LinkEngine(
             if (!packet.awaitAck && !packet.holdStopAndWaitSlot) {
                 continue // 发后不管：不追踪、不重传（见 sendControl 注释）
             }
-            if (peer == null || peer.maxRetransmissions > 0 || packet.holdStopAndWaitSlot) {
+            if (peer == null || window == 1 || peer.maxRetransmissions > 0 || packet.holdStopAndWaitSlot) {
                 unacknowledged += packet
                 packetsInFlight += 1
                 retransmitDeadline = packet.deadlineMillis
@@ -757,12 +757,18 @@ class Iap2LinkEngine(
             retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
             return
         }
-        if (next.retransmissions > maxRetransmissions) {
+        val maxRetries =
+            if (next.holdStopAndWaitSlot) {
+                peerSynchronization?.maxRetransmissions ?: maxRetransmissions
+            } else {
+                maxRetransmissions
+            }
+        if (next.retransmissions > maxRetries) {
             die("packet ${next.sequence} not acknowledged")
             return
         }
         writePacket(next.payload, next.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
-        retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
+        retransmitDeadline = nowMillis
     }
 
     private fun sendSynchronization() {

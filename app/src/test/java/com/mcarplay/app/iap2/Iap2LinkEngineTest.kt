@@ -505,7 +505,7 @@ class Iap2LinkEngineTest {
         assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
         val heldSequence = held.single().sequence
 
-        phone.advanceTime(4_010)
+        phone.advanceTime(4_040)
         assertEquals("顺序屏障不得重传 0x4E0E", 0, parseFrames(phone.takeOutput()).size)
 
         phone.feed(ackFrame(ack = heldSequence), 8_020)
@@ -534,7 +534,7 @@ class Iap2LinkEngineTest {
         val held = parseFrames(heldBytes)
         assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
 
-        phone.advanceTime(4_010)
+        phone.advanceTime(4_040)
         val releasedBytes = phone.takeOutput()
         val released = parseFrames(releasedBytes)
         assertEquals(0x5702, released.single().messageId(bytes = releasedBytes))
@@ -566,6 +566,37 @@ class Iap2LinkEngineTest {
         phone.advanceTime(4_010)
         val retransmitted = parseFrames(phone.takeOutput())
         assertTrue(retransmitted.any { it.sequence == sent[1].sequence })
+    }
+
+    /** 停等对端声明无重传时，普通 ACK 包也要保留槽位，直到首次到期或 ACK。 */
+    @Test
+    fun stopAndWaitTracksNormalPacketForZeroRetransmissionPeerUntilAckOrDeadline() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 40, maxOutgoing = 1, maxRetransmissions = 0), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        repeat(5) { index -> assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0D + index), 10)) }
+        val firstWrite = parseFrames(phone.takeOutput())
+        assertEquals(1, firstWrite.size)
+        val firstSequence = firstWrite.single().sequence
+
+        phone.feed(ackFrame(ack = firstSequence), 20)
+        val ackReleased = parseFrames(phone.takeOutput())
+        assertEquals(1, ackReleased.size)
+        assertEquals((firstSequence + 1) and 0xFF, ackReleased.single().sequence)
+
+        val lastSequence = ackReleased.single().sequence
+        phone.feed(ackFrame(ack = lastSequence), 30)
+        assertEquals(1, parseFrames(phone.takeOutput()).size)
+
+        phone.advanceTime(4_040)
+        assertEquals(1, parseFrames(phone.takeOutput()).size)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
     }
 
     /**
