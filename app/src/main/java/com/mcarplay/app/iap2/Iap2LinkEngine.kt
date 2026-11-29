@@ -763,6 +763,13 @@ class Iap2LinkEngine(
             } else {
                 maxRetransmissions
             }
+        if (maxRetries == 0) {
+            unacknowledged.remove(next)
+            packetsInFlight = unacknowledged.size
+            retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
+            drainSendWindow(nowMillis)
+            return
+        }
         if (next.retransmissions > maxRetries) {
             die("packet ${next.sequence} not acknowledged")
             return
