@@ -46,6 +46,8 @@ Test releases are experimental and do not establish real-vehicle compatibility.
 - **已知限制：** 若干接收端、车型与显示事项仍开放，包括 #62、#66、#127、#143、#149；离线门禁不建立广泛车型
   兼容，受影响路径仍需车主复测。
 
+Full changes / 完整变更: [v0.1.6...v0.1.7](https://github.com/wangxso/mcarplay/compare/v0.1.6...v0.1.7)
+
 ## [v0.1.7-test.8] - 2026-11-27
 
 > Experimental prerelease on top of the synchronized `dev`/`main` baseline: consolidates the `Phase 0–3b` session/controller extractions, PR `#106` (single `RECORD` per control connection, steering/Siri key forwarding, `EndedScreen` invite reconnect, fail-safe handoff/startup recovery), PR `#137` (GS3 iAP2 handoff & explicit-start screen arbitration), PR `#134` (RFCOMM single-channel arbitration & faster first connect), PR `#111` (concurrent RTSP pending cleanup), PR `#115` (opt-in Chery `disableBluetooth`), PR `#121` (Bicv startup `requestUI`), PR `#119` (adjustable CarWith music base volume), PR `#120` (ORA 03 generic-identity warning), PR `#127` (vehicle-resolution negotiation), PR `#140` (media playback progress, navigation PCM mixer & frame callbacks), and defaults the Internet routing preference to phone data (`PHONE`). Prior T2 device checks (`9ac1b4c` vs `df4c81d`) ran before merging `#106`/`#137`/`#134`/`#111`/`#115`/`#121`/`#140` and changing the network default; this combined build awaits owner vehicle retesting and does not establish new vehicle compatibility.
