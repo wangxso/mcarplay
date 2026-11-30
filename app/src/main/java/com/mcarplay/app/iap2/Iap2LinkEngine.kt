@@ -745,16 +745,13 @@ class Iap2LinkEngine(
         next.deadlineMillis = nowMillis + retransmissionTimeoutMillis
         next.retransmissions += 1
         if (next.holdStopAndWaitSlot) {
-            // fallback policy follows the peer SYN (default if absent), not the phone's own retransmission count
-            val peerMaxRetransmissions = peerSynchronization?.maxRetransmissions ?: maxRetransmissions
-            if (next.retransmissions > peerMaxRetransmissions) {
-                unacknowledged.remove(next)
-                packetsInFlight = unacknowledged.size
-                retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
-                drainSendWindow(nowMillis)
-                return
-            }
+            // Fire-and-forget 0x4E0E 只借用一个停等槽位保证 burst 顺序；对端可能
+            // 声明大量重传或不 ACK，因此 grace 固定为一个本地 deadline，到点放行
+            // backlog 且不重传、不杀链。
+            unacknowledged.remove(next)
+            packetsInFlight = unacknowledged.size
             retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
+            drainSendWindow(nowMillis)
             return
         }
         val maxRetries =

@@ -484,7 +484,7 @@ class Iap2LinkEngineTest {
 
     /**
      * 停等链路的 0x4E0E 顺序屏障：legacy-only 提前路径保留一个不重传的 ACK 槽。
-     * ACK 到达前 0x5702 不得进入同一 burst；槽超时释放，不因 0x4E0E 杀掉链路。
+     * 若 4 秒内 ACK 到达，0x5702 由该 ACK 放行且不合并 burst；0x4E0E 不重传。
      */
     @Test
     fun stopAndWaitSlotHoldsFireAndForgetUntilAckThenReleasesWithoutRetransmit() {
@@ -505,10 +505,7 @@ class Iap2LinkEngineTest {
         assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
         val heldSequence = held.single().sequence
 
-        phone.advanceTime(4_040)
-        assertEquals("顺序屏障不得重传 0x4E0E", 0, parseFrames(phone.takeOutput()).size)
-
-        phone.feed(ackFrame(ack = heldSequence), 8_020)
+        phone.feed(ackFrame(ack = heldSequence), 3_000)
         val releasedBytes = phone.takeOutput()
         val released = parseFrames(releasedBytes)
         assertEquals(1, released.size)
@@ -516,7 +513,7 @@ class Iap2LinkEngineTest {
         assertEquals((heldSequence + 1) and 0xFF, released.single().sequence)
     }
 
-    /** 停等槽按对端重传策略超时：maxRetransmissions=0 时第一次到期即释放且保持链路。 */
+    /** 停等槽固定为一个本地 deadline：即使 peer=0，也不重传且首个 deadline 放行。 */
     @Test
     fun stopAndWaitSlotReleasesOnFirstDeadlineForZeroRetransmissionPeer() {
         val phone = Iap2LinkEngine()
@@ -539,6 +536,33 @@ class Iap2LinkEngineTest {
         val released = parseFrames(releasedBytes)
         assertEquals(0x5702, released.single().messageId(bytes = releasedBytes))
         assertEquals("首个 deadline 只释放槽位，不得重传 0x4E0E", 1, released.size)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    /** Fire-and-forget hold 的宽限不受 peer 大重传数影响；到期只放行 backlog。 */
+    @Test
+    fun stopAndWaitHoldIgnoresLargePeerRetryCountAndReleasesAtFirstDeadline() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 60, maxOutgoing = 1, maxRetransmissions = 255), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 10, awaitAck = false, holdStopAndWaitSlot = true))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5702), 10))
+        val heldBytes = phone.takeOutput()
+        val held = parseFrames(heldBytes).single()
+        assertEquals(0x4E0E, held.messageId(bytes = heldBytes))
+
+        phone.advanceTime(4_040)
+        val releasedBytes = phone.takeOutput()
+        val released = parseFrames(releasedBytes).single()
+        assertEquals(0x5702, released.messageId(bytes = releasedBytes))
+        assertEquals((held.sequence + 1) and 0xFF, released.sequence)
+        assertFalse(phone.isDead)
         assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
     }
 
