@@ -8,6 +8,7 @@ import com.mcarplay.app.video.ExternalVideoFrame
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.DataInputStream
@@ -74,10 +75,84 @@ class CarPlayServiceBluetoothDisconnectTest {
         assertEquals(Service.START_NOT_STICKY, CarPlayService().onStartCommand(autoStopIntent(), 0, 1))
     }
 
-    private fun autoStopIntent(): Intent =
+    @Test
+    fun aclMatchingRequiresAKnownActivePeer() {
+        val previous = activePeer()
+        try {
+            setActivePeer("AA:BB:CC:DD:EE:01")
+            assertTrue(SessionController.matchesKnownActivePeer("aa:bb:cc:dd:ee:01"))
+            assertFalse(SessionController.matchesKnownActivePeer("AA:BB:CC:DD:EE:02"))
+            assertFalse(SessionController.matchesKnownActivePeer(null))
+
+            setActivePeer(null)
+            assertFalse(SessionController.matchesKnownActivePeer("AA:BB:CC:DD:EE:01"))
+        } finally {
+            setActivePeer(previous)
+        }
+    }
+
+    @Test
+    fun selfCheckIsPreservedWhenNoCarPlaySessionIsRunning() {
+        assertTrue(shouldKeepSelfCheckOnAclDisconnect(sessionRunning = false, selfCheckRunning = true))
+        assertFalse(shouldKeepSelfCheckOnAclDisconnect(sessionRunning = true, selfCheckRunning = true))
+        assertFalse(shouldKeepSelfCheckOnAclDisconnect(sessionRunning = false, selfCheckRunning = false))
+    }
+
+    @Test
+    fun unknownActivePeerDoesNotEndRunningManualSession() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            receiver.soTimeout = 2000
+            val sender =
+                VideoSender(
+                    "127.0.0.1",
+                    receiver.localPort,
+                    StreamFrameCipher.ChaCha(ByteArray(32)),
+                    640,
+                    480,
+                    log = {},
+                    externalVideoSource =
+                        object : ExternalVideoSource {
+                            override fun requestKeyFrame(): Boolean = true
+                        },
+                )
+            val previousPeer = activePeer()
+            SessionController.videoSender = sender
+            setActivePeer(null)
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use {
+                    assertEquals(
+                        Service.START_STICKY,
+                        CarPlayService().onStartCommand(autoStopIntent(peer = "AA:BB:CC:DD:EE:01"), 0, 1),
+                    )
+                    assertTrue("未知本轮地址时不能误停手动/Wi-Fi 会话", sender.isRunning)
+                }
+            } finally {
+                sender.stop()
+                SessionController.videoSender = null
+                setActivePeer(previousPeer)
+            }
+        }
+    }
+
+    private fun autoStopIntent(peer: String? = null): Intent =
         object : Intent() {
             override fun getAction(): String = CarPlayService.ACTION_AUTO_STOP_SESSION
+
+            override fun getStringExtra(name: String?): String? = if (name == CarPlayService.EXTRA_PEER_ADDRESS) peer else null
         }
+
+    private fun activePeer(): String? {
+        val field = SessionController::class.java.getDeclaredField("activePeerAddress")
+        field.isAccessible = true
+        return field.get(SessionController) as String?
+    }
+
+    private fun setActivePeer(address: String?) {
+        val field = SessionController::class.java.getDeclaredField("activePeerAddress")
+        field.isAccessible = true
+        field.set(SessionController, address)
+    }
 
     private fun readPacket(input: DataInputStream): Int {
         val header = ByteArray(128)

@@ -198,6 +198,17 @@ object SessionController {
     fun matchesActivePeer(address: String?): Boolean = peerUnknownOrMatches(activePeerAddress, address)
 
     /**
+     * ACL 自动收摊专用：只有本轮地址已知且与广播地址一致才算匹配。
+     *
+     * 手动连接、Wi-Fi 邀请或尚未拿到 RFCOMM peer 时 [activePeerAddress] 为 null；若沿用
+     * [matchesActivePeer] 的未知即匹配语义，另一台车（或 0x0408 免提）断开 ACL 就会误停会话。
+     */
+    fun matchesKnownActivePeer(address: String?): Boolean {
+        val active = activePeerAddress ?: return false
+        return !address.isNullOrBlank() && active.equals(address, ignoreCase = true)
+    }
+
+    /**
      * 空端点（车机声明会发 0x4301 但窗口内未到）的等待上限。
      * 奥迪 MMI 9310 实测 0x4301 晚到 2 分 35 秒——保活窗口必须显著长于它；
      * 超时拆链让 BT 重连循环接管（与旧「8s 拆链」的区别只在窗口长度）。
@@ -4502,9 +4513,8 @@ object SessionController {
                                     // 这里明确写出待验证点，避免把「实验已开启」误读成「触摸已适配」。
                                     if (setup.experimentalPanelGeometry != null) {
                                         appendLog(
-                                            "EVENT: 触摸源尺寸按实验面板 " +
-                                                "${setup.displayWidth}x${setup.displayHeight} 映射" +
-                                                "（车机 HID 是否同范围未经台架/实车验证，偏移即为此因）",
+                                            "EVENT: 实验面板几何 ${setup.displayWidth}x${setup.displayHeight} " +
+                                                "仅作为无 HID 触摸范围时的回退；有描述符时优先按 HID Logical Min/Max 映射",
                                         )
                                     }
                                     pendingVideoW = effectiveW
@@ -4533,6 +4543,12 @@ object SessionController {
                                                 client.modes.phoneOwnsScreen &&
                                                     !(screenPolicy.rebuildScreenOnResourceReturn && client.modes.screenNeedsRebuild)
                                             },
+                                            transcodeOnGeometryMismatch =
+                                                client.receiverCompatibility().transcodeOnGeometryMismatch && setup.displayFromInfo,
+                                            // 宽高比自动转码同样受 Policy 约束：手动「通用」关闭，
+                                            // WinPlay/DiPlay 等软件接收端由 Policy 排除。
+                                            transcodeOnAspectMismatch =
+                                                client.receiverCompatibility().transcodeOnAspectMismatch && setup.displayFromInfo,
                                             hooks =
                                                 object : ScreenSenderHooks {
                                                     override fun onScreenOutputSuspended(suspended: Boolean) {
