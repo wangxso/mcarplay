@@ -3,6 +3,49 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.7] - 2026-11-30
+
+> Stable release collecting the work since `v0.1.6`: session and reconnect lifecycle hardening, receiver-specific
+> compatibility fixes, iAP2 transport improvements, media/network controls, and expanded diagnostics. Validation is
+> offline only for this release; device evidence already recorded in `docs/CARWITH-ENTRY-FINDINGS.md` is retained, but
+> this release has not been re-run on every documented phone, receiver, or vehicle combination and does not establish
+> broad vehicle compatibility.
+
+### English
+- **Session and reconnect recovery:** consolidated the `Phase 0–3b` controller extractions, one `RECORD` per RTSP control
+  connection, steering-wheel navigation/Siri key forwarding, `EndedScreen` invite recovery, GS3 explicit-start screen
+  arbitration, RFCOMM single-channel arbitration, bounded handoff/startup recovery, and safe RTSP pending-response
+  cleanup on disconnect.
+- **Receiver compatibility and video:** added vehicle-resolution negotiation, geometry-mismatch transcode with a
+  Baseline fallback, HID-descriptor-aware touch mapping and wide-stream cropping, the ROEWE `490.0` white-screen fix and
+  re-entry guard, Mercedes MB_E stream recovery, Bicv startup `requestUI`, the ORA 03 generic-identity warning, and an
+  opt-in Chery `disableBluetooth` setting.
+- **Media, network, and iAP2:** added adjustable CarWith music base volume, navigation PCM ducking, playback-progress
+  extrapolation, phone-data-first Internet routing, projection independent of Internet access, and low-latency Wi-Fi
+  handling. iAP2 gained legacy stop-and-wait/early `0x4E0E` handling, tunnel MFi guards, and clearer MFi/catalog
+  diagnostics.
+- **Validation:** On JDK 21, the AGENTS gate passed: 2,038 standard JVM tests, 25 filtered remote bridge JVM tests,
+  `spotlessCheck`, `lintStandardDebug`, and `assembleStandardDebug`. The additional `lintStandardRelease` and
+  `assembleStandardRelease` also passed, as did 96 Python tool tests and 20 Node debug-bridge tests.
+- **Known limits:** Several receiver, vehicle, and display items remain open, including #62, #66, #127, #143, and #149.
+  The offline gate does not establish broad vehicle compatibility, and affected paths still need owner retesting.
+
+### 简体中文
+- **会话与重连恢复：** 汇总 `Phase 0–3b` 会话控制器拆分、每条 RTSP 控制连接仅一次 `RECORD`、方向盘导航与 Siri
+  按键转发、`EndedScreen` 邀约恢复、传祺 GS3 显式启动主屏仲裁、RFCOMM 单通道仲裁、有界交接/启动恢复，以及断链时
+  安全的 RTSP 待处理响应清理。
+- **接收端兼容与视频：** 新增车机尺寸协商、尺寸不符转码及 Baseline 回退、基于 HID 描述符的触摸映射与宽画面裁切、
+  荣威 `490.0` 白屏修复与重进保护、奔驰 MB_E 屏幕流恢复、Bicv 启动 `requestUI`、欧拉 03 通用标识提醒，以及默认
+  关闭的奇瑞 `disableBluetooth` 设置。
+- **媒体、网络与 iAP2：** 新增 CarWith 音乐基准音量调节、导航 PCM 混音、播放进度外推、手机数据优先的网络策略、
+  不依赖外网连接的投屏路径及 Wi-Fi 低延迟处理；iAP2 增加旧接收端 stop-and-wait/早到 `0x4E0E` 处理、隧道 MFi
+  防护和更清晰的 MFi/消息目录诊断。
+- **验证：** 在 JDK 21 下通过 AGENTS 门禁：standard JVM 测试 2,038 项、过滤后的 remote bridge JVM 测试 25 项、
+  `spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug`；额外运行的 `lintStandardRelease` 和
+  `assembleStandardRelease` 也通过，Python 工具测试 96 项、Node 调试桥测试 20 项均通过。
+- **已知限制：** 若干接收端、车型与显示事项仍开放，包括 #62、#66、#127、#143、#149；离线门禁不建立广泛车型
+  兼容，受影响路径仍需车主复测。
+
 ## [v0.1.7-test.8] - 2026-11-27
 
 > Experimental prerelease on top of the synchronized `dev`/`main` baseline: consolidates the `Phase 0–3b` session/controller extractions, PR `#106` (single `RECORD` per control connection, steering/Siri key forwarding, `EndedScreen` invite reconnect, fail-safe handoff/startup recovery), PR `#137` (GS3 iAP2 handoff & explicit-start screen arbitration), PR `#134` (RFCOMM single-channel arbitration & faster first connect), PR `#111` (concurrent RTSP pending cleanup), PR `#115` (opt-in Chery `disableBluetooth`), PR `#121` (Bicv startup `requestUI`), PR `#119` (adjustable CarWith music base volume), PR `#120` (ORA 03 generic-identity warning), PR `#127` (vehicle-resolution negotiation), PR `#140` (media playback progress, navigation PCM mixer & frame callbacks), and defaults the Internet routing preference to phone data (`PHONE`). Prior T2 device checks (`9ac1b4c` vs `df4c81d`) ran before merging `#106`/`#137`/`#134`/`#111`/`#115`/`#121`/`#140` and changing the network default; this combined build awaits owner vehicle retesting and does not establish new vehicle compatibility.
