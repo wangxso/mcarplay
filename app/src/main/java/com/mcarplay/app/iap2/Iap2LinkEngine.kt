@@ -722,7 +722,12 @@ class Iap2LinkEngine(
             sendBacklog.removeFirst()
             sentSequence = nextSequence(sentSequence)
             packet.sequence = sentSequence
-            packet.deadlineMillis = nowMillis + retransmissionTimeoutMillis
+            packet.deadlineMillis =
+                if (packet.holdStopAndWaitSlot) {
+                    nowMillis + STOP_AND_WAIT_HOLD_MILLIS
+                } else {
+                    nowMillis + retransmissionTimeoutMillis
+                }
             writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
             if (!packet.awaitAck && !packet.holdStopAndWaitSlot) {
                 continue // 发后不管：不追踪、不重传（见 sendControl 注释）
@@ -745,9 +750,8 @@ class Iap2LinkEngine(
         next.deadlineMillis = nowMillis + retransmissionTimeoutMillis
         next.retransmissions += 1
         if (next.holdStopAndWaitSlot) {
-            // Fire-and-forget 0x4E0E 只借用一个停等槽位保证 burst 顺序；对端可能
-            // 声明大量重传或不 ACK，因此 grace 固定为一个本地 deadline，到点放行
-            // backlog 且不重传、不杀链。
+            // Fire-and-forget 0x4E0E 只借用一个停等槽位保证 burst 顺序；宽限期
+            // 必须短于上层 1.5s WiFi 响应窗口，到点放行 backlog 且不重传、不杀链。
             unacknowledged.remove(next)
             packetsInFlight = unacknowledged.size
             retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
@@ -913,6 +917,7 @@ class Iap2LinkEngine(
         private const val SYNC_RESEND_MILLIS = 500L
         private const val ACK_SLACK = 10
         private const val ACK_RETENTION_LIMIT = 0x7F
+        private const val STOP_AND_WAIT_HOLD_MILLIS = 500L
 
         private fun sequenceDistance(
             sequence: Int,

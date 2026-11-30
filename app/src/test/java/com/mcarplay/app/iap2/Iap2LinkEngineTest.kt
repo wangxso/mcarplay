@@ -484,7 +484,7 @@ class Iap2LinkEngineTest {
 
     /**
      * 停等链路的 0x4E0E 顺序屏障：legacy-only 提前路径保留一个不重传的 ACK 槽。
-     * 若 4 秒内 ACK 到达，0x5702 由该 ACK 放行且不合并 burst；0x4E0E 不重传。
+     * 若 500ms 宽限内 ACK 到达，0x5702 由该 ACK 放行且不合并 burst；0x4E0E 不重传。
      */
     @Test
     fun stopAndWaitSlotHoldsFireAndForgetUntilAckThenReleasesWithoutRetransmit() {
@@ -505,7 +505,7 @@ class Iap2LinkEngineTest {
         assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
         val heldSequence = held.single().sequence
 
-        phone.feed(ackFrame(ack = heldSequence), 3_000)
+        phone.feed(ackFrame(ack = heldSequence), 400)
         val releasedBytes = phone.takeOutput()
         val released = parseFrames(releasedBytes)
         assertEquals(1, released.size)
@@ -513,7 +513,7 @@ class Iap2LinkEngineTest {
         assertEquals((heldSequence + 1) and 0xFF, released.single().sequence)
     }
 
-    /** 停等槽固定为一个本地 deadline：即使 peer=0，也不重传且首个 deadline 放行。 */
+    /** 停等槽固定为 500ms 宽限：即使 peer=0，也不重传且首个 deadline 放行。 */
     @Test
     fun stopAndWaitSlotReleasesOnFirstDeadlineForZeroRetransmissionPeer() {
         val phone = Iap2LinkEngine()
@@ -531,7 +531,7 @@ class Iap2LinkEngineTest {
         val held = parseFrames(heldBytes)
         assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
 
-        phone.advanceTime(4_040)
+        phone.advanceTime(540)
         val releasedBytes = phone.takeOutput()
         val released = parseFrames(releasedBytes)
         assertEquals(0x5702, released.single().messageId(bytes = releasedBytes))
@@ -539,7 +539,7 @@ class Iap2LinkEngineTest {
         assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
     }
 
-    /** Fire-and-forget hold 的宽限不受 peer 大重传数影响；到期只放行 backlog。 */
+    /** Fire-and-forget hold 的宽限不受 peer 大重传数影响；500ms 后只放行 backlog。 */
     @Test
     fun stopAndWaitHoldIgnoresLargePeerRetryCountAndReleasesAtFirstDeadline() {
         val phone = Iap2LinkEngine()
@@ -557,7 +557,7 @@ class Iap2LinkEngineTest {
         val held = parseFrames(heldBytes).single()
         assertEquals(0x4E0E, held.messageId(bytes = heldBytes))
 
-        phone.advanceTime(4_040)
+        phone.advanceTime(540)
         val releasedBytes = phone.takeOutput()
         val released = parseFrames(releasedBytes).single()
         assertEquals(0x5702, released.messageId(bytes = releasedBytes))
