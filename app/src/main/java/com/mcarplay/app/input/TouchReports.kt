@@ -99,6 +99,15 @@ object TouchReports {
         val range: CoordinateRange?,
     )
 
+    private data class GlobalState(
+        val usagePage: Int,
+        val logicalMinRaw: Int,
+        val logicalMinBytes: Int,
+        val logicalMaxRaw: Int,
+        val logicalMaxBytes: Int,
+        val reportSize: Int,
+    )
+
     private fun inspect(descriptor: ByteArray): DescriptorInfo = DescriptorScanner(descriptor).scan()
 
     /**
@@ -119,6 +128,7 @@ object TouchReports {
         private var usageMinimum: Usage? = null
         private var usageMaximum: Usage? = null
         private val collections = java.util.ArrayDeque<Boolean>()
+        private val globalStack = java.util.ArrayDeque<GlobalState>()
         private var fingerCollections = 0
         private var has16BitAbsoluteXy = false
         private var xRange: Pair<Int, Int>? = null
@@ -172,6 +182,8 @@ object TouchReports {
                         }
                     1 ->
                         when (tag) {
+                            0xA -> globalStack.addLast(snapshotGlobals())
+                            0xB -> if (globalStack.isNotEmpty()) restoreGlobals(globalStack.removeLast())
                             0x0 -> usagePage = value and 0xFFFF
                             0x1 -> {
                                 logicalMinRaw = value
@@ -206,6 +218,25 @@ object TouchReports {
                     null
                 }
             return DescriptorInfo(format, range)
+        }
+
+        private fun snapshotGlobals(): GlobalState =
+            GlobalState(
+                usagePage = usagePage,
+                logicalMinRaw = logicalMinRaw,
+                logicalMinBytes = logicalMinBytes,
+                logicalMaxRaw = logicalMaxRaw,
+                logicalMaxBytes = logicalMaxBytes,
+                reportSize = reportSize,
+            )
+
+        private fun restoreGlobals(state: GlobalState) {
+            usagePage = state.usagePage
+            logicalMinRaw = state.logicalMinRaw
+            logicalMinBytes = state.logicalMinBytes
+            logicalMaxRaw = state.logicalMaxRaw
+            logicalMaxBytes = state.logicalMaxBytes
+            reportSize = state.reportSize
         }
 
         private fun collection() {

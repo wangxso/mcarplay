@@ -671,4 +671,134 @@ class TouchReportsTest {
         assertEquals(-1000, signed.single().xPixels)
         assertEquals(-1, signed.single().yPixels)
     }
+
+    @Test
+    fun globalPushPopRestoresTouchRangeAroundButtonField() {
+        val descriptor =
+            byteArrayOf(
+                0x05,
+                0x0d,
+                0x09,
+                0x04,
+                0xa1.toByte(),
+                0x01,
+                0x05,
+                0x0d,
+                0x09,
+                0x22,
+                0xa1.toByte(),
+                0x02,
+                0x05,
+                0x01,
+                0x09,
+                0x30,
+                0x15,
+                0x00,
+                0x26,
+                0x7f,
+                0x07,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                // Save touch globals, then let a button field replace them.
+                0xa4.toByte(),
+                0x05,
+                0x09,
+                0x09,
+                0x01,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0xb4.toByte(),
+                // Pop must restore Usage Page, logical range and Report Size.
+                0x09,
+                0x30,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0x09,
+                0x31,
+                0x15,
+                0x00,
+                0x26,
+                0xcf.toByte(),
+                0x02,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0xc0.toByte(),
+                0xc0.toByte(),
+            )
+        val range = TouchReports.coordinateRange(descriptor)!!
+        assertEquals(0, range.minX)
+        assertEquals(1919, range.maxX)
+        assertEquals(0, range.minY)
+        assertEquals(719, range.maxY)
+        assertEquals(TouchReports.Format.SINGLE_ABSOLUTE, TouchReports.formatFromDescriptor(descriptor))
+    }
+
+    @Test
+    fun popWithoutPushDoesNotCorruptGlobalState() {
+        val descriptor =
+            byteArrayOf(
+                0x05,
+                0x0d,
+                0x09,
+                0x04,
+                0xa1.toByte(),
+                0x01,
+                0x05,
+                0x0d,
+                0x09,
+                0x22,
+                0xa1.toByte(),
+                0x02,
+                0xb4.toByte(),
+                0x05,
+                0x01,
+                0x09,
+                0x30,
+                0x15,
+                0x00,
+                0x26,
+                0x7f,
+                0x07,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0x09,
+                0x31,
+                0x15,
+                0x00,
+                0x26,
+                0xcf.toByte(),
+                0x02,
+                0x75,
+                0x10,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0xc0.toByte(),
+                0xc0.toByte(),
+            )
+        val range = TouchReports.coordinateRange(descriptor)!!
+        assertEquals(1919, range.maxX)
+        assertEquals(719, range.maxY)
+    }
 }
