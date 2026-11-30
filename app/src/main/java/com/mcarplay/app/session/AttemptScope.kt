@@ -51,7 +51,12 @@ interface AttemptScope {
     fun sleep(ms: Long): Boolean
 }
 
-/** Phase 1a 的过渡实现：直接读现有的全局取消标志与检测 epoch，不缓存任何判断结果。 */
+/**
+ * Phase 1a 的过渡实现：直接读现有的全局取消标志与检测 epoch，不缓存任何判断结果。
+ *
+ * Phase 3c 起生产接线已改由 [RealAttemptScope] 承担；本类保留为历史等价性 oracle 与回滚参考，
+ * 不再被 `SessionController` 引用。删除类留到 Phase 4 清理。
+ */
 internal class LegacyAttemptScope(
     override val id: String,
     override val observation: ReceiverObservation?,

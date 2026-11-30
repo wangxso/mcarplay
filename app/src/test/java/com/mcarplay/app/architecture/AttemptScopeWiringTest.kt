@@ -76,6 +76,7 @@ class AttemptScopeWiringTest {
             // Phase 2g-2：恢复闭包的 10 处 scope 判据迁入 session/StreamPipeline，改为经 ScreenRecoveryPort
             // 的 isScopeActive()/isCurrentClient()/isClientCancelled() 读取，不再登记为控制器迁移点。
             MigrationSite("ownsConnection()", "if (scope.isCurrent && currentClient === client) {"),
+            MigrationSite("!wasCancelled()", "if (scope.isActive &&"),
             MigrationSite("ownsConnection()", "if (scope.isCurrent && videoSender?.isRunning != true) {"),
             MigrationSite("wasCancelled()", "!scope.isActive,"),
             MigrationSite(
@@ -171,8 +172,7 @@ class AttemptScopeWiringTest {
             "ReceiverDetectionRuntime.attach(endpoint.observation, diagnosticAttempt)",
             "val realScope = RealAttemptScope(",
             "attemptRegistry.activate(realScope)",
-            "val scope: AttemptScope = DualCheckAttemptScope(",
-            "LegacyAttemptScope(",
+            "val scope: AttemptScope = realScope",
             "fun handoffCancelled(): Boolean = attemptHandoffCancelled(scope)",
         )
     }
@@ -210,24 +210,25 @@ class AttemptScopeWiringTest {
     }
 
     @Test
-    fun controllerHasSevenCurrentAndTwentyActiveChecks() {
+    fun controllerHasSevenCurrentAndTwentyThreeActiveChecks() {
         val current = Regex("""(?<![A-Za-z0-9_.])scope\.isCurrent\b""").findAll(controllerCode).count()
         val negatedActive = Regex("""!scope\.isActive\b""").findAll(controllerCode).count()
         val plainActive = Regex("""(?<![!A-Za-z0-9_.])scope\.isActive\b""").findAll(controllerCode).count()
         assertEquals("SessionController 的 isCurrent 迁移点", 7, current)
         // Phase 2g-2：恢复闭包的 10 处 !scope.isActive 迁入组件，改经 ScreenRecoveryPort.isScopeActive()。
-        assertEquals("SessionController 的取反 isActive 迁移点", 10, negatedActive)
-        // 9 处原判断 + 1 处让出主屏后视频端口关闭时的当前轮判断。
-        assertEquals("SessionController 的直查 isActive 判断", 10, plainActive)
-        assertEquals("SessionController 活跃判断合计", 20, negatedActive + plainActive)
+        // Phase 3c：runInitialSetup 的全局取消检查改走 scope，新增 1 处取反判断。
+        assertEquals("SessionController 的取反 isActive 迁移点", 11, negatedActive)
+        // 9 处原判断 + 1 处让出主屏后视频端口关闭 + runInitialSetup 循环 + onEnded 收尾门。
+        assertEquals("SessionController 的直查 isActive 判断", 12, plainActive)
+        assertEquals("SessionController 活跃判断合计", 23, negatedActive + plainActive)
 
         val helperActive = Regex("""!scope\.isActive\b""").findAll(helperCode).count()
         assertEquals("第33处真实 helper 的活跃判断", 1, helperActive)
         val routerActive = Regex("""!scope\.isActive\b""").findAll(routerCode).count()
         assertEquals("事件 router 的活跃判断", 1, routerActive)
         assertEquals(
-            "29 处总计 = 7 current + 20 Controller active + router active + helper active",
-            29,
+            "32 处总计 = 7 current + 23 Controller active + router active + helper active",
+            32,
             current + negatedActive + plainActive + routerActive + helperActive,
         )
 
@@ -244,10 +245,10 @@ class AttemptScopeWiringTest {
 
     @Test
     fun everyControllerCallSiteKeepsItsLegacyPredicateMapping() {
-        assertEquals("控制器迁移点（恢复闭包已迁入组件）", 25, migrationSites.size)
+        assertEquals("控制器迁移点（恢复闭包已迁入组件，Phase 3c 增 onEnded 收尾门）", 26, migrationSites.size)
         assertEquals("current 点", 7, migrationSites.count { it.legacy == "ownsConnection()" })
         assertEquals("取消点", 10, migrationSites.count { it.legacy == "wasCancelled()" })
-        assertEquals("活跃点", 8, migrationSites.count { it.legacy == "!wasCancelled()" })
+        assertEquals("活跃点", 9, migrationSites.count { it.legacy == "!wasCancelled()" })
         var cursor = 0
         migrationSites.forEach { site ->
             val index =

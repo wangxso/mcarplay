@@ -103,9 +103,7 @@ import com.mcarplay.app.service.StreamingWifiLock
 import com.mcarplay.app.session.AttemptRegistry
 import com.mcarplay.app.session.AttemptScope
 import com.mcarplay.app.session.CarLifeStreamPorts
-import com.mcarplay.app.session.DualCheckAttemptScope
 import com.mcarplay.app.session.EventCommandRouter
-import com.mcarplay.app.session.LegacyAttemptScope
 import com.mcarplay.app.session.LegacySessionUiPort
 import com.mcarplay.app.session.RealAttemptScope
 import com.mcarplay.app.session.ScreenRecoveryPort
@@ -1427,7 +1425,7 @@ object SessionController {
         val warning = identity != null && binding != null && CompatibilityPrefs.genericReceiverIdentityWarning(context, binding, identity)
         synchronized(this) {
             // 不让已取消或被替换的 SETUP 结果覆盖新一轮的提示。
-            if (connectCancelled || !realScope.isActive || attemptRegistry.activeScope() !== realScope) return
+            if (!realScope.isActive || attemptRegistry.activeScope() !== realScope) return
             genericReceiverIdentityWarningPeer = peerAddress.takeIf { warning }
         }
         if (warning) appendLog("AIRPLAY: 已识别的欧拉 03 返回 OEM MODEL / 0.0.1（车机界面可能无法切入）")
@@ -3511,11 +3509,11 @@ object SessionController {
             synchronized(this) {
                 val ssid = boundCarSsid ?: return
                 val ended = endedScreen ?: return
-                if (connectCancelled ||
+                val activeScope = attemptRegistry.scopeForClient(client)
+                if (activeScope?.isActive != true ||
                     currentClient !== client ||
                     ended.client !== client ||
                     ctrlInviteEvidence !== invite ||
-                    !ReceiverDetectionRuntime.isCurrent(endpoint.observation) ||
                     SystemClock.uptimeMillis() - invite.receivedAtMillis !in 0..CTRL_INVITE_FRESH_MS ||
                     wifiConnector?.currentNetwork != network
                 ) {
@@ -3540,11 +3538,11 @@ object SessionController {
 
     private fun reconnectOnStreamingInvite(client: AirPlayClient) {
         val endpoint = client.currentEndpoint
-        if (connectCancelled ||
+        val activeScope = attemptRegistry.scopeForClient(client)
+        if (activeScope?.isActive != true ||
             currentClient !== client ||
             sessionStarting.get() ||
-            videoSender?.isRunning != true ||
-            !ReceiverDetectionRuntime.isCurrent(endpoint.observation)
+            videoSender?.isRunning != true
         ) {
             appendLog("CTRL: 推流中邀请重连——会话已更替或结束，放弃")
             return
@@ -3654,11 +3652,11 @@ object SessionController {
         if (first != null || !plainSession) return first
         val deadline = android.os.SystemClock.uptimeMillis() + INITIAL_SETUP_WINDOW_MS
         var attempt = 1
-        while (android.os.SystemClock.uptimeMillis() < deadline && !connectCancelled) {
+        while (android.os.SystemClock.uptimeMillis() < deadline && scope.isActive) {
             attempt++
             appendLog("AIRPLAY: 明文 SETUP 第 ${attempt - 1} 次未通过——2s 后重连重试（车机 AirPlay 端口可能尚未开放）")
             if (!scope.sleep(2_000L)) return null
-            if (connectCancelled) return null
+            if (!scope.isActive) return null
             client.close()
             if (!client.reconnect(2_000)) continue
             val retried = client.runSetup()
@@ -3778,28 +3776,18 @@ object SessionController {
         activePeerAddress = peerAddress
 
         ReceiverDetectionRuntime.attach(endpoint.observation, diagnosticAttempt)
-        // Phase 3a 并行双判：权威返回值仍取自 LegacyAttemptScope，同步对照 RealAttemptScope 仅记分歧日志。
+        // Phase 3c：RealAttemptScope 直接成为轮次归属权威；检测 epoch/session 通过守卫活读折入 scope。
         val realScope =
             RealAttemptScope(
                 id = diagnosticAttempt,
                 observation = endpoint.observation,
+                isObservationCurrent = { ReceiverDetectionRuntime.isCurrent(endpoint.observation) },
             )
         attemptRegistry.activate(realScope)
         synchronized(this) {
             if (attemptRegistry.activeScope() === realScope) genericReceiverIdentityWarningPeer = null
         }
-        val scope: AttemptScope =
-            DualCheckAttemptScope(
-                legacy =
-                    LegacyAttemptScope(
-                        id = diagnosticAttempt,
-                        observation = endpoint.observation,
-                        cancelled = { connectCancelled },
-                        owns = { ReceiverDetectionRuntime.isCurrent(it) },
-                    ),
-                real = realScope,
-                onMismatch = ::appendLog,
-            )
+        val scope: AttemptScope = realScope
 
         // 交接归属是独立于 isCurrent/isActive 的第二层判据，不能折进 scope。
         fun handoffCancelled(): Boolean = attemptHandoffCancelled(scope) { handoffOwnership.owns(endpoint.observation) }
@@ -4641,7 +4629,7 @@ object SessionController {
                                                                 override val peerAddress: String? = peerAddress
                                                             },
                                                         )
-                                                        if (!connectCancelled &&
+                                                        if (scope.isActive &&
                                                             currentClient === client &&
                                                             videoSender === sender &&
                                                             sessionNetwork != null &&
