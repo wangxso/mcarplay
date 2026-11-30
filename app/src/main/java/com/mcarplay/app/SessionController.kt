@@ -40,6 +40,7 @@ import com.mcarplay.app.audio.AudioTuning
 import com.mcarplay.app.audio.CarLifeAudioBridge
 import com.mcarplay.app.audio.Mib3LinkWatchdog
 import com.mcarplay.app.bt.AutoConnectPrefs
+import com.mcarplay.app.bt.AutoConnectRequests
 import com.mcarplay.app.bt.AutoReconnectGuard
 import com.mcarplay.app.bt.BluetoothDiagnostics
 import com.mcarplay.app.bt.BtProfiles
@@ -61,6 +62,8 @@ import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.compat.ScreenReturnPolicy
 import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.compat.VehiclePresetRuntime
+import com.mcarplay.app.diagnostics.AutoConnectTraceResult
+import com.mcarplay.app.diagnostics.AutoConnectTraceStage
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.diagnostics.ConnectionStage
@@ -1529,11 +1532,39 @@ object SessionController {
         /** 自动启动时可带的 ACL 对端地址；未选定目标车机时用它隔离熔断。 */
         automaticPeerAddress: String? = null,
     ) {
-        if (automatic && AutoConnectPrefs.isManualStopCoolingDown(context)) {
-            appendLog("AUTO: 手动断开后的 30 秒冷却期——丢弃已排队的自动连接")
-            return
-        }
         if (automatic) {
+            if (!AutoConnectPrefs.enabled(context)) {
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.SESSION_START,
+                    result = AutoConnectTraceResult.REJECTED,
+                    requestId = AutoConnectRequests.active()?.id,
+                    detail = "auto_connect_disabled",
+                )
+                appendLog("AUTO: 上车自动连接已关闭——丢弃已排队的自动连接")
+                return
+            }
+            // 会话已建立时，ACL 回连可能只是同一轮的网络交接/重试。即使用户在会话期间
+            // 切换过开关，只要现在已重新开启，也不要用已作废的请求号拆掉现有监听。
+            if (!AutoConnectRequests.isActiveForPeer(automaticPeerAddress) && !isSessionRunning()) {
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.SESSION_START,
+                    result = AutoConnectTraceResult.REJECTED,
+                    requestId = null,
+                    detail = "request_cancelled",
+                )
+                appendLog("AUTO: 自动启动请求已取消——丢弃已排队的自动连接")
+                return
+            }
+            if (AutoConnectPrefs.isManualStopCoolingDown(context)) {
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.SESSION_START,
+                    result = AutoConnectTraceResult.REJECTED,
+                    requestId = AutoConnectRequests.active()?.id,
+                    detail = "manual_stop_cooldown",
+                )
+                appendLog("AUTO: 手动断开后的 30 秒冷却期——丢弃已排队的自动连接")
+                return
+            }
             val peer = automaticPeerAddress ?: TargetDevicePrefs.get(context)?.address
             reconnectAttribution.block(peer)?.let { block ->
                 appendLog(
@@ -1541,6 +1572,16 @@ object SessionController {
                         "（可在 App 内手动连接）",
                 )
                 return
+            }
+        } else {
+            AutoConnectRequests.cancelAll()?.let { cancelled ->
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.CANCEL,
+                    result = AutoConnectTraceResult.CANCELLED,
+                    requestId = cancelled.id,
+                    detail = "manual_start",
+                )
+                appendLog("AUTO: 用户手动连接——取消待执行的自动启动")
             }
         }
         val waitingForTeardown =
@@ -1570,6 +1611,14 @@ object SessionController {
                 if (automatic) "auto_start" else "user_start",
                 alreadyRunning,
             )
+        if (automatic && !alreadyRunning) {
+            ConnectionDiagnostics.autoConnect(
+                stage = AutoConnectTraceStage.SESSION_START,
+                result = AutoConnectTraceResult.STARTED,
+                requestId = AutoConnectRequests.active()?.id,
+                attempt = diagnosticAttempt,
+            )
+        }
         val ordinaryContinuation =
             automatic &&
                 automaticStartContinuesManualTrip(
@@ -1675,6 +1724,16 @@ object SessionController {
         reason: DiagnosticCode = DiagnosticCode.USER_STOP,
         preserveDetection: Boolean = false,
     ) {
+        if (reason == DiagnosticCode.USER_STOP) {
+            AutoConnectRequests.cancelAll()?.let { cancelled ->
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.CANCEL,
+                    result = AutoConnectTraceResult.CANCELLED,
+                    requestId = cancelled.id,
+                    detail = "manual_stop",
+                )
+            }
+        }
         // 先原子关闭交接入口并释放所有权，再置取消标志；否则端点线程可能在
         // “看到 disconnectCompletion=null” 后重新 begin 并清掉 connectCancelled。
         handoffOwnership.blockNewHandoffs()
@@ -1741,6 +1800,23 @@ object SessionController {
             appendLog("已${endAction}并停止保活服务（常亮已恢复）；投屏授权已随服务停止失效，下次连接如需声音请重新申请")
         } else {
             appendLog("已${endAction}并停止保活服务（常亮已恢复）")
+        }
+    }
+
+    /**
+     * 设置面板关闭「上车自动连接」时调用：作废尚未进入会话的自动启动。
+     * 已建立的会话不在这里拆除，避免用户在设置页切换选项时直接中断正在使用的车机画面。
+     */
+    fun onAutoConnectDisabled() {
+        val cancelled = AutoConnectRequests.cancelAll()
+        ConnectionDiagnostics.autoConnect(
+            stage = AutoConnectTraceStage.CANCEL,
+            result = AutoConnectTraceResult.CANCELLED,
+            requestId = cancelled?.id,
+            detail = "auto_connect_disabled",
+        )
+        if (cancelled != null) {
+            appendLog("AUTO: 上车自动连接已关闭——取消待执行的自动启动")
         }
     }
 

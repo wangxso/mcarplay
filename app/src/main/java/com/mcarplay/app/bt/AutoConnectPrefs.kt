@@ -31,6 +31,9 @@ object AutoConnectPrefs {
             .edit()
             .putBoolean(KEY, enabled)
             .apply()
+        // 关闭开关必须立即作废已经排队的自动启动。仅靠下一次 ACL 广播读取新偏好不够：
+        // 服务和 Bg 线程可能已经启动，仍会在旧偏好下走到 startConnection。
+        if (!enabled) AutoConnectRequests.cancelAll()
     }
 
     fun recordManualStop(context: Context) {

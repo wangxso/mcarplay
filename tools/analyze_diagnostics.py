@@ -31,6 +31,11 @@ def _parse_attempts(text: str) -> tuple[dict[tuple[str, str], list[dict]], set[s
             processes.add(event["process"])
             if event.get("event") == "PROCESS_START":
                 continue
+            # AUTO_CONNECT deliberately precedes the attempt identity. It is valid
+            # process-scoped evidence for the Bluetooth/service trigger, not a malformed
+            # connection event or an attempt without END.
+            if event.get("event") == "AUTO_CONNECT":
+                continue
             if not isinstance(event.get("attempt"), str):
                 raise ValueError("Missing attempt identity")
             attempts.setdefault((event["process"], event["attempt"]), []).append(event)

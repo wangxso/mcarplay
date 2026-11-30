@@ -56,6 +56,16 @@ still-redacted recent runtime history.
   certificates/signatures and still proceeds to SETUP after auth-setup errors.
   Bluetooth milestones belong to the attempt that was current when
   they arrived, so an attempt that a receiver restart began at Wi-Fi may lack them.
+- `AUTO_CONNECT` events cover the interval before a connection attempt exists.
+  `ACL_TRIGGER` records accepted or duplicate Bluetooth wakeups, `FOREGROUND_SERVICE`
+  records the background start request/result, `SESSION_START` links the request to
+  the connection attempt, and `CANCEL` records fixed cancellation reasons such as a
+  disabled switch, manual disconnect, superseded request, cooldown or breaker.
+  `requestId` is process-local; once the session starts, `attempt` is the same ID used
+  by the connection milestones. `timeMs` is wall time and `elapsedRealtimeMs` is the
+  boot-relative monotonic clock; neither is an attempt-relative offset. These records
+  omit Bluetooth addresses, SSIDs, credentials and raw exception text. They locate
+  the sequence; they do not prove that the vehicle displayed the picture or played sound.
 - After `EXPORT_SNAPSHOT` the report adds `STAGE_DURATIONS` (accumulated milliseconds
   per stage, `*` on the current one), `MILESTONES` (offset from the attempt start, or
   `none`) and, while waiting or after a failure, `BLOCKED_AT <STAGE>:<STEP>` naming the

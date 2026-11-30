@@ -1,6 +1,7 @@
 package com.mcarplay.app.diagnostics
 
 import android.content.Context
+import android.os.SystemClock
 import com.mcarplay.app.util.DebugFileLog
 import org.json.JSONObject
 import java.io.File
@@ -114,6 +115,27 @@ internal object ConnectionDiagnostics {
         // The process is about to die: wait briefly so the queued records reach the journal.
         flush()
         context?.let { DebugFileLog.append(it, "UNCAUGHT_EXCEPTION thread=${thread.name}\n$safeStack") }
+    }
+
+    /** 自动连接在会话时间线开始前后的固定事件；不记录地址、SSID 或原始异常文本。 */
+    fun autoConnect(
+        stage: AutoConnectTraceStage,
+        result: AutoConnectTraceResult,
+        requestId: Long?,
+        attempt: String? = null,
+        detail: String = "",
+    ) {
+        persist(
+            autoConnectTraceRecord(
+                stage = stage,
+                result = result,
+                requestId = requestId,
+                attempt = attempt,
+                detail = DiagnosticExportPolicy.storedDetail(detail),
+                wallTimeMs = System.currentTimeMillis(),
+                elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+            ).toString(),
+        )
     }
 
     fun history(): String {
