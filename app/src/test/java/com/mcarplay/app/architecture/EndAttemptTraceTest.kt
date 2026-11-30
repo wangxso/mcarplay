@@ -11,8 +11,12 @@ import org.junit.Test
  * 这是源码快照断言，不是 JVM 行为测试；真实设备时序仍需台架/实车证据。
  */
 class EndAttemptTraceTest {
+    private val controllerRaw: String by lazy {
+        SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText()
+    }
+
     private val controller: String by lazy {
-        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText()).code
+        KotlinSource.scan(controllerRaw).code
     }
 
     private val videoSenderSource: String by lazy {
@@ -950,7 +954,7 @@ class EndAttemptTraceTest {
     fun pairingRetireHackDetachesWithoutEaOrLoopStop() {
         val body = scFunction("onCarPlayEndpoint")
         val scope = lambdaAfter(body, "if (fallbackAfterFirstRound.useBtRetireHack)")
-        requireOrder(scope, "detachActiveBtSessions(eaStopReason = null)", "client = newClient()", "detach 后重建 client")
+        requireOrder(scope, "bluetoothDetachRequests.retireBluetoothForPairingRetry()", "client = newClient()", "detach 后重建 client")
         requireOrder(scope, "client = newClient()", "!scope.isActive", "重建后检查 scope")
         requireOrder(scope, "!scope.isActive", "client.close()", "scope 失效才关闭")
         requireOrder(scope, "client.close()", "currentClient = client", "关闭后再接管引用")
@@ -958,8 +962,8 @@ class EndAttemptTraceTest {
         requireOrder(scope, "drainPendingEndpoint(client)", "keys = client.runPairing()", "补投后再配对")
         requireOrder(scope, "keys = client.runPairing()", "!scope.isActive", "配对后再检查 scope")
         requireOrder(scope, "!scope.isActive", "releaseHandoff()", "失效才释放 handoff")
-        requireContains(scope, "detachActiveBtSessions(eaStopReason = null)", "配对退役 reason 为空")
-        assertFalse("配对退役不应发 EA", scope.contains("detachActiveBtSessions(eaStopReason = \""))
+        requireContains(scope, "bluetoothDetachRequests.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
+        assertFalse("配对线程不得绕过具名请求", scope.contains("detachActiveBtSessions(eaStopReason = null)"))
         listOf("bluetoothServer?.stop()", "bluetoothClient?.stop()").forEach { needle ->
             assertFalse("配对退役不应停 $needle", scope.contains(needle))
         }
@@ -974,11 +978,11 @@ class EndAttemptTraceTest {
         requireOrder(
             body,
             "pendingStartSessionEndpoint.compareAndSet(pending, null)",
-            "detachActiveBtSessions(eaStopReason =",
+            "bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()",
             "CAS 成功才拆链",
         )
-        requireContains(body, "detachActiveBtSessions(eaStopReason =", "空端点等待超时 detach")
-        assertFalse("空端点等待不应使用配对退役 reason", body.contains("detachActiveBtSessions(eaStopReason = null)"))
+        requireContains(body, "bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()", "空端点等待超时使用具名请求")
+        assertFalse("空端点等待不得绕过具名请求", body.contains("detachActiveBtSessions(eaStopReason ="))
     }
 
     @Test
@@ -988,14 +992,22 @@ class EndAttemptTraceTest {
         assertTrue("disconnect 的 BT detach 必须携带非 null reason 表达式", detachCall.contains("snapshot.reason.name"))
         assertTrue("disconnect 的 BT detach 不得使用配对退役 reason", !detachCall.contains("eaStopReason = null"))
         requireContains(
-            controller,
+            controllerRaw,
             "override fun detachBt(reason: String) = detachActiveBtSessions(eaStopReason = reason)",
             "reason 透传给 BT 拆链",
         )
         val watchBody = scFunction("watchForPendingStartSession")
-        val timeoutCall = watchBody.substringAfter("detachActiveBtSessions(", "missing")
-        assertTrue("空端点等待超时必须携带非 null reason 表达式", timeoutCall.contains("eaStopReason = \""))
-        assertFalse("空端点等待不应使用配对退役 reason", watchBody.contains("detachActiveBtSessions(eaStopReason = null)"))
+        requireContains(watchBody, "bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()", "空端点等待超时使用具名请求")
+        assertTrue(
+            "超时适配器固定非 null reason",
+            normalize(controllerRaw).contains(
+                normalize(
+                    "override fun dropBluetoothAfterEndpointTimeout() = " +
+                        "this@SessionController.detachActiveBtSessions(eaStopReason = \"空端点等待超时\")",
+                ),
+            ),
+        )
+        assertFalse("空端点等待不得绕过具名请求", watchBody.contains("detachActiveBtSessions(eaStopReason ="))
     }
 
     @Test

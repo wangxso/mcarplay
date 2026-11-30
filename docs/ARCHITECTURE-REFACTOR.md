@@ -53,7 +53,7 @@ Phase 3a（本 PR，2026-11-25，基线 `dev` @ `9772b7f`，已合入 2h / #132�
 严格保持 `retireSession()` 不取消当前活跃轮次、`EndAttemptTraceTest` 顺序不变、引擎包生产代码零改动、
 `SessionUiPort` 45/10/2/1/1 与 `ArchitectureRulesTest` 允许清单不变；未迁移阻塞等待（留待 3b），未删除旧归属判断（留待 3c），未做设备或实车验证。
 Phase 3b（2026-11-26，已合入 `dev` @ `9ac1b4c` / #135）把阻塞等待迁移到可取消 `AttemptScope` 端口并完成 T0/T2 验收（2026-11-26–27，对照 `main` @ `df4c81d`）：16 份 `dev` 候选报告（DiPlay S1–S5、WinPlay S1–S5、艾瑞泽 8 S1–S6）全局 `SCOPE_MISMATCH = 0`；艾瑞泽 8 实车 S1–S6 通过且 S1/S2/S3 时间线 `tl_fails=0`；MacPlay `1.2.4` 仅测 `main` S1/S2 后跳过，30 分钟长测与空端点未测；已具备进入 Phase 3c 的设备前提。**
-Phase 3c（本 PR，2026-11-30，基线 `dev` @ `faf46b6`）删除控制器内的 `DualCheckAttemptScope`/`LegacyAttemptScope` 双判接线：
+Phase 3c（2026-11-30，已合入 `dev` @ `2583012` / #161）删除控制器内的 `DualCheckAttemptScope`/`LegacyAttemptScope` 双判接线：
 `RealAttemptScope` 注入 `isObservationCurrent` 守卫（检测 epoch/session 每次活读），直接成为轮次归属权威；
 `onCarPlayEndpoint` 内不再读取 `connectCancelled`（只保留 handoff `onAcquired` 的清零写入），`runInitialSetup`、断流邀请、
 推流邀请与接收端身份提示改读 scope。`handoffOwnership`、CarLife `registry`/lease、`AirPlayClient.connectionGeneration`
@@ -61,6 +61,11 @@ Phase 3c（本 PR，2026-11-30，基线 `dev` @ `faf46b6`）删除控制器内�
 `Phase3cSourceContractTest`。`DialogSpec`、`SessionUiPort` 45/10/2/1/1、日志文案/顺序、诊断时间线与协议常量不变；
 未做设备或实车验证。`currentClient ===/!== client` 的 10 处身份判据因同一 scope 内 BT 退役重试会重建 client，
 无法在不改变语义的前提下折进 scope，保留并登记为 Phase 4 边界。
+Phase 4a-1a（本 PR，2026-11-30，基线 `dev` @ `2583012` / #161）只把两处非终态 BT 拆链改为
+`BluetoothDetachRequests.retireBluetoothForPairingRetry()` / `dropBluetoothAfterEndpointTimeout()`，分别固定 `reason=null`
+与原“空端点等待超时”，保留 server→client 顺序；终态 `DisconnectLive` 未动。新增 B-12 与超时 helper trace/源码契约。
+`Attempt`/`ConnectionSession` 载体、A1/A2 与四个兼容委托拆到 4a-1b；本片未迁移 join/discover/pair/setup/stream，
+未启动 4a-2a/2b，未做设备或实车验证。
 2026-11-10 对照代码复查后修订过一次，改动见文末
 「修订记录」。本文仍是讨论稿：第 9 节的问题确认后再定稿、拆 PR。
 
