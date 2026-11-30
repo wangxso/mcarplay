@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.annotation.StringRes
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.AirPlayNightMode
 import com.mcarplay.app.airplay.DisplaySurfaceReport
 import com.mcarplay.app.airplay.ExplicitStartClaimRetryTracker
 import com.mcarplay.app.airplay.ExplicitStartScreenClaim
@@ -811,6 +812,11 @@ object SessionController {
     @Volatile
     var audioEnabledForSession: Boolean = false
 
+    /** 接收端最近一次明确提供的日夜模式；新连接清空，避免把上一台车机的状态带到下一台。 */
+    @Volatile
+    private var receiverNightMode: Boolean? = null
+    private val receiverNightModeLock = Any()
+
     /**
      * 「开启声音（兼容档）」：候选里把非 media 档（compatibility 等）排前面。
      * 2026-10-19 Honda HFT 实测——media 档只声明 44.1k，该车机音频通路只吃得下 48k，
@@ -1557,6 +1563,7 @@ object SessionController {
             // 新一轮从已知对端起步；手动连接不沿用上一台车机的地址，避免失败记到别人头上。
             val selected = TargetDevicePrefs.get(context)?.address
             activePeerAddress = if (automatic) automaticPeerAddress ?: selected else selected
+            synchronized(receiverNightModeLock) { receiverNightMode = null }
         }
         val diagnosticAttempt =
             ConnectionDiagnostics.timeline.bluetoothStarted(
@@ -4236,6 +4243,15 @@ object SessionController {
                             return@run
                         }
                         if (setup != null) {
+                            synchronized(receiverNightModeLock) {
+                                receiverNightMode = setup.nightMode
+                                setup.nightMode?.let { currentCarLifeSession?.setNightMode(it) }
+                            }
+                            appendLog(
+                                "MODE: 接收端日夜模式=" +
+                                    (setup.nightMode?.let(AirPlayNightMode::label) ?: "未声明"),
+                            )
+
                             fun failMediaStartup(code: DiagnosticCode) {
                                 val sender =
                                     synchronized(this) {
@@ -4356,6 +4372,20 @@ object SessionController {
                                                 this@SessionController.retryAudioAfterClaimReturned(client)
 
                                             override fun onTouchSent() = ReceiverDetectionRuntime.touch(client.currentEndpoint.observation)
+
+                                            override fun onNightModeChanged(nightMode: Boolean) {
+                                                val label = AirPlayNightMode.label(nightMode)
+                                                synchronized(receiverNightModeLock) {
+                                                    this@SessionController.receiverNightMode = nightMode
+                                                    val carLife = currentCarLifeSession
+                                                    if (carLife == null) {
+                                                        appendLog("EVENT: 车机日夜模式 → $label，等待 CarWith 会话")
+                                                    } else {
+                                                        appendLog("EVENT: 车机日夜模式 → $label")
+                                                        carLife.setNightMode(nightMode)
+                                                    }
+                                                }
+                                            }
                                         },
                                     currentVideoSender = {
                                         videoSender?.let { sender ->
@@ -4751,6 +4781,9 @@ object SessionController {
                                         )
                                     carLife = createdCarLife
                                     val claimed = streamPipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, createdCarLife)
+                                    synchronized(receiverNightModeLock) {
+                                        receiverNightMode?.let(createdCarLife::setNightMode)
+                                    }
                                     val videoStarted = claimed && videoSender?.start {} == true
                                     // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
                                     if (videoStarted) StreamingWifiLock.acquire(context)

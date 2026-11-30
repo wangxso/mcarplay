@@ -2,6 +2,7 @@ package com.mcarplay.app.session
 
 import android.view.KeyEvent
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.AirPlayNightMode
 import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.carlife.mapCarLifeTouch
 import com.mcarplay.app.input.ConsumerKeys
@@ -226,6 +227,16 @@ internal class EventCommandRouter(
                 }
             }
 
+            "setNightMode" -> {
+                val nested = (command["params"] as? Map<*, *>)?.get("nightMode")
+                val night = AirPlayNightMode.parse(command["nightMode"]) ?: AirPlayNightMode.parse(nested)
+                if (night == null) {
+                    output.appendLog("EVENT: setNightMode 未解析出 nightMode 字段")
+                } else {
+                    output.onNightModeChanged(night)
+                }
+            }
+
             "forceKeyFrame" -> {
                 // 车机解不出画面时会要 I 帧。必须立即响应：
                 // 拖到下一个周期 I 帧（1s）车机可能一直卡在等帧状态。
@@ -366,6 +377,8 @@ internal class EventCommandRouter(
         fun retryAudioAfterClaimReturned()
 
         fun onTouchSent()
+
+        fun onNightModeChanged(nightMode: Boolean) {}
     }
 
     internal interface KeyFrameSender {

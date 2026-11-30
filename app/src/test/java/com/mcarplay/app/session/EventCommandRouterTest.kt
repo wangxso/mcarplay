@@ -550,6 +550,22 @@ class EventCommandRouterTest {
     }
 
     @Test
+    fun a2SetNightModeAcceptsBothReceiverShapesAndRejectsMissingValue() {
+        val topLevel = Harness()
+        topLevel.send(linkedMapOf("type" to "setNightMode", "nightMode" to true))
+        assertEquals(listOf(true), topLevel.output.nightModes)
+
+        val nested = Harness()
+        nested.send(linkedMapOf("type" to "setNightMode", "params" to mapOf("nightMode" to 0)))
+        assertEquals(listOf(false), nested.output.nightModes)
+
+        val invalid = Harness()
+        invalid.send(linkedMapOf("type" to "setNightMode", "params" to mapOf("nightMode" to "unknown")))
+        assertTrue(invalid.output.nightModes.isEmpty())
+        assertEquals(listOf("EVENT: setNightMode 未解析出 nightMode 字段"), invalid.output.logs)
+    }
+
+    @Test
     fun f1KeyFrameRequestOrderDefaultAndPriorityDiagnosticsAreExact() {
         val noSender = Harness()
         noSender.send(linkedMapOf("type" to "forceKeyFrame"))
@@ -1355,6 +1371,7 @@ class EventCommandRouterTest {
         val mediaKeys = mutableListOf<MediaCall>()
         val navigationKeys = mutableListOf<Int>()
         val siriCommands = mutableListOf<Long>()
+        val nightModes = mutableListOf<Boolean>()
         val enqueues = mutableListOf<EnqueueCall>()
         val backgrounds = mutableListOf<PendingBackground>()
         val routeThreads = mutableListOf<Thread>()
@@ -1417,6 +1434,11 @@ class EventCommandRouterTest {
         override fun onTouchSent() {
             trace.add("touch-sent")
             touchSentCalls++
+        }
+
+        override fun onNightModeChanged(nightMode: Boolean) {
+            trace.add("night-mode")
+            nightModes += nightMode
         }
 
         fun drainBackgrounds() {
