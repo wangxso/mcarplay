@@ -1044,6 +1044,52 @@ class Iap2SenderSessionTest {
     }
 
     /**
+     * 纯旧协议能力 shape（用户报告为长城 B06，未实车复测）：发 0xaa06/0x5703、
+     * 收 0x5702/0x4e09..0x4e0e，无 0x4300/0x4301、无 EA。发送端必须在 0x5702 之前
+     * 先发 0x4E0E（设备传输标识）。无 0x4301/handoff 的 shape 不会进入后续 0x4301
+     * 发送路径，因此整轮只发生这次 0x4E0E，避免重复风暴。
+     */
+    @Test
+    fun pureLegacyShapeSendsTransportIdentifierBeforeWifiRequestWithoutDuplicateHandoffSend() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone")
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory")
+        val accessory =
+            MockAccessory(
+                accessoryChannel,
+                shape = MockAccessory.Shape.GWM_B06,
+                providesStartSession = false,
+            )
+
+        val accessoryThread = Thread({ accessory.run() }, "mock-accessory")
+        accessoryThread.isDaemon = true
+        accessoryThread.start()
+
+        val endpoint =
+            Iap2SenderSession(
+                phoneChannel,
+                log = { line -> println("PHONE $line") },
+                bluetoothMac = "34:86:DA:86:BB:96",
+                deviceName = "test-device",
+            ).run(timeoutMillis = 15_000L)
+
+        assertEquals("MockAP", endpoint.ssid)
+        assertTrue(accessory.sawWifiRequest)
+        assertTrue("mock 未及时完成纯旧协议消息序列", accessory.processingComplete.await(5, TimeUnit.SECONDS))
+        assertEquals(1, accessory.transportIdentifierCount)
+        assertEquals(
+            listOf(
+                Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
+                Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION,
+            ),
+            accessory.receivedOrder,
+        )
+
+        phoneChannel.close()
+        accessoryChannel.close()
+    }
+
+    /**
      * 0x5703 迟迟不答：发送端必须在等待窗口内**重发设备状态问候**、再**重发 0x5702**，
      * 而不是干等到车机拆链（BMW iD8.5 卡在 0x5703 的修复点）。
      */
@@ -1317,6 +1363,14 @@ class Iap2SenderSessionTest {
         /** 收到的消息 ID 顺序（时序断言用；仅 SAIC 形态记录）。 */
         val receivedOrder = java.util.Collections.synchronizedList(ArrayList<Int>())
 
+        /** 发送端发出的 0x4E0E 次数（幂等断言用）。 */
+        @Volatile
+        var transportIdentifierCount: Int = 0
+            private set
+
+        /** 纯旧协议 mock 已处理完本轮最后一个必收消息，避免主线程过早断言。 */
+        val processingComplete = CountDownLatch(1)
+
         /** SAIC 形态下收到 0x4300 的次数（幂等断言：必须恰好 1 次）。 */
         @Volatile
         var carPlayAvailabilityCount: Int = 0
@@ -1360,6 +1414,10 @@ class Iap2SenderSessionTest {
             // 收 {0x4e09, 0x4300}、发 {0xaa06, 0x4301}，完全不参与 0x57xx、也不开 EA。
             // 车机约在识别后 60 秒拆链；0x4300 必须在凭据窗口内发出才有意义。
             SAIC_AH4EM,
+
+            // 用户报告的长城 B06 形态：发 {0xaa06, 0x5703}、
+            // 收 {0x5702, 0x4e09, 0x4e0a, 0x4e0b, 0x4e0c, 0x4e0d, 0x4e0e}，无 0x430x、无 EA。
+            GWM_B06,
         }
 
         /** 老式奥迪/测试台：不声明接收清单，也不发 StartHID。 */
@@ -1474,6 +1532,9 @@ class Iap2SenderSessionTest {
             // 若发送端在 BMW 形态下仍发 0x5702，下面第一个 expect(0x4e0d) 会立刻
             // 报「expected 0x4e0d got 0x5702」——分派错误无处可藏。
             if (shape == Shape.VW_PASSAT) {
+                // 纯旧协议且声明可收 0x4E0E：发送端在 0x5702 之前先发 0x4E0E
+                expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
+                transportIdentifierCount += 1
                 // 只收 0x5702、永不应答（链路层 ACK 由通道自动完成）
                 expect(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                 sawWifiRequest = true
@@ -1481,6 +1542,24 @@ class Iap2SenderSessionTest {
                     // 车机收到凭据请求后直接拆链（#69 报告形态的压缩版）
                     channel.close()
                 }
+                return
+            }
+            if (shape == Shape.GWM_B06) {
+                expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
+                transportIdentifierCount += 1
+                receivedOrder += Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER
+                expect(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
+                receivedOrder += Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION
+                sawWifiRequest = true
+                send(
+                    Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION,
+                    Iap2Csm.string(1, wifiConfiguration.ssid),
+                    Iap2Csm.string(2, wifiConfiguration.passphrase),
+                    Iap2Csm.u8(3, wifiConfiguration.securityType),
+                    Iap2Csm.u8(4, wifiConfiguration.channel),
+                )
+                expect(Iap2MessageIds.CARPLAY_AVAILABILITY)
+                processingComplete.countDown()
                 return
             }
             if (answersWifiRequest) {
@@ -1515,6 +1594,7 @@ class Iap2SenderSessionTest {
             }
 
             expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
+            transportIdentifierCount += 1
             if (providesStartSession && lateStartSession) {
                 // 车机打开 CarPlay 窗口后补发（Phase 1 早已结束）
                 Thread.sleep(150)
@@ -1539,6 +1619,7 @@ class Iap2SenderSessionTest {
                 Shape.CT5_NEW_PROTOCOL -> "CADILLAC_2179"
                 Shape.VW_PASSAT -> "Volkswagen"
                 Shape.SAIC_AH4EM -> "AH4EM-ZXD END 01"
+                Shape.GWM_B06 -> "B06"
                 Shape.TEST_BENCH -> "MockCarPlay"
                 Shape.CHERY -> "Cloudrive"
             }
@@ -1604,6 +1685,11 @@ class Iap2SenderSessionTest {
                     arrayOf(
                         Iap2Csm.u16List(6, intArrayOf(0xaa06, 0x4301)),
                         Iap2Csm.u16List(7, intArrayOf(0x4e09, 0x4300)),
+                    )
+                Shape.GWM_B06 ->
+                    arrayOf(
+                        Iap2Csm.u16List(6, intArrayOf(0xaa06, 0x5703)),
+                        Iap2Csm.u16List(7, intArrayOf(0x5702, 0x4e09, 0x4e0a, 0x4e0b, 0x4e0c, 0x4e0d, 0x4e0e)),
                     )
             }
 

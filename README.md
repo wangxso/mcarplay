@@ -125,9 +125,12 @@ with the phone, CarWith version, receiver and vehicle.
 2. Install it on a Xiaomi phone with CarWith and the Xiaomi CarLife component.
 3. Pair the phone with the wireless CarPlay receiver and follow its Wi-Fi/hotspot
    flow. Select the intended receiver in mcarplay and start the connection.
-   The "Prefer car network" switch controls whether the car hotspot may become the
-   system's Internet network on the next connection; when off, the car Wi-Fi is
-   projection-only and other apps keep using mobile data.
+   The "Prefer car network" switch applies on the next connection. When off,
+   mcarplay requests the car hotspot for projection only; Android independently
+   chooses the default Internet route for other apps. A saved hotspot or missing
+   Internet does not block projection. If the local Wi-Fi join itself fails while
+   Android is already on the car hotspot, check system Wi-Fi, forget that hotspot
+   manually if needed, or turn on "Prefer car network" and reconnect.
 4. Choose whether to enable sound. Native CarWith audio requires no separate
    screen-recording grant in mcarplay.
 5. For bench testing, use a second Android device running [DiPlay](https://github.com/shihabal3amri/DiPlay),
@@ -226,10 +229,16 @@ turn one on only for the symptom below, then reconnect. Open **Settings → 车�
 | **兼容兜底：配对失败后尝试明文** | Pairing fails every time on an older receiver that you know accepts only unencrypted sessions | After an ordinary pairing failure on a reachable receiver, retries once with an unencrypted (`et=NONE`) session. A 403 reply never falls back. | Uses the receiver's reconnect window; the session may be rejected |
 | **兼容兜底：音频格式未声明时仍尝试** | Video works but the app always streams video only, while the receiver can play sound | When the receiver lists no usable media audio format, still tries PCM 48 kHz (and non-media audio types) | No sound, or the receiver may disconnect shortly after audio starts |
 | **Chery: ask head unit to turn off Bluetooth** (`奇瑞：连接后请车机关蓝牙`, off by default) | Troubleshooting Bluetooth interference or audio-routing conflicts on a Chery head unit | Sends `disableBluetooth` after session setup on Chery head units (matching iPhone behavior) | Turning off the ignition without disconnecting first can leave the head unit's Bluetooth turned off on the next start |
+| **Experimental: transcode immediately on size mismatch** (`实验：源画面尺寸不符时直接转码`, off by default) | The head unit stays black or stretched without sending key-frame storms when CarWith emits an H.264 SPS size different from the head-unit stream size | When valid `/info displays[0]` geometry is active and CarWith's first SPS dimensions still differ from the stream dimensions, starts on-phone H.264 transcoding immediately without waiting for `forceKeyFrame` requests | Increases phone heat, CPU/GPU load, and battery drain; applies on the next connection |
 | **Experimental: Passat return to CarPlay** (pick one, off by default; requires Vehicle profile = Volkswagen on the home page) | Passat 2025 (VW4211) only sometimes re-enters CarPlay after returning to the native UI | Rebuild on fail: rebuild the screen stream once if the car shows no touch and asks for no key frame within 3 s; Disconnect on fail: end the session after two such failures in a row; No rebuild: tapping the icon only re-asserts ownership and resends parameter sets | No vehicle evidence for any of them; try one at a time; Disconnect on fail may misfire if you do not touch the screen |
 
 Turn the switch off again if it does not help. When reporting a problem, mention which
 switches were on; the diagnostic log records a `COMPAT:` line or an audio fallback line.
+When a hardware head unit reports valid display geometry, a CarWith picture that is more than 10%
+wider than that geometry is transcoded automatically. The Generic vehicle preset disables this
+automatic path, and software receivers (WinPlay/DiPlay) are excluded because they scale the picture
+themselves. Touch coordinates follow the HID descriptor's logical range, which can be wider than
+`displays[0]`. The first touch log line `EVENT: 触摸坐标范围 ...` records the range actually used.
 
 ## Architecture
 

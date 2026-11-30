@@ -1,5 +1,53 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-11-28：欧拉 03 手机流量优先断开重连（#143）
+
+- 环境：小米 15 / Android 17 / HyperOS `OS4.0.4.0.XOCCNXM`，CarWith `4.0.23-20261016`、
+  小米 CarLife `8.8.5`，Shizuku 就绪。接收端为此前实车记录中的欧拉 03 原车无线 CarPlay。
+  使用基于 `dev` @ `f4af92b` 的本地测试包 `0.1.7.29`（CarWith，不含 #142）。
+- 手机流量优先：首次连接出画；断开后系统仍保留车机热点。保留该条目直接从手机重连，成功出画，
+  无须忘记热点。两次首帧路由摘要都是 `transport=CELLULAR validated=true preference=PHONE matches=true`。
+- 推流中临时关闭移动数据：系统无默认网络，手机首页提示外网未验证，CarWith 视频帧仍连续发送。
+  恢复数据后 Android 默认网络重新为已验证的蜂窝网络。未专项验证离线地图数据或导航播报。
+- 车机网络优先：出画正常。该车机热点无可用外网，系统实际选了蜂窝；首页正确提示「仍用手机流量」，
+  摘要为 `transport=CELLULAR validated=true preference=CAR matches=false`。
+- 断开车机网络模式后，确认系统仍连着车机热点；恢复手机流量优先并连接。首窗 5 秒无回调，
+  重发应用专属网络请求后正常出画，默认外网仍是已验证的蜂窝。这台设备未触发最终超时，
+  因而失败后的 WLAN 引导只在单元测试验证。未做全面音频与车机触控回归。
+
+## 2026-11-28：上汽荣威（`SAIC / ROEWE / 490.0`）白屏排查与开局转码实车验证
+
+- **测试环境：** 手机 Xiaomi `2602BRT18C`（Android `17` / SDK `37` / `CP2A.260605.016`）；CarWith `4.0.23-20261016 (104000023)`，小米 CarLife `8.8.5 (274)`；车机 iAP2 自报 `ROEWE / SAIC`，`/info` 自报 `ROEWE / Saicmotor Passenger Vehicle Co. Ltd.`，AirPlay `srcvers=490.0`、`features=0x6104040280`，`displays[0]=2560x1200@30`、`displayPanels[0].initialVideoStreams[0]=2560x1440`。
+- **三轮单变量实车对照（同车同手机）：**
+  1. **基线（`0.1.7` release，报告 `cea82f66`，APK SHA-256 `4f545e5b…`）：** `DISABLE_RESOLUTION_OPTION=1` 已生效，CarWith 返回 `2560x1200@30`，主会话 `32ddd53f` 持续 44 s，发送 `2063` 帧（`screenSuspended=false`），但透传流实际为 `High Profile (100) + CABAC + 8x8 + level=51` 且实测帧率 `51–57 fps`（超车机 `maxFPS=30`）。车机有声、全白屏、点白屏无反应（`hidSendReport=0`、`车机要帧=0`）。手动切「通用」回退分辨率仍白屏。
+  2. **实验 1（去掉 `SETUP` 未实现的 `hevc` 提议，`0.1.7-debug`，报告 `784e7318`，APK SHA-256 `20be60e0…`）：** `SETUP` 返回 `features` 不再含 `hevc`，`/info` 不再返回 `hevcInfo`。持续发送 `1563` 帧（实测 `fps=53`）与 `1366` 音频包；实拍确认车机有声、顶部系统栏与底部空调栏之间 `2560x1200` 区域仍为纯白屏、点击无 `hidSendReport`，排除 `hevc` 提议与 `displayPanels` 几何差为白屏主因。
+  3. **实验 2（登记 `saic.roewe.490.0.transcode-from-start` 开局转码 + `EncoderFormatPolicy.avcLevelFor` 按宏块选 `AVCLevel5`，`0.1.7-debug`，报告 `218fc02e`，APK SHA-256 `d5015bb4…`）：** 手机端 `c2.mtk.avc.encoder` 在首帧即启动转码，输出 `profile=66 (Baseline) level=50 cabac=0 8x8=无 2560x1200@30`（实测 `fps=31–36`）。两轮会话（`7808b7f3` 69 s / `43cbe9db` 188 s，累计发送 `4014` 帧与 `8490` 音频包）**车机正常出画（全屏 2560×1200）、有声音、触控（点击与滑动 `hidSendReport`）正常**。
+- **遗留问题与对应修改（#150，未实车复测）：** 在 `43cbe9db` 会话 121 s 处（`15:42:43.081`）点 CarWith 内「返回车机」（`0x10021`）交还主屏后，荣威未退出 CarPlay 页面导致画面停在最后一帧；随后点 CarPlay 图标触发 `requestUI` 重建主屏流时，每次发送 `TEARDOWN（屏幕流）` 后 16–96 ms 内车机都会反手下发 `changeModes(主屏=车机, 约束 500)`（连续 8 次），使新流刚建好就被门控再次暂停（`screenSuspended=true`）。已对 `saic.roewe.490.0` 登记 `saic.roewe.490.0.no-screen-rebuild`（`ScreenReturnStrategy.NO_REBUILD`），`requestUI` 不再 `TEARDOWN` 重建主屏流，并在 `VideoSender` 转码路径补齐 `reprimeOnNextKeyFrame()` 重发 `VideoConfig` 与暂停跳帧时的断流通知；仍待实车复测确认。
+- **验证边界：** 仅覆盖上述单台荣威 `490.0` 车机与 Xiaomi `2602BRT18C` 组合；长时稳定性与 #150 的 `NO_REBUILD` 修复尚未实车复测，不代表荣威全系车型兼容。
+## 2026-11-28 奇瑞 `CHERY / Tiggo / 320.17.7`：1280×720 触摸偏移、CarWith 1920×720 显示不全（车主报告，离线修复待复测）
+
+- **来源：** 车主提供 `mcarplay-log-20261128-133727-1615e83a-diagnostics.txt` 与
+  `mcarplay-log-20261128-133959-04a8b2bb-diagnostics.txt`（均不入库）。应用 `0.1.7-debug (1070000)`，
+  APK SHA-256 `2b57844b…`；手机 Xiaomi 2210132C / Android 16，CarWith `4.0.21-20260929`，
+  小米 CarLife `8.8.5 (274)`。接收端 `/info` 自报 `CHERY / Tiggo / 320.17.7`，主屏
+  `displays[0]=1280×720@30`。车主未报告车型年款与车机固件，因此只按协议画像记录，不扩大车型结论。
+- **第一轮（默认 CarWith 1280×720）：** CarPlay 与 CarWith 均为 `1280x720`，`VIDEO: ✓ CarWith VideoConfig
+  已发送 ... 1280x720`，持续发帧；报告有 45 条 `EVENT: 触摸`。车主确认画面完整，但分辨率不对，且触摸位置错误。
+- **第二轮（CarWith 调到 1920×720）：** `/info` 仍是 `1280x720@30`，CarWith 实际返回并透传
+  `1920x720`；`VIDEO: ✓ CarWith VideoConfig 已发送 ... 1920x720`，42 秒发送 473 帧。车主确认画面右侧
+  显示不全，触摸仍错误。整轮没有 `forceKeyFrame` / 要帧风暴，已有的「尺寸不符 + 要帧风暴」转码策略不会触发；
+  另出现两次透传队满记录，但无 IDR 丢失证据。
+- **根因判断：** 车机把屏幕表面固定为 `1280×720`，1920×720 透传流无法完整落入该表面；同时旧触摸映射把
+  `displays[0]` 当成 HID 坐标范围。若触摸数字化仪按物理面板（本报告现象更符合 1920×720）上报，1280 与 1920
+  两轮都会出现同一方向的横向偏移。诊断报告把描述符十六进制脱敏为 `[wire payload omitted]`，本报告不能直接
+  读出逻辑范围；新构建会在首次触摸记录 `EVENT: 触摸坐标范围 minX..maxX × minY..maxY` 供下一轮确认。
+- **对应修改（未上车验证）：** ① 触摸优先使用 HID 描述符的 Logical Minimum/Maximum 映射到 CarWith；
+  描述符缺失或范围无效时才回退 `displays[0]`。② 取得合法 `/info` 几何且源画面比车机流宽超过 10% 时，
+  首个源帧直接启动手机端转码；1920×720 → 1280×720 命中，1920×1140 → 1280×720（约 5%）保持原透传策略。
+  默认关闭的「尺寸不符即转码」开关仍用于宽高比相同但需精确画布的严格接收端。
+- **验证：** standard JVM 单测 2,005 项、remote bridge 25 项，均 0 失败 / 0 跳过；`spotlessCheck`、
+  `lintStandardDebug`、`assembleStandardDebug` 通过。尚未在车上复测，不能据此声明车型兼容或问题已解决。
+
 ## 2026-11-26–27 Phase 3b（`dev` @ `9ac1b4c`）对照 `main`（`df4c81d`）T2 实车与台架验收
 
 - **测试环境：** 手机 Xiaomi `2509FPN0BC` / Android `17` / HyperOS `V816`；CarWith `4.0.23-20261016`，小米 CarLife `8.8.5 (274)`。对比构建均使用同签名本机 debug 包：`main` @ `df4c81d`（`apkSha256=b3479555…`）与 `dev` @ `9ac1b4c`（`apkSha256=2b57844b…`，含 Phase 2/3a/3b 重构及 `#127` CarWith 尺寸协商）。离线门禁：`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 及 standard 1,859 项 / remote bridge 25 项 / Python 87 项 / Node 20 项单测均全通过。16 份 `dev` 脱敏报告（均保留在仓库外 `~/mcarplay-regression/2026-11-26-*/`）中 `SESSION: SCOPE_MISMATCH` 均为 **0 条**。

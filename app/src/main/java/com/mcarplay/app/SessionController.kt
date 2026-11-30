@@ -86,7 +86,6 @@ import com.mcarplay.app.net.CarWifiInternetPreference
 import com.mcarplay.app.net.CarWifiJoiner
 import com.mcarplay.app.net.CarWifiLink
 import com.mcarplay.app.net.CarWifiPendingEndpointPort
-import com.mcarplay.app.net.CarWifiPhoneModeDecision
 import com.mcarplay.app.net.CarWifiShellPort
 import com.mcarplay.app.net.CarWifiShellResult
 import com.mcarplay.app.net.CarWifiState
@@ -123,7 +122,7 @@ import com.mcarplay.app.settings.InternetNetwork
 import com.mcarplay.app.settings.InternetNetworkPolicy
 import com.mcarplay.app.settings.InternetNetworkPrefs
 import com.mcarplay.app.settings.MediaPrefs
-import com.mcarplay.app.settings.PhoneModeSystemWifiDecision
+import com.mcarplay.app.settings.ProjectionInternetStatus
 import com.mcarplay.app.shizuku.Shell
 import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.ui.ScreenDimmer
@@ -197,6 +196,17 @@ object SessionController {
      * 自动收摊、迟到链路断开用它避免把另一台车机的动作算到当前会话上。
      */
     fun matchesActivePeer(address: String?): Boolean = peerUnknownOrMatches(activePeerAddress, address)
+
+    /**
+     * ACL 自动收摊专用：只有本轮地址已知且与广播地址一致才算匹配。
+     *
+     * 手动连接、Wi-Fi 邀请或尚未拿到 RFCOMM peer 时 [activePeerAddress] 为 null；若沿用
+     * [matchesActivePeer] 的未知即匹配语义，另一台车（或 0x0408 免提）断开 ACL 就会误停会话。
+     */
+    fun matchesKnownActivePeer(address: String?): Boolean {
+        val active = activePeerAddress ?: return false
+        return !address.isNullOrBlank() && active.equals(address, ignoreCase = true)
+    }
 
     /**
      * 空端点（车机声明会发 0x4301 但窗口内未到）的等待上限。
@@ -524,12 +534,6 @@ object SessionController {
     /** 本次进程内已就「是否清除系统保存热点」询问过的 SSID（避免重试时重复弹窗）。 */
     private val forgetPromptHandled: MutableSet<String>
         get() = carWifiState.forgetPromptHandled
-
-    private var phoneModeBlockedSsid: String?
-        get() = carWifiState.phoneModeBlockedSsid
-        set(value) {
-            carWifiState.phoneModeBlockedSsid = value
-        }
 
     /** WiFi 绑定互斥：auto-join 与端点交接两条路径可能同时绑定同一热点。 */
     private val wifiHandoffGuard = HandoffWifiGuard()
@@ -1551,6 +1555,7 @@ object SessionController {
         val alreadyRunning = isSessionRunning()
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
         if (!alreadyRunning) {
+            sessionInternetNetwork = InternetNetworkPrefs.get(context)
             // 新一轮从已知对端起步；手动连接不沿用上一台车机的地址，避免失败记到别人头上。
             val selected = TargetDevicePrefs.get(context)?.address
             activePeerAddress = if (automatic) automaticPeerAddress ?: selected else selected
@@ -2253,15 +2258,6 @@ object SessionController {
             allowSystemFallback = { preference ->
                 InternetNetworkPolicy.allowSystemFallback(preference.toInternetNetwork())
             },
-            phoneModeDecision = { preference, activeTarget, activeIdentityUnknown, saved ->
-                InternetNetworkPolicy
-                    .phoneModeSystemWifiDecision(
-                        network = preference.toInternetNetwork(),
-                        activeTarget = activeTarget,
-                        activeIdentityUnknown = activeIdentityUnknown,
-                        saved = saved,
-                    ).toCarWifiDecision()
-            },
             bindVerifiedAndRegister = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
                 bindCarWifiAndRegister(
                     ssid = ssid,
@@ -2299,13 +2295,6 @@ object SessionController {
             CarWifiInternetPreference.CAR -> InternetNetwork.CAR
         }
 
-    private fun PhoneModeSystemWifiDecision.toCarWifiDecision(): CarWifiPhoneModeDecision =
-        when (this) {
-            PhoneModeSystemWifiDecision.PROCEED -> CarWifiPhoneModeDecision.PROCEED
-            PhoneModeSystemWifiDecision.CONFLICT -> CarWifiPhoneModeDecision.CONFLICT
-            PhoneModeSystemWifiDecision.CONFIRM -> CarWifiPhoneModeDecision.CONFIRM
-        }
-
     /** 校对真实 WiFi 并加入车机热点（Phase 2c-2 委托给 [carWifiJoiner]）。 */
     private fun autoJoinCarWifi(
         wifi: Iap2SenderSession.WifiConfiguration,
@@ -2322,7 +2311,14 @@ object SessionController {
         shellReady: Boolean,
     ): CarWifiLink.JoinResult<Network> = carWifiJoiner.joinCarWifi(wifi, shellReady)
 
-    private fun preferredInternetNetwork(): InternetNetwork = appContext?.let(InternetNetworkPrefs::get) ?: InternetNetworkPrefs.DEFAULT
+    @Volatile
+    private var sessionInternetNetwork: InternetNetwork? = null
+
+    private fun preferredInternetNetwork(): InternetNetwork =
+        sessionInternetNetwork ?: appContext?.let(InternetNetworkPrefs::get) ?: InternetNetworkPrefs.DEFAULT
+
+    internal fun projectionInternetStatus(context: Context): ProjectionInternetStatus =
+        ProjectionInternetStatus.read(context, preferredInternetNetwork(), wifiConnector?.currentNetwork, boundCarSsid)
 
     /**
      * 本轮 shell 兜底把热点存成了系统网络时记录的 SSID——会话终态（disconnect 与
@@ -4517,9 +4513,8 @@ object SessionController {
                                     // 这里明确写出待验证点，避免把「实验已开启」误读成「触摸已适配」。
                                     if (setup.experimentalPanelGeometry != null) {
                                         appendLog(
-                                            "EVENT: 触摸源尺寸按实验面板 " +
-                                                "${setup.displayWidth}x${setup.displayHeight} 映射" +
-                                                "（车机 HID 是否同范围未经台架/实车验证，偏移即为此因）",
+                                            "EVENT: 实验面板几何 ${setup.displayWidth}x${setup.displayHeight} " +
+                                                "仅作为无 HID 触摸范围时的回退；有描述符时优先按 HID Logical Min/Max 映射",
                                         )
                                     }
                                     pendingVideoW = effectiveW
@@ -4533,6 +4528,7 @@ object SessionController {
                                         java.util.Collections.synchronizedMap(
                                             java.util.IdentityHashMap<VideoSender, Pair<Network?, CtrlInviteEvidence<Network>?>>(),
                                         )
+                                    val defaultRouteLogged = AtomicBoolean(false)
                                     val screenPlan =
                                         ScreenSenderPlan(
                                             host = host,
@@ -4541,11 +4537,18 @@ object SessionController {
                                             targetFps = fps,
                                             keepAliveWithStats = setup.keepAliveSendStatsAsBody,
                                             receiverMaxFps = setup.maxFps,
+                                            transcodeFromStart = client.receiverCompatibility().transcodeFromStart,
                                             externalVideoSource = carLifeSource,
                                             phoneOwnsScreen = {
                                                 client.modes.phoneOwnsScreen &&
                                                     !(screenPolicy.rebuildScreenOnResourceReturn && client.modes.screenNeedsRebuild)
                                             },
+                                            transcodeOnGeometryMismatch =
+                                                client.receiverCompatibility().transcodeOnGeometryMismatch && setup.displayFromInfo,
+                                            // 宽高比自动转码同样受 Policy 约束：手动「通用」关闭，
+                                            // WinPlay/DiPlay 等软件接收端由 Policy 排除。
+                                            transcodeOnAspectMismatch =
+                                                client.receiverCompatibility().transcodeOnAspectMismatch && setup.displayFromInfo,
                                             hooks =
                                                 object : ScreenSenderHooks {
                                                     override fun onScreenOutputSuspended(suspended: Boolean) {
@@ -4559,6 +4562,22 @@ object SessionController {
                                                             if (firstFrameSent.compareAndSet(false, true)) {
                                                                 // 真出画了：清空自动重连熔断计数（本轮已是健康会话）
                                                                 appContext?.let { app ->
+                                                                    if (defaultRouteLogged.compareAndSet(false, true)) {
+                                                                        val mode = preferredInternetNetwork()
+                                                                        val projection = wifiConnector?.currentNetwork
+                                                                        val carSsid = boundCarSsid
+                                                                        Bg.run("projection-internet") {
+                                                                            appendLog(
+                                                                                ProjectionInternetStatus
+                                                                                    .read(
+                                                                                        app,
+                                                                                        mode,
+                                                                                        projection,
+                                                                                        carSsid,
+                                                                                    ).logLine(),
+                                                                            )
+                                                                        }
+                                                                    }
                                                                     AutoReconnectGuard.recordHealthy(
                                                                         app,
                                                                         peerAddress,

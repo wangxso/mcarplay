@@ -457,6 +457,80 @@ class Iap2LinkEngineTest {
         assertEquals(emitted.sorted(), emitted)
     }
 
+    /**
+     * 对端 SYN 声明短重传超时（如有线 USB 车机常见的 500 ms × 3 = 1.5 s）时，
+     * 可靠流（RFCOMM / TCP 虚拟链路）仍保持本端 4_000 ms × 4 预算：否则 MFi 慢应答（3–6 s）
+     * 或与 RTSP 控制通道共锁的慢音频 SETUP（2.7–3.2 s）会在重传耗尽时误杀健康链路。
+     */
+    @Test
+    fun shortPeerSynRetransmissionTimeoutKeepsConfiguredStreamBudget() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+        phone.feed(
+            synFrameWithParams(
+                peerSequence = 50,
+                retransmissionTimeoutMillis = 500L,
+                maxRetransmissions = 3,
+            ),
+            10,
+        )
+        phone.takeOutput()
+        phone.feed(ackFrame(), 20)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+        assertEquals(500, phone.peerSynchronization?.retransmissionTimeoutMillis)
+        assertEquals(3, phone.peerSynchronization?.maxRetransmissions)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0xAA02), 100))
+        val initialTx = parseFrames(phone.takeOutput()).single()
+
+        for (elapsed in listOf(600L, 1_200L, 2_000L, 3_500L)) {
+            phone.advanceTime(elapsed)
+            assertTrue("未满 4_000 ms 本端预算前不得重传（t=$elapsed）", phone.takeOutput().isEmpty())
+            assertFalse("慢应答窗口内链路不得自杀（t=$elapsed）", phone.isDead)
+        }
+
+        phone.advanceTime(4_100L)
+        val retransmitTx = parseFrames(phone.takeOutput()).single()
+        assertEquals("到 4_000 ms 本端预算后原序号重传", initialTx.sequence, retransmitTx.sequence)
+        assertFalse(phone.isDead)
+    }
+
+    /** 发后不管（0x4E0E / 0x4300 / 0xEA01）在对端不回 ACK 时永不重传、永不因超时杀链。 */
+    @Test
+    fun fireAndForgetControlPacketNeverRetransmitsOrKillsLink() {
+        val phone = normalHandshake().phone
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 100, awaitAck = false))
+        assertEquals(1, parseFrames(phone.takeOutput()).size)
+
+        for (step in 1..6) {
+            phone.advanceTime(100L + step * 5_000L)
+            assertTrue(phone.takeOutput().isEmpty())
+            assertFalse(phone.isDead)
+        }
+    }
+
+    /** AirPlay type=130 隧道对端声明 maxRetransmissions=0 时，出站帧不挂重传计时器。 */
+    @Test
+    fun zeroMaxRetransmissionsFromPeerDisablesRetransmitTracking() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+        phone.feed(synFrameWithParams(peerSequence = 60, maxRetransmissions = 0), 10)
+        phone.takeOutput()
+        phone.feed(ackFrame(), 20)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x1D00), 100))
+        assertEquals(1, parseFrames(phone.takeOutput()).size)
+
+        for (step in 1..6) {
+            phone.advanceTime(100L + step * 5_000L)
+            assertTrue(phone.takeOutput().isEmpty())
+            assertFalse(phone.isDead)
+        }
+    }
+
     // ---- 工具 ----
 
     private class ParsedFrame(
@@ -466,7 +540,229 @@ class Iap2LinkEngineTest {
         val frameLength: Int,
     )
 
-    /** 解析一段输出里的所有 FF5A 帧（跳过前置 marker）。 */
+    private fun ParsedFrame.messageId(bytes: ByteArray): Int {
+        var frameOffset = 0
+        while (frameOffset + 9 <= bytes.size) {
+            if ((bytes[frameOffset].toInt() and 0xFF) == 0xFF &&
+                (bytes[frameOffset + 1].toInt() and 0xFF) == 0x5A &&
+                (bytes[frameOffset + 5].toInt() and 0xFF) == sequence
+            ) {
+                val payloadOffset = frameOffset + Iap2LinkEngine.HEADER_BYTES
+                return ((bytes[payloadOffset + 4].toInt() and 0xFF) shl 8) or
+                    (bytes[payloadOffset + 5].toInt() and 0xFF)
+            }
+            frameOffset++
+        }
+        error("未找到 sequence=$sequence 的 FF5A 帧")
+    }
+
+    /**
+     * 停等链路的 0x4E0E 顺序屏障：legacy-only 提前路径保留一个不重传的 ACK 槽。
+     * 若 500ms 宽限内 ACK 到达，0x5702 由该 ACK 放行且不合并 burst；0x4E0E 不重传。
+     */
+    @Test
+    fun stopAndWaitSlotHoldsFireAndForgetUntilAckThenReleasesWithoutRetransmit() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 20, maxOutgoing = 1), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 10, awaitAck = false, holdStopAndWaitSlot = true))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5702), 10))
+        val heldBytes = phone.takeOutput()
+        val held = parseFrames(heldBytes)
+        assertEquals(1, held.size)
+        assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
+        val heldSequence = held.single().sequence
+
+        phone.feed(ackFrame(ack = heldSequence), 400)
+        val releasedBytes = phone.takeOutput()
+        val released = parseFrames(releasedBytes)
+        assertEquals(1, released.size)
+        assertEquals(0x5702, released.single().messageId(bytes = releasedBytes))
+        assertEquals((heldSequence + 1) and 0xFF, released.single().sequence)
+    }
+
+    /** 停等槽固定为 500ms 宽限：即使 peer=0，也不重传且首个 deadline 放行。 */
+    @Test
+    fun stopAndWaitSlotReleasesOnFirstDeadlineForZeroRetransmissionPeer() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 30, maxOutgoing = 1, maxRetransmissions = 0), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 10, awaitAck = false, holdStopAndWaitSlot = true))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5702), 10))
+        val heldBytes = phone.takeOutput()
+        val held = parseFrames(heldBytes)
+        assertEquals(0x4E0E, held.single().messageId(bytes = heldBytes))
+
+        phone.advanceTime(540)
+        val releasedBytes = phone.takeOutput()
+        val released = parseFrames(releasedBytes)
+        assertEquals(0x5702, released.single().messageId(bytes = releasedBytes))
+        assertEquals("首个 deadline 只释放槽位，不得重传 0x4E0E", 1, released.size)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    /** Fire-and-forget hold 的宽限不受 peer 大重传数影响；500ms 后只放行 backlog。 */
+    @Test
+    fun stopAndWaitHoldIgnoresLargePeerRetryCountAndReleasesAtFirstDeadline() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 60, maxOutgoing = 1, maxRetransmissions = 255), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 10, awaitAck = false, holdStopAndWaitSlot = true))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5702), 10))
+        val heldBytes = phone.takeOutput()
+        val held = parseFrames(heldBytes).single()
+        assertEquals(0x4E0E, held.messageId(bytes = heldBytes))
+
+        phone.advanceTime(540)
+        val releasedBytes = phone.takeOutput()
+        val released = parseFrames(releasedBytes).single()
+        assertEquals(0x5702, released.messageId(bytes = releasedBytes))
+        assertEquals((held.sequence + 1) and 0xFF, released.sequence)
+        assertFalse(phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    @Test
+    fun acknowledgementWindowTracksEffectiveSendWindow() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        // 对端声明 maxOutgoing=4，我方回显 0x7F 并突发 16 个包（超过 4 + ACK_SLACK=14）
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 10, maxOutgoing = 4), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        repeat(16) { index ->
+            assertTrue(phone.sendControl(Iap2Csm.encode(0x5000 + index), 10))
+        }
+        val sent = parseFrames(phone.takeOutput())
+        assertEquals(16, sent.size)
+
+        // 仅确认第 1 个包：第 2..16 个包仍在有效发送窗口内，不得被误删
+        phone.feed(ackFrame(ack = sent.first().sequence), 20)
+        // 触发一次重传，应重传第 2 个包（而不是把后排包清空）
+        phone.advanceTime(4_010)
+        val retransmitted = parseFrames(phone.takeOutput())
+        assertTrue(retransmitted.any { it.sequence == sent[1].sequence })
+    }
+
+    /** 普通可靠包每次到期只重传一次，下一次重传必须等到新的 4 秒 deadline。 */
+    @Test
+    fun normalRetryWaitsAnotherTimeoutInsteadOfImmediatePacerTick() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 50, maxOutgoing = 1), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), 10))
+        val original = parseFrames(phone.takeOutput()).single()
+
+        phone.advanceTime(4_010)
+        val firstRetry = parseFrames(phone.takeOutput())
+        assertEquals(1, firstRetry.size)
+        assertEquals(original.sequence, firstRetry.single().sequence)
+        assertEquals(original.control, firstRetry.single().control)
+
+        phone.advanceTime(4_040)
+        assertEquals("紧邻 pacer tick 不得连续重传", 0, parseFrames(phone.takeOutput()).size)
+
+        phone.advanceTime(8_011)
+        val secondRetry = parseFrames(phone.takeOutput())
+        assertEquals(1, secondRetry.size)
+        assertEquals(original.sequence, secondRetry.single().sequence)
+        assertFalse(phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    /** 停等对端声明无重传时，普通 ACK 包也要保留槽位，直到首次到期或 ACK。 */
+    @Test
+    fun stopAndWaitTracksNormalPacketForZeroRetransmissionPeerUntilAckOrDeadline() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 40, maxOutgoing = 1, maxRetransmissions = 0), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        val ids = List(5) { 20029 + it }
+        repeat(5) { index -> assertTrue(phone.sendControl(Iap2Csm.encode(ids[index]), 10)) }
+
+        val firstBytes = phone.takeOutput()
+        val first = parseFrames(firstBytes).single()
+        assertEquals(1, parseFrames(firstBytes).size)
+        assertEquals(ids[0], first.messageId(bytes = firstBytes))
+
+        phone.feed(ackFrame(ack = first.sequence), 20)
+        val secondBytes = phone.takeOutput()
+        val second = parseFrames(secondBytes).single()
+        assertEquals(ids[1], second.messageId(bytes = secondBytes))
+        assertEquals((first.sequence + 1) and 0xFF, second.sequence)
+
+        phone.feed(ackFrame(ack = second.sequence), 30)
+        val thirdBytes = phone.takeOutput()
+        val third = parseFrames(thirdBytes).single()
+        assertEquals(ids[2], third.messageId(bytes = thirdBytes))
+        assertEquals((first.sequence + 2) and 0xFF, third.sequence)
+
+        phone.advanceTime(4_040)
+        val expiredBytes = phone.takeOutput()
+        val expired = parseFrames(expiredBytes).single()
+        assertEquals(ids[3], expired.messageId(bytes = expiredBytes))
+        assertEquals((third.sequence + 1) and 0xFF, expired.sequence)
+        assertTrue("旧帧不得重传", expired.sequence != third.sequence)
+        assertFalse(phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    /**
+     * 累计 ACK 用模 256 半区间比较；ACK 保留阈值不得超过 127。
+     * 127 包突发可推进序号半圈，陈旧 ACK 若被误判为前方包，会保留成永久重传。
+     */
+    @Test
+    fun acknowledgementRetentionStaysInsideModuloHalfRangeForLargeBurst() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 10, maxOutgoing = 4), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        repeat(127) { index -> assertTrue(phone.sendControl(Iap2Csm.encode(0x5000 + index), 10)) }
+        val sent = parseFrames(phone.takeOutput())
+        assertEquals(127, sent.size)
+
+        phone.feed(ackFrame(ack = sent[126].sequence), 20)
+        assertEquals("ACK 以上的陈旧包都必须清除，不允许跨半区间回卷", 0, parseFrames(phone.takeOutput()).size)
+    }
+
     private fun parseFrames(bytes: ByteArray): List<ParsedFrame> {
         val frames = ArrayList<ParsedFrame>()
         var offset = 0
@@ -510,8 +806,26 @@ class Iap2LinkEngineTest {
     private fun synFrameWithMaxOutgoing(
         peerSequence: Int,
         maxOutgoing: Int,
+        maxRetransmissions: Int = 4,
+    ): ByteArray =
+        synFrameWithParams(
+            peerSequence = peerSequence,
+            maxOutgoing = maxOutgoing,
+            maxRetransmissions = maxRetransmissions,
+        )
+
+    private fun synFrameWithParams(
+        peerSequence: Int,
+        maxOutgoing: Int = 4,
+        retransmissionTimeoutMillis: Long = 4_000L,
+        maxRetransmissions: Int = 4,
     ): ByteArray {
-        val engine = Iap2LinkEngine(maxOutgoing = maxOutgoing)
+        val engine =
+            Iap2LinkEngine(
+                maxOutgoing = maxOutgoing,
+                retransmissionTimeoutMillis = retransmissionTimeoutMillis,
+                maxRetransmissions = maxRetransmissions,
+            )
         engine.start(0)
         val raw = engine.takeOutput()
         val synOffset = 6 // 前置 marker 6 字节

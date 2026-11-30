@@ -68,8 +68,13 @@ class CarPlayService : Service() {
             // 只处理本轮车机的 ACL 断开；另一台已配对车机的蓝牙动作不能收掉当前会话，
             // 也不能把 BT_LINK_CLOSED 记到当前接收端的熔断计数上。
             val stopPeer = intent?.getStringExtra(EXTRA_PEER_ADDRESS)?.takeIf { it.isNotBlank() }
-            if (SessionController.isSessionRunning() && !SessionController.matchesActivePeer(stopPeer)) {
+            val sessionRunning = SessionController.isSessionRunning()
+            if (sessionRunning && !SessionController.matchesKnownActivePeer(stopPeer)) {
                 fileLog("AUTO: 蓝牙断开的是非本轮车机（$stopPeer）——保留当前会话")
+                return START_STICKY
+            }
+            if (shouldKeepSelfCheckOnAclDisconnect(sessionRunning, CarLifeDiagnostics.isRunning())) {
+                fileLog("AUTO: CarWith 自检运行中，忽略蓝牙 ACL 断开")
                 return START_STICKY
             }
             if (SessionController.bluetoothDisconnectAction() == ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION) {
@@ -94,10 +99,9 @@ class CarPlayService : Service() {
                 return START_STICKY
             }
             fileLog("SVC: 收到「下车自动结束」——收起会话")
-            if (SessionController.isSessionRunning()) {
+            if (sessionRunning) {
                 SessionController.disconnect(applicationContext, DiagnosticCode.BT_LINK_CLOSED)
             } else {
-                CarLifeDiagnostics.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -390,6 +394,12 @@ class CarPlayService : Service() {
             .build()
     }
 }
+
+/** ACL 自动收摊只结束 CarPlay 会话；独立运行的 CarWith 自检不能被蓝牙广播收掉。 */
+internal fun shouldKeepSelfCheckOnAclDisconnect(
+    sessionRunning: Boolean,
+    selfCheckRunning: Boolean,
+): Boolean = !sessionRunning && selfCheckRunning
 
 /**
  * 自动连接（车机蓝牙 ACL 回连）的音频选择。

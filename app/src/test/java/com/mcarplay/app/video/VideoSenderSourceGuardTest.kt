@@ -65,6 +65,30 @@ class VideoSenderSourceGuardTest {
     }
 
     @Test
+    fun firstFrameTranscodeFailureReturnsTheFrameToPassthrough() {
+        val code = SourceTree.scan(sender).code
+        val start = bodyOf(code, "private fun startTranscoding(")
+        assertTrue("startTranscoding 必须返回是否发布成功", start.contains("): Boolean"))
+        assertTrue("首帧只能在转码发布后提交", start.contains("val started = pipeline ?: return false"))
+        assertTrue(
+            "暂停时首帧必须标记断流而不是静默丢弃",
+            start.contains("if (initialDiscontinuity || paused) started.notifyDiscontinuity()"),
+        )
+        val drain = bodyOf(code, "private fun drainExternalVideo()")
+        val failedStartFallsThrough = drain.indexOf("if (started)") in 0 until drain.indexOf("var nalUnits")
+        assertTrue("首帧转码失败后必须带着原 entry 继续透传", failedStartFallsThrough)
+    }
+
+    @Test
+    fun pausedTranscodeFeedStillNotifiesDiscontinuity() {
+        val drain = bodyOf(SourceTree.scan(sender).code, "private fun drainExternalVideo()")
+        assertTrue(
+            "转码路径暂停喂帧时必须通知断流，恢复后等新 IDR",
+            drain.contains("if (screenFeedPaused()) {") && drain.contains("pipeline.notifyDiscontinuity()"),
+        )
+    }
+
+    @Test
     fun encoderReportsSuccessfulFramesWithoutRequiringAnExternalSource() {
         val body = bodyOf(SourceTree.scan(sender).code, "private fun drainEncoder()")
         val write = body.indexOf("sendVideoFrame(")
