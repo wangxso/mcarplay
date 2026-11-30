@@ -53,6 +53,14 @@ Phase 3a（本 PR，2026-11-25，基线 `dev` @ `9772b7f`，已合入 2h / #132�
 严格保持 `retireSession()` 不取消当前活跃轮次、`EndAttemptTraceTest` 顺序不变、引擎包生产代码零改动、
 `SessionUiPort` 45/10/2/1/1 与 `ArchitectureRulesTest` 允许清单不变；未迁移阻塞等待（留待 3b），未删除旧归属判断（留待 3c），未做设备或实车验证。
 Phase 3b（2026-11-26，已合入 `dev` @ `9ac1b4c` / #135）把阻塞等待迁移到可取消 `AttemptScope` 端口并完成 T0/T2 验收（2026-11-26–27，对照 `main` @ `df4c81d`）：16 份 `dev` 候选报告（DiPlay S1–S5、WinPlay S1–S5、艾瑞泽 8 S1–S6）全局 `SCOPE_MISMATCH = 0`；艾瑞泽 8 实车 S1–S6 通过且 S1/S2/S3 时间线 `tl_fails=0`；MacPlay `1.2.4` 仅测 `main` S1/S2 后跳过，30 分钟长测与空端点未测；已具备进入 Phase 3c 的设备前提。**
+Phase 3c（本 PR，2026-11-30，基线 `dev` @ `faf46b6`）删除控制器内的 `DualCheckAttemptScope`/`LegacyAttemptScope` 双判接线：
+`RealAttemptScope` 注入 `isObservationCurrent` 守卫（检测 epoch/session 每次活读），直接成为轮次归属权威；
+`onCarPlayEndpoint` 内不再读取 `connectCancelled`（只保留 handoff `onAcquired` 的清零写入），`runInitialSetup`、断流邀请、
+推流邀请与接收端身份提示改读 scope。`handoffOwnership`、CarLife `registry`/lease、`AirPlayClient.connectionGeneration`
+与 `currentClient` 身份判据保留；新增 B-5/B-7、晚到端点、拔线/取消、旧 client 回调与新轮接手 JVM 测试及
+`Phase3cSourceContractTest`。`DialogSpec`、`SessionUiPort` 45/10/2/1/1、日志文案/顺序、诊断时间线与协议常量不变；
+未做设备或实车验证。`currentClient ===/!== client` 的 10 处身份判据因同一 scope 内 BT 退役重试会重建 client，
+无法在不改变语义的前提下折进 scope，保留并登记为 Phase 4 边界。
 2026-11-10 对照代码复查后修订过一次，改动见文末
 「修订记录」。本文仍是讨论稿：第 9 节的问题确认后再定稿、拆 PR。
 
@@ -444,12 +452,14 @@ interface SessionEnvironment {
 ### Phase 3：统一轮次归属（中风险）
 
 - 用真正的 `AttemptScope` 实现替换 `LegacyAttemptScope`，按 3.3 的映射处理 #1–#8；先让新旧两套并行判断并在不一致时记
-  `SCOPE_MISMATCH` 日志，跑一轮实车后再删旧判断。（M）
+  `SCOPE_MISMATCH` 日志，跑一轮实车后再删旧判断。（Phase 3a–3b 已完成；Phase 3c 已删除双判接线。）
 - 把 24 处阻塞等待改为 `scope.await/scope.sleep`，取消时立即返回。（M）
 - 测试：在假环境上覆盖「各阶段中途取消」「配对中 BT 断开」「收尾窗口内晚到 0x4301」「断开后立即重连」「旧 CarLife 源迟到回调」；附录 B-5、B-7。
 
 完成标准：归属机制从 8 种降到 `AttemptScope` 加 CarLife lease 与客户端内部代际；`connectCancelled`、`ownsConnection()`、
-`currentClient !== client` 在流程代码中归零；`SCOPE_MISMATCH` 在 T2 回归中未出现。
+`currentClient !== client` 在流程代码中归零；`SCOPE_MISMATCH` 在 T2 回归中未出现。Phase 3c 已让
+`onCarPlayEndpoint` 流程内的 `connectCancelled` 读取归零，但 `currentClient` 身份判据与跨轮/空端点路径的
+`connectCancelled` 门面仍保留，其中 10 处 client 身份判据作为 Phase 4 的 `ConnectionSession` 边界处理。
 
 ### Phase 4：显式状态（中高风险，拆三步）
 
