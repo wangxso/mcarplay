@@ -104,6 +104,7 @@ class CarPlayService : Service() {
                 return START_STICKY
             }
             fileLog("SVC: 收到「下车自动结束」——收起会话")
+            AutoConnectRequests.cancelIfCurrent(stopPeer)
             if (sessionRunning) {
                 SessionController.disconnect(applicationContext, DiagnosticCode.BT_LINK_CLOSED)
             } else {
@@ -231,16 +232,23 @@ class CarPlayService : Service() {
                     result = AutoConnectTraceResult.REQUESTED,
                     requestId = autoRequestId,
                 )
-                SessionController.startConnection(
-                    app,
-                    automatic = true,
-                    automaticPeerAddress = autoPeer,
-                )
-                // startConnection 可能因上一轮 teardown 把启动排到稍后重试，也可能在
-                // 复核时发现请求已作废而直接返回。两种情况都没有活动会话；当前 Bg
-                // worker 已无法再走到 cancelBeforeSession，必须在这里释放前台服务/唤醒锁。
-                // 若后台重试稍后真正启动，startConnection 会重新拉起本服务。
-                if (!SessionController.isSessionRunning()) {
+                val stopIfDeferredStartWasAbandoned = {
+                    if (!SessionController.isSessionRunning() && !CarLifeDiagnostics.isRunning()) {
+                        fileLog("AUTO: 延迟自动启动未建立会话——停止空闲前台服务")
+                        stopIdleForeground(startId)
+                    }
+                }
+                val started =
+                    SessionController.startConnection(
+                        app,
+                        automatic = true,
+                        automaticPeerAddress = autoPeer,
+                        onDeferredStartAbandoned = stopIfDeferredStartWasAbandoned,
+                    )
+                // 返回 false 表示入口在创建任何会话前就拒绝了；deferred 返回 true，
+                // 由上面的回调在重试被取消/超时时收尾，不能在这里立即停止服务，
+                // 否则会销毁本轮刚领到的 MediaProjection。
+                if (!started) {
                     fileLog("AUTO: 自动启动未建立会话——停止空闲前台服务")
                     stopIdleForeground(startId)
                 }

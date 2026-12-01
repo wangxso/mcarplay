@@ -1531,7 +1531,9 @@ object SessionController {
         automatic: Boolean = false,
         /** 自动启动时可带的 ACL 对端地址；未选定目标车机时用它隔离熔断。 */
         automaticPeerAddress: String? = null,
-    ) {
+        /** 延迟重试最终被取消/超时时通知调用方释放空闲服务；真正启动时不会调用。 */
+        onDeferredStartAbandoned: (() -> Unit)? = null,
+    ): Boolean {
         if (automatic) {
             if (!AutoConnectPrefs.enabled(context)) {
                 ConnectionDiagnostics.autoConnect(
@@ -1541,7 +1543,7 @@ object SessionController {
                     detail = "auto_connect_disabled",
                 )
                 appendLog("AUTO: 上车自动连接已关闭——丢弃已排队的自动连接")
-                return
+                return false
             }
             // 会话已建立时，ACL 回连可能只是同一轮的网络交接/重试。即使用户在会话期间
             // 切换过开关，只要现在已重新开启，也不要用已作废的请求号拆掉现有监听。
@@ -1553,7 +1555,7 @@ object SessionController {
                     detail = "request_cancelled",
                 )
                 appendLog("AUTO: 自动启动请求已取消——丢弃已排队的自动连接")
-                return
+                return false
             }
             if (AutoConnectPrefs.isManualStopCoolingDown(context)) {
                 ConnectionDiagnostics.autoConnect(
@@ -1563,7 +1565,7 @@ object SessionController {
                     detail = "manual_stop_cooldown",
                 )
                 appendLog("AUTO: 手动断开后的 30 秒冷却期——丢弃已排队的自动连接")
-                return
+                return false
             }
             val peer = automaticPeerAddress ?: TargetDevicePrefs.get(context)?.address
             reconnectAttribution.block(peer)?.let { block ->
@@ -1571,7 +1573,7 @@ object SessionController {
                     "AUTO: 连续 ${block.failures} 次会话在出画前被车机断开——暂停自动重连 ${block.remainingSeconds} 秒" +
                         "（可在 App 内手动连接）",
                 )
-                return
+                return false
             }
         } else {
             AutoConnectRequests.cancelAll()?.let { cancelled ->
@@ -1586,11 +1588,23 @@ object SessionController {
         }
         val waitingForTeardown =
             teardownCoordination.deferStartIfStopping(
-                retryOriginalEntry = { startConnection(context, automatic, automaticPeerAddress) },
-                logTimeout = { appendLog("SESSION: 上一轮链路清理尚未结束，本次连接不启动") },
+                retryOriginalEntry = {
+                    val started =
+                        startConnection(
+                            context = context,
+                            automatic = automatic,
+                            automaticPeerAddress = automaticPeerAddress,
+                            onDeferredStartAbandoned = onDeferredStartAbandoned,
+                        )
+                    if (automatic && !started) onDeferredStartAbandoned?.invoke()
+                },
+                logTimeout = {
+                    appendLog("SESSION: 上一轮链路清理尚未结束，本次连接不启动")
+                    if (automatic) onDeferredStartAbandoned?.invoke()
+                },
             )
         if (waitingForTeardown) {
-            return
+            return true
         }
         if (!automatic) {
             AutoConnectPrefs.clearManualStop(context)
@@ -1709,6 +1723,7 @@ object SessionController {
                     (connected.takeIf { it.isNotEmpty() }?.joinToString("/") ?: "未连接"),
             )
         }
+        return true
     }
 
     /**

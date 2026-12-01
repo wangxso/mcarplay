@@ -73,6 +73,18 @@ internal class AutoConnectRequestTracker(
             cancelled
         }
 
+    /** 只取消属于指定车机的当前请求；用于 ACL 断开的普通收尾，不能误伤其它车机。 */
+    fun cancelIfCurrent(peerAddress: String?): AutoConnectRequest? =
+        synchronized(lock) {
+            val cancelled = active ?: return@synchronized null
+            if (!peerAddress.isNullOrBlank() && !sameKnownPeer(cancelled.peerAddress, peerAddress)) {
+                return@synchronized null
+            }
+            active = null
+            lastAcceptedAt.remove(normalize(cancelled.peerAddress))
+            cancelled
+        }
+
     fun active(): AutoConnectRequest? = synchronized(lock) { active }
 
     /** [requestId] 是否仍是当前请求；[peerAddress] 非空时还必须指向同一台车机。 */
@@ -124,6 +136,8 @@ internal object AutoConnectRequests {
     fun onAclDisconnected(peerAddress: String) = tracker.onAclDisconnected(peerAddress)
 
     fun cancelAll(): AutoConnectRequest? = tracker.cancelAll()
+
+    fun cancelIfCurrent(peerAddress: String?): AutoConnectRequest? = tracker.cancelIfCurrent(peerAddress)
 
     fun active(): AutoConnectRequest? = tracker.active()
 

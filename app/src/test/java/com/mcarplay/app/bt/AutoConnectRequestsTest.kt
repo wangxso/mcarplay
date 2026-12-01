@@ -68,6 +68,17 @@ class AutoConnectRequestsTest {
     }
 
     @Test
+    fun peerScopedCancelDoesNotDropAnotherReceiversRequest() {
+        val tracker = AutoConnectRequestTracker(duplicateWindowMs = 2_000L)
+        val request = tracker.onAclConnected(peer, nowMs = 10_000L)
+
+        assertNull(tracker.cancelIfCurrent("AA:BB:CC:DD:EE:02"))
+        assertTrue(tracker.isCurrent(request!!.id, peer))
+        assertEquals(request, tracker.cancelIfCurrent(peer.lowercase()))
+        assertFalse(tracker.isActiveForPeer(peer))
+    }
+
+    @Test
     fun newestPeerSupersedesOlderRequestAndAcceptsAutoModeWithoutTarget() {
         val tracker = AutoConnectRequestTracker(duplicateWindowMs = 2_000L)
         val first = tracker.onAclConnected(peer, nowMs = 10_000L)

@@ -65,13 +65,29 @@ class AutoConnectLifecycleTest {
     @Test
     fun serviceReleasesForegroundWhenAutomaticStartDoesNotReachASession() {
         val body = function(service, "onStartCommand")
-        val startCallAt = requireIndex(body, "SessionController.startConnection(", "必须调用连接控制器")
-        val cleanupAt = requireIndex(body, "stopIdleForeground(startId)", "未进入会话时必须清理空闲服务", startCallAt)
+        val callbackAt = requireIndex(body, "val stopIfDeferredStartWasAbandoned", "必须提供延迟启动收尾回调")
+        val startCallAt = requireIndex(body, "val started =", "必须记录连接控制器结果", callbackAt)
+        val cleanupAt = requireIndex(body, "if (!started)", "拒绝启动时必须清理空闲服务", startCallAt)
 
+        assertTrue("回调必须在 startConnection 之前准备", callbackAt < startCallAt)
         assertTrue("清理必须发生在 startConnection 返回之后", cleanupAt > startCallAt)
         assertTrue(
-            "清理前必须确认没有活动会话",
-            body.substring(startCallAt, cleanupAt).contains("!SessionController.isSessionRunning()"),
+            "延迟收尾前必须确认没有活动会话",
+            body.substring(callbackAt, startCallAt).contains("!SessionController.isSessionRunning()"),
+        )
+        assertTrue(
+            "拒绝启动路径必须移除空闲前台服务",
+            requireIndex(body, "stopIdleForeground(startId)", "拒绝启动路径必须清理服务", cleanupAt) > cleanupAt,
+        )
+    }
+
+    @Test
+    fun aclDisconnectCancelsOnlyTheMatchingPendingAutomaticRequest() {
+        val body = function(service, "onStartCommand")
+
+        assertTrue(
+            "ACL 断开收尾必须取消当前车机的排队请求",
+            body.contains("AutoConnectRequests.cancelIfCurrent(stopPeer)"),
         )
     }
 
