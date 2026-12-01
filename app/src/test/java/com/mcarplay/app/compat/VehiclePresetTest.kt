@@ -119,7 +119,7 @@ class VehiclePresetTest {
         assertTrue(resolve(unknown, VehiclePreset.AUTO).preferVehicleResolution)
         assertFalse(resolve(mbep, VehiclePreset.AUTO).absoluteSessionUri)
         assertTrue(resolve(mbep, VehiclePreset.AUTO).offerMainBufferedAudio)
-        assertTrue(resolve(mbep, VehiclePreset.AUTO).offerHevc)
+        assertFalse(resolve(mbep, VehiclePreset.AUTO).offerHevc)
         assertFalse(resolve(mbep, VehiclePreset.AUTO).repeatScreenModesDeclaration)
         assertFalse(resolve(mbep, VehiclePreset.AUTO).skipScreenHidArming)
         assertFalse(resolve(mbep, VehiclePreset.AUTO).rebuildScreenOnResourceReturn)
@@ -134,7 +134,7 @@ class VehiclePresetTest {
                 "manual.mercedes-mb-e.no-iap-tunnel" in policy.rules,
             )
             assertTrue("${other.manufacturer} 不应撤回 mainBuffered", policy.offerMainBufferedAudio)
-            assertTrue("${other.manufacturer} 不应撤回 HEVC", policy.offerHevc)
+            assertFalse("${other.manufacturer} 默认也不提议未实现的 HEVC", policy.offerHevc)
             assertFalse("${other.manufacturer} 不应重发资源声明", policy.repeatScreenModesDeclaration)
             assertFalse("${other.manufacturer} 不应跳过 HID 武装", policy.skipScreenHidArming)
             assertFalse("${other.manufacturer} 不应套用 MBUX 主屏重建", policy.rebuildScreenOnResourceReturn)
@@ -146,7 +146,7 @@ class VehiclePresetTest {
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).preferVehicleResolution)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).absoluteSessionUri)
         assertTrue(resolve(unknown, VehiclePreset.GENERIC).offerMainBufferedAudio)
-        assertTrue(resolve(unknown, VehiclePreset.GENERIC).offerHevc)
+        assertFalse(resolve(unknown, VehiclePreset.GENERIC).offerHevc)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).repeatScreenModesDeclaration)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).skipScreenHidArming)
     }
