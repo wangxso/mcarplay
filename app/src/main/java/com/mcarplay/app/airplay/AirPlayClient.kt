@@ -1275,6 +1275,7 @@ class AirPlayClient(
         log(ReceiverCompatibility.describe(compat))
         infoRoot = infoMap
         val display = (infoMap?.get("displays") as? List<*>)?.firstOrNull() as? Map<*, *>
+        val infoNightMode = AirPlayNightMode.parse(infoRoot?.get("nightMode"))
         if (display == null) {
             log(
                 "AIRPLAY: 未取得 /info displays → 显示屏参数退回手机分辨率兜底" +
@@ -1411,12 +1412,13 @@ class AirPlayClient(
                 // 奥迪 MMI 3315 声明 true：屏幕流 keepAlive 用 opcode=5 带 bplist 统计体
                 keepAliveSendStatsAsBody = (infoRoot?.get("keepAliveSendStatsAsBody") as? Boolean) == true,
                 experimentalPanelGeometry = panelGeometry?.let { it.width!! to it.height!! },
+                nightMode = infoNightMode,
             )
         log(
             "AIRPLAY: ✓ SETUP 完成 eventPort=${info.eventPort} timingPort=${info.timingPort} " +
                 "keepAlive=${info.keepAlivePort ?: "无"} features=${info.enabledFeatures} " +
                 "display=${info.displayWidth}x${info.displayHeight}@${info.maxFps} " +
-                "displayUuid=${info.displayUuid}",
+                "displayUuid=${info.displayUuid} nightMode=${info.nightMode?.let(AirPlayNightMode::label) ?: "未声明"}",
         )
         return info
     }
@@ -1625,6 +1627,8 @@ class AirPlayClient(
          * 透传路径还会用实际 SPS 尺寸覆盖画布。调用方必须在拿到实际尺寸后比较并报告。
          */
         val experimentalPanelGeometry: Pair<Int, Int>? = null,
+        /** `/info nightMode`：接收端当前日夜模式；null = 未声明。 */
+        val nightMode: Boolean? = null,
     )
 
     /** 屏幕流协商结果。 */

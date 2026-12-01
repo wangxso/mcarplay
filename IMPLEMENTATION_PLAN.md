@@ -1,10 +1,20 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-11-28。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-01。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
 ## 当前基线与结论
+
+- **12 月 1 日 CarWith 日夜模式联动（#139，静态取证，未实车验证）：**
+  从 AirPlay `/info nightMode` 与接收端 `/command setNightMode` 取得日/夜信号，经 CarLife
+  `0x18078`（`CarlifeThemeChange.themeModes`，0=日、1=夜）触发 CarWith 的
+  `carlife_change_theme`。CarLife 8.6.8 反编译确认 `0x18078` 与广播链路；CarWith 3.5.0
+  起包含接收端，2.0–3.4.1 的核对样本没有该入口，故明确旧版不发送、只记诊断并保持原状。
+  模式按 CarLife 会话去重，视频就绪前暂存，重连新会话补发；发送日志不把“已写出命令”
+  写成“CarWith 已切换”。CarWith 用户手动选择日/夜/自动时，其 `day_night_mode` 仍优先，
+  mcarplay 不覆盖该偏好。尚未连接真实车机做日间→夜间→日间、断流/音频/触控与重连验收，
+  也未实现手机系统主题回退或 mcarplay 侧手动覆盖。
 
 - **11 月 28 日 v0.1.7-test.8 奇瑞 1280/1920 显示与触摸报告（离线修复，待实车复测）：**
   两份脱敏报告显示接收端固定声明 `displays[0]=1280×720@30`；CarWith 默认 1280×720 时画面完整但触摸偏移，

@@ -35,6 +35,9 @@ object CarLifeProtocol {
     const val HU_AUTH_RESULT = 0x1804A
     const val HU_MD_AUTH_RESULT_ACK = 0x1804C
     const val HU_FEATURE_RESPONSE = 0x18052
+
+    /** 车机 → 手机的主题切换命令；payload 为 CarlifeThemeChange.themeModes。 */
+    const val HU_THEME_CHANGE = 0x18078
     const val HU_RSA_PUBLIC_KEY = 0x1806B
     const val HU_AES_ACK = 0x1806D
 
@@ -95,6 +98,10 @@ object CarLifeProtocol {
     const val DEFAULT_WIDTH = 1280
     const val DEFAULT_HEIGHT = 720
     const val DEFAULT_FPS = 30
+
+    /** CarLife 主题模式：0=日间、1=夜间、2=自动。mcarplay 只转发确定的日/夜值。 */
+    const val THEME_MODE_DAY = 0
+    const val THEME_MODE_NIGHT = 1
 
     /** `videoRequestFor` 默认的长边上限（请求尺寸，不是实际输出尺寸）。 */
     const val VIDEO_REQUEST_MAX_LONG_SIDE = 1920
@@ -201,6 +208,9 @@ object CarLifeProtocol {
     fun authRequestPayload(challenge: String = LEGACY_CHALLENGE): ByteArray = pbString(1, challenge)
 
     fun authResultPayload(success: Boolean): ByteArray = pbInt(1, if (success) 1 else 0)
+
+    /** CarLife `CarlifeThemeChange`：字段 1 是 themeModes。 */
+    fun themeChangePayload(night: Boolean): ByteArray = pbInt(1, if (night) THEME_MODE_NIGHT else THEME_MODE_DAY)
 
     /**
      * Reads the fields used by CarLife's handshake binding. Missing, blank,

@@ -1,5 +1,39 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-01：CarPlay 日夜模式 → CarWith 主题联动（#139，静态取证，未实车验证）
+
+- **目标与边界：** 接收端明确给出日/夜状态时，把它经 CarLife 主题通道转给 CarWith；不使用手机系统
+  `UI_MODE_NIGHT` 冒充车机信号，不在没有可靠信号时切换，也不以命令写出代替 CarWith 画面已切换。
+- **CarLife 协议证据：** 小米 CarLife `8.6.8`（versionCode 260，APK SHA-256
+  `ab7b001a7b3eba95819da6808b29e2038629b30f2bbe3a363256e34ff7cbd4ee`）的
+  `CarlifeConnectHsgHandler` 在 `MSG_CMD_CHANGE_MD_THEME=98424 (0x18078)` 中解析
+  `CarlifeThemeChange.themeModes`（protobuf 字段 1），调用
+  `SkinDisplayModeManager.changeDisplayMode()`（0=日间、1=夜间、2=自动），随后广播
+  `carlife_change_theme`，extra 键为 `mode`。同包的 `MSG_CMD_REQUEST_MD_THEME_STATE=98425`
+  只用于查询手机当前状态，反向应答类型为 `0x10080`。
+- **CarWith 接收证据：** CarWith `4.0.23-20261016`（104000023，APK SHA-256
+  `23bc945cdca484e8a5e52325ccfa33b91dcd09b540000ee994fc9799b4d1b54d`）的
+  `com.xiaomi.ucar.carlife.k` 接收 `carlife_change_theme`，0/1 映射为日/夜并写入
+  `DayNightHelper`。静态扫描 2.0.0、3.3.2、3.4.0、3.4.1 均无该广播字符串；CarWith
+  `3.5.0-20250407`（103005000，APK SHA-256
+  `bb543dc860719dc3b8cd5ba6f9448e7cafe09f706a749aa289648ca12c425100`）起存在，因此
+  mcarplay 对明确低于 3.5.0 的版本只记诊断并保持原状，未知版本才尝试发送。
+- **用户设置优先级：** CarWith 的 `day_night_mode` 若不是「跟随车机」（0），现有广播处理会
+  直接忽略 CarLife 主题信号。mcarplay 保留这一优先级，不修改 CarWith 私有偏好，也不在
+  日志里把「命令已发送」写成「主题已切换」。
+- **接收端信号：** AirPlay `/info nightMode` 作为连接初始值；会话中接收端 `/command`
+  `setNightMode` 的 `nightMode` Boolean/0/1 作为增量信号。后者与公开 CarPlay/AirPlay
+  协议资料及 HyperCar 对 BMW 接收端的观察一致；mcarplay 不把 `setNightMode` 再回发给
+  接收端，也不据此修改手机系统主题。
+- **实现：** 接收端模式先存入本轮会话；CarWith 的 CarLife 会话在 `VIDEO_RUNNING` 前只
+  暂存，视频就绪后发送一次 `0x18078`。同一 CarLife 会话内相同模式去重；发送失败只记
+  “外观保持原状”，日志明确标注“未等画面回执”；重连创建新 CarLife 会话时会用最近一次
+  接收端模式补发。尚未实现手机系统深色模式回退或手动覆盖。
+- **验证边界：** standard JVM 单测 2,073 项、remote bridge 单测 25 项均 0 失败 / 0 跳过；
+  `spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。**没有连接真实车机执行
+  日间 → 夜间 → 日间**，因此 issue #139 的验收项（实时切换不断流、重连一致、实车诊断）
+  仍未完成，不能据此声明任何车机或 CarWith 组合已支持。
+
 ## 2026-11-28：欧拉 03 手机流量优先断开重连（#143）
 
 - 环境：小米 15 / Android 17 / HyperOS `OS4.0.4.0.XOCCNXM`，CarWith `4.0.23-20261016`、

@@ -84,6 +84,19 @@ class CarLifeProtocolTest {
     }
 
     @Test
+    fun themeChangeUsesTheCarLifeDayNightEnum() {
+        assertEquals(0, CarLifeProtocol.firstIntField(CarLifeProtocol.themeChangePayload(night = false), 1))
+        assertEquals(1, CarLifeProtocol.firstIntField(CarLifeProtocol.themeChangePayload(night = true), 1))
+        assertArrayEquals(
+            byteArrayOf(0, 2, 0, 0, 0, 1, 0x80.toByte(), 0x78, 8, 1),
+            CarLifeProtocol.encodeCommand(
+                CarLifeProtocol.HU_THEME_CHANGE,
+                CarLifeProtocol.themeChangePayload(night = true),
+            ),
+        )
+    }
+
+    @Test
     fun payloadCipherRejectsWrongKeyAndRoundTrips() {
         val key = ByteArray(16) { it.toByte() }
         val cipher = CarLifePayloadCipher(key)
