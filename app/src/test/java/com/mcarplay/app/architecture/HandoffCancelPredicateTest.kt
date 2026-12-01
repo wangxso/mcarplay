@@ -240,7 +240,7 @@ class HandoffCancelPredicateTest {
         assertTrue("交接绑定/确认/手动路径必须至少三处显式传 handoffCancelled", namedParams >= 3)
         assertTrue(
             "SessionController 必须把 scope/handoff 判据接到握手请求",
-            controllerCode.contains("handoffCancelled = { handoffCancelled() }") &&
+            controllerCode.contains("handoffCancelled = { connectionSession.handoffCancelled(attempt) }") &&
                 controllerCode.contains("scopeActive = { scope.isActive }"),
         )
     }

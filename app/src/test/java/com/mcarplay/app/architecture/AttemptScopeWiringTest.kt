@@ -272,12 +272,16 @@ class AttemptScopeWiringTest {
         requireOrder(setup, "if (!scope.isActive) {", "if (setup != null && client.controlChannelClosed)")
         requireOrder(
             endpointBody,
-            "!scope.isActive,",
             "if (scope.isActive && recordAutoReconnectOutcome(",
             "if (scope.isCurrent && currentClient === client)",
             "if (scope.isActive &&",
             "if (scope.isCurrent && videoSender?.isRunning != true)",
             "if (pending != null && scope.isActive)",
+        )
+        val join = functionBody(runnerCode, "private fun onJoinResult(")
+        assertTrue("join 失败回调必须保留 !scope.isActive", join.contains("!scope.isActive"))
+        requireOrder(
+            functionBody(controllerCode, "private fun dispatchJoinHandoff("),
             "targetCurrent = { scope.isCurrent }",
             "scopeActive = { scope.isActive }",
             "cachedRetryCancelled = { !scope.isActive }",

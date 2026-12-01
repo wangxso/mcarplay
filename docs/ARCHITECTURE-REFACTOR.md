@@ -81,6 +81,16 @@ Phase 4a-2a-1（本 PR，2026-12-01，基线 PR #167）新增 `session/AttemptRu
 handoff/lease/registry 仍经端口活读。新增 A3/A6 行为测试与 runner/端口源码契约；standard JVM 2,078 项、
 remote bridge 25 项、Spotless、lint 与 debug APK 构建通过。剩余 joinWifi dispatch/network 回调归入
 4a-2a-2 follow-up；T1/T2 与媒体/事件接线（4a-2b）仍未完成。
+Phase 4a-2a-2（本 PR，2026-12-02，基线 `origin/ao/phase4a1b/root` @ `3ed94ca` / #168）把
+`onCarPlayEndpoint` 的 joinWifi 分派调用与网络结果回调迁入 `AttemptRunner.joinWifi()`：新增
+`AttemptJoinPort` 与 `AttemptOutput.abandon/currentCode`，runner 按原序处理失败诊断、UI 提示调用、
+handoff 恢复/释放、晚到端点接替、`WIFI_JOINED`/`DISCOVERY` 标记与广播/MDNS 重启，成功后创建本轮
+`AttemptRunFacts` 并交回控制器。控制器保留 `CarWifiHandoffRequest` 精确装配、`runIfActive` 叶子、
+原 `sc_not_on_hotspot_endpoint` UI 写入点、配对/媒体启动、事件接线与 finally；`dispatchHandoff` 的同步
+返回值及 false 分支 claim 取消不变。未引入 `SessionPhase`/`SessionSnapshot`，既有 `SessionUiPort`
+UI 写入清单与 architecture allowlist 均未改。新增 5 个 join 行为测试与 3 个
+`Phase4a2a2SourceContractTest`；JDK 21 完整门禁通过：standard JVM 2,086 项、remote bridge 25 项，
+Spotless、lint 与 standard debug APK 构建通过。未做 T1/T2；媒体/事件接线仍留 4a-2b。
 2026-11-10 对照代码复查后修订过一次，改动见文末
 「修订记录」。本文仍是讨论稿：第 9 节的问题确认后再定稿、拆 PR。
 
