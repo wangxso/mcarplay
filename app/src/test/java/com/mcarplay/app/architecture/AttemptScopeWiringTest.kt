@@ -178,7 +178,6 @@ class AttemptScopeWiringTest {
             "AttemptInput(",
             "realScope,",
             "val scope: AttemptScope = realScope",
-            "fun handoffCancelled(): Boolean = connectionSession.handoffCancelled(attempt)",
         )
     }
 

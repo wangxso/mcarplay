@@ -3846,8 +3846,6 @@ object SessionController {
         }
         val scope: AttemptScope = realScope
 
-        // 交接归属是独立于 isCurrent/isActive 的第二层判据，不能折进 scope。
-        fun handoffCancelled(): Boolean = connectionSession.handoffCancelled(attempt)
         ConnectionDiagnostics.timeline.note(
             diagnosticAttempt,
             "RECEIVER srcvers=${endpoint.sourceVersion} features=${endpoint.advertisedFeatures}",

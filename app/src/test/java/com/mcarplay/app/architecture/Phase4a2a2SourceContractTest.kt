@@ -41,6 +41,10 @@ class Phase4a2a2SourceContractTest {
         ).forEach { moved ->
             assertFalse("join 回调不得回流到 onCarPlayEndpoint：$moved", endpointBody.contains(moved))
         }
+        assertFalse(
+            "handoffCancelled 已由 runner/port 直接调用，不得恢复局部 helper",
+            endpointBody.contains("fun handoffCancelled()"),
+        )
         assertFalse("4a-2b 前不得把媒体启动迁入 runner", runner.contains("Bg.run("))
     }
 

@@ -248,11 +248,6 @@ class HandoffCancelPredicateTest {
     /** 现状快照：handoffCancelled 必须同时看全局取消与交接归属。 */
     @Test
     fun handoffCancelledPredicateCoversOwnershipAndCancellation() {
-        val predicateLine = controller.lineSequence().first { "fun handoffCancelled(): Boolean" in it }
-        assertTrue(
-            "handoffCancelled 必须委托 ConnectionSession",
-            predicateLine.contains("connectionSession.handoffCancelled(attempt)"),
-        )
         assertTrue(
             "ConnectionSession 必须委托真实 helper",
             connectionSessionSource.contains("attemptHandoffCancelled(attempt.scope)"),
