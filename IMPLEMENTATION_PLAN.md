@@ -23,7 +23,7 @@
   `startId` 时移除前台通知。新增 `AUTO_CONNECT` JSONL 事件关联蓝牙触发、服务启动、
   会话 attempt 和取消原因，补授/超时/冷却均使用固定 token，不记录地址或 SSID。
   `docs/AUTO-CONNECT.md` 记录首次授权、无弹窗入网边界、进程回收/强行停止/重启未解锁/
-  Shizuku 未运行行为及实车验收表。本地完整门禁通过：standard JVM 单测 2,078 项、
+  Shizuku 未运行行为及实车验收表。本地完整门禁通过：standard JVM 单测 2,088 项、
   remote bridge 单测 25 项、Python 工具测试 97 项，均通过；`spotlessCheck`、
   `lintStandardDebug`、`assembleStandardDebug` 通过。**本轮没有新增手机或实车样本，
   不把代码测试当作锁屏点火、车机实际出画/出声/触控已完成验收。**
