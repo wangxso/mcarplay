@@ -1602,6 +1602,9 @@ object SessionController {
                     appendLog("SESSION: 上一轮链路清理尚未结束，本次连接不启动")
                     if (automatic) onDeferredStartAbandoned?.invoke()
                 },
+                onAbandoned = {
+                    if (automatic) onDeferredStartAbandoned?.invoke()
+                },
             )
         if (waitingForTeardown) {
             return true
