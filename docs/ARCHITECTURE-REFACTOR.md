@@ -74,6 +74,12 @@ Phase 4a-1b（本 PR，2026-12-01，基线 PR #162 @ `abfa217`）新增 internal
 `Phase4a1bSourceContractTest`；原 B-12/空端点契约改为追踪 `ConnectionSession` 转发链。JDK 21 完整门禁通过：
 standard JVM 2,076 项、remote bridge 25 项，Spotless、lint 与 debug APK 构建通过；本片未做 T1 台架或 T2 实车验证，
 也未启动 4a-2a/2b。
+Phase 4a-2a（本 PR，2026-12-01，基线 PR #167）新增 `session/AttemptRunner` 与窄端口，把
+`discover → pair → setup` 主干、`runInitialSetup`、配对兜底、明文降级和 SETUP 拒绝收尾迁入 runner；
+`onCarPlayEndpoint` 保留入口接纳、join 分派、网络回调、跨轮恢复、晚到端点补投、finally 与媒体启动。
+`AttemptRunFacts` 只保存本轮 `airPlayConnected`/`inviteRetryScheduled`，client 工厂、UI、日志、时间线、
+handoff/lease/registry 仍经端口活读。新增 A3/A6 行为测试与 runner/端口源码契约；standard JVM 2,078 项、
+remote bridge 25 项、Spotless、lint 与 debug APK 构建通过。T1/T2 与媒体/事件接线（4a-2b）仍未完成。
 2026-11-10 对照代码复查后修订过一次，改动见文末
 「修订记录」。本文仍是讨论稿：第 9 节的问题确认后再定稿、拆 PR。
 

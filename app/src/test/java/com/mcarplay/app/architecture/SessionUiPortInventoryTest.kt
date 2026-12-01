@@ -13,6 +13,7 @@ import org.junit.Test
 private object SourceUiPortInventory {
     const val CONTROLLER = "SessionController.kt"
     const val JOINER = "net/CarWifiJoiner.kt"
+    const val RUNNER = "session/AttemptRunner.kt"
 
     data class UiWriteSite(
         val path: String,
@@ -64,13 +65,9 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_waiting_4301))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_resolving_hotspot))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))"),
-            UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_pairing))"),
-            UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_plain_session))"),
-            UiWriteSite(
-                CONTROLLER,
-                "onCarPlayEndpoint",
-                "ui.phase(if (pairedKeys != null) t(R.string.sc_paired_setup) else t(R.string.sc_plain_session))",
-            ),
+            UiWriteSite(RUNNER, "pair", "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_pairing))"),
+            UiWriteSite(RUNNER, "pair", "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_plain_session))"),
+            UiWriteSite(RUNNER, "setup", "output.ui.phase("),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_record_unconfirmed))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_setup_rejected))"),
             UiWriteSite(JOINER, "waitForKnownWifiThenContinue", "ui.phase(t(R.string.sc_waiting_join, target))"),
@@ -412,6 +409,8 @@ class SessionUiPortInventoryTest {
         val controllerBridgePhase = SourceUiPortInventory.BRIDGE_PHASE_WRITES.size
         val controllerProductionPhase = controllerPhaseTotal - controllerBridgePhase
         val joinerProductionPhase = Regex("""\bui\.phase\(""").findAll(normalizedJoiner).count()
+        val runnerProductionPhase =
+            Regex("""\boutput\.ui\.phase\(""").findAll(normalizeWhitespace(strippedSource(SourceUiPortInventory.RUNNER))).count()
 
         val controllerProductionHint = Regex("""\bui\.hint\s*\{""").findAll(normalizedController).count()
         val controllerBridgeHint = Regex("""\bui\.hint\(""").findAll(normalizedController).count()
@@ -425,11 +424,12 @@ class SessionUiPortInventoryTest {
         val controllerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedController).count()
         val joinerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedJoiner).count()
 
-        assertEquals(19, controllerProductionPhase)
+        assertEquals(16, controllerProductionPhase)
         assertEquals(27, joinerProductionPhase)
+        assertEquals(3, runnerProductionPhase)
         assertEquals(1, controllerBridgePhase)
         assertEquals(46, SourceUiPortInventory.PHASE_WRITES.size)
-        assertEquals(46, controllerProductionPhase + joinerProductionPhase)
+        assertEquals(46, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
 
         assertEquals(6, controllerProductionHint)
         assertEquals(3, joinerProductionHint)
@@ -446,7 +446,7 @@ class SessionUiPortInventoryTest {
         assertEquals(0, joinerDismissCount)
 
         // 全树扫描：其它主源码文件不得出现任何未登记的 ui.<channel> 调用
-        val registeredFiles = setOf(SourceUiPortInventory.CONTROLLER, SourceUiPortInventory.JOINER)
+        val registeredFiles = setOf(SourceUiPortInventory.CONTROLLER, SourceUiPortInventory.JOINER, SourceUiPortInventory.RUNNER)
         SourceTree.mainKotlinFiles.keys
             .filterNot { it in registeredFiles }
             .forEach { path ->

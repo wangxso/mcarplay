@@ -47,12 +47,18 @@ class EndAttemptTraceTest {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/StreamPipeline.kt").readText()).code
     }
 
+    private val runner: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val mainActivity: String by lazy {
         SourceTree.scan("MainActivity.kt").code
     }
 
     /** 去注释/字符串后的指定函数，包含签名和函数体，避免日志文案或注释里的关键词污染断言。 */
     private fun scFunction(name: String): String = normalize(function(controller, name))
+
+    private fun runnerFunction(name: String): String = normalize(function(runner, name))
 
     private fun scFunctionLast(name: String): String {
         val marker = "fun $name("
@@ -929,12 +935,16 @@ class EndAttemptTraceTest {
         requireContains(disconnect, "retireSession(closeClient = false, preserveScreenSocket = true)", "disconnect 使用 false,true")
         val reconnect = scFunction("reconnectOnStreamingInvite")
         requireOrder(reconnect, "streamingDiagnosticAttempt = null", "retireSession()", "invite 默认参数")
-        val startBody = scFunction("startConnection")
         val endpointBody = scFunction("onCarPlayEndpoint")
-        val pairingScope = lambdaAfter(endpointBody, "var inviteRetryScheduled = false Bg.run(\"\")")
-        requireOrder(pairingScope, "if (scope.isCurrent) retireSession()", "BtSessionGate.sessionActive = true", "pair-start 默认参数")
-        requireOrder(pairingScope, "if (scope.isCurrent) retireSession()", "appendLog(\"\")", "pair-cancel 默认参数")
-        requireOrder(pairingScope, "if (scope.isCurrent) retireSession()", "releaseHandoff()", "pair-hack 默认参数")
+        val pairingScope = runnerFunction("pair")
+        requireOrder(
+            pairingScope,
+            "if (scope.isCurrent) lifecycle.retireRound()",
+            "lifecycle.setBtSessionActive(true)",
+            "pair-start 默认参数",
+        )
+        requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-cancel 默认参数")
+        requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-hack 默认参数")
         val recordScope = lambdaAfter(endpointBody, "if (!client.record())")
         requireContains(recordScope, "failMediaStartup(DiagnosticCode.SETUP_FAILED)", "record 失败委托 failMediaStartup")
     }
@@ -952,17 +962,16 @@ class EndAttemptTraceTest {
 
     @Test
     fun pairingRetireHackDetachesWithoutEaOrLoopStop() {
-        val body = scFunction("onCarPlayEndpoint")
-        val scope = lambdaAfter(body, "if (fallbackAfterFirstRound.useBtRetireHack)")
-        requireOrder(scope, "connectionSession.retireBluetoothForPairingRetry()", "client = newClient()", "detach 后重建 client")
-        requireOrder(scope, "client = newClient()", "!scope.isActive", "重建后检查 scope")
-        requireOrder(scope, "!scope.isActive", "client.close()", "scope 失效才关闭")
-        requireOrder(scope, "client.close()", "connectionSession.publishClient(attempt, client)", "关闭后再接管引用")
-        requireOrder(scope, "connectionSession.publishClient(attempt, client)", "drainPendingEndpoint(client)", "接管后补投端点")
-        requireOrder(scope, "drainPendingEndpoint(client)", "keys = client.runPairing()", "补投后再配对")
-        requireOrder(scope, "keys = client.runPairing()", "!scope.isActive", "配对后再检查 scope")
-        requireOrder(scope, "!scope.isActive", "releaseHandoff()", "失效才释放 handoff")
-        requireContains(scope, "connectionSession.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
+        val scope = runnerFunction("pair")
+        requireOrder(scope, "session.retireBluetoothForPairingRetry()", "client = clients.create(", "detach 后重建 client")
+        requireOrder(scope, "client = clients.create(", "!scope.isActive", "重建后检查 scope")
+        requireOrder(scope, "!scope.isActive", "clients.close(client)", "scope 失效才关闭")
+        requireOrder(scope, "clients.close(client)", "session.publishClient(attempt, client)", "关闭后再接管引用")
+        requireOrder(scope, "session.publishClient(attempt, client)", "network.drainPending(client)", "接管后补投端点")
+        requireOrder(scope, "network.drainPending(client)", "keys = clients.runPairing(client)", "补投后再配对")
+        requireOrder(scope, "keys = clients.runPairing(client)", "!scope.isActive", "配对后再检查 scope")
+        requireOrder(scope, "!scope.isActive", "lifecycle.releaseHandoff(attempt)", "失效才释放 handoff")
+        requireContains(scope, "session.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
         assertFalse("配对线程不得绕过具名请求", scope.contains("detachActiveBtSessions(eaStopReason = null)"))
         listOf("bluetoothServer?.stop()", "bluetoothClient?.stop()").forEach { needle ->
             assertFalse("配对退役不应停 $needle", scope.contains(needle))
