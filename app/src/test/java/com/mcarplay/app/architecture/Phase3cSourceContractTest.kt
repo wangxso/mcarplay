@@ -100,7 +100,8 @@ class Phase3cSourceContractTest {
             endpointBody,
             "val realScope = RealAttemptScope(",
             "isObservationCurrent = { ReceiverDetectionRuntime.isCurrent(endpoint.observation) },",
-            "attemptRegistry.activate(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
+            "realScope,",
             "val scope: AttemptScope = realScope",
         )
         assertEquals("控制器只能构造一个 RealAttemptScope", 1, Regex("""RealAttemptScope\(""").findAll(controllerCode).count())

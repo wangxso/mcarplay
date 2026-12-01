@@ -959,15 +959,15 @@ class EndAttemptTraceTest {
     fun pairingRetireHackDetachesWithoutEaOrLoopStop() {
         val body = scFunction("onCarPlayEndpoint")
         val scope = lambdaAfter(body, "if (fallbackAfterFirstRound.useBtRetireHack)")
-        requireOrder(scope, "bluetoothDetachRequests.retireBluetoothForPairingRetry()", "client = newClient()", "detach 后重建 client")
+        requireOrder(scope, "connectionSession.retireBluetoothForPairingRetry()", "client = newClient()", "detach 后重建 client")
         requireOrder(scope, "client = newClient()", "!scope.isActive", "重建后检查 scope")
         requireOrder(scope, "!scope.isActive", "client.close()", "scope 失效才关闭")
-        requireOrder(scope, "client.close()", "currentClient = client", "关闭后再接管引用")
-        requireOrder(scope, "currentClient = client", "drainPendingEndpoint(client)", "接管后补投端点")
+        requireOrder(scope, "client.close()", "connectionSession.publishClient(attempt, client)", "关闭后再接管引用")
+        requireOrder(scope, "connectionSession.publishClient(attempt, client)", "drainPendingEndpoint(client)", "接管后补投端点")
         requireOrder(scope, "drainPendingEndpoint(client)", "keys = client.runPairing()", "补投后再配对")
         requireOrder(scope, "keys = client.runPairing()", "!scope.isActive", "配对后再检查 scope")
         requireOrder(scope, "!scope.isActive", "releaseHandoff()", "失效才释放 handoff")
-        requireContains(scope, "bluetoothDetachRequests.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
+        requireContains(scope, "connectionSession.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
         assertFalse("配对线程不得绕过具名请求", scope.contains("detachActiveBtSessions(eaStopReason = null)"))
         listOf("bluetoothServer?.stop()", "bluetoothClient?.stop()").forEach { needle ->
             assertFalse("配对退役不应停 $needle", scope.contains(needle))
@@ -983,10 +983,10 @@ class EndAttemptTraceTest {
         requireOrder(
             body,
             "pendingStartSessionEndpoint.compareAndSet(pending, null)",
-            "bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()",
+            "connectionSession.dropBluetoothAfterEndpointTimeout()",
             "CAS 成功才拆链",
         )
-        requireContains(body, "bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()", "空端点等待超时使用具名请求")
+        requireContains(body, "connectionSession.dropBluetoothAfterEndpointTimeout()", "空端点等待超时使用具名请求")
         assertFalse("空端点等待不得绕过具名请求", body.contains("detachActiveBtSessions(eaStopReason ="))
     }
 
@@ -1002,7 +1002,7 @@ class EndAttemptTraceTest {
             "reason 透传给 BT 拆链",
         )
         val watchBody = scFunction("watchForPendingStartSession")
-        requireContains(watchBody, "bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()", "空端点等待超时使用具名请求")
+        requireContains(watchBody, "connectionSession.dropBluetoothAfterEndpointTimeout()", "空端点等待超时使用具名请求")
         assertTrue(
             "超时适配器固定非 null reason",
             normalize(controllerRaw).contains(

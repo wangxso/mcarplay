@@ -33,13 +33,18 @@ class PendingEndpointTimeoutTest {
             "if (!connectCancelled &&",
             "!sessionStarting.get() &&",
             "pendingStartSessionEndpoint.compareAndSet(pending, null)",
-            "bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()",
+            "connectionSession.dropBluetoothAfterEndpointTimeout()",
         )
         assertFalse("空端点超时不应要求活跃 Attempt scope", watcher.contains("scope.isActive"))
         assertEquals(
+            "控制器不得绕过 ConnectionSession 直接调用适配器实例",
+            0,
+            Regex("""bluetoothDetachRequests\.dropBluetoothAfterEndpointTimeout\(\)""").findAll(controller).count(),
+        )
+        assertEquals(
             "超时具名请求只能有一个生产调用点",
             1,
-            Regex("""bluetoothDetachRequests\.dropBluetoothAfterEndpointTimeout\(\)""").findAll(controller).count(),
+            Regex("""connectionSession\.dropBluetoothAfterEndpointTimeout\(\)""").findAll(controller).count(),
         )
         assertFalse("超时路径不得绕过具名请求", watcher.contains("detachActiveBtSessions(eaStopReason ="))
         assertTrue(

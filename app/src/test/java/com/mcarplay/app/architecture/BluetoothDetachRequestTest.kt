@@ -23,11 +23,11 @@ class BluetoothDetachRequestTest {
         val fallback = lambdaAfter(endpoint, "if (fallbackAfterFirstRound.useBtRetireHack)")
         requireOrder(
             fallback,
-            "bluetoothDetachRequests.retireBluetoothForPairingRetry()",
+            "connectionSession.retireBluetoothForPairingRetry()",
             "client = newClient()",
             "!scope.isActive",
             "client.close()",
-            "currentClient = client",
+            "connectionSession.publishClient(attempt, client)",
             "drainPendingEndpoint(client)",
             "keys = client.runPairing()",
         )
@@ -54,9 +54,14 @@ class BluetoothDetachRequestTest {
             ),
         )
         assertEquals(
+            "控制器不得绕过 ConnectionSession 直接调用适配器实例",
+            0,
+            Regex("""bluetoothDetachRequests\.retireBluetoothForPairingRetry\(\)""").findAll(controller).count(),
+        )
+        assertEquals(
             "配对专用请求只能有一个生产调用点",
             1,
-            Regex("""bluetoothDetachRequests\.retireBluetoothForPairingRetry\(\)""").findAll(controller).count(),
+            Regex("""connectionSession\.retireBluetoothForPairingRetry\(\)""").findAll(controller).count(),
         )
         assertTrue(requests.contains("internal interface BluetoothDetachRequests"))
         assertTrue(requests.contains("fun retireBluetoothForPairingRetry()"))

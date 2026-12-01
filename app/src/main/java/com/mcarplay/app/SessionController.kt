@@ -104,10 +104,13 @@ import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ScreenLockMonitor
 import com.mcarplay.app.service.ScreenPowerController
 import com.mcarplay.app.service.StreamingWifiLock
+import com.mcarplay.app.session.AttemptInput
 import com.mcarplay.app.session.AttemptRegistry
 import com.mcarplay.app.session.AttemptScope
 import com.mcarplay.app.session.BluetoothDetachRequests
 import com.mcarplay.app.session.CarLifeStreamPorts
+import com.mcarplay.app.session.ConnectionSession
+import com.mcarplay.app.session.CurrentClientSlot
 import com.mcarplay.app.session.EventCommandRouter
 import com.mcarplay.app.session.LegacySessionUiPort
 import com.mcarplay.app.session.RealAttemptScope
@@ -119,7 +122,6 @@ import com.mcarplay.app.session.SessionCancelSignal
 import com.mcarplay.app.session.SessionLog
 import com.mcarplay.app.session.SessionUiPort
 import com.mcarplay.app.session.StreamPipeline
-import com.mcarplay.app.session.attemptHandoffCancelled
 import com.mcarplay.app.settings.DisplayPrefs
 import com.mcarplay.app.settings.InternetNetwork
 import com.mcarplay.app.settings.InternetNetworkPolicy
@@ -658,6 +660,15 @@ object SessionController {
     @Volatile
     var currentClient: AirPlayClient? = null
 
+    private val currentClientSlot =
+        object : CurrentClientSlot {
+            override var current: AirPlayClient?
+                get() = currentClient
+                set(value) {
+                    currentClient = value
+                }
+        }
+
     /** Phase 2g：正式 CarLife 源、租约、输出去向、发送端槽与主屏流重建的编排组件。 */
     private val streamPipeline = createStreamPipeline()
 
@@ -856,6 +867,9 @@ object SessionController {
 
             override fun dropBluetoothAfterEndpointTimeout() = this@SessionController.detachActiveBtSessions(eaStopReason = "空端点等待超时")
         }
+
+    /** Phase 4a-1b：代理现有 scope、交接、client 槽与具名 BT 请求，不新增生命周期状态。 */
+    private val connectionSession = ConnectionSession(attemptRegistry, handoffOwnership, currentClientSlot, bluetoothDetachRequests)
 
     /** 会话级（跨轮次）取消信号：只由终态 disconnect 置位，新一轮 startConnection 换发新代次。 */
     private val sessionCancelSignal = SessionCancelSignal()
@@ -3297,7 +3311,7 @@ object SessionController {
                     ">>> [$source] 空端点等待 ${PENDING_START_SESSION_WAIT_MS / 60_000} 分钟超时——" +
                         "车机未下发 0x4301。拆掉保活链路让重连循环接管，请导出日志反馈",
                 )
-                bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()
+                connectionSession.dropBluetoothAfterEndpointTimeout()
             }
         }
     }
@@ -3893,14 +3907,26 @@ object SessionController {
                 observation = endpoint.observation,
                 isObservationCurrent = { ReceiverDetectionRuntime.isCurrent(endpoint.observation) },
             )
-        attemptRegistry.activate(realScope)
+        val attempt =
+            connectionSession.activateAttempt(
+                AttemptInput(
+                    context = context,
+                    endpoint = endpoint,
+                    source = source,
+                    peerAddress = peerAddress,
+                    verifiedCurrentNetwork = verifiedCurrentNetwork,
+                    requireCurrentBinding = requireCurrentBinding,
+                    claimLease = explicitStartScreenClaimLease,
+                ),
+                realScope,
+            )
         synchronized(this) {
             if (attemptRegistry.activeScope() === realScope) genericReceiverIdentityWarningPeer = null
         }
         val scope: AttemptScope = realScope
 
         // 交接归属是独立于 isCurrent/isActive 的第二层判据，不能折进 scope。
-        fun handoffCancelled(): Boolean = attemptHandoffCancelled(scope) { handoffOwnership.owns(endpoint.observation) }
+        fun handoffCancelled(): Boolean = connectionSession.handoffCancelled(attempt)
         ConnectionDiagnostics.timeline.note(
             diagnosticAttempt,
             "RECEIVER srcvers=${endpoint.sourceVersion} features=${endpoint.advertisedFeatures}",
@@ -3933,7 +3959,7 @@ object SessionController {
                     "检测到手机已连 WiFi 时会询问是否按车机热点继续",
             )
             ui.phase(t(R.string.sc_waiting_4301))
-            attemptRegistry.detachIfActive(realScope)
+            connectionSession.detachEmptyEndpointAttempt(attempt)
             releaseHandoff()
             watchForPendingStartSession(pending, source)
             return true
@@ -4202,8 +4228,7 @@ object SessionController {
                         client.close()
                         return@run
                     }
-                    currentClient = client
-                    attemptRegistry.bindClient(client, realScope)
+                    connectionSession.publishClient(attempt, client)
                     drainPendingEndpoint(client)
                     val compatibility = ReceiverCompatibility.describe(client.receiverCompatibility())
                     appendLog(compatibility)
@@ -4251,14 +4276,13 @@ object SessionController {
                         // 端点未解析（无 IP）/端口未开时绝不值得断 BT（2026-10-11 踩过：
                         // mDNS 失败也触发 detach，白白拆掉车机窗口）。
                         // 这里只模拟交接后的退役状态，不结束 EA 会话。
-                        bluetoothDetachRequests.retireBluetoothForPairingRetry()
+                        connectionSession.retireBluetoothForPairingRetry()
                         client = newClient()
                         if (!scope.isActive) {
                             client.close()
                             return@run
                         }
-                        currentClient = client
-                        attemptRegistry.bindClient(client, realScope)
+                        connectionSession.publishClient(attempt, client)
                         drainPendingEndpoint(client)
                         keys = client.runPairing()
                         if (!scope.isActive) {
