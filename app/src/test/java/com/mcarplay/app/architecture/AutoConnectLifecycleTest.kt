@@ -63,6 +63,19 @@ class AutoConnectLifecycleTest {
     }
 
     @Test
+    fun serviceReleasesForegroundWhenAutomaticStartDoesNotReachASession() {
+        val body = function(service, "onStartCommand")
+        val startCallAt = requireIndex(body, "SessionController.startConnection(", "必须调用连接控制器")
+        val cleanupAt = requireIndex(body, "stopIdleForeground(startId)", "未进入会话时必须清理空闲服务", startCallAt)
+
+        assertTrue("清理必须发生在 startConnection 返回之后", cleanupAt > startCallAt)
+        assertTrue(
+            "清理前必须确认没有活动会话",
+            body.substring(startCallAt, cleanupAt).contains("!SessionController.isSessionRunning()"),
+        )
+    }
+
+    @Test
     fun manualStopAndDisableCancelQueuedAutomaticStartsBeforeReturning() {
         val disconnect = function(controller, "disconnect")
         val cancelAt = requireIndex(disconnect, "AutoConnectRequests.cancelAll()", "手动停必须取消排队请求")

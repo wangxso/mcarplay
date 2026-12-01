@@ -236,6 +236,14 @@ class CarPlayService : Service() {
                     automatic = true,
                     automaticPeerAddress = autoPeer,
                 )
+                // startConnection 可能因上一轮 teardown 把启动排到稍后重试，也可能在
+                // 复核时发现请求已作废而直接返回。两种情况都没有活动会话；当前 Bg
+                // worker 已无法再走到 cancelBeforeSession，必须在这里释放前台服务/唤醒锁。
+                // 若后台重试稍后真正启动，startConnection 会重新拉起本服务。
+                if (!SessionController.isSessionRunning()) {
+                    fileLog("AUTO: 自动启动未建立会话——停止空闲前台服务")
+                    stopIdleForeground(startId)
+                }
             }
         } else if (action == ACTION_START_DIAGNOSTIC) {
             fileLog("SVC: 收到「启动 CarWith 自检」")
