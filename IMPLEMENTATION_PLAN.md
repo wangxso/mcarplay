@@ -1,10 +1,19 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-11-28。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-01。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
 ## 当前基线与结论
+
+- **12 月 1 日会话编排层重构 Phase 4a-1b（基线 PR #162 @ `abfa217`，离线实现，无设备或实车验证）：**
+  新增 internal `AttemptInput`/`Attempt` 与同寿命 `ConnectionSession`，只代理现有 `AttemptRegistry`、
+  `SessionHandoffOwnership`、`currentClient` 活槽与两个具名 BT 请求。`onCarPlayEndpoint` 的 scope 激活、空端点摘除、
+  两次 client 发布与 handoff 取消判据改为精确委托；未新增 `activeAttempt`、资源 owner、关闭闩锁或第二份
+  client/阶段状态，也未迁移 join/discover/pair/setup/stream。新增 A1/A2 身份测试与 `Phase4a1bSourceContractTest`，
+  原 B-12/空端点契约改为追踪 `ConnectionSession` 转发链。JDK 21 完整门禁通过：standard JVM 单测 2,076 项、
+  remote bridge 单测 25 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 0 失败；
+  尚未合并，未做 T1 台架或 T2 实车矩阵，不能据此声明任何车型兼容性。
 
 - **11 月 28 日 v0.1.7-test.8 奇瑞 1280/1920 显示与触摸报告（离线修复，待实车复测）：**
   两份脱敏报告显示接收端固定声明 `displays[0]=1280×720@30`；CarWith 默认 1280×720 时画面完整但触摸偏移，

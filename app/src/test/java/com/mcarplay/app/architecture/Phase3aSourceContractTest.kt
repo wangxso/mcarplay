@@ -205,19 +205,18 @@ class Phase3aSourceContractTest {
         requireOrder(
             onEndpoint,
             "val realScope = RealAttemptScope(",
-            "attemptRegistry.activate(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
+            "realScope,",
             "val scope: AttemptScope = realScope",
-            "attemptRegistry.detachIfActive(realScope)",
+            "connectionSession.detachEmptyEndpointAttempt(attempt)",
             "releaseHandoff()",
-            "currentClient = client",
-            "attemptRegistry.bindClient(client, realScope)",
-            "currentClient = client",
-            "attemptRegistry.bindClient(client, realScope)",
+            "connectionSession.publishClient(attempt, client)",
+            "connectionSession.publishClient(attempt, client)",
         )
         assertEquals(
-            "onCarPlayEndpoint 必须在两处 currentClient = client 后绑定 client",
+            "onCarPlayEndpoint 必须保留两次 client 发布委托",
             2,
-            Regex("""attemptRegistry\.bindClient\(client,\s*realScope\)""").findAll(onEndpoint).count(),
+            Regex("""connectionSession\.publishClient\(attempt,\s*client\)""").findAll(onEndpoint).count(),
         )
     }
 

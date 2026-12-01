@@ -171,9 +171,11 @@ class AttemptScopeWiringTest {
             "val diagnosticAttempt = ConnectionDiagnostics.receiverAttempt()",
             "ReceiverDetectionRuntime.attach(endpoint.observation, diagnosticAttempt)",
             "val realScope = RealAttemptScope(",
-            "attemptRegistry.activate(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
+            "AttemptInput(",
+            "realScope,",
             "val scope: AttemptScope = realScope",
-            "fun handoffCancelled(): Boolean = attemptHandoffCancelled(scope)",
+            "fun handoffCancelled(): Boolean = connectionSession.handoffCancelled(attempt)",
         )
     }
 
@@ -191,7 +193,7 @@ class AttemptScopeWiringTest {
         )
         requireOrder(
             endpointBody,
-            "attemptRegistry.activate(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
             "genericReceiverIdentityWarningPeer = null",
             "updateGenericReceiverIdentityWarning(context, client, peerAddress, realScope)",
         )
