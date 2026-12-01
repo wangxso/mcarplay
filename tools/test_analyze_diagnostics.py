@@ -82,6 +82,18 @@ class AnalyzeDiagnosticsTest(unittest.TestCase):
         self.assertEqual(1, data["invalidEvents"])
         self.assertTrue(data["truncated"])
 
+    def test_auto_connect_events_are_process_scoped_not_invalid_attempts(self):
+        data = analyze_report(report(
+            {
+                "process": "p1", "event": "AUTO_CONNECT", "stage": "ACL_TRIGGER",
+                "result": "ACCEPTED", "requestId": 7, "elapsedRealtimeMs": 123456,
+            },
+            {"process": "p1", "attempt": "a1", "event": "END", "status": "failed",
+             "code": "BT_LINK_CLOSED", "elapsedMs": 9000},
+        ))
+        self.assertEqual(0, data["invalidEvents"])
+        self.assertEqual(["a1"], [attempt["attempt"] for attempt in data["attempts"]])
+
     def test_align_attempts_to_end_ranks_tightest_watchdog_anchor_first(self):
         # Simulate three failed runs where handshake duration varies (2s, 5s, 9s),
         # but the receiver disconnects ~10.0s after RECORD every time.

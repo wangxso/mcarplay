@@ -86,6 +86,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         fun applyAutoConnect(enabled: Boolean) {
             if (enabled == autoConnectEnabled) return
             autoConnectEnabled = enabled
+            if (!enabled) SessionController.onAutoConnectDisabled()
             AutoConnectPrefs.setEnabled(ctx, enabled)
             refreshAutoConnect(enabled)
             hostToast(getString(if (enabled) R.string.sf_auto_connect_on else R.string.sf_auto_connect_off))

@@ -488,8 +488,13 @@ class EndAttemptTraceTest {
         requireContains(startBody, "teardownCoordination.deferStartIfStopping(", "start 等待必须接入 TeardownCoordination")
         requireContains(
             lambdaBody(startBody, "retryOriginalEntry"),
-            "startConnection(context, automatic, automaticPeerAddress)",
+            "startConnection(",
             "等待端重入原 startConnection",
+        )
+        requireContains(
+            lambdaBody(startBody, "retryOriginalEntry"),
+            "onDeferredStartAbandoned = onDeferredStartAbandoned",
+            "延迟重试必须保留收尾回调",
         )
         requireContains(
             lambdaBody(startBody, "logTimeout"),
@@ -539,7 +544,7 @@ class EndAttemptTraceTest {
         assertFalse("SessionController 不得直接清 AutoReconnectGuard", controller.contains("AutoReconnectGuard.clear("))
         requireContains(
             lambdaBody(body, "retryOriginalEntry"),
-            "startConnection(context, automatic, automaticPeerAddress)",
+            "startConnection(",
             "等待任务重入原入口",
         )
         requireContains(

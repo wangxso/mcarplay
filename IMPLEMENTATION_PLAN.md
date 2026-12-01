@@ -15,6 +15,18 @@
   写成“CarWith 已切换”。CarWith 用户手动选择日/夜/自动时，其 `day_night_mode` 仍优先，
   mcarplay 不覆盖该偏好。尚未连接真实车机做日间→夜间→日间、断流/音频/触控与重连验收，
   也未实现手机系统主题回退或 mcarplay 侧手动覆盖。
+- **12 月 1 日上车自动连接代码侧收敛（issue #107，待实车验收）：** 静态蓝牙接收器为每次
+  ACL 拉起点生成 2 秒去重请求号，并用 `goAsync()` 在后台完成悬浮窗 appop 补授和
+  `startForegroundService`；请求号传入服务与控制器，开关关闭、手动连接、手动断开都可
+  作废尚未进入会话的排队启动。服务在任何自动启动拒绝前先声明前台类型，修复冷启动遇到
+  冷却/开关关闭时未调用 `startForeground` 的系统崩溃风险；旧 Bg 任务只在自己仍是最新
+  `startId` 时移除前台通知。新增 `AUTO_CONNECT` JSONL 事件关联蓝牙触发、服务启动、
+  会话 attempt 和取消原因，补授/超时/冷却均使用固定 token，不记录地址或 SSID。
+  `docs/AUTO-CONNECT.md` 记录首次授权、无弹窗入网边界、进程回收/强行停止/重启未解锁/
+  Shizuku 未运行行为及实车验收表。本地完整门禁通过：standard JVM 单测 2,088 项、
+  remote bridge 单测 25 项、Python 工具测试 97 项，均通过；`spotlessCheck`、
+  `lintStandardDebug`、`assembleStandardDebug` 通过。**本轮没有新增手机或实车样本，
+  不把代码测试当作锁屏点火、车机实际出画/出声/触控已完成验收。**
 
 - **11 月 28 日 v0.1.7-test.8 奇瑞 1280/1920 显示与触摸报告（离线修复，待实车复测）：**
   两份脱敏报告显示接收端固定声明 `displays[0]=1280×720@30`；CarWith 默认 1280×720 时画面完整但触摸偏移，
