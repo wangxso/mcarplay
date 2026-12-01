@@ -29,6 +29,8 @@ class AttemptRunnerTest {
     @Test
     fun a3PrepareRunsDiscoveryPairingSetupInOrder() {
         val events = mutableListOf<String>()
+        lateinit var scope: RealAttemptScope
+        var drainSawPublishedBinding = false
         val registry = AttemptRegistry()
         val slot = FakeClientSlot()
         val session =
@@ -72,6 +74,8 @@ class AttemptRunnerTest {
 
                 override fun drainPending(client: AirPlayClient) {
                     events += "drainPending"
+                    drainSawPublishedBinding =
+                        slot.current === client && registry.scopeForClient(client) === scope
                 }
             }
         val clients =
@@ -157,7 +161,7 @@ class AttemptRunnerTest {
                 pairingUpgradeWindowMs = 30_000L,
                 initialSetupWindowMs = 30_000L,
             )
-        val scope = RealAttemptScope("attempt-runner", observation)
+        scope = RealAttemptScope("attempt-runner", observation)
         val attempt = session.activateAttempt(input(), scope)
         val facts = AttemptRunFacts()
 
@@ -169,13 +173,21 @@ class AttemptRunnerTest {
         assertTrue(scope.isActive)
         assertTrue(facts.airPlayConnected.get())
         assertEquals(
-            listOf("retireRound", "setBtSessionActive=true", "create", "runPairing", "runSetup", "updateIdentityWarning"),
-            events.filter { it != "awaitInvite" && it != "resolve" && it != "mergePending" && it != "drainPending" },
+            listOf(
+                "awaitInvite",
+                "resolve",
+                "mergePending",
+                "retireRound",
+                "setBtSessionActive=true",
+                "create",
+                "drainPending",
+                "runPairing",
+                "runSetup",
+                "updateIdentityWarning",
+            ),
+            events,
         )
-        assertEquals(
-            listOf("awaitInvite", "resolve", "mergePending"),
-            events.filter { it in setOf("awaitInvite", "resolve", "mergePending") },
-        )
+        assertTrue("drain 之前 client 必须已发布到槽与 registry", drainSawPublishedBinding)
         assertTrue(output.stages.contains(ConnectionStage.PAIRING))
         assertTrue(output.stages.contains(ConnectionStage.SETUP))
         assertTrue(output.milestones.contains(ConnectionMilestone.AIRPLAY_CONNECTED))

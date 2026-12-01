@@ -67,7 +67,13 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))"),
             UiWriteSite(RUNNER, "pair", "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_pairing))"),
             UiWriteSite(RUNNER, "pair", "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_plain_session))"),
-            UiWriteSite(RUNNER, "setup", "output.ui.phase("),
+            UiWriteSite(
+                RUNNER,
+                "setup",
+                "output.ui.phase( if (pairedKeys != null) { " +
+                    "output.text(com.mcarplay.app.R.string.sc_paired_setup) } else { " +
+                    "output.text(com.mcarplay.app.R.string.sc_plain_session) }, )",
+            ),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_record_unconfirmed))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_setup_rejected))"),
             UiWriteSite(JOINER, "waitForKnownWifiThenContinue", "ui.phase(t(R.string.sc_waiting_join, target))"),
@@ -409,8 +415,12 @@ class SessionUiPortInventoryTest {
         val controllerBridgePhase = SourceUiPortInventory.BRIDGE_PHASE_WRITES.size
         val controllerProductionPhase = controllerPhaseTotal - controllerBridgePhase
         val joinerProductionPhase = Regex("""\bui\.phase\(""").findAll(normalizedJoiner).count()
-        val runnerProductionPhase =
-            Regex("""\boutput\.ui\.phase\(""").findAll(normalizeWhitespace(strippedSource(SourceUiPortInventory.RUNNER))).count()
+        val normalizedRunner = normalizeWhitespace(strippedSource(SourceUiPortInventory.RUNNER))
+        val runnerProductionPhase = Regex("""\boutput\.ui\.phase\(""").findAll(normalizedRunner).count()
+        assertEquals(0, Regex("""\boutput\.ui\.hint\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\boutput\.ui\.ssidChanged\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\boutput\.ui\.ask\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\boutput\.ui\.dismiss\b""").findAll(normalizedRunner).count())
 
         val controllerProductionHint = Regex("""\bui\.hint\s*\{""").findAll(normalizedController).count()
         val controllerBridgeHint = Regex("""\bui\.hint\(""").findAll(normalizedController).count()

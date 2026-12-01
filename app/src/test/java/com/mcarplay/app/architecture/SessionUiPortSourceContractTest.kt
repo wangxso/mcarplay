@@ -354,9 +354,13 @@ class SessionUiPortSourceContractTest {
             "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_plain_session))",
             "明文会话必须写 phaseHint",
         )
-        requireContains(runner, "output.ui.phase(", "SETUP 必须写 phaseHint")
-        requireContains(runner, "R.string.sc_paired_setup", "加密会话必须保留配对 SETUP 提示")
-        requireContains(runner, "R.string.sc_plain_session", "明文会话必须保留明文 SETUP 提示")
+        requireContains(
+            runner.replace(Regex("\\s+"), " "),
+            "output.ui.phase( if (pairedKeys != null) { " +
+                "output.text(com.mcarplay.app.R.string.sc_paired_setup) } else { " +
+                "output.text(com.mcarplay.app.R.string.sc_plain_session) }, )",
+            "SETUP 必须保留 paired/plain 分档 phaseHint",
+        )
     }
 
     @Test

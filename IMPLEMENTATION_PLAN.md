@@ -6,14 +6,15 @@
 
 ## 当前基线与结论
 
-- **12 月 1 日会话编排层重构 Phase 4a-2a（基线 PR #167，离线实现，无设备或实车验证）：**
+- **12 月 1 日会话编排层重构 Phase 4a-2a-1（基线 PR #167，离线实现，无设备或实车验证）：**
   新增 `session/AttemptRunner` 与 `AttemptNetworkPort`/`AttemptClientPort`/`AttemptLifecyclePort`/`AttemptOutput`
   窄端口，把 `discover → pair → setup` 主干、`runInitialSetup`、配对兜底、明文降级和 SETUP 拒绝收尾迁入 runner；
   `SessionController.onCarPlayEndpoint` 保留入口接纳、join 分派、网络回调、跨轮恢复、晚到端点补投、finally 与媒体启动。
   `AttemptRunFacts` 只保存本轮 `airPlayConnected`/`inviteRetryScheduled`，client 工厂、UI、日志、时间线、
   handoff/lease/registry 仍经端口活读。新增 A3/A6 行为测试与 runner/端口源码契约；standard JVM 单测 2,078 项、
   remote bridge 单测 25 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 0 失败；
-  尚未合并，未做 T1 台架或 T2 实车矩阵，媒体/事件接线与 4a-2b 仍未完成，不能据此声明任何车型兼容性。
+  尚未合并；剩余 joinWifi dispatch/network 回调归入 4a-2a-2，媒体/事件接线归入 4a-2b。
+  未做 T1 台架或 T2 实车矩阵，不能据此声明任何车型兼容性。
 
 - **12 月 1 日会话编排层重构 Phase 4a-1b（基线 PR #162 @ `abfa217`，离线实现，无设备或实车验证）：**
   新增 internal `AttemptInput`/`Attempt` 与同寿命 `ConnectionSession`，只代理现有 `AttemptRegistry`、

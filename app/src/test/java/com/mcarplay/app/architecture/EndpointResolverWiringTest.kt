@@ -442,13 +442,38 @@ class EndpointResolverWiringTest {
             "if (!scope.isActive) {",
         )
         val adapter = normalizeWhitespace(functionBody(controllerCode, "private fun onCarPlayEndpoint("))
-        assertTrue("生产适配器必须保留 awaitCtrlInvite", adapter.contains("awaitCtrlInvite("))
+        assertTrue(
+            "生产适配器必须保留可取消的 awaitCtrlInvite 端口",
+            adapter.contains(
+                "awaitCtrlInvite( attempt.input.endpoint, timeoutMillis, " +
+                    "{ connectionSession.handoffCancelled(attempt) }, ) { millis -> " +
+                    "if (!attempt.scope.sleep(millis)) throw InterruptedException(",
+            ),
+        )
         assertTrue("生产适配器必须保留 resolveEndpointHost", adapter.contains("resolveEndpointHost("))
+        assertTrue(
+            "pending 合并必须按 observation 身份过滤",
+            adapter.contains(
+                "pendingEndpointUpdate .takeIf { it.endpoint.observation === attempt.input.endpoint.observation }",
+            ),
+        )
         assertTrue(
             "生产 client 工厂必须保留 endpointRefresher",
             normalizeWhitespace(controllerCode).contains(
                 "endpointRefresher = { current -> enrichEndpointFromBrowser(current, attempt.input.source) }",
             ),
+        )
+        val betweenInviteAndResolve =
+            discover
+                .substringAfter("network.awaitInvite(attempt, ctrlInviteWaitMs)")
+                .substringBefore("var effectiveEndpoint = network.resolve(")
+        assertFalse(
+            "awaitInvite 与 resolve 之间不得新增 scope.isActive 门禁",
+            betweenInviteAndResolve.contains("scope.isActive"),
+        )
+        assertFalse(
+            "awaitInvite 与 resolve 之间不得新增 scope.checkActive",
+            betweenInviteAndResolve.contains("scope.checkActive"),
         )
     }
 }

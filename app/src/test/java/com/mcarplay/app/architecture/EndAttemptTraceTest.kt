@@ -963,18 +963,19 @@ class EndAttemptTraceTest {
     @Test
     fun pairingRetireHackDetachesWithoutEaOrLoopStop() {
         val scope = runnerFunction("pair")
-        requireOrder(scope, "session.retireBluetoothForPairingRetry()", "client = clients.create(", "detach 后重建 client")
-        requireOrder(scope, "client = clients.create(", "!scope.isActive", "重建后检查 scope")
-        requireOrder(scope, "!scope.isActive", "clients.close(client)", "scope 失效才关闭")
-        requireOrder(scope, "clients.close(client)", "session.publishClient(attempt, client)", "关闭后再接管引用")
-        requireOrder(scope, "session.publishClient(attempt, client)", "network.drainPending(client)", "接管后补投端点")
-        requireOrder(scope, "network.drainPending(client)", "keys = clients.runPairing(client)", "补投后再配对")
-        requireOrder(scope, "keys = clients.runPairing(client)", "!scope.isActive", "配对后再检查 scope")
-        requireOrder(scope, "!scope.isActive", "lifecycle.releaseHandoff(attempt)", "失效才释放 handoff")
-        requireContains(scope, "session.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
-        assertFalse("配对线程不得绕过具名请求", scope.contains("detachActiveBtSessions(eaStopReason = null)"))
+        val fallback = lambdaAfter(scope, "if (fallbackAfterFirstRound.useBtRetireHack)")
+        requireOrder(fallback, "session.retireBluetoothForPairingRetry()", "client = clients.create(", "detach 后重建 client")
+        requireOrder(fallback, "client = clients.create(", "!scope.isActive", "重建后检查 scope")
+        requireOrder(fallback, "!scope.isActive", "clients.close(client)", "scope 失效才关闭")
+        requireOrder(fallback, "clients.close(client)", "session.publishClient(attempt, client)", "关闭后再接管引用")
+        requireOrder(fallback, "session.publishClient(attempt, client)", "network.drainPending(client)", "接管后补投端点")
+        requireOrder(fallback, "network.drainPending(client)", "keys = clients.runPairing(client)", "补投后再配对")
+        requireOrder(fallback, "keys = clients.runPairing(client)", "!scope.isActive", "配对后再检查 scope")
+        requireOrder(fallback, "!scope.isActive", "lifecycle.releaseHandoff(attempt)", "失效才释放 handoff")
+        requireContains(fallback, "session.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
+        assertFalse("配对线程不得绕过具名请求", fallback.contains("detachActiveBtSessions(eaStopReason = null)"))
         listOf("bluetoothServer?.stop()", "bluetoothClient?.stop()").forEach { needle ->
-            assertFalse("配对退役不应停 $needle", scope.contains(needle))
+            assertFalse("配对退役不应停 $needle", fallback.contains(needle))
         }
     }
 
