@@ -416,11 +416,12 @@ class SessionUiPortInventoryTest {
         val controllerProductionPhase = controllerPhaseTotal - controllerBridgePhase
         val joinerProductionPhase = Regex("""\bui\.phase\(""").findAll(normalizedJoiner).count()
         val normalizedRunner = normalizeWhitespace(strippedSource(SourceUiPortInventory.RUNNER))
-        val runnerProductionPhase = Regex("""\boutput\.ui\.phase\(""").findAll(normalizedRunner).count()
-        assertEquals(0, Regex("""\boutput\.ui\.hint\b""").findAll(normalizedRunner).count())
-        assertEquals(0, Regex("""\boutput\.ui\.ssidChanged\b""").findAll(normalizedRunner).count())
-        assertEquals(0, Regex("""\boutput\.ui\.ask\b""").findAll(normalizedRunner).count())
-        assertEquals(0, Regex("""\boutput\.ui\.dismiss\b""").findAll(normalizedRunner).count())
+        val runnerProductionPhase = Regex("""\bui\.phase\(""").findAll(normalizedRunner).count()
+        assertEquals(3, runnerProductionPhase)
+        assertEquals(0, Regex("""\bui\.hint\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\bui\.ssidChanged\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\bui\.ask\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\bui\.dismiss\b""").findAll(normalizedRunner).count())
 
         val controllerProductionHint = Regex("""\bui\.hint\s*\{""").findAll(normalizedController).count()
         val controllerBridgeHint = Regex("""\bui\.hint\(""").findAll(normalizedController).count()

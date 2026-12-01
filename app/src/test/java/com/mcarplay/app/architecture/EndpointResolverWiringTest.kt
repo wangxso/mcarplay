@@ -452,6 +452,14 @@ class EndpointResolverWiringTest {
         )
         assertTrue("生产适配器必须保留 resolveEndpointHost", adapter.contains("resolveEndpointHost("))
         assertTrue(
+            "runner 必须把 detachedWithoutInvite 反向传给 gateway fallback",
+            discover.contains("allowGatewayFallback = !detachedWithoutInvite"),
+        )
+        assertTrue(
+            "生产适配器必须转发 gateway fallback 参数",
+            adapter.contains("allowGatewayFallback = allowGatewayFallback"),
+        )
+        assertTrue(
             "pending 合并必须按 observation 身份过滤",
             adapter.contains(
                 "pendingEndpointUpdate .takeIf { it.endpoint.observation === attempt.input.endpoint.observation }",

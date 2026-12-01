@@ -75,7 +75,8 @@ class AttemptRunnerTest {
                 override fun drainPending(client: AirPlayClient) {
                     events += "drainPending"
                     drainSawPublishedBinding =
-                        slot.current === client && registry.scopeForClient(client) === scope
+                        slot.current === client &&
+                        registry.scopeForClient(client) === scope
                 }
             }
         val clients =
