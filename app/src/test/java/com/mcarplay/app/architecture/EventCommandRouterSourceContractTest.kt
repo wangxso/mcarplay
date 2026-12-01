@@ -27,7 +27,7 @@ class EventCommandRouterSourceContractTest {
         check(start >= 0) { "找不到每通道 EventCommandRouter 构造" }
         val channel = controller.indexOf("client.connectEventChannel(sessionKey, setup)", start)
         check(channel > start) { "找不到 EventCommandRouter 注册" }
-        val end = controller.indexOf("\n                            // 像 iPhone", channel)
+        val end = controller.indexOf("// 像 iPhone", channel)
         check(end > channel) { "找不到事件注册后的 Controller 边界" }
         controller.substring(start, end)
     }
