@@ -29,6 +29,10 @@ class Phase3cSourceContractTest {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/RealAttemptScope.kt").readText()).code
     }
 
+    private val runnerCode: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val endpointBody: String by lazy { functionBody(controllerCode, "private fun onCarPlayEndpoint(") }
 
     private fun functionBody(
@@ -121,7 +125,7 @@ class Phase3cSourceContractTest {
                 .containsMatchIn(endpointBody),
         )
 
-        val setup = functionBody(controllerCode, "private fun runInitialSetup(")
+        val setup = functionBody(runnerCode, "private fun runInitialSetup(")
         assertFalse("runInitialSetup 不得再读 connectCancelled", setup.contains("connectCancelled"))
         assertTrue("runInitialSetup 必须改读 scope.isActive", setup.contains("scope.isActive"))
     }

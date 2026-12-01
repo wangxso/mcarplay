@@ -19,6 +19,10 @@ class Phase4a1bSourceContractTest {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/ConnectionSession.kt").readText()).code
     }
 
+    private val runner: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val endpointBody: String by lazy { functionBody(controller, "private fun onCarPlayEndpoint(") }
 
     @Test
@@ -44,7 +48,8 @@ class Phase4a1bSourceContractTest {
             1,
             Regex("""connectionSession\.activateAttempt\(""").findAll(controller).count(),
         )
-        assertEquals("Attempt 由激活方法返回后才发布", 2, Regex("""connectionSession\.publishClient\(""").findAll(endpointBody).count())
+        val pair = functionBody(runner, "private fun pair(")
+        assertEquals("Attempt 由激活方法返回后才发布", 2, Regex("""session\.publishClient\(""").findAll(pair).count())
         assertEquals(1, Regex("""connectionSession\.detachEmptyEndpointAttempt\(""").findAll(endpointBody).count())
         assertFalse("入口不得绕过 carrier 直接操作 registry", endpointBody.contains("attemptRegistry.activate("))
         assertFalse(endpointBody.contains("attemptRegistry.detachIfActive("))
@@ -121,7 +126,7 @@ class Phase4a1bSourceContractTest {
         assertEquals(
             "配对退役只有一个调用点",
             1,
-            Regex("""connectionSession\.retireBluetoothForPairingRetry\(\)""").findAll(controller).count(),
+            Regex("""session\.retireBluetoothForPairingRetry\(\)""").findAll(runner).count(),
         )
         assertEquals(
             "空端点超时只有一个调用点",
@@ -132,6 +137,11 @@ class Phase4a1bSourceContractTest {
             connectionSession,
             "fun retireBluetoothForPairingRetry() = bluetooth.retireBluetoothForPairingRetry()",
             "fun dropBluetoothAfterEndpointTimeout() = bluetooth.dropBluetoothAfterEndpointTimeout()",
+        )
+        requireOrder(
+            runner,
+            "session.retireBluetoothForPairingRetry()",
+            "client = clients.create(",
         )
     }
 
