@@ -248,7 +248,7 @@ class CarPlayService : Service() {
                 // 返回 false 表示入口在创建任何会话前就拒绝了；deferred 返回 true，
                 // 由上面的回调在重试被取消/超时时收尾，不能在这里立即停止服务，
                 // 否则会销毁本轮刚领到的 MediaProjection。
-                if (!started) {
+                if (!started && !SessionController.isSessionRunning() && !CarLifeDiagnostics.isRunning()) {
                     fileLog("AUTO: 自动启动未建立会话——停止空闲前台服务")
                     stopIdleForeground(startId)
                 }
