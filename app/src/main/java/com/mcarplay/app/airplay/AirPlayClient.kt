@@ -777,9 +777,13 @@ class AirPlayClient(
             runCatching { iapTunnel?.socket?.close() }
             iapTunnel = null
             // 事件通道与计时服务也属于这一轮会话。
-            val events = eventCommandSocket
-            eventCommandSocket = null
-            eventCommandCipher = null
+            val events =
+                synchronized(eventCommandLock) {
+                    eventCommandSocket.also {
+                        eventCommandSocket = null
+                        eventCommandCipher = null
+                    }
+                }
             runCatching { events?.close() }
             timingServer.stop()
         } finally {
@@ -901,8 +905,20 @@ class AirPlayClient(
         socket: Socket,
         cipher: ControlCipher?,
     ) {
-        eventCommandSocket = socket
-        eventCommandCipher = cipher
+        synchronized(eventCommandLock) {
+            eventCommandSocket = socket
+            eventCommandCipher = cipher
+        }
+    }
+
+    /** 事件读线程退出或帧校验失败时注销当前通道，避免已关闭 socket 继续挂起。 */
+    private fun unregisterEventCommandChannel(socket: Socket) {
+        synchronized(eventCommandLock) {
+            if (eventCommandSocket === socket) {
+                eventCommandSocket = null
+                eventCommandCipher = null
+            }
+        }
     }
 
     /** 在事件通道上发 POST /command（通道加密时加密）。通道未就绪时返回 false。 */
@@ -951,6 +967,7 @@ class AirPlayClient(
         val cipher = eventCommandCipher
         try {
             synchronized(eventCommandLock) {
+                if (eventCommandSocket !== socket) return
                 val head =
                     "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n" +
                         (cseq?.let { "CSeq: $it\r\n" } ?: "") + "\r\n"
@@ -3029,6 +3046,8 @@ class AirPlayClient(
                 } catch (error: IOException) {
                     log("EVENT: 读取结束 - ${error.message}")
                 } finally {
+                    unregisterEventCommandChannel(socket)
+                    runCatching { socket.close() }
                     log(
                         "EVENT: 本轮车机命令统计 " +
                             eventCommandCounts.entries

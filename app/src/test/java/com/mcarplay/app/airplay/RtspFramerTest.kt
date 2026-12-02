@@ -1,10 +1,18 @@
 package com.mcarplay.app.airplay
 
+import com.mcarplay.app.iap2.Iap2SenderSession
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class RtspFramerTest {
     private val separator = "\r\n\r\n".toByteArray(Charsets.US_ASCII)
@@ -120,4 +128,91 @@ class RtspFramerTest {
     }
 
     private fun bodyHeader(bytes: Int): String = "RTSP/1.0 200 OK\r\nContent-Length: $bytes"
+
+    @Test
+    fun eventChannelClosesAndUnregistersSocketWhenRtspFramingIsRejected() {
+        val logs = CopyOnWriteArrayList<String>()
+        val closedObserved = CountDownLatch(1)
+        val firstCommandArrived = CountDownLatch(1)
+        val bytesBeforeEof = AtomicInteger(0)
+
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val endpoint =
+                Iap2SenderSession.CarPlayEndpoint(
+                    ssid = "test",
+                    passphrase = "",
+                    channel = 0,
+                    securityType = 0,
+                    airPlayPort = server.localPort,
+                    deviceIdentifier = null,
+                    publicKey = null,
+                    sourceVersion = null,
+                    ipAddresses = listOf("127.0.0.1"),
+                )
+            val client = AirPlayClient(endpoint, log = { logs += it })
+            val serverWorker =
+                Thread {
+                    server.accept().use { peerSocket ->
+                        peerSocket.soTimeout = 3_000
+                        val input = peerSocket.getInputStream()
+                        val buf = ByteArray(4096)
+                        val read = input.read(buf)
+                        if (read > 0) {
+                            bytesBeforeEof.set(read)
+                            firstCommandArrived.countDown()
+                        }
+                        // Send malformed RTSP frame on event channel to trigger RtspFrameException
+                        peerSocket.getOutputStream().apply {
+                            write("POST /command RTSP/1.0\r\nContent-Length: invalid\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                            flush()
+                        }
+                        // Wait until client closes the rejected socket (EOF)
+                        while (input.read(buf) >= 0) {
+                            // drain until EOF
+                        }
+                        closedObserved.countDown()
+                    }
+                }.apply { isDaemon = true }
+            serverWorker.start()
+
+            try {
+                client.connectEventChannel(
+                    sessionKey = null,
+                    setup =
+                        AirPlayClient.SetupInfo(
+                            eventPort = server.localPort,
+                            timingPort = 0,
+                            keepAlivePort = null,
+                            enabledFeatures = emptyList(),
+                            displayWidth = 1280,
+                            displayHeight = 720,
+                            displayUuid = null,
+                            maxFps = 30,
+                            displayFromInfo = false,
+                        ),
+                )
+                assertTrue(client.postEventCommand(mapOf("type" to "ping")))
+                assertTrue(firstCommandArrived.await(3, TimeUnit.SECONDS))
+                assertTrue(bytesBeforeEof.get() > 0)
+
+                assertTrue(
+                    "Client must close rejected event socket after RtspFrameException",
+                    closedObserved.await(3, TimeUnit.SECONDS),
+                )
+
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (System.nanoTime() < deadline && client.postEventCommand(mapOf("type" to "afterRejection"))) {
+                    Thread.sleep(10)
+                }
+                assertFalse(
+                    "Event socket must be unregistered so subsequent postEventCommand returns false",
+                    client.postEventCommand(mapOf("type" to "afterRejection")),
+                )
+                assertTrue(logs.any { it.contains("EVENT: 读取结束 -") })
+            } finally {
+                client.close()
+                serverWorker.join(3_000)
+            }
+        }
+    }
 }
