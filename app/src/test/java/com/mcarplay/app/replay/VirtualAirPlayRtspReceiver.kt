@@ -272,11 +272,12 @@ class VirtualAirPlayRtspReceiver(
                 val request = RtspRequest(method, path, cseq, headers, body)
                 _receivedRequests += request
                 synchronized(requestSignal) { requestSignal.notifyAll() }
+                val rawRequest = headerText.encodeToByteArray() + body
                 recordEntry(
                     dir = ProtocolTranscript.Direction.RX,
                     kind = "RTSP_REQUEST",
                     fields = mapOf("method" to method, "path" to path, "cseq" to cseq, "bodyBytes" to body.size),
-                    payloadHex = headerText.encodeToByteArray().toHexString(),
+                    payloadHex = rawRequest.toHexString(),
                 )
 
                 if (config.dropBeforeRespondingToMethod == method) {
@@ -304,16 +305,17 @@ class VirtualAirPlayRtspReceiver(
                         }
                         append("Content-Length: ").append(response.body.size).append("\r\n\r\n")
                     }
+                val headBytes = responseHead.encodeToByteArray()
+                val rawResponse = headBytes + response.body
                 synchronized(socket) {
-                    output.write(responseHead.encodeToByteArray())
-                    if (response.body.isNotEmpty()) output.write(response.body)
+                    output.write(rawResponse)
                     output.flush()
                 }
                 recordEntry(
                     dir = ProtocolTranscript.Direction.TX,
                     kind = "RTSP_RESPONSE",
                     fields = mapOf("status" to response.status, "cseq" to cseq, "bodyBytes" to response.body.size),
-                    payloadHex = responseHead.encodeToByteArray().toHexString(),
+                    payloadHex = rawResponse.toHexString(),
                 )
 
                 if (config.dropAfterMethod == method) {

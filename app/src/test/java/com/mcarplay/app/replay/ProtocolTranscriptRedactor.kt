@@ -1,5 +1,6 @@
 package com.mcarplay.app.replay
 
+import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.diagnostics.DiagnosticRedactor
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkPacket
@@ -21,6 +22,7 @@ class ProtocolTranscriptRedactor(
     private val ipv4s = LinkedHashMap<String, String>()
     private val ipv6s = LinkedHashMap<String, String>()
     private val serials = LinkedHashMap<String, String>()
+    private val displayUuids = LinkedHashMap<String, String>()
 
     fun redact(transcript: ProtocolTranscript): ProtocolTranscript =
         transcript.copy(
@@ -39,8 +41,7 @@ class ProtocolTranscriptRedactor(
                     when (entry.layer) {
                         ProtocolTranscript.Layer.IAP2_LINK -> redactLinkBytes(raw)
                         ProtocolTranscript.Layer.IAP2_CSM -> redactCsmBytes(raw)
-                        ProtocolTranscript.Layer.AIRPLAY_RTSP ->
-                            textRedactor.redact(raw.decodeToString()).encodeToByteArray()
+                        ProtocolTranscript.Layer.AIRPLAY_RTSP -> redactAirPlayRtspBytes(raw)
                     }
                 scrubbed.toHexString()
             }
@@ -77,6 +78,119 @@ class ProtocolTranscriptRedactor(
             else -> textRedactor.redact(value)
         }
     }
+
+    private fun redactAirPlayRtspBytes(raw: ByteArray): ByteArray {
+        val splitIndex = indexOfHeaderEnd(raw)
+        if (splitIndex < 0) return redactCrLfLines(raw.decodeToString()).encodeToByteArray()
+
+        val headText = raw.copyOfRange(0, splitIndex).decodeToString()
+        val bodyBytes = raw.copyOfRange(splitIndex + 4, raw.size)
+        val redactedHead = redactCrLfLines(headText)
+        val redactedBody = redactAirPlayBody(bodyBytes)
+        val updatedHead =
+            if (CONTENT_LENGTH_REGEX.containsMatchIn(redactedHead)) {
+                CONTENT_LENGTH_REGEX.replace(redactedHead, "$1${redactedBody.size}")
+            } else {
+                redactedHead
+            }
+        return (updatedHead + "\r\n\r\n").encodeToByteArray() + redactedBody
+    }
+
+    private fun redactCrLfLines(text: String): String =
+        text.split("\r\n").joinToString("\r\n") { line ->
+            textRedactor.redact(line)
+        }
+
+    private fun redactAirPlayBody(body: ByteArray): ByteArray {
+        if (body.isEmpty()) return body
+        if (isBinaryPlist(body)) {
+            val parsed = runCatching { BinaryPlist.parse(body) }.getOrNull()
+            if (parsed != null) {
+                val redactedValue = redactPlistValue(key = null, value = parsed)
+                val encoded = runCatching { BinaryPlist.encode(redactedValue) }.getOrNull()
+                if (encoded != null) return encoded
+            }
+            return ByteArray(body.size) { 0x5A }
+        }
+        return if (isPrintableUtf8(body)) {
+            textRedactor.redact(body.decodeToString()).encodeToByteArray()
+        } else {
+            ByteArray(body.size) { 0x5A }
+        }
+    }
+
+    private fun redactPlistValue(
+        key: String?,
+        value: Any?,
+    ): Any? =
+        when (value) {
+            is Map<*, *> -> {
+                val out = LinkedHashMap<String, Any?>(value.size)
+                value.forEach { (k, v) ->
+                    val keyStr = k?.toString() ?: return@forEach
+                    out[keyStr] = redactPlistValue(keyStr, v)
+                }
+                out
+            }
+            is List<*> -> value.map { item -> redactPlistValue(key, item) }
+            is String -> redactPlistString(key, value)
+            is ByteArray -> redactPlistBytes(key, value)
+            else -> value
+        }
+
+    private fun redactPlistString(
+        key: String?,
+        value: String,
+    ): String {
+        val lower = key?.lowercase().orEmpty()
+        return when {
+            lower in SECRET_KEYS && value.isNotEmpty() -> "<redacted>"
+            lower == "ssid" && value.isNotEmpty() -> aliasSsid(value)
+            lower in MAC_KEYS && (MAC_REGEX.matches(value.trim()) || lower in IDENT_KEYS) && value.isNotEmpty() ->
+                aliasMac(value.trim())
+            lower in IP_KEYS && IPV4_REGEX.matches(value.trim()) -> aliasIpv4(value.trim())
+            lower in IP_KEYS && value.contains(':') -> aliasIpv6(value.trim())
+            lower in SERIAL_KEYS && value.isNotEmpty() -> aliasSerial(value)
+            lower == "name" && value.isNotEmpty() -> aliasHeadUnitName(value)
+            lower in UUID_KEYS && value.isNotEmpty() -> aliasDisplayUuid(value)
+            else -> textRedactor.redact(value)
+        }
+    }
+
+    private fun redactPlistBytes(
+        key: String?,
+        value: ByteArray,
+    ): ByteArray {
+        val lower = key?.lowercase().orEmpty()
+        return when {
+            lower in SECRET_KEYS -> ByteArray(value.size) { 0x5A }
+            lower in MAC_KEYS && value.size == 6 -> syntheticMacBytes()
+            else -> value
+        }
+    }
+
+    private fun indexOfHeaderEnd(bytes: ByteArray): Int {
+        for (i in 0..bytes.size - 4) {
+            if (bytes[i] == '\r'.code.toByte() &&
+                bytes[i + 1] == '\n'.code.toByte() &&
+                bytes[i + 2] == '\r'.code.toByte() &&
+                bytes[i + 3] == '\n'.code.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun isBinaryPlist(bytes: ByteArray): Boolean = bytes.size >= 8 && bytes.copyOfRange(0, 8).contentEquals(BPLIST_MAGIC)
+
+    private fun isPrintableUtf8(bytes: ByteArray): Boolean =
+        bytes.all { b ->
+            val v = b.toInt() and 0xFF
+            v == 0x09 || v == 0x0A || v == 0x0D || v in 0x20..0x7E || v >= 0x80
+        }
+
+    private fun aliasDisplayUuid(raw: String): String = displayUuids.getOrPut(raw.lowercase()) { "<DISPLAY-UUID-${displayUuids.size + 1}>" }
 
     private fun redactLinkBytes(bytes: ByteArray): ByteArray {
         val out = ByteArrayOutputStream(bytes.size)
@@ -360,6 +474,8 @@ class ProtocolTranscriptRedactor(
     private fun u8(byte: Byte): Int = byte.toInt() and 0xFF
 
     private companion object {
+        val BPLIST_MAGIC = "bplist00".toByteArray(Charsets.US_ASCII)
+        val CONTENT_LENGTH_REGEX = Regex("(?im)^(Content-Length\\s*:\\s*)\\d+")
         val MAC_REGEX = Regex("(?i)(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}")
         val IPV4_REGEX = Regex("^(?:\\d{1,3}\\.){3}\\d{1,3}$")
         val SECRET_KEYS =
@@ -371,14 +487,19 @@ class ProtocolTranscriptRedactor(
                 "token",
                 "authorization",
                 "publickey",
+                "pk",
                 "privatekey",
                 "aeskey",
                 "sessionkey",
                 "binding",
                 "receiverbinding",
+                "ed25519",
+                "salt",
             )
-        val MAC_KEYS = setOf("mac", "peeraddress", "bluetoothmac", "deviceidentifier", "bssid")
+        val MAC_KEYS = setOf("mac", "macaddress", "peeraddress", "bluetoothmac", "deviceid", "deviceidentifier", "bssid")
+        val IDENT_KEYS = setOf("deviceid", "deviceidentifier", "macaddress")
         val IP_KEYS = setOf("ip", "ipaddress", "host", "gateway")
         val SERIAL_KEYS = setOf("serial", "serialnumber")
+        val UUID_KEYS = setOf("uuid", "displayuuid", "display_uuid")
     }
 }
