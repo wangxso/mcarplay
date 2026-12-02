@@ -7,6 +7,8 @@ import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.be16
 import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.des
 import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.eir
 import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.serviceRecord
+import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.text
+import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.uint16
 import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.uint32
 import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.uuid128
 import com.mcarplay.app.diagnostics.btsnoop.BtSnoopFixtures.Companion.uuid16
@@ -60,7 +62,8 @@ class BtSnoopAnalyzerTest {
         capture.command(0x0c13, "Secret Phone Name".toByteArray() + ByteArray(231))
         capture.command(
             0x0c52,
-            byteArrayOf(0) + eir("Secret Phone Name", listOf(0x1101, 0x110a), listOf(BtUuids.IAP2_PHONE, BtUuids.CARPLAY)),
+            byteArrayOf(0) +
+                eir("Secret Phone Name", listOf(0x1101, 0xfc94), listOf(BtUuids.IAP2_PHONE, BtUuids.WIAP_PHONE, BtUuids.CARPLAY)),
         )
         capture.command(0x0c1a, byteArrayOf(0x03))
         capture.advance(5_000)
@@ -71,13 +74,16 @@ class BtSnoopAnalyzerTest {
         assertEquals(17, write.eir.nameBytes)
         assertTrue(write.eir.nameComplete)
         assertEquals(2, write.eir.uuid16Count)
-        assertEquals(listOf(BtUuids.IAP2_PHONE, BtUuids.CARPLAY), write.eir.uuid128)
+        assertTrue(write.eir.leCarPlayUuidPresent)
+        assertEquals(listOf(BtUuids.IAP2_PHONE, BtUuids.WIAP_PHONE, BtUuids.CARPLAY), write.eir.uuid128)
         assertEquals(1, analysis.result.discoverableWindows.size)
         assertEquals(0x5a020c, analysis.result.localClassOfDevice)
 
         val text = BtSnoopReport.format(analysis, utc).joinToString("\n")
-        assertTrue(text, text.contains("EIR含CarPlay=是"))
-        assertTrue(text, text.contains("结论 EIR：最后一次写入含 CarPlay UUID"))
+        assertTrue(text, text.contains("EIR命令含CarPlay=是"))
+        assertTrue(text, text.contains("结论 EIR：最后一条写入命令含 CarPlay UUID"))
+        assertTrue(text, text.contains("LE CarPlay(0xFC94)=是"))
+        assertTrue(text, text.contains("WiAP(手机)"))
         assertFalse("设备名不得出现在报告里", text.contains("Secret"))
     }
 
@@ -87,6 +93,7 @@ class BtSnoopAnalyzerTest {
         capture.command(0x0c52, byteArrayOf(0) + eir("P", listOf(0x1101), listOf(BtUuids.IAP2_PHONE), uuid128Complete = false))
         val text = BtSnoopReport.format(analyze(capture), utc).joinToString("\n")
         assertTrue(text, text.contains("128 位 UUID 列表标记为不完整"))
+        assertTrue(text, text.contains("LE CarPlay(0xFC94)=否"))
     }
 
     @Test
@@ -135,7 +142,7 @@ class BtSnoopAnalyzerTest {
         assertTrue(text, text.contains("对端查本机SDP#1"))
         assertTrue(text, text.contains("模式=[L2CAP]"))
         assertTrue(text, text.contains("CarPlay(#3"))
-        assertTrue(text, text.contains("手机侧发布已送达"))
+        assertTrue(text, text.contains("抓到本机发出含 CarPlay UUID 的 SDP 回复"))
         assertFalse("服务名不得出现在报告里", text.contains("\"CarPlay\""))
         assertFalse("地址不得出现在报告里", text.lowercase().contains("11:22:33"))
     }
@@ -170,7 +177,41 @@ class BtSnoopAnalyzerTest {
         val analysis = analyze(capture)
         val text = BtSnoopReport.format(analysis, utc).joinToString("\n")
         assertTrue(text, text.contains("请求方中止续传"))
-        assertTrue(text, text.contains("符合对端缓冲截断"))
+        assertTrue(text, text.contains("续传未结束"))
+        assertTrue(text, text.contains("回复中未见 CarPlay UUID"))
+    }
+
+    @Test
+    fun reportsVendorAndSourceOnlyForDeviceIdRecords() {
+        val capture = BtSnoopFixtures()
+        carQueriesPhone(capture)
+        val lists =
+            des(
+                des(
+                    uint16(0x0001),
+                    des(uuid16(0x1200)),
+                    uint16(0x0201),
+                    uint16(0x004c),
+                    uint16(0x0205),
+                    uint16(0x0001),
+                    uint16(0x0100),
+                    text("Private SDP name"),
+                ),
+                des(
+                    uint16(0x0001),
+                    des(uuid128(BtUuids.WIAP_SINK)),
+                    uint16(0x0201),
+                    uint16(0x1234),
+                ),
+            )
+        capture.sdp(handle, incoming = true, cid = 0x0041, pduId = 0x06, params = searchAttributeRequest())
+        capture.sdp(handle, incoming = false, cid = 0x0040, pduId = 0x07, params = attributeResponse(lists, byteArrayOf(0)))
+
+        val report = BtSnoopReport.format(analyze(capture), utc).joinToString("\n")
+        assertTrue(report, report.contains("PnP(VendorIDSource=0x0001 VendorID=0x004C)"))
+        assertTrue(report, report.contains("WiAP Sink(车机)"))
+        assertFalse(report, report.contains("0x1234"))
+        assertFalse(report, report.contains("Private SDP name"))
     }
 
     @Test

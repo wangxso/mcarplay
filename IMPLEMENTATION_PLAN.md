@@ -1,10 +1,16 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-01。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-02。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
 ## 当前基线与结论
+
+- **12 月 2 日奇瑞蓝牙首次识别排查（固件静态核对，待同车抓包）：** iOS 26.0 的 CarPlay Gateway 分支追加 `2d8d2466…`，
+  手机侧现有 SDP 已注册该能力 UUID 和 `…cafe`。抓包摘要现在标识 WiAP 角色、Classic EIR 中的 `0xFC94` 和 SDP PnP 厂商字段，
+  方便将手机的命令及回复与车机的识别结果对照。艾瑞泽 8 雅仍缺车机对手机的 SDP 查询及该轮车机识别结果。
+  standard JVM 单测 2,094 项、remote bridge 单测 25 项、`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。
+  [固件核对与对照步骤](docs/ARRIZO8-PROTOCOL-REGRESSION.md#蓝牙首次识别2026-12-02)
 
 - **12 月 1 日 CarWith 日夜模式联动（#139，静态取证，未实车验证）：**
   从 AirPlay `/info nightMode` 与接收端 `/command setNightMode` 取得日/夜信号，经 CarLife

@@ -17,7 +17,7 @@ internal class BtSnoopFileAnalysis(
 
 /**
  * 把分析结果写成脱敏文本行（每行前由调用方加 `BTSNOOP:`）：
- * 只有时间、计数、服务 UUID、CoD 与结论——不含地址、设备名、服务名或任何包内容。
+ * 只输出时间、计数、服务 UUID、CoD、PnP 厂商字段等摘要。地址、名称或原始包不进入结果。
  */
 internal object BtSnoopReport {
     private const val MAX_QUERIES = 40
@@ -47,16 +47,19 @@ internal object BtSnoopReport {
 
         val last = result.eirWrites.lastOrNull()
         if (last == null) {
-            lines += "本机 EIR：抓包期间没有写入（EIR 只在服务变化或蓝牙启动时写；先开抓包再关开蓝牙才能看到）"
+            lines += "本机 EIR：抓包期间未见写入命令。可在开启抓包后重启蓝牙再复现。"
         } else {
             val withCarPlay = result.eirWrites.count { write -> write.eir.uuid128.any(BtUuids::isCarPlay) }
-            lines += "本机 EIR 写入 ${result.eirWrites.size} 次，含 CarPlay 的 $withCarPlay 次；最后一次 ${time(last.at)}：${eir(last.eir)}"
+            val withLeCarPlay = result.eirWrites.count { it.eir.leCarPlayUuidPresent }
+            lines +=
+                "本机 EIR 写入命令 ${result.eirWrites.size} 次，含 CarPlay UUID 的 $withCarPlay 次，含 0xFC94 的 $withLeCarPlay 次。" +
+                "最后一条 ${time(last.at)}：${eir(last.eir)}"
         }
         if (result.discoverableWindows.isNotEmpty()) {
             val windows =
                 result.discoverableWindows.take(MAX_WINDOWS).joinToString("，") { (start, end) ->
                     val carPlay = eirDuring(result, start, end)
-                    "${time(start)}–${end?.let { time(it) } ?: "结束仍开"}(EIR含CarPlay=${carPlay?.let { yes(it) } ?: "未知"})"
+                    "${time(start)}–${end?.let { time(it) } ?: "结束仍开"}(EIR命令含CarPlay=${carPlay?.let { yes(it) } ?: "未知"})"
                 }
             lines += "本机可被发现 ${result.discoverableWindows.size} 次：$windows"
         } else {
@@ -102,11 +105,11 @@ internal object BtSnoopReport {
             val carPlay = last.eir.uuid128.any(BtUuids::isCarPlay)
             lines +=
                 if (carPlay) {
-                    "结论 EIR：最后一次写入含 CarPlay UUID"
+                    "结论 EIR：最后一条写入命令含 CarPlay UUID"
                 } else if (!last.eir.uuid128Complete) {
-                    "结论 EIR：最后一次写入不含 CarPlay，且 128 位 UUID 列表标记为不完整（空间或槽位不足）"
+                    "结论 EIR：最后一条写入命令未见 CarPlay，128 位 UUID 列表标记为不完整"
                 } else {
-                    "结论 EIR：最后一次写入不含 CarPlay（当时 mcarplay 可能未在连接中）"
+                    "结论 EIR：最后一条写入命令未见 CarPlay UUID"
                 }
         }
         for (peer in result.peers) {
@@ -115,21 +118,17 @@ internal object BtSnoopReport {
                 if (peer.connections > 0) lines += "结论 peer=${peer.index}：抓包期间对端没有向本机发起 SDP 查询"
                 continue
             }
-            val sawCarPlay = remote.filter { q -> q.records.any { r -> r.allUuids.any(BtUuids::isCarPlay) } }
-            val abandoned = remote.filter { it.status == QueryStatus.ABANDONED }
+            val carPlayReplies = remote.count { query -> query.records.any { record -> record.allUuids.any(BtUuids::isCarPlay) } }
+            val abandoned = remote.filter { it.status == QueryStatus.ABANDONED }.maxByOrNull { it.attributeBytes }
             when {
-                sawCarPlay.isNotEmpty() ->
-                    lines += "结论 peer=${peer.index}：对端收到过含 CarPlay 记录的 SDP 回复（${sawCarPlay.size} 次）——手机侧发布已送达"
-                abandoned.isNotEmpty() -> {
-                    val worst = abandoned.maxByOrNull { it.attributeBytes }!!
+                carPlayReplies > 0 ->
+                    lines += "结论 peer=${peer.index}：抓到本机发出含 CarPlay UUID 的 SDP 回复（$carPlayReplies 次）"
+                abandoned != null ->
                     lines +=
-                        "结论 peer=${peer.index}：对端在续传未完成时停止（收到 ${worst.attributeBytes} 字节、${worst.records.size} 条记录），" +
-                        "CarPlay 记录没有送达——符合对端缓冲截断"
-                }
-                remote.any { it.status == QueryStatus.COMPLETE && it.pduId == BtSnoopAnalyzer.SDP_SERVICE_SEARCH_ATTRIBUTE_REQUEST } ->
-                    lines += "结论 peer=${peer.index}：对端拿到了完整回复，但里面没有 CarPlay 记录（查询时 mcarplay 可能未注册）"
+                        "结论 peer=${peer.index}：续传未结束（已抓到 ${abandoned.attributeBytes} 字节、${abandoned.records.size} 条记录），" +
+                        "回复中未见 CarPlay UUID"
                 else ->
-                    lines += "结论 peer=${peer.index}：对端查询了 ${remote.size} 次，回复中没有 CarPlay 记录"
+                    lines += "结论 peer=${peer.index}：对端查询了 ${remote.size} 次，已抓到的回复中未见 CarPlay UUID"
             }
             val patterns =
                 remote
@@ -179,12 +178,16 @@ internal object BtSnoopReport {
                     buildList {
                         if (record.allUuids.any(BtUuids::isCarPlay) ||
                             record.allUuids.contains(BtUuids.IAP2_PHONE) ||
-                            record.allUuids.contains(BtUuids.IAP2_ACCESSORY)
+                            record.allUuids.contains(BtUuids.IAP2_ACCESSORY) ||
+                            record.allUuids.contains(BtUuids.WIAP_PHONE) ||
+                            record.allUuids.contains(BtUuids.WIAP_SINK)
                         ) {
                             add("#${index + 1}")
                             add("偏移$start")
                             record.rfcommChannel?.let { add("RFCOMM$it") }
                         }
+                        record.deviceIdVendorSource?.let { add("VendorIDSource=0x%04X".format(it)) }
+                        record.deviceIdVendor?.let { add("VendorID=0x%04X".format(it)) }
                         if (!record.complete) add("不完整")
                     }
                 if (marks.isEmpty()) name else "$name(${marks.joinToString(" ")})"
@@ -206,10 +209,11 @@ internal object BtSnoopReport {
             (eir.nameBytes?.let { "$it 字节(${if (eir.nameComplete) "完整" else "缩短"})" } ?: "无") +
             " 16位UUID=${eir.uuid16Count}(${complete(eir.uuid16Complete)})" +
             " 128位UUID=${eir.uuid128.size}(${complete(eir.uuid128Complete)})[$uuid128]" +
-            " CarPlay=${yes(eir.uuid128.any(BtUuids::isCarPlay))} iAP2(手机)=${yes(eir.uuid128.contains(BtUuids.IAP2_PHONE))}"
+            " CarPlay=${yes(eir.uuid128.any(BtUuids::isCarPlay))} iAP2(手机)=${yes(eir.uuid128.contains(BtUuids.IAP2_PHONE))}" +
+            " LE CarPlay(0xFC94)=${yes(eir.leCarPlayUuidPresent)}"
     }
 
-    /** 可被发现窗口内是否有过含 CarPlay 的 EIR；窗口开始前没有任何 EIR 写入时为 null。 */
+    /** 比对窗口内的 HCI 写 EIR 命令及开始前最近一条命令。未抓到相关命令时为 null。 */
     private fun eirDuring(
         result: BtSnoopAnalyzer.Result,
         start: Long,
