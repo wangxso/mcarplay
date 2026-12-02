@@ -1,5 +1,6 @@
 package com.mcarplay.app.replay
 
+import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkPacket
 import com.mcarplay.app.iap2.Iap2MessageIds
@@ -319,5 +320,94 @@ class ProtocolTranscriptRedactorTest {
                 .decodeToString()
         assertFalse(rtspText.contains("192.168.50.2"))
         assertFalse(rtspText.contains("top-secret-token"))
+    }
+
+    @Test
+    fun redactsAirPlayBinaryPlistBodyAndUpdatesContentLength() {
+        val rawBody =
+            BinaryPlist.encode(
+                mapOf(
+                    "deviceID" to "AA:BB:CC:DD:EE:FF",
+                    "name" to "Owner's Audi",
+                    "model" to "Audi_MMI",
+                    "ssid" to "SecretCarAP",
+                    "passphrase" to "SecretCarPass",
+                    "displays" to
+                        listOf(
+                            mapOf(
+                                "uuid" to "deadbeef-1111-2222-3333-444455556666",
+                                "widthPixels" to 1920L,
+                                "heightPixels" to 720L,
+                            ),
+                        ),
+                ),
+            )
+        val rawWire =
+            (
+                "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/x-apple-binary-plist\r\n" +
+                    "Content-Length: ${rawBody.size}\r\n\r\n"
+            ).encodeToByteArray() + rawBody
+        val transcript =
+            ProtocolTranscript(
+                scenario = "rtsp_bplist_redaction",
+                transport = "airplay-tcp",
+                entries =
+                    listOf(
+                        ProtocolTranscript.Entry(
+                            tMs = 20L,
+                            dir = ProtocolTranscript.Direction.TX,
+                            layer = ProtocolTranscript.Layer.AIRPLAY_RTSP,
+                            kind = "RTSP_RESPONSE",
+                            payloadHex = rawWire.toHexString(),
+                        ),
+                    ),
+            )
+
+        val redacted = ProtocolTranscriptRedactor(knownNames = listOf("Owner's Audi")).redact(transcript)
+        val jsonl = redacted.toJsonl()
+        listOf(
+            "AA:BB:CC:DD:EE:FF",
+            "Owner's Audi",
+            "SecretCarAP",
+            "SecretCarPass",
+            "deadbeef-1111-2222-3333-444455556666",
+        ).forEach { secret ->
+            assertFalse("Sensitive material leaked: $secret", jsonl.contains(secret))
+            assertFalse("Sensitive hex leaked: $secret", jsonl.contains(secret.encodeToByteArray().toHexString()))
+        }
+
+        val wire =
+            redacted.entries
+                .single()
+                .payloadHex!!
+                .hexToBytes()
+        val sep = "\r\n\r\n".encodeToByteArray()
+        var delim = -1
+        for (i in 0..wire.size - sep.size) {
+            if (wire.copyOfRange(i, i + sep.size).contentEquals(sep)) {
+                delim = i
+                break
+            }
+        }
+        assertTrue(delim >= 0)
+        val head = wire.copyOfRange(0, delim).decodeToString()
+        val body = wire.copyOfRange(delim + 4, wire.size)
+        val advertisedLen =
+            Regex("(?im)^Content-Length:\\s*(\\d+)")
+                .find(head)
+                ?.groupValues
+                ?.get(1)
+                ?.toInt()
+        assertEquals(body.size, advertisedLen)
+
+        val decoded = BinaryPlist.parse(body) as Map<*, *>
+        assertEquals("02:00:00:00:00:01", decoded["deviceID"])
+        assertEquals("Audi_MMI", decoded["model"])
+        assertEquals("CarPlay-SSID-1", decoded["ssid"])
+        assertEquals("<redacted>", decoded["passphrase"])
+        val disp = (decoded["displays"] as List<*>).single() as Map<*, *>
+        assertEquals("<DISPLAY-UUID-1>", disp["uuid"])
+        assertEquals(1920L, disp["widthPixels"])
+        assertEquals(720L, disp["heightPixels"])
     }
 }

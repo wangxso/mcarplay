@@ -1,6 +1,7 @@
 package com.mcarplay.app.replay
 
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import org.junit.Assert.assertEquals
@@ -241,5 +242,107 @@ class VirtualAirPlayRtspReceiverTest {
                 ctrlThread.join(2_000)
             }
         }
+    }
+
+    @Test
+    fun exportedTranscriptPreservesFullRtspRequestAndResponseBodies() {
+        VirtualAirPlayRtspReceiver().use { receiver ->
+            val client = clientFor(receiver.port)
+            try {
+                assertTrue(client.reconnect())
+                val setup = client.runSetup()!!
+                assertTrue(client.record())
+                assertNotNull(client.runScreenStream(null, setup.displayUuid))
+
+                val rawTranscript = receiver.buildTranscript("rtsp_body_preservation")
+                val rtspEntries =
+                    rawTranscript.entries.filter {
+                        it.kind == "RTSP_REQUEST" || it.kind == "RTSP_RESPONSE"
+                    }
+                assertTrue(rtspEntries.isNotEmpty())
+
+                rtspEntries.forEach { entry ->
+                    val expectedBodyBytes = (entry.fields["bodyBytes"] as Number).toInt()
+                    val wire = entry.payloadHex!!.hexToBytes()
+                    val delim = indexOfHeaderDelimiter(wire)
+                    assertTrue("Missing CRLFCRLF in ${entry.kind}", delim >= 0)
+                    val head = wire.copyOfRange(0, delim).decodeToString()
+                    val body = wire.copyOfRange(delim + 4, wire.size)
+                    assertEquals(expectedBodyBytes, body.size)
+                    val contentLength =
+                        Regex("(?im)^Content-Length:\\s*(\\d+)")
+                            .find(head)
+                            ?.groupValues
+                            ?.get(1)
+                            ?.toInt()
+                    if (contentLength != null) {
+                        assertEquals(contentLength, body.size)
+                    }
+                }
+
+                // /info and SETUP responses must carry parseable bplist00 payloads
+                val responseBodies =
+                    rawTranscript.entries
+                        .filter { it.kind == "RTSP_RESPONSE" && (it.fields["bodyBytes"] as Number).toInt() > 0 }
+                        .map { entry ->
+                            val wire = entry.payloadHex!!.hexToBytes()
+                            val delim = indexOfHeaderDelimiter(wire)
+                            BinaryPlist.parse(wire.copyOfRange(delim + 4, wire.size)) as Map<*, *>
+                        }
+                assertTrue(
+                    "Expected /info bplist with 1280x720 display",
+                    responseBodies.any { dict ->
+                        val displays = dict["displays"] as? List<*>
+                        val primary = displays?.firstOrNull() as? Map<*, *>
+                        primary?.get("widthPixels") == 1280L && primary["heightPixels"] == 720L
+                    },
+                )
+                assertTrue(
+                    "Expected SETUP bplist with screen dataPort",
+                    responseBodies.any { dict ->
+                        val streams = dict["streams"] as? List<*>
+                        val s0 = streams?.firstOrNull() as? Map<*, *>
+                        s0?.get("dataPort") == receiver.screenDataPort.toLong()
+                    },
+                )
+
+                // Redacted transcript must also preserve valid bplist00 + synchronized Content-Length
+                val redacted = receiver.buildRedactedTranscript("rtsp_body_redacted")
+                val redactedResponses =
+                    redacted.entries
+                        .filter { it.kind == "RTSP_RESPONSE" && (it.fields["bodyBytes"] as Number).toInt() > 0 }
+                        .map { entry ->
+                            val redactedWire = entry.payloadHex!!.hexToBytes()
+                            val redactedDelim = indexOfHeaderDelimiter(redactedWire)
+                            assertTrue(redactedDelim >= 0)
+                            val redactedHead = redactedWire.copyOfRange(0, redactedDelim).decodeToString()
+                            val redactedBody = redactedWire.copyOfRange(redactedDelim + 4, redactedWire.size)
+                            val advertisedLen =
+                                Regex("(?im)^Content-Length:\\s*(\\d+)")
+                                    .find(redactedHead)
+                                    ?.groupValues
+                                    ?.get(1)
+                                    ?.toInt()
+                            assertEquals(redactedBody.size, advertisedLen)
+                            BinaryPlist.parse(redactedBody) as Map<*, *>
+                        }
+                assertTrue(redactedResponses.any { it["model"] == "VirtualReceiver" })
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    private fun indexOfHeaderDelimiter(bytes: ByteArray): Int {
+        for (i in 0..bytes.size - 4) {
+            if (bytes[i] == '\r'.code.toByte() &&
+                bytes[i + 1] == '\n'.code.toByte() &&
+                bytes[i + 2] == '\r'.code.toByte() &&
+                bytes[i + 3] == '\n'.code.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
     }
 }
