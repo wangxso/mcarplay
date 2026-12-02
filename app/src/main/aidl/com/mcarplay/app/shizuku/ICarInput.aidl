@@ -47,4 +47,12 @@ interface ICarInput {
     // 服务进程 PID：应用侧清理「非当前绑定进程」的陈旧 UserService 时用于排除自己
     // （旧进程持有的虚拟屏跨进程无法 release，杀进程是唯一释放途径，见 CarInputClient）。
     int pid();
+
+    // 新接口追加在末尾，保留已有 Binder transaction 编号。owner 由应用进程持有；
+    // owner 死亡时服务释放此屏，正常结束会话仍应主动调用 releaseDisplay。
+    int createOwnedDisplay(String name, int width, int height, int dpi, in Surface surface,
+                          boolean trusted, boolean destroyContentOnRemoval, IBinder owner);
+
+    // 仅用于自有生命周期的屏；null 暂时解绑输出，不释放屏或屏上的任务。
+    boolean setDisplaySurface(int displayId, in @nullable Surface surface);
 }

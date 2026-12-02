@@ -2,7 +2,9 @@ package com.mcarplay.app.shizuku
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.hardware.display.VirtualDisplay
 import android.hardware.input.InputManager
+import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
@@ -291,8 +293,7 @@ class CarInputServiceImpl(
 
     // ---- 受信虚拟屏 ----
 
-    // VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 << 30（@hide/@SystemApi，编译期不可引用，写原始值）
-    private val virtualDisplays = HashMap<Int, android.hardware.display.VirtualDisplay>()
+    private val virtualDisplays = OwnedDisplayRegistry<VirtualDisplay> { it.release() }
 
     // ---- IME 展示策略 ----
 
@@ -380,9 +381,6 @@ class CarInputServiceImpl(
         }
     }
 
-    // WrongConstant：flags 里的 TRUSTED/ALWAYS_UNLOCKED/OWN_DISPLAY_GROUP 是 @hide 常量
-    // （运行时可行性已真机实证），lint 的 IntDef 模型只认公开 API。
-    @android.annotation.SuppressLint("WrongConstant")
     override fun createDisplay(
         name: String,
         width: Int,
@@ -390,6 +388,33 @@ class CarInputServiceImpl(
         dpi: Int,
         surface: Surface,
         trusted: Boolean,
+    ): Int = createVirtualDisplay(name, width, height, dpi, surface, trusted, destroyContentOnRemoval = false, owner = null)
+
+    override fun createOwnedDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface,
+        trusted: Boolean,
+        destroyContentOnRemoval: Boolean,
+        owner: IBinder,
+    ): Int {
+        if (Binder.getCallingUid() != context.applicationInfo.uid) return -1
+        return createVirtualDisplay(name, width, height, dpi, surface, trusted, destroyContentOnRemoval, owner)
+    }
+
+    // Android lint 的 IntDef 模型只认公开的 flags。
+    @SuppressLint("WrongConstant")
+    private fun createVirtualDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface,
+        trusted: Boolean,
+        destroyContentOnRemoval: Boolean,
+        owner: IBinder?,
     ): Int {
         return try {
             fileLog("createDisplay $name ${width}x$height@$dpi start")
@@ -420,7 +445,8 @@ class CarInputServiceImpl(
             val baseFlags =
                 (if (trusted) FLAG_TRUSTED or android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC else 0) or
                     FLAG_SUPPORTS_TOUCH or
-                    android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                    android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                    (if (destroyContentOnRemoval) FLAG_DESTROY_CONTENT_ON_REMOVAL else 0)
             // 受信屏额外要「独立显示组 + 永远已解锁」：
             //  · OWN_DISPLAY_GROUP：手机主屏休眠时虚拟屏不跟着休眠（物理屏断电后仍出帧）；
             //  · ALWAYS_UNLOCKED：设备锁屏时该屏不画 Keyguard（否则车机看到锁屏/黑屏）。
@@ -516,13 +542,25 @@ class CarInputServiceImpl(
                 )
             }
             if (created == null || id < 0) {
+                created?.release()
                 Log.w(TAG, "createDisplay $name -> null")
                 return -1
             }
-            synchronized(virtualDisplays) { virtualDisplays[id] = created }
-            // 只有受信屏能设 IME 策略（WMS 对非受信屏抛 SecurityException），且正需要它：
-            // dock 屏只承载自有 DockActivity，无输入场景
+            // 先设置策略，再订阅死亡；若 owner 已经死亡，登记失败会释放新屏。
             if (trusted) applyImePolicyLocal(id)
+            val linkDeath: DisplayDeathLink? =
+                owner?.let { binder ->
+                    { onDeath ->
+                        val recipient =
+                            IBinder.DeathRecipient {
+                                runCatching(onDeath).onFailure { Log.w(TAG, "releaseDisplay id=$id after owner death", it) }
+                            }
+                        binder.linkToDeath(recipient, 0)
+                        val unlink: () -> Unit = { binder.unlinkToDeath(recipient, 0) }
+                        unlink
+                    }
+                }
+            virtualDisplays.register(id, created, linkDeath)
             Log.i(TAG, "createDisplay $name id=$id size=${width}x$height@$dpi")
             id
         } catch (t: Throwable) {
@@ -538,7 +576,7 @@ class CarInputServiceImpl(
         height: Int,
         dpi: Int,
     ): Boolean {
-        val vd = synchronized(virtualDisplays) { virtualDisplays[displayId] } ?: return false
+        val vd = virtualDisplays.get(displayId) ?: return false
         return try {
             vd.resize(width, height, dpi)
             Log.i(TAG, "resizeDisplay id=$displayId -> ${width}x$height@$dpi")
@@ -549,16 +587,28 @@ class CarInputServiceImpl(
         }
     }
 
-    override fun releaseDisplay(displayId: Int): Boolean {
-        val vd = synchronized(virtualDisplays) { virtualDisplays.remove(displayId) }
-        if (vd == null) {
-            // 不在本进程 map：该屏由其它（旧版本）UserService 进程创建，只有创建者能释放。
-            // 应用侧兜底见 CarInputClient.reapStaleUserServices（杀持有进程）。
-            fileLog("releaseDisplay id=$displayId -> 非本进程持有（跨进程无法释放）")
-            return false
-        }
+    override fun setDisplaySurface(
+        displayId: Int,
+        surface: Surface?,
+    ): Boolean {
+        if (Binder.getCallingUid() != context.applicationInfo.uid) return false
+        val vd = virtualDisplays.get(displayId, ownedOnly = true) ?: return false
         return try {
-            vd.release()
+            vd.setSurface(surface)
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "setDisplaySurface $displayId failed", e)
+            false
+        }
+    }
+
+    override fun releaseDisplay(displayId: Int): Boolean {
+        return try {
+            if (!virtualDisplays.release(displayId)) {
+                // 旧版本 UserService 进程持有的屏仍只能由其创建进程释放。
+                fileLog("releaseDisplay id=$displayId -> 非本进程持有（跨进程无法释放）")
+                return false
+            }
             Log.i(TAG, "releaseDisplay id=$displayId")
             true
         } catch (t: Throwable) {
@@ -751,6 +801,9 @@ class CarInputServiceImpl(
 
         /** VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH（@hide；AOSP 定义 = 1 << 6 = 0x40）。 */
         private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
+
+        /** VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL（@hide；避免任务迁移到手机主屏）。 */
+        private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
 
         /**
          * VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP（@hide；AOSP 定义 = 1 << 11 = 0x800）。
