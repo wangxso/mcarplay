@@ -307,16 +307,16 @@ class VirtualAirPlayRtspReceiver(
                     }
                 val headBytes = responseHead.encodeToByteArray()
                 val rawResponse = headBytes + response.body
-                synchronized(socket) {
-                    output.write(rawResponse)
-                    output.flush()
-                }
                 recordEntry(
                     dir = ProtocolTranscript.Direction.TX,
                     kind = "RTSP_RESPONSE",
                     fields = mapOf("status" to response.status, "cseq" to cseq, "bodyBytes" to response.body.size),
                     payloadHex = rawResponse.toHexString(),
                 )
+                synchronized(socket) {
+                    output.write(rawResponse)
+                    output.flush()
+                }
 
                 if (config.dropAfterMethod == method) {
                     recordEntry(

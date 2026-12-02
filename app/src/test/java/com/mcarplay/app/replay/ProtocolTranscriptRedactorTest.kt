@@ -406,8 +406,127 @@ class ProtocolTranscriptRedactorTest {
         assertEquals("CarPlay-SSID-1", decoded["ssid"])
         assertEquals("<redacted>", decoded["passphrase"])
         val disp = (decoded["displays"] as List<*>).single() as Map<*, *>
-        assertEquals("<DISPLAY-UUID-1>", disp["uuid"])
+        assertEquals("02000000-0000-4000-8000-000000000001", disp["uuid"])
         assertEquals(1920L, disp["widthPixels"])
         assertEquals(720L, disp["heightPixels"])
+    }
+
+    @Test
+    fun redactsBinaryDisplayUuidConsistentlyWithStringSetupUuid() {
+        val rawBinaryUuid = ByteArray(16) { it.toByte() }
+        val rawUuidString = "00010203-0405-0607-0809-0a0b0c0d0e0f"
+        val infoBody =
+            BinaryPlist.encode(
+                mapOf(
+                    "displays" to
+                        listOf(
+                            mapOf(
+                                "uuid" to rawBinaryUuid,
+                                "widthPixels" to 1920L,
+                                "heightPixels" to 1278L,
+                            ),
+                        ),
+                    "displayPanels" to
+                        listOf(
+                            mapOf(
+                                "widthPixels" to 1920L,
+                                "heightPixels" to 1728L,
+                                "initialVideoStreams" to listOf(mapOf("uuid" to rawBinaryUuid)),
+                            ),
+                        ),
+                ),
+            )
+        val setupBody =
+            BinaryPlist.encode(
+                mapOf(
+                    "streams" to
+                        listOf(
+                            mapOf(
+                                "type" to 110L,
+                                "uuid" to rawUuidString,
+                            ),
+                        ),
+                ),
+            )
+        val infoWire =
+            (
+                "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/x-apple-binary-plist\r\n" +
+                    "Content-Length: ${infoBody.size}\r\n\r\n"
+            ).encodeToByteArray() + infoBody
+        val setupWire =
+            (
+                "SETUP rtsp://127.0.0.1/ RTSP/1.0\r\nCSeq: 4\r\nContent-Type: application/x-apple-binary-plist\r\n" +
+                    "Content-Length: ${setupBody.size}\r\n\r\n"
+            ).encodeToByteArray() + setupBody
+
+        val transcript =
+            ProtocolTranscript(
+                scenario = "binary_uuid_consistency",
+                transport = "airplay-tcp",
+                entries =
+                    listOf(
+                        ProtocolTranscript.Entry(
+                            tMs = 10L,
+                            dir = ProtocolTranscript.Direction.TX,
+                            layer = ProtocolTranscript.Layer.AIRPLAY_RTSP,
+                            kind = "RTSP_RESPONSE",
+                            payloadHex = infoWire.toHexString(),
+                        ),
+                        ProtocolTranscript.Entry(
+                            tMs = 20L,
+                            dir = ProtocolTranscript.Direction.RX,
+                            layer = ProtocolTranscript.Layer.AIRPLAY_RTSP,
+                            kind = "RTSP_REQUEST",
+                            payloadHex = setupWire.toHexString(),
+                        ),
+                    ),
+            )
+
+        val redacted = ProtocolTranscriptRedactor().redact(transcript)
+        val jsonl = redacted.toJsonl()
+        assertFalse(jsonl.contains(rawUuidString))
+        assertFalse(jsonl.contains(rawBinaryUuid.toHexString()))
+        assertFalse(jsonl.contains(rawUuidString.encodeToByteArray().toHexString()))
+
+        fun extractBody(entry: ProtocolTranscript.Entry): Map<*, *> {
+            val wire = entry.payloadHex!!.hexToBytes()
+            val sep = "\r\n\r\n".encodeToByteArray()
+            var delim = -1
+            for (i in 0..wire.size - sep.size) {
+                if (wire.copyOfRange(i, i + sep.size).contentEquals(sep)) {
+                    delim = i
+                    break
+                }
+            }
+            assertTrue(delim >= 0)
+            val head = wire.copyOfRange(0, delim).decodeToString()
+            val body = wire.copyOfRange(delim + 4, wire.size)
+            val len =
+                Regex("(?im)^Content-Length:\\s*(\\d+)")
+                    .find(head)
+                    ?.groupValues
+                    ?.get(1)
+                    ?.toInt()
+            assertEquals(body.size, len)
+            return BinaryPlist.parse(body) as Map<*, *>
+        }
+
+        val redactedInfo = extractBody(redacted.entries[0])
+        val redactedSetup = extractBody(redacted.entries[1])
+        val dispUuid = ((redactedInfo["displays"] as List<*>).single() as Map<*, *>)["uuid"] as ByteArray
+        val firstPanel = (redactedInfo["displayPanels"] as List<*>).single() as Map<*, *>
+        val firstPanelStream = (firstPanel["initialVideoStreams"] as List<*>).single() as Map<*, *>
+        val panelUuid = firstPanelStream["uuid"] as ByteArray
+        assertEquals(16, dispUuid.size)
+        assertFalse(rawBinaryUuid.contentEquals(dispUuid))
+        assertTrue(dispUuid.contentEquals(panelUuid))
+
+        val formattedHex = dispUuid.joinToString("") { "%02x".format(it) }
+        val formattedUuid =
+            "${formattedHex.substring(0, 8)}-${formattedHex.substring(8, 12)}-${formattedHex.substring(12, 16)}-" +
+                "${formattedHex.substring(16, 20)}-${formattedHex.substring(20)}"
+        val setupUuid = ((redactedSetup["streams"] as List<*>).single() as Map<*, *>)["uuid"] as String
+        assertEquals("02000000-0000-4000-8000-000000000001", formattedUuid)
+        assertEquals(formattedUuid, setupUuid)
     }
 }

@@ -16,13 +16,18 @@ import java.io.ByteArrayOutputStream
 class ProtocolTranscriptRedactor(
     knownNames: List<String> = emptyList(),
 ) {
+    private data class UuidAlias(
+        val bytes: ByteArray,
+        val text: String,
+    )
+
     private val textRedactor = DiagnosticRedactor(knownNames)
     private val ssids = LinkedHashMap<String, String>()
     private val macs = LinkedHashMap<String, String>()
     private val ipv4s = LinkedHashMap<String, String>()
     private val ipv6s = LinkedHashMap<String, String>()
     private val serials = LinkedHashMap<String, String>()
-    private val displayUuids = LinkedHashMap<String, String>()
+    private val displayUuids = LinkedHashMap<String, UuidAlias>()
 
     fun redact(transcript: ProtocolTranscript): ProtocolTranscript =
         transcript.copy(
@@ -152,7 +157,7 @@ class ProtocolTranscriptRedactor(
             lower in IP_KEYS && value.contains(':') -> aliasIpv6(value.trim())
             lower in SERIAL_KEYS && value.isNotEmpty() -> aliasSerial(value)
             lower == "name" && value.isNotEmpty() -> aliasHeadUnitName(value)
-            lower in UUID_KEYS && value.isNotEmpty() -> aliasDisplayUuid(value)
+            lower in UUID_KEYS && value.isNotEmpty() -> aliasDisplayUuid(value).text
             else -> textRedactor.redact(value)
         }
     }
@@ -165,6 +170,7 @@ class ProtocolTranscriptRedactor(
         return when {
             lower in SECRET_KEYS -> ByteArray(value.size) { 0x5A }
             lower in MAC_KEYS && value.size == 6 -> syntheticMacBytes()
+            lower in UUID_KEYS && value.isNotEmpty() -> aliasDisplayUuid(value).bytes.copyOf()
             else -> value
         }
     }
@@ -190,7 +196,57 @@ class ProtocolTranscriptRedactor(
             v == 0x09 || v == 0x0A || v == 0x0D || v in 0x20..0x7E || v >= 0x80
         }
 
-    private fun aliasDisplayUuid(raw: String): String = displayUuids.getOrPut(raw.lowercase()) { "<DISPLAY-UUID-${displayUuids.size + 1}>" }
+    private fun aliasDisplayUuid(rawText: String): UuidAlias =
+        displayUuids.getOrPut(rawText.trim().lowercase()) {
+            syntheticUuidAlias(byteLength = 16, index = displayUuids.size + 1)
+        }
+
+    private fun aliasDisplayUuid(rawBytes: ByteArray): UuidAlias =
+        displayUuids.getOrPut(canonicalUuidKey(rawBytes)) {
+            syntheticUuidAlias(byteLength = rawBytes.size, index = displayUuids.size + 1)
+        }
+
+    private fun syntheticUuidAlias(
+        byteLength: Int,
+        index: Int,
+    ): UuidAlias {
+        if (byteLength == 16) {
+            val bytes =
+                byteArrayOf(
+                    0x02,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x40,
+                    0x00,
+                    0x80.toByte(),
+                    0x00,
+                    0x00,
+                    0x00,
+                    ((index ushr 24) and 0xFF).toByte(),
+                    ((index ushr 16) and 0xFF).toByte(),
+                    ((index ushr 8) and 0xFF).toByte(),
+                    (index and 0xFF).toByte(),
+                )
+            return UuidAlias(bytes = bytes, text = canonicalUuidKey(bytes))
+        }
+        val bytes = ByteArray(byteLength)
+        if (byteLength > 0) bytes[byteLength - 1] = (index and 0xFF).toByte()
+        if (byteLength > 1) bytes[0] = 0x02
+        return UuidAlias(bytes = bytes, text = canonicalUuidKey(bytes))
+    }
+
+    private fun canonicalUuidKey(bytes: ByteArray): String {
+        val hex = bytes.joinToString("") { "%02x".format(it) }
+        return if (bytes.size == 16) {
+            "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-" +
+                "${hex.substring(16, 20)}-${hex.substring(20)}"
+        } else {
+            hex
+        }
+    }
 
     private fun redactLinkBytes(bytes: ByteArray): ByteArray {
         val out = ByteArrayOutputStream(bytes.size)
