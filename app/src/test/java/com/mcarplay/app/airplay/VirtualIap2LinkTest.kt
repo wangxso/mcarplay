@@ -453,6 +453,33 @@ class VirtualIap2LinkTest {
     }
 
     @Test
+    fun anonymousReceiverProbesMfiWithoutWritingUnknownMemory() {
+        MfiLengthMemory.recordSuccess(null, "unknown", 32)
+        MfiLengthMemory.recordSuccess(null, "tunnel", 32)
+        MfiLengthMemory.recordSuccess(null, "", 32)
+
+        val h = Harness()
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        // Empty 0x1D01 (no name/model/manufacturer): must still challenge from baseline 20B -> 32B -> 0xAA05
+        h.carSends(0x1D01)
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        assertEquals(listOf(20), h.challengeLengths())
+
+        h.clock += 7_000
+        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        assertEquals(listOf(20, 32), h.challengeLengths())
+
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        assertTrue(h.controlFrames().any { it.second == 0xAA05 })
+        assertEquals(MfiLengthMemory.Entry(), MfiLengthMemory.load(null, "unknown"))
+        assertEquals(MfiLengthMemory.Entry(), MfiLengthMemory.load(null, "tunnel"))
+        assertEquals(MfiLengthMemory.Entry(), MfiLengthMemory.load(null, ""))
+    }
+
+    @Test
     fun hidReportFallsBackToLastShortParamWhenOnlyOneGiven() {
         val body = byteArrayOf(0x00, 0x05, 0x00, 0x00, 0x08)
         val report = VirtualIap2Link.hidReportFromParams(Iap2Csm.parseParams(body))
