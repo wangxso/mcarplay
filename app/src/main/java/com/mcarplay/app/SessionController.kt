@@ -106,6 +106,7 @@ import com.mcarplay.app.service.StreamingWifiLock
 import com.mcarplay.app.session.Attempt
 import com.mcarplay.app.session.AttemptClientPort
 import com.mcarplay.app.session.AttemptInput
+import com.mcarplay.app.session.AttemptJoinPort
 import com.mcarplay.app.session.AttemptLifecyclePort
 import com.mcarplay.app.session.AttemptNetworkPort
 import com.mcarplay.app.session.AttemptOutput
@@ -3946,8 +3947,6 @@ object SessionController {
         }
         val scope: AttemptScope = realScope
 
-        // 交接归属是独立于 isCurrent/isActive 的第二层判据，不能折进 scope。
-        fun handoffCancelled(): Boolean = connectionSession.handoffCancelled(attempt)
         ConnectionDiagnostics.timeline.note(
             diagnosticAttempt,
             "RECEIVER srcvers=${endpoint.sourceVersion} features=${endpoint.advertisedFeatures}",
@@ -4069,6 +4068,15 @@ object SessionController {
                 },
             )
 
+        fun reportJoinFailure() {
+            if (scope.isActive) {
+                ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))
+                appendLog(">>> [$source] 手机当前不在该热点——请到 设置>WLAN 加入 \"${endpoint.ssid}\" 后断开重连")
+            } else {
+                appendLog(">>> [$source] 网络交接已被取消或蓝牙链路失效——结束本轮入网阶段")
+            }
+        }
+
         val attemptRunner =
             AttemptRunner(
                 session = connectionSession,
@@ -4128,6 +4136,26 @@ object SessionController {
                         override fun drainPending(client: AirPlayClient) {
                             drainPendingEndpoint(client)
                         }
+                    },
+                join =
+                    object : AttemptJoinPort {
+                        override fun dispatch(
+                            attempt: Attempt,
+                            onResult: (Boolean) -> Unit,
+                        ): Boolean = dispatchJoinHandoff(attempt, onResult)
+
+                        override fun reportJoinFailure(attempt: Attempt) = reportJoinFailure()
+
+                        override fun recoverHandoff(
+                            attempt: Attempt,
+                            code: DiagnosticCode?,
+                        ): Boolean = recoverHandoff(code)
+
+                        override fun finishFailedJoin(attempt: Attempt) = finishFailedJoinHandoff(attempt)
+
+                        override fun cancelClaim(attempt: Attempt) = cancelJoinClaim(attempt)
+
+                        override fun prepareDiscovery(attempt: Attempt): Boolean = prepareAttemptDiscovery(attempt)
                     },
                 clients =
                     object : AttemptClientPort {
@@ -4257,6 +4285,14 @@ object SessionController {
                             code: DiagnosticCode,
                             failed: Boolean,
                         ) = ConnectionDiagnostics.timeline.finish(attemptId, code, failed)
+
+                        override fun abandon(
+                            attemptId: String,
+                            cancelled: Boolean,
+                            fallback: DiagnosticCode?,
+                        ) = ConnectionDiagnostics.timeline.abandon(attemptId, cancelled, fallback)
+
+                        override fun currentCode(attemptId: String): DiagnosticCode? = ConnectionDiagnostics.timeline.snapshot()?.code
                     },
                 uptimeMillis = { SystemClock.uptimeMillis() },
                 ctrlInviteWaitMs = CTRL_INVITE_WAIT_MS,
@@ -4264,54 +4300,7 @@ object SessionController {
                 initialSetupWindowMs = INITIAL_SETUP_WINDOW_MS,
             )
 
-        // 先绑网络再解析端点：mDNS 组播跟随 bindProcessToNetwork 的网络，解析放前面
-        // 只会拿到旧网络的结果（此前靠 resolveEndpointHost 内部重试掩盖，白等数秒）。
-        // 绑定完成后再并行做三件事：ctrl 广播针对新网络重注册、后台发现 _airplay._tcp、
-        // 等车机 ctrl 邀请（车机已发现我们的权威信号）。
-        val continueWithNetwork: (Boolean) -> Unit = proceed@{ bound ->
-            if (!bound || handoffCancelled()) {
-                ConnectionDiagnostics.timeline.abandon(diagnosticAttempt, !scope.isActive, DiagnosticCode.WIFI_JOIN_FAILED)
-                val joinCode = ConnectionDiagnostics.timeline.snapshot()?.code
-                if (scope.isActive) {
-                    ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))
-                    appendLog(">>> [$source] 手机当前不在该热点——请到 设置>WLAN 加入 \"${endpoint.ssid}\" 后断开重连")
-                } else {
-                    appendLog(">>> [$source] 网络交接已被取消或蓝牙链路失效——结束本轮入网阶段")
-                }
-                if (recoverHandoff(joinCode)) {
-                    releaseHandoff()
-                    return@proceed
-                }
-                val late = completePendingOrRelease(endpoint, ::releaseHandoff)
-                if (late != null) {
-                    appendLog(">>> [$source] 网络交接失败时收到完整 0x4301——接替本轮连接")
-                    onCarPlayEndpoint(
-                        late.endpoint,
-                        "$source/交接失败晚到0x4301",
-                        ownershipPreAcquired = true,
-                        claimLease = late.claimLease,
-                    )
-                } else if (!explicitStartScreenClaim.isBluetoothRetryDeferred(explicitStartScreenClaimLease)) {
-                    explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-                }
-                return@proceed
-            }
-            ConnectionDiagnostics.timeline.milestone(diagnosticAttempt, ConnectionMilestone.WIFI_JOINED)
-            ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.DISCOVERY)
-            // 网络绑定完成：ctrl 广播重新注册（落到车机所在网络），同时开始后台 mDNS 发现。
-            // 两者都发生在等邀请期间，不额外占用时间。
-            if (!wifiHandoffGuard.runIfActive(::handoffCancelled) {
-                    ctrlAdvertiser?.ensureForNetwork(endpoint.ssid, force = true, network = wifiConnector?.currentNetwork)
-                    endpointBrowser?.restart()
-                }
-            ) {
-                releaseHandoff()
-                if (!explicitStartScreenClaim.isBluetoothRetryDeferred(explicitStartScreenClaimLease)) {
-                    explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-                }
-                return@proceed
-            }
-            val facts = AttemptRunFacts()
+        fun startPreparedAttempt(facts: AttemptRunFacts) {
             Bg.run("airplay-pairing") {
                 try {
                     val prepared = attemptRunner.prepare(attempt, facts)
@@ -5015,6 +5004,20 @@ object SessionController {
                 }
             }
         }
+        // 先绑网络再解析端点：mDNS 组播跟随 bindProcessToNetwork 的网络，解析放前面
+        // 只会拿到旧网络的结果（此前靠 resolveEndpointHost 内部重试掩盖，白等数秒）。
+        // 绑定完成后再并行做三件事：ctrl 广播针对新网络重注册、后台发现 _airplay._tcp、
+        // 等车机 ctrl 邀请（车机已发现我们的权威信号）。
+        return attemptRunner.joinWifi(attempt, ::startPreparedAttempt)
+    }
+
+    private fun dispatchJoinHandoff(
+        attempt: Attempt,
+        onResult: (Boolean) -> Unit,
+    ): Boolean {
+        val endpoint = attempt.input.endpoint
+        val source = attempt.input.source
+        val scope = attempt.scope
         val targetBinding = wifiCacheBinding(endpoint.observation)
         val sourceKind =
             when {
@@ -5031,43 +5034,71 @@ object SessionController {
             }
 
         val accessoryWifiConfig = endpoint.accessoryWifiOrNull()?.copy(observation = endpoint.observation)
-        val dispatched =
-            carWifiJoiner.dispatchHandoff(
-                CarWifiHandoffRequest(
-                    sourceLabel = source,
-                    source =
-                        when (sourceKind) {
-                            WifiCredentialSource.ACCESSORY -> CarWifiHandoffSource.ACCESSORY
-                            WifiCredentialSource.KNOWN_SSID -> CarWifiHandoffSource.KNOWN_SSID
-                            WifiCredentialSource.CURRENT_NETWORK -> CarWifiHandoffSource.CURRENT_NETWORK
-                            WifiCredentialSource.NONE -> CarWifiHandoffSource.NONE
-                        },
-                    ssid = endpoint.ssid,
-                    accessoryWifi = accessoryWifiConfig,
-                    cachedWifi = cachedWifi,
-                    verifiedCurrentNetwork = verifiedCurrentNetwork,
-                    requireCurrentBinding = requireCurrentBinding,
-                    pendingEndpoint = pendingEndpointPort(endpoint, source),
-                    targetCurrent = { scope.isCurrent },
-                    scopeActive = { scope.isActive },
-                    cachedRetryCancelled = { !scope.isActive },
-                    handoffCancelled = { handoffCancelled() },
-                    sleep = { millis -> scope.sleep(millis) },
-                    awaitLatch = { latch, millis -> scope.await(latch, millis) },
-                    freshInvite = { receiverHasInvited(endpoint.observation) },
-                    continueWithNetwork = { success -> continueWithNetwork(success) },
-                    releaseHandoff = ::releaseHandoff,
-                    clearCachedCredentials = { wifiCredentialCache.clear() },
-                    inviteNetwork = { verifiedInviteNetwork(endpoint.observation) },
-                    detached = { handoffOwnership.wifiDetached(endpoint.observation) },
-                    earlyJoin = accessoryWifiConfig?.let { activeReceiverObservations.wifiJoin(it) },
-                ),
-            )
-        if (!dispatched && !explicitStartScreenClaim.isBluetoothRetryDeferred(explicitStartScreenClaimLease)) {
-            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-        }
-        return dispatched
+        return carWifiJoiner.dispatchHandoff(
+            CarWifiHandoffRequest(
+                sourceLabel = source,
+                source =
+                    when (sourceKind) {
+                        WifiCredentialSource.ACCESSORY -> CarWifiHandoffSource.ACCESSORY
+                        WifiCredentialSource.KNOWN_SSID -> CarWifiHandoffSource.KNOWN_SSID
+                        WifiCredentialSource.CURRENT_NETWORK -> CarWifiHandoffSource.CURRENT_NETWORK
+                        WifiCredentialSource.NONE -> CarWifiHandoffSource.NONE
+                    },
+                ssid = endpoint.ssid,
+                accessoryWifi = accessoryWifiConfig,
+                cachedWifi = cachedWifi,
+                verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork,
+                requireCurrentBinding = attempt.input.requireCurrentBinding,
+                pendingEndpoint = pendingEndpointPort(endpoint, source),
+                targetCurrent = { scope.isCurrent },
+                scopeActive = { scope.isActive },
+                cachedRetryCancelled = { !scope.isActive },
+                handoffCancelled = { connectionSession.handoffCancelled(attempt) },
+                sleep = { millis -> scope.sleep(millis) },
+                awaitLatch = { latch, millis -> scope.await(latch, millis) },
+                freshInvite = { receiverHasInvited(endpoint.observation) },
+                continueWithNetwork = onResult,
+                releaseHandoff = { releaseHandoffOwnership(endpoint.observation) },
+                clearCachedCredentials = { wifiCredentialCache.clear() },
+                inviteNetwork = { verifiedInviteNetwork(endpoint.observation) },
+                detached = { handoffOwnership.wifiDetached(endpoint.observation) },
+                earlyJoin = accessoryWifiConfig?.let { activeReceiverObservations.wifiJoin(it) },
+            ),
+        )
     }
+
+    private fun finishFailedJoinHandoff(attempt: Attempt) {
+        val endpoint = attempt.input.endpoint
+        val source = attempt.input.source
+        val late = completePendingOrRelease(endpoint) { releaseHandoffOwnership(endpoint.observation) }
+        if (late != null) {
+            appendLog(">>> [$source] 网络交接失败时收到完整 0x4301——接替本轮连接")
+            onCarPlayEndpoint(
+                late.endpoint,
+                "$source/交接失败晚到0x4301",
+                ownershipPreAcquired = true,
+                claimLease = late.claimLease,
+            )
+        } else {
+            cancelJoinClaim(attempt)
+        }
+    }
+
+    private fun cancelJoinClaim(attempt: Attempt) {
+        if (!explicitStartScreenClaim.isBluetoothRetryDeferred(attempt.input.claimLease)) {
+            explicitStartScreenClaim.cancel(attempt.input.claimLease)
+        }
+    }
+
+    private fun prepareAttemptDiscovery(attempt: Attempt): Boolean =
+        wifiHandoffGuard.runIfActive({ connectionSession.handoffCancelled(attempt) }) {
+            ctrlAdvertiser?.ensureForNetwork(
+                attempt.input.endpoint.ssid,
+                force = true,
+                network = wifiConnector?.currentNetwork,
+            )
+            endpointBrowser?.restart()
+        }
 
     /** 等待已知 SSID 时，把晚到完整 0x4301 交回上层接替（端点对象不进入 net）。 */
     private fun pendingEndpointPort(

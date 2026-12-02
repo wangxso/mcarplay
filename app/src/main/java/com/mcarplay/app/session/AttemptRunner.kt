@@ -63,6 +63,26 @@ internal interface AttemptNetworkPort {
     fun drainPending(client: AirPlayClient)
 }
 
+internal interface AttemptJoinPort {
+    fun dispatch(
+        attempt: Attempt,
+        onResult: (Boolean) -> Unit,
+    ): Boolean
+
+    fun reportJoinFailure(attempt: Attempt)
+
+    fun recoverHandoff(
+        attempt: Attempt,
+        code: DiagnosticCode?,
+    ): Boolean
+
+    fun finishFailedJoin(attempt: Attempt)
+
+    fun cancelClaim(attempt: Attempt)
+
+    fun prepareDiscovery(attempt: Attempt): Boolean
+}
+
 internal interface AttemptClientPort {
     fun create(
         attempt: Attempt,
@@ -149,6 +169,14 @@ internal interface AttemptOutput {
         code: DiagnosticCode,
         failed: Boolean,
     )
+
+    fun abandon(
+        attemptId: String,
+        cancelled: Boolean,
+        fallback: DiagnosticCode?,
+    )
+
+    fun currentCode(attemptId: String): DiagnosticCode?
 }
 
 /**
@@ -160,6 +188,7 @@ internal interface AttemptOutput {
 internal class AttemptRunner(
     private val session: ConnectionSession,
     private val network: AttemptNetworkPort,
+    private val join: AttemptJoinPort,
     private val clients: AttemptClientPort,
     private val lifecycle: AttemptLifecyclePort,
     private val prefs: PairingPreferences,
@@ -169,6 +198,45 @@ internal class AttemptRunner(
     private val pairingUpgradeWindowMs: Long,
     private val initialSetupWindowMs: Long,
 ) {
+    fun joinWifi(
+        attempt: Attempt,
+        onNetworkReady: (AttemptRunFacts) -> Unit,
+    ): Boolean {
+        val dispatched =
+            join.dispatch(attempt) { bound ->
+                onJoinResult(attempt, bound, onNetworkReady)
+            }
+        if (!dispatched) join.cancelClaim(attempt)
+        return dispatched
+    }
+
+    private fun onJoinResult(
+        attempt: Attempt,
+        bound: Boolean,
+        onNetworkReady: (AttemptRunFacts) -> Unit,
+    ) {
+        val scope = attempt.scope
+        if (!bound || session.handoffCancelled(attempt)) {
+            output.abandon(attempt.diagnosticAttempt, !scope.isActive, DiagnosticCode.WIFI_JOIN_FAILED)
+            val joinCode = output.currentCode(attempt.diagnosticAttempt)
+            join.reportJoinFailure(attempt)
+            if (join.recoverHandoff(attempt, joinCode)) {
+                lifecycle.releaseHandoff(attempt)
+                return
+            }
+            join.finishFailedJoin(attempt)
+            return
+        }
+        output.milestone(attempt.diagnosticAttempt, ConnectionMilestone.WIFI_JOINED, "")
+        output.stage(attempt.diagnosticAttempt, ConnectionStage.DISCOVERY)
+        if (!join.prepareDiscovery(attempt)) {
+            lifecycle.releaseHandoff(attempt)
+            join.cancelClaim(attempt)
+            return
+        }
+        onNetworkReady(AttemptRunFacts())
+    }
+
     fun prepare(
         attempt: Attempt,
         facts: AttemptRunFacts,

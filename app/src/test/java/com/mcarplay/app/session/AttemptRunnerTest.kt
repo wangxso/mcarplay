@@ -150,6 +150,7 @@ class AttemptRunnerTest {
             AttemptRunner(
                 session = session,
                 network = network,
+                join = NoopJoin,
                 clients = clients,
                 lifecycle = lifecycle,
                 prefs =
@@ -213,6 +214,7 @@ class AttemptRunnerTest {
             AttemptRunner(
                 session = session,
                 network = NoopNetwork,
+                join = NoopJoin,
                 clients = NoopClients,
                 lifecycle =
                     object : AttemptLifecyclePort {
@@ -331,6 +333,26 @@ class AttemptRunnerTest {
         override fun drainPending(client: AirPlayClient) = Unit
     }
 
+    private object NoopJoin : AttemptJoinPort {
+        override fun dispatch(
+            attempt: Attempt,
+            onResult: (Boolean) -> Unit,
+        ): Boolean = true
+
+        override fun reportJoinFailure(attempt: Attempt) = Unit
+
+        override fun recoverHandoff(
+            attempt: Attempt,
+            code: DiagnosticCode?,
+        ): Boolean = false
+
+        override fun finishFailedJoin(attempt: Attempt) = Unit
+
+        override fun cancelClaim(attempt: Attempt) = Unit
+
+        override fun prepareDiscovery(attempt: Attempt): Boolean = true
+    }
+
     private object NoopClients : AttemptClientPort {
         override fun create(
             attempt: Attempt,
@@ -403,6 +425,14 @@ class AttemptRunnerTest {
             code: DiagnosticCode,
             failed: Boolean,
         ) = Unit
+
+        override fun abandon(
+            attemptId: String,
+            cancelled: Boolean,
+            fallback: DiagnosticCode?,
+        ) = Unit
+
+        override fun currentCode(attemptId: String): DiagnosticCode? = null
     }
 
     private object NoopUi : SessionUiPort<SessionController.DialogSpec> {
