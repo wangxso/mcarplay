@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 
 class AirPlayLivenessMonitorTest {
     @Test
@@ -157,5 +158,141 @@ class AirPlayLivenessMonitorTest {
                 client.close()
             }
         }
+    }
+
+    @Test
+    fun peerClosedTcpDisconnectIsRecordedImmediatelyAndPreservedOverClose() {
+        val logs = CopyOnWriteArrayList<String>()
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val client = loopbackClient(peer.port, logs)
+            try {
+                assertTrue(client.reconnect())
+                assertTrue(client.record())
+                val req = peer.next()!!
+                req.connection.socket.close()
+
+                val deadline = System.nanoTime() + 2_000_000_000L
+                while (System.nanoTime() < deadline &&
+                    client.livenessSnapshot().overallState != AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED
+                ) {
+                    Thread.sleep(10)
+                }
+                val peerSnap = client.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, peerSnap.overallState)
+                assertTrue(peerSnap.confirmedDisconnected)
+                assertEquals("peer_closed", peerSnap.confirmedDisconnectReason)
+
+                client.close()
+                val afterCloseSnap = client.livenessSnapshot()
+                assertEquals("peer_closed", afterCloseSnap.confirmedDisconnectReason)
+                assertTrue(logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("reason=peer_closed") })
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun beginOrderlyStopMarksStoppingWithoutFalseTcpDisconnectUntilClosed() {
+        val logs = CopyOnWriteArrayList<String>()
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val client = loopbackClient(peer.port, logs)
+            try {
+                assertTrue(client.reconnect())
+                assertTrue(client.record())
+                assertNotNull(peer.next())
+
+                client.beginOrderlyStop()
+                val stoppingSnap = client.livenessSnapshot()
+                assertTrue(stoppingSnap.stopping)
+                assertFalse(stoppingSnap.confirmedDisconnected)
+                assertFalse(stoppingSnap.overallState == AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED)
+                assertEquals(stoppingSnap.describe(), DiagnosticRedactor().redact(stoppingSnap.describe()))
+                assertTrue(client.stopLikeIphone())
+
+                client.close()
+                val closedSnap = client.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, closedSnap.overallState)
+                assertEquals("client_closed", closedSnap.confirmedDisconnectReason)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun periodicSamplerEmitsWatchdogTransitionEvenWithoutFurtherFeedback() {
+        val logs = CopyOnWriteArrayList<String>()
+        val clock = AtomicLong(1_000L)
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val client = loopbackClient(peer.port, logs)
+            client.configureLivenessForTest(nowMillis = { clock.get() }, sampleIntervalMs = 15L)
+            try {
+                assertTrue(client.reconnect())
+                assertTrue(client.record())
+                assertNotNull(peer.next())
+
+                // Silence /feedback after its first reply so feedback worker sits blocked waiting for response
+                var feedbackCount = 0
+                peer.reply = { req ->
+                    if (req.path == "/feedback" && feedbackCount++ == 0) {
+                        req.respond(200)
+                    } else if (req.path != "/feedback") {
+                        req.respond(200)
+                    }
+                }
+                client.startFeedbackLoop()
+                assertEquals("/feedback", peer.next()!!.path)
+                awaitCondition(2_000L) {
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state ==
+                        AirPlayLivenessMonitor.State.HEALTHY
+                }
+
+                // Advance virtual clock without waiting 180s in real time; sampler must emit STALLED & FAILED_WATCHDOG
+                clock.set(1_000L + 12_000L)
+                awaitCondition(2_000L) {
+                    logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("overall=STALLED") }
+                }
+                clock.set(1_000L + 185_000L)
+                awaitCondition(2_000L) {
+                    logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("overall=FAILED_WATCHDOG") }
+                }
+                assertEquals(AirPlayLivenessMonitor.State.FAILED_WATCHDOG, client.livenessSnapshot().overallState)
+                assertFalse(client.livenessSnapshot().confirmedDisconnected)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    private fun awaitCondition(
+        timeoutMs: Long,
+        condition: () -> Boolean,
+    ) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline && !condition()) {
+            Thread.sleep(10)
+        }
+        assertTrue("Condition not met within ${timeoutMs}ms", condition())
+    }
+
+    private fun loopbackClient(
+        port: Int,
+        logs: MutableList<String>,
+    ): AirPlayClient {
+        val endpoint =
+            Iap2SenderSession.CarPlayEndpoint(
+                ssid = "test",
+                passphrase = "",
+                channel = 0,
+                securityType = 0,
+                airPlayPort = port,
+                deviceIdentifier = null,
+                publicKey = null,
+                sourceVersion = "320.17.7",
+                ipAddresses = listOf("127.0.0.1"),
+                receiverSignals = ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo"),
+            )
+        return AirPlayClient(endpoint, log = { logs += it })
     }
 }

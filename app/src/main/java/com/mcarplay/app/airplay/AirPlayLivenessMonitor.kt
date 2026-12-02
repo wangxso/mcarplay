@@ -49,6 +49,7 @@ class AirPlayLivenessMonitor(
         val confirmedDisconnected: Boolean,
         val confirmedDisconnectReason: String?,
         val channels: Map<Channel, ChannelSnapshot>,
+        val stopping: Boolean = false,
     ) {
         fun describe(): String {
             val dominant = dominantChannel?.name ?: "NONE"
@@ -62,7 +63,8 @@ class AirPlayLivenessMonitor(
                     }
                 }
             val reasonPart = confirmedDisconnectReason?.let { " reason=$it" }.orEmpty()
-            return "overall=${overallState.name} dominant=$dominant$reasonPart | $summary"
+            val stoppingPart = if (stopping && !confirmedDisconnected) " stopping=true" else ""
+            return "overall=${overallState.name} dominant=$dominant$reasonPart$stoppingPart | $summary"
         }
     }
 
@@ -87,10 +89,21 @@ class AirPlayLivenessMonitor(
         EnumMap<Channel, ChannelTracker>(Channel::class.java).apply {
             Channel.entries.forEach { put(it, ChannelTracker()) }
         }
+    private var stoppingIntent: Boolean = false
+    private var stoppingDetail: String? = null
 
     fun resetForNewConnection() {
         synchronized(lock) {
             trackers.values.forEach(ChannelTracker::reset)
+            stoppingIntent = false
+            stoppingDetail = null
+        }
+    }
+
+    fun recordOrderlyStopping(reason: String = "orderly_stop") {
+        synchronized(lock) {
+            stoppingIntent = true
+            stoppingDetail = reason
         }
     }
 
@@ -102,6 +115,8 @@ class AirPlayLivenessMonitor(
             tcp.lastActivityMs = now
             tcp.confirmedDisconnect = false
             tcp.lastDetail = "connected"
+            stoppingIntent = false
+            stoppingDetail = null
         }
     }
 
@@ -109,6 +124,7 @@ class AirPlayLivenessMonitor(
         val now = nowMillis()
         synchronized(lock) {
             val tcp = trackers.getValue(Channel.TCP_CONTROL)
+            if (tcp.confirmedDisconnect) return
             tcp.active = true
             tcp.lastActivityMs = now
             tcp.confirmedDisconnect = true
@@ -215,6 +231,7 @@ class AirPlayLivenessMonitor(
                 confirmedDisconnected = confirmed,
                 confirmedDisconnectReason = if (confirmed) tcp.lastDetail else null,
                 channels = snapshots.toMap(),
+                stopping = stoppingIntent,
             )
         }
     }

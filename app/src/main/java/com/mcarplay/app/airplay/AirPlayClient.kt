@@ -227,12 +227,25 @@ class AirPlayClient(
     /** 控制通道是否已加密（pair-verify 完成）。false = 明文会话（老车机 / 未配对）。 */
     val controlEncrypted: Boolean get() = cipher != null
 
-    private val livenessMonitor = AirPlayLivenessMonitor()
+    @Volatile
+    private var livenessMonitor = AirPlayLivenessMonitor()
+
+    @Volatile
+    private var livenessSampleIntervalMs: Long = 1_000L
     private val lastLoggedLivenessState =
         java.util.concurrent.atomic
             .AtomicReference(AirPlayLivenessMonitor.State.IDLE)
 
     fun livenessSnapshot(): AirPlayLivenessMonitor.Snapshot = livenessMonitor.snapshot()
+
+    internal fun configureLivenessForTest(
+        nowMillis: () -> Long,
+        sampleIntervalMs: Long = 1_000L,
+    ) {
+        livenessMonitor = AirPlayLivenessMonitor(nowMillis)
+        livenessSampleIntervalMs = sampleIntervalMs.coerceAtLeast(1L)
+        lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
+    }
 
     private fun logLivenessTransitionIfChanged() {
         val snap = livenessMonitor.snapshot()
@@ -240,6 +253,41 @@ class AirPlayClient(
         if (snap.overallState != previous && lastLoggedLivenessState.compareAndSet(previous, snap.overallState)) {
             log("AIRPLAY-LIVENESS: ${snap.describe()}")
         }
+    }
+
+    private fun startLivenessSampler(epoch: Long) {
+        val thread =
+            Thread({
+                try {
+                    while (true) {
+                        val active =
+                            synchronized(this) {
+                                connectionEpoch == epoch && socket?.isClosed == false
+                            }
+                        if (!active) break
+                        logLivenessTransitionIfChanged()
+                        Thread.sleep(livenessSampleIntervalMs)
+                    }
+                } catch (_: InterruptedException) {
+                } finally {
+                    synchronized(this) {
+                        if (livenessSamplerThread === Thread.currentThread()) livenessSamplerThread = null
+                    }
+                }
+            }, "airplay-liveness").apply {
+                isDaemon = true
+            }
+        val started =
+            synchronized(this) {
+                if (connectionEpoch != epoch || socket?.isClosed != false) {
+                    false
+                } else {
+                    livenessSamplerThread?.interrupt()
+                    livenessSamplerThread = thread
+                    true
+                }
+            }
+        if (started) thread.start()
     }
 
     /**
@@ -318,6 +366,7 @@ class AirPlayClient(
     private var recordAttempt: CompletableFuture<Boolean>? = null
     private var feedbackThread: Thread? = null
     private var keepAliveThread: Thread? = null
+    private var livenessSamplerThread: Thread? = null
     private var closingConnections = 0
 
     /** RECORD 和网络 iAP 认证均完成，软件接收端才可在首帧前释放蓝牙。 */
@@ -664,6 +713,7 @@ class AirPlayClient(
                     while (isSessionAlive(epoch)) {
                         try {
                             val (status, body) = request("POST", "/feedback", ByteArray(0), expectedEpoch = epoch)
+                            logLivenessTransitionIfChanged()
                             livenessMonitor.recordRtspFeedbackOk()
                             logLivenessTransitionIfChanged()
                             sent++
@@ -744,7 +794,7 @@ class AirPlayClient(
                 }
             }
         threads.forEach(Thread::interrupt)
-        livenessMonitor.recordTcpConfirmedDisconnect("orderly_stop")
+        livenessMonitor.recordOrderlyStopping("orderly_stop")
         logLivenessTransitionIfChanged()
     }
 
@@ -758,6 +808,7 @@ class AirPlayClient(
         // 的强证据，必须进报告而不是只靠缺席推断。iapLink 由 synchronized(this) 保护，快照必须在
         // 锁内取；日志在锁外打，避免持锁做诊断 I/O。
         var endingLink: VirtualIap2Link? = null
+        var samplerToInterrupt: Thread? = null
         val closing =
             synchronized(this) {
                 closingConnections++
@@ -772,6 +823,8 @@ class AirPlayClient(
                 networkIapAuthenticated = false
                 mib3ControlSessionDone = false
                 mib3LinkArmed = false
+                samplerToInterrupt = livenessSamplerThread
+                livenessSamplerThread = null
                 Triple(socket, feedbackThread, keepAliveThread).also {
                     socket = null
                     feedbackThread = null
@@ -785,6 +838,7 @@ class AirPlayClient(
             }
             closing.second?.interrupt()
             closing.third?.interrupt()
+            samplerToInterrupt?.interrupt()
             bluetoothReleaseRequested = false
             runCatching { closing.first?.close() }
             activeHost = null
@@ -3236,6 +3290,7 @@ class AirPlayClient(
                     livenessMonitor.recordTcpConnected()
                     lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
                     logLivenessTransitionIfChanged()
+                    startLivenessSampler(connectEpoch)
                     log("AIRPLAY: TCP 已连通 $activeHost:$port（本机 ${newSocket.localAddress.hostAddress}）")
                     milestone(ConnectionMilestone.AIRPLAY_CONNECTED, if (port == target.airPlayPort) "port=advertised" else "port=fallback")
                     return true
@@ -3505,7 +3560,11 @@ class AirPlayClient(
                 }
             if (waiting != null) {
                 failPendingResponses(waiting, "控制通道读线程结束")
-                if (!sessionStopping) onControlChannelClosed?.invoke()
+                if (!sessionStopping) {
+                    livenessMonitor.recordTcpConfirmedDisconnect("peer_closed")
+                    logLivenessTransitionIfChanged()
+                    onControlChannelClosed?.invoke()
+                }
             }
         }
     }
