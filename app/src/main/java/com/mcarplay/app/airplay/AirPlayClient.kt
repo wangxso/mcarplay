@@ -227,6 +227,21 @@ class AirPlayClient(
     /** 控制通道是否已加密（pair-verify 完成）。false = 明文会话（老车机 / 未配对）。 */
     val controlEncrypted: Boolean get() = cipher != null
 
+    private val livenessMonitor = AirPlayLivenessMonitor()
+    private val lastLoggedLivenessState =
+        java.util.concurrent.atomic
+            .AtomicReference(AirPlayLivenessMonitor.State.IDLE)
+
+    fun livenessSnapshot(): AirPlayLivenessMonitor.Snapshot = livenessMonitor.snapshot()
+
+    private fun logLivenessTransitionIfChanged() {
+        val snap = livenessMonitor.snapshot()
+        val previous = lastLoggedLivenessState.get()
+        if (snap.overallState != previous && lastLoggedLivenessState.compareAndSet(previous, snap.overallState)) {
+            log("AIRPLAY-LIVENESS: ${snap.describe()}")
+        }
+    }
+
     /**
      * 跳过 HomeKit 配对，直接走 `et=NONE` 明文会话（pre-HomeKit 老车机）。
      *
@@ -608,6 +623,7 @@ class AirPlayClient(
                         lastSentAt = now
                         val payload = ByteArray(4).also(java.security.SecureRandom()::nextBytes)
                         udp.send(java.net.DatagramPacket(payload, payload.size, address, port))
+                        livenessMonitor.recordUdpKeepAliveSent()
                         sent++
                         if (sent <= 3 || sent % 60 == 0) {
                             log("AIRPLAY: keepAlive ping #$sent → $host:$port（间隔 ${gap}ms）")
@@ -616,6 +632,7 @@ class AirPlayClient(
                     }
                 } catch (_: InterruptedException) {
                 } catch (error: IOException) {
+                    livenessMonitor.recordUdpKeepAliveError(error.message)
                     log("AIRPLAY: keepAlive 结束 - ${error.message}")
                 } finally {
                     udp?.close()
@@ -647,6 +664,8 @@ class AirPlayClient(
                     while (isSessionAlive(epoch)) {
                         try {
                             val (status, body) = request("POST", "/feedback", ByteArray(0), expectedEpoch = epoch)
+                            livenessMonitor.recordRtspFeedbackOk()
+                            logLivenessTransitionIfChanged()
                             sent++
                             if (sent <= 6 || sent % 30 == 0) {
                                 log("AIRPLAY: feedback #$sent [$status]${if (body.isNotEmpty()) " body=${body.size}B" else ""}")
@@ -655,7 +674,9 @@ class AirPlayClient(
                             if (body.isNotEmpty() && (sent <= 8 || sent % 30 == 0)) {
                                 logFeedbackBody(body)
                             }
-                        } catch (_: IOException) {
+                        } catch (error: IOException) {
+                            livenessMonitor.recordRtspFeedbackError(error.message)
+                            logLivenessTransitionIfChanged()
                             break
                         }
                         try {
@@ -723,9 +744,13 @@ class AirPlayClient(
                 }
             }
         threads.forEach(Thread::interrupt)
+        livenessMonitor.recordTcpConfirmedDisconnect("orderly_stop")
+        logLivenessTransitionIfChanged()
     }
 
     fun close() {
+        livenessMonitor.recordTcpConfirmedDisconnect("client_closed")
+        logLivenessTransitionIfChanged()
         initialSetupWritten.set(false)
         sessionSetupAccepted = false
         screenStreamUuid = null
@@ -3207,6 +3232,10 @@ class AirPlayClient(
                         return false
                     }
                     if (port != target.airPlayPort) endpoint = endpoint.copy(airPlayPort = port)
+                    livenessMonitor.resetForNewConnection()
+                    livenessMonitor.recordTcpConnected()
+                    lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
+                    logLivenessTransitionIfChanged()
                     log("AIRPLAY: TCP 已连通 $activeHost:$port（本机 ${newSocket.localAddress.hostAddress}）")
                     milestone(ConnectionMilestone.AIRPLAY_CONNECTED, if (port == target.airPlayPort) "port=advertised" else "port=fallback")
                     return true
