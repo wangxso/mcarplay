@@ -199,7 +199,14 @@ object BtProfiles {
     ): Boolean =
         withMediaProxy(context) media@{ media, adapter ->
             if (!adapter.isEnabled) return@media false
-            val device = adapter.bondedDevices.firstOrNull { it.address.equals(address, ignoreCase = true) } ?: return@media true
+            val bondedDevices =
+                try {
+                    adapter.bondedDevices
+                } catch (_: SecurityException) {
+                    // If Bluetooth access was revoked, keep the marker for a later retry.
+                    return@media false
+                }
+            val device = bondedDevices.firstOrNull { it.address.equals(address, ignoreCase = true) } ?: return@media true
             val state = media.getConnectionState(device)
             if (state == BluetoothProfile.STATE_CONNECTED) return@media true
             if (!canRestore() || media.connectedDevices.isNotEmpty()) return@media false
