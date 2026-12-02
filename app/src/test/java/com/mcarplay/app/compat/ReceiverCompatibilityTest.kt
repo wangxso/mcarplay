@@ -58,6 +58,26 @@ class ReceiverCompatibilityTest {
         assertFalse(ReceiverCompatibility.resolve(mib3).allowBluetoothRetireRetry)
     }
 
+    @Test
+    fun hevcIsNotOfferedUntilTheVideoEncoderSupportsIt() {
+        val receivers =
+            listOf(
+                ReceiverProfile.Signals(),
+                winPlay,
+                diPlay,
+                mib3,
+                ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo"),
+                ReceiverProfile.Signals(manufacturer = "SAIC", model = "ROEWE", srcvers = "490.0"),
+            )
+
+        receivers.forEach { signals ->
+            assertFalse(
+                "${signals.model}/${signals.manufacturer} 不得协商未实现的 HEVC",
+                ReceiverCompatibility.resolve(signals).offerHevc,
+            )
+        }
+    }
+
     /** issue #127：出画协商对所有接收端自动启用，只有手动「通用」预设关闭。 */
     @Test
     fun vehicleResolutionIsAutomaticForEveryReceiverExceptTheGenericPreset() {
