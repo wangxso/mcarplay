@@ -119,4 +119,58 @@ class DisplayGeometryTest {
         assertNull(DisplayGeometry.mapTouchToNormalized(10.0, 10.0, 0, 720))
         assertNull(DisplayGeometry.mapTouchToNormalized(Double.NaN, 10.0, 1280, 720))
     }
+
+    @Test
+    fun compareShadowFlagsNonSquareRotationViewAreaPanelAndMissingInput() {
+        val square =
+            DisplayGeometry.compareShadow(
+                DisplayGeometry.DisplayInput(
+                    pixelWidth = 1920,
+                    pixelHeight = 1080,
+                    physicalWidthMm = 320.0,
+                    physicalHeightMm = 180.0,
+                ),
+                legacyWidth = 1920,
+                legacyHeight = 1080,
+            )
+        assertTrue(square.diffs.isEmpty())
+
+        val nonSquare =
+            DisplayGeometry.compareShadow(
+                DisplayGeometry.DisplayInput(
+                    pixelWidth = 1280,
+                    pixelHeight = 720,
+                    physicalWidthMm = 290.0,
+                    physicalHeightMm = 110.0,
+                ),
+                legacyWidth = 1280,
+                legacyHeight = 720,
+            )
+        assertTrue("non_square_pixels" in nonSquare.diffs)
+        assertTrue("legacy_size_diff" in nonSquare.diffs)
+
+        val rotatedViewArea =
+            DisplayGeometry.compareShadow(
+                DisplayGeometry.DisplayInput(
+                    pixelWidth = 720,
+                    pixelHeight = 1280,
+                    physicalWidthMm = 112.0,
+                    physicalHeightMm = 200.0,
+                    rotationDegrees = 90,
+                    viewAreas = listOf(DisplayGeometry.ViewArea(originX = -5, originY = 20, width = 1200, height = 700)),
+                ),
+                legacyWidth = 720,
+                legacyHeight = 1280,
+                panelHeightMismatch = true,
+            )
+        assertTrue("rotation" in rotatedViewArea.diffs)
+        assertTrue("view_area_subset" in rotatedViewArea.diffs)
+        assertTrue("legacy_size_diff" in rotatedViewArea.diffs)
+        assertTrue("panel_mismatch" in rotatedViewArea.diffs)
+        assertTrue("clamped_negative_view_area_origin" in rotatedViewArea.resolved!!.fallbackReasons)
+
+        val missing = DisplayGeometry.compareShadow(null, legacyWidth = 1920, legacyHeight = 720)
+        assertNull(missing.resolved)
+        assertEquals(listOf("missing_display"), missing.diffs)
+    }
 }

@@ -368,4 +368,63 @@ class DisplaySurfaceReportTest {
         assertFalse("Raw display UUID must not appear: $summary", summary.contains(displayUuid))
         assertEquals(summary, DiagnosticRedactor().redact(summary))
     }
+
+    @Test
+    fun c42ShadowDiffReportsNoneNonSquarePanelMismatchAndFallbacksCleanly() {
+        val squareRoot =
+            mapOf(
+                "displays" to
+                    listOf(
+                        mapOf(
+                            "uuid" to displayUuid,
+                            "widthPixels" to 1920L,
+                            "heightPixels" to 1080L,
+                            "widthPhysical" to 320L,
+                            "heightPhysical" to 180L,
+                        ),
+                    ),
+            )
+        val squareLine = DisplaySurfaceReport.describeShadowDiff(squareRoot)
+        assertTrue(squareLine, squareLine.contains("legacy=1920x1080 shadow=1920x1080"))
+        assertTrue(squareLine, squareLine.contains("scale=3x"))
+        assertTrue(squareLine, squareLine.contains("diff=none"))
+
+        val nonSquareConflictRoot =
+            mapOf(
+                "displays" to
+                    listOf(
+                        mapOf(
+                            "uuid" to displayUuid,
+                            "widthPixels" to 1280L,
+                            "heightPixels" to 720L,
+                            "widthPhysical" to 290L,
+                            "heightPhysical" to 110L,
+                        ),
+                    ),
+                "displayPanels" to listOf(panel),
+            )
+        val conflictLine = DisplaySurfaceReport.describeShadowDiff(nonSquareConflictRoot)
+        assertTrue(conflictLine, conflictLine.contains("non_square_pixels"))
+        assertTrue(conflictLine, conflictLine.contains("legacy_size_diff"))
+        assertTrue(conflictLine, conflictLine.contains("panel_mismatch"))
+        assertFalse("Raw display UUID must not leak: $conflictLine", conflictLine.contains(displayUuid))
+        assertEquals(conflictLine, DiagnosticRedactor().redact(conflictLine))
+
+        val missingPhysRoot =
+            mapOf(
+                "displays" to
+                    listOf(
+                        mapOf(
+                            "widthPixels" to 1280L,
+                            "heightPixels" to 720L,
+                        ),
+                    ),
+            )
+        val fallbackLine = DisplaySurfaceReport.describeShadowDiff(missingPhysRoot)
+        assertTrue(fallbackLine, fallbackLine.contains("fallback=[missing_or_out_of_range_physical_size]"))
+        assertTrue(fallbackLine, fallbackLine.contains("diff=none"))
+
+        val nullLine = DisplaySurfaceReport.describeShadowDiff(null, legacyWidth = 1280, legacyHeight = 720)
+        assertEquals("legacy=1280x720 shadow=缺 diff=missing_display", nullLine)
+    }
 }
