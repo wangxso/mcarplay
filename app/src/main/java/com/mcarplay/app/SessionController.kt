@@ -2764,6 +2764,11 @@ object SessionController {
 
                     override fun isStopping(client: AirPlayClient) = client.sessionStopping
 
+                    override fun onMediaActive(
+                        client: AirPlayClient,
+                        generation: Long,
+                    ) = client.recordMediaStreamActive(expectedEpoch = generation, clearSuspended = false)
+
                     override fun receiverIdentity(client: AirPlayClient) = client.receiverIdentity()
 
                     override fun candidates(

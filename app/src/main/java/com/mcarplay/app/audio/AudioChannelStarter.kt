@@ -240,7 +240,10 @@ internal class AudioChannelStarter<C : Any, K : Any, P : Any, S : Any, B : Any>(
                     ),
                     source.applicationContext(context),
                     { line -> log(line) },
-                    { diagnosticAttempt?.let { diagnostics.audioPacket(it) } },
+                    {
+                        clients.onMediaActive(client, connectionGeneration)
+                        diagnosticAttempt?.let { diagnostics.audioPacket(it) }
+                    },
                 )
             startingSender = sender
             val bridge =
@@ -361,6 +364,11 @@ internal interface AudioClientPort<C : Any> {
     fun isSessionActive(client: C): Boolean = true
 
     fun isStopping(client: C): Boolean
+
+    fun onMediaActive(
+        client: C,
+        generation: Long,
+    ) {}
 
     fun receiverIdentity(client: C): String
 
