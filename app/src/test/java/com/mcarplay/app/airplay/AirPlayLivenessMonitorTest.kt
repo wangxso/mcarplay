@@ -335,8 +335,7 @@ class AirPlayLivenessMonitorTest {
                 client.startFeedbackLoop()
                 assertEquals("/feedback", peer.next()!!.path)
                 awaitCondition(2_000L) {
-                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state ==
-                        AirPlayLivenessMonitor.State.HEALTHY
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.lastDetail == "ok"
                 }
 
                 // Enter STALLED at +12s (notice #1)
