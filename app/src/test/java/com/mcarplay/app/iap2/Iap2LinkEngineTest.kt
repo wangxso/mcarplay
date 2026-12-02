@@ -860,6 +860,235 @@ class Iap2LinkEngineTest {
         assertFalse(phone.isDead)
     }
 
+    @Test
+    fun badPayloadChecksumAtEndOfBufferDoesNotCorruptReceiveBuffer() {
+        val phone = normalHandshake().phone
+        val bad =
+            rawFrame(
+                control = 0x40,
+                sequence = 100,
+                ack = 0,
+                sessionId = 10,
+                payload = byteArrayOf(1, 2, 3),
+                corruptPayloadChecksum = true,
+            )
+        phone.feed(bad, tick())
+        assertTrue(pollControls(phone).isEmpty())
+
+        val validPayload = Iap2Csm.encode(0x5001)
+        val valid = rawFrame(control = 0x40, sequence = 101, ack = 0, sessionId = 10, payload = validPayload)
+        phone.feed(valid, tick())
+        assertArrayEquals(validPayload, pollControls(phone).single())
+    }
+
+    @Test
+    fun badPayloadChecksumResynchronizesOnEmbeddedValidFrame() {
+        val phone = normalHandshake().phone
+        val innerPayload = Iap2Csm.encode(0x5002)
+        val innerValid = rawFrame(control = 0x40, sequence = 101, ack = 0, sessionId = 10, payload = innerPayload)
+        val outerPayload = ByteArray(1 + innerValid.size) { 0x11 }.also { innerValid.copyInto(it, 1) }
+        val outerBad =
+            rawFrame(
+                control = 0x40,
+                sequence = 100,
+                ack = 0,
+                sessionId = 10,
+                payload = outerPayload,
+                corruptPayloadChecksum = true,
+            )
+        phone.feed(outerBad, tick())
+        assertArrayEquals(innerPayload, pollControls(phone).single())
+    }
+
+    @Test
+    fun drainSendWindowKeepsEarliestRetransmitDeadlineWhenSecondPacketSentLater() {
+        val phone = Iap2LinkEngine()
+        phone.start(1_000)
+        phone.takeOutput()
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 10, maxOutgoing = 4), 1_001)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 1_002)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), 1_100))
+        val firstSeq = parseFrames(phone.takeOutput()).single().sequence
+        assertEquals(5_100L, phone.nextDeadlineMillis())
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5002), 2_500))
+        parseFrames(phone.takeOutput()).single()
+        assertEquals("second send must not delay first packet retransmit deadline", 5_100L, phone.nextDeadlineMillis())
+
+        phone.advanceTime(5_100)
+        val retried = parseFrames(phone.takeOutput()).single()
+        assertEquals(firstSeq, retried.sequence)
+    }
+
+    @Test
+    fun handleDataRejectsStaleSequenceBeyondModuloHalfRangeEvenWithLargePeerWindow() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+        phone.feed(rawSynFrame(peerSequence = 10, maxOutgoing = 250, maxLength = 0xFFFF), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+
+        val valid = Iap2Csm.encode(0x5001)
+        phone.feed(rawFrame(control = 0x40, sequence = 11, ack = synAck.sequence, sessionId = 10, payload = valid), 3)
+        assertArrayEquals(valid, pollControls(phone).single())
+        phone.takeOutput()
+
+        // sequence=10 is behind lastReceivedInOrder=11 (distance=255 > ACK_RETENTION_LIMIT=127) -> must be rejected as stale
+        phone.feed(rawFrame(control = 0x40, sequence = 10, ack = synAck.sequence, sessionId = 10, payload = Iap2Csm.encode(0x5002)), 4)
+        assertTrue(pollControls(phone).isEmpty())
+        assertEquals(11, parseFrames(phone.takeOutput()).single().ack)
+    }
+
+    @Test
+    fun staleAndBogusFutureAcksAreIgnoredWithoutBreakingRetransmitOrWindow() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 10, maxOutgoing = 4), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), 10))
+        val p1 = parseFrames(phone.takeOutput()).single()
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5002), 20))
+        val p2 = parseFrames(phone.takeOutput()).single()
+
+        // Ack p1 first
+        phone.feed(ackFrame(ack = p1.sequence), 30)
+        // Regressive ACK (synAck.sequence) and bogus future ACK (p2.sequence + 5) must be ignored
+        phone.feed(ackFrame(ack = synAck.sequence), 35)
+        phone.feed(ackFrame(ack = (p2.sequence + 5) and 0xFF), 40)
+
+        // p2 must still retransmit on its deadline (4_020), not be dropped or block subsequent frames
+        assertEquals(4_020L, phone.nextDeadlineMillis())
+        phone.advanceTime(4_020)
+        assertEquals(p2.sequence, parseFrames(phone.takeOutput()).single().sequence)
+
+        // Real ACK for p2 clears it cleanly
+        phone.feed(ackFrame(ack = p2.sequence), 4_030)
+        assertEquals(null, phone.nextDeadlineMillis())
+    }
+
+    @Test
+    fun sequenceWraparoundAcross255AcknowledgesPacketsAndFlushesBacklog() {
+        val phone = Iap2LinkEngine(maxOutgoing = 2)
+        phone.start(0)
+        phone.takeOutput()
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 10, maxOutgoing = 2), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+
+        // Advance sentSequence from 100 past 255 -> 0 -> 2 while acknowledging each
+        repeat(158) { idx ->
+            assertTrue(phone.sendControl(Iap2Csm.encode(0x5000 + idx), 10 + idx.toLong()))
+            val tx = parseFrames(phone.takeOutput()).single()
+            phone.feed(ackFrame(ack = tx.sequence), 1000 + idx.toLong())
+        }
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x6001), 2000))
+        val wrappedTx = parseFrames(phone.takeOutput()).single()
+        assertTrue("expected sequence to wrap past 255 into low range, was ${wrappedTx.sequence}", wrappedTx.sequence < 20)
+        phone.feed(ackFrame(ack = wrappedTx.sequence), 2001)
+        assertEquals(null, phone.nextDeadlineMillis())
+    }
+
+    @Test
+    fun echoFirstBoundsInFlightPacketsBeforeFirstAck() {
+        val phone = Iap2LinkEngine(maxOutgoing = 2)
+        phone.echoFirst = true
+        phone.startBluetoothResponder()
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 10, maxOutgoing = 4), 1)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+        phone.takeOutput()
+
+        repeat(130) { idx ->
+            assertTrue(phone.sendControl(Iap2Csm.encode(0x5000 + idx), 10))
+        }
+        val firstWave = parseFrames(phone.takeOutput())
+        assertEquals("must bound unacked packets even when lastSentAcknowledged is null", 127, firstWave.size)
+
+        // ACK the last frame of the first wave -> backlog flushes remaining 3
+        phone.feed(ackFrame(ack = firstWave.last().sequence), 20)
+        assertEquals(3, parseFrames(phone.takeOutput()).size)
+    }
+
+    @Test
+    fun zeroMaxOutgoingClampsAndQueuedOversizedPacketDiesAfterNegotiatedMaxLength() {
+        val clamped = Iap2LinkEngine(maxOutgoing = 0)
+        clamped.start(0)
+        val synPayload = parsePayloadBytes(clamped.takeOutput().drop(Iap2LinkEngine.MARKER.size).toByteArray())
+        val decoded = Iap2LinkEngine.SynchronizationPayload.decode(synPayload)!!
+        assertEquals(1, decoded.maxOutgoing)
+
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+        // Queue a 40-byte control packet while NEGOTIATING (before peer maxLength is known)
+        assertTrue(phone.sendControl(ByteArray(40) { 0x42 }, 1))
+        // Peer negotiates maxLength=20 -> only 10 bytes payload allowed -> drainSendWindow must die boundedly
+        phone.feed(rawSynFrame(peerSequence = 10, maxOutgoing = 4, maxLength = 20), 2)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 3)
+        assertTrue("queued oversized control payload must terminate link once maxLength shrinks", phone.isDead)
+    }
+
+    private fun parsePayloadBytes(frameBytes: ByteArray): ByteArray {
+        val length = ((frameBytes[2].toInt() and 0xFF) shl 8) or (frameBytes[3].toInt() and 0xFF)
+        return frameBytes.copyOfRange(Iap2LinkEngine.HEADER_BYTES, length - 1)
+    }
+
+    private fun rawFrame(
+        control: Int,
+        sequence: Int,
+        ack: Int,
+        sessionId: Int,
+        payload: ByteArray?,
+        corruptPayloadChecksum: Boolean = false,
+    ): ByteArray {
+        val length = payload?.size?.plus(Iap2LinkEngine.HEADER_BYTES + 1) ?: Iap2LinkEngine.HEADER_BYTES
+        val frame = ByteArray(length)
+        frame[0] = 0xFF.toByte()
+        frame[1] = 0x5A
+        frame[2] = (length ushr 8).toByte()
+        frame[3] = length.toByte()
+        frame[4] = control.toByte()
+        frame[5] = sequence.toByte()
+        frame[6] = ack.toByte()
+        frame[7] = sessionId.toByte()
+        var sum = 0
+        for (index in 0 until Iap2LinkEngine.HEADER_BYTES - 1) sum += frame[index].toInt() and 0xFF
+        frame[Iap2LinkEngine.HEADER_BYTES - 1] = (-sum and 0xFF).toByte()
+        if (payload != null) {
+            payload.copyInto(frame, Iap2LinkEngine.HEADER_BYTES)
+            var payloadSum = 0
+            payload.forEach { payloadSum += it.toInt() and 0xFF }
+            val checksum = if (corruptPayloadChecksum) (-payloadSum + 1) and 0xFF else (-payloadSum) and 0xFF
+            frame[frame.size - 1] = checksum.toByte()
+        }
+        return frame
+    }
+
+    private fun rawSynFrame(
+        peerSequence: Int,
+        maxOutgoing: Int,
+        maxLength: Int,
+    ): ByteArray {
+        val payload =
+            Iap2LinkEngine
+                .SynchronizationPayload(
+                    maxOutgoing = maxOutgoing,
+                    maxLength = maxLength,
+                    retransmissionTimeoutMillis = 4_000,
+                    acknowledgementTimeoutMillis = 500,
+                    maxRetransmissions = 4,
+                    maxAcknowledgements = 3,
+                    sessions = listOf(Iap2LinkEngine.SessionDescriptor(Iap2LinkEngine.SESSION_CONTROL, 0, 2)),
+                ).encode()
+        return rawFrame(control = 0x80, sequence = peerSequence, ack = 0, sessionId = 0, payload = payload)
+    }
+
     private fun parseFrames(bytes: ByteArray): List<ParsedFrame> {
         val frames = ArrayList<ParsedFrame>()
         var offset = 0
