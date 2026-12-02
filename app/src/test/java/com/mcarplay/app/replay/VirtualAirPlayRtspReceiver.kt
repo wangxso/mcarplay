@@ -5,6 +5,8 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -12,6 +14,7 @@ import java.net.SocketException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -83,10 +86,25 @@ class VirtualAirPlayRtspReceiver(
         override fun hashCode(): Int = status * 31 + body.contentHashCode()
     }
 
+    data class ScreenPacket(
+        val header: ByteArray,
+        val opcode: Int,
+        val body: ByteArray,
+    ) {
+        override fun equals(other: Any?): Boolean =
+            other is ScreenPacket &&
+                opcode == other.opcode &&
+                header.contentEquals(other.header) &&
+                body.contentEquals(other.body)
+
+        override fun hashCode(): Int = opcode * 31 + body.contentHashCode()
+    }
+
     private val loopback = InetAddress.getByName("127.0.0.1")
     private val rtspServer = ServerSocket(0, 10, loopback)
     private val eventServer = ServerSocket(0, 10, loopback)
     private val screenDataServer = ServerSocket(0, 10, loopback)
+    private val audioDataSocket = DatagramSocket(0, loopback)
 
     private val executor =
         Executors.newCachedThreadPool { runnable ->
@@ -94,9 +112,18 @@ class VirtualAirPlayRtspReceiver(
         }
     private val sockets = CopyOnWriteArrayList<Socket>()
     private val _receivedRequests = CopyOnWriteArrayList<RtspRequest>()
+    private val _receivedScreenPackets = CopyOnWriteArrayList<ScreenPacket>()
+    private val _receivedAudioPackets = CopyOnWriteArrayList<ByteArray>()
     private val requestSignal = Object()
     private val screenBytesCounter = AtomicLong(0L)
     private val screenDataSignal = Object()
+    private val audioSignal = Object()
+    private val eventChannelSignal = Object()
+    private val eventSendLock = Any()
+    private val eventCseq = AtomicInteger(1)
+
+    @Volatile
+    private var eventClientSocket: Socket? = null
     private val transcriptLock = Any()
     private val transcriptEntries = ArrayList<ProtocolTranscript.Entry>()
     private val startedAtMs = System.nanoTime() / 1_000_000L
@@ -107,15 +134,102 @@ class VirtualAirPlayRtspReceiver(
     val port: Int get() = rtspServer.localPort
     val eventPort: Int get() = eventServer.localPort
     val screenDataPort: Int get() = screenDataServer.localPort
+    val audioDataPort: Int get() = audioDataSocket.localPort
     val totalScreenDataBytesReceived: Long get() = screenBytesCounter.get()
 
     val receivedRequests: List<RtspRequest>
         get() = _receivedRequests.toList()
 
+    val receivedScreenPackets: List<ScreenPacket>
+        get() = _receivedScreenPackets.toList()
+
+    val receivedAudioPackets: List<ByteArray>
+        get() = _receivedAudioPackets.toList()
+
     init {
         startAcceptLoop(rtspServer) { socket -> handleRtspConnection(socket) }
-        startAcceptLoop(eventServer) { socket -> drainSocket(socket, countScreenBytes = false) }
-        startAcceptLoop(screenDataServer) { socket -> drainSocket(socket, countScreenBytes = true) }
+        startAcceptLoop(eventServer) { socket -> handleEventConnection(socket) }
+        startAcceptLoop(screenDataServer) { socket -> handleScreenDataConnection(socket) }
+        startAudioReceiveLoop()
+    }
+
+    fun awaitScreenPackets(
+        minCount: Int,
+        timeoutMs: Long = 3_000L,
+    ): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        synchronized(screenDataSignal) {
+            while (!closed && _receivedScreenPackets.size < minCount) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0) return _receivedScreenPackets.size >= minCount
+                try {
+                    screenDataSignal.wait(remainingMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return _receivedScreenPackets.size >= minCount
+        }
+    }
+
+    fun awaitAudioPackets(
+        minCount: Int,
+        timeoutMs: Long = 3_000L,
+    ): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        synchronized(audioSignal) {
+            while (!closed && _receivedAudioPackets.size < minCount) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0) return _receivedAudioPackets.size >= minCount
+                try {
+                    audioSignal.wait(remainingMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return _receivedAudioPackets.size >= minCount
+        }
+    }
+
+    fun awaitEventChannelConnected(timeoutMs: Long = 3_000L): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        synchronized(eventChannelSignal) {
+            while (!closed && eventClientSocket?.let { !it.isClosed } != true) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0) return eventClientSocket?.let { !it.isClosed } == true
+                try {
+                    eventChannelSignal.wait(remainingMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return eventClientSocket?.let { !it.isClosed } == true
+        }
+    }
+
+    /** Pushes an unsolicited `POST /command` binary-plist frame to the connected client event socket. */
+    fun sendEventCommand(command: Map<String, Any?>): Boolean {
+        val socket = eventClientSocket ?: return false
+        if (socket.isClosed || closed) return false
+        val body = BinaryPlist.encode(command)
+        val cseq = eventCseq.getAndIncrement()
+        val head =
+            "POST /command RTSP/1.0\r\n" +
+                "CSeq: $cseq\r\n" +
+                "Content-Type: $PLIST_MIME\r\n" +
+                "Content-Length: ${body.size}\r\n\r\n"
+        return runCatching {
+            synchronized(eventSendLock) {
+                val out = socket.getOutputStream()
+                out.write(head.encodeToByteArray())
+                out.write(body)
+                out.flush()
+            }
+            true
+        }.getOrDefault(false)
     }
 
     fun awaitScreenDataBytes(
@@ -223,10 +337,33 @@ class VirtualAirPlayRtspReceiver(
         runCatching { rtspServer.close() }
         runCatching { eventServer.close() }
         runCatching { screenDataServer.close() }
+        runCatching { audioDataSocket.close() }
         sockets.forEach { runCatching { it.close() } }
         synchronized(requestSignal) { requestSignal.notifyAll() }
         synchronized(screenDataSignal) { screenDataSignal.notifyAll() }
+        synchronized(audioSignal) { audioSignal.notifyAll() }
+        synchronized(eventChannelSignal) { eventChannelSignal.notifyAll() }
         executor.shutdownNow()
+    }
+
+    private fun startAudioReceiveLoop() {
+        executor.execute {
+            val buf = ByteArray(8192)
+            while (!closed && !audioDataSocket.isClosed) {
+                try {
+                    val packet = DatagramPacket(buf, buf.size)
+                    audioDataSocket.receive(packet)
+                    if (packet.length > 0) {
+                        _receivedAudioPackets += packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
+                        synchronized(audioSignal) { audioSignal.notifyAll() }
+                    }
+                } catch (_: SocketException) {
+                    break
+                } catch (_: IOException) {
+                    if (closed || audioDataSocket.isClosed) break
+                }
+            }
+        }
     }
 
     private fun startAcceptLoop(
@@ -246,25 +383,87 @@ class VirtualAirPlayRtspReceiver(
         }
     }
 
-    private fun drainSocket(
-        socket: Socket,
-        countScreenBytes: Boolean,
-    ) {
+    private fun handleEventConnection(socket: Socket) {
+        eventClientSocket = socket
+        synchronized(eventChannelSignal) { eventChannelSignal.notifyAll() }
         try {
             val input = socket.getInputStream()
             val buf = ByteArray(4096)
             while (!closed && !socket.isClosed) {
-                val read = input.read(buf)
-                if (read < 0) break
-                if (countScreenBytes && read > 0) {
-                    screenBytesCounter.addAndGet(read.toLong())
+                if (input.read(buf) < 0) break
+            }
+        } catch (_: IOException) {
+            // Normal close.
+        } finally {
+            if (eventClientSocket === socket) eventClientSocket = null
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun handleScreenDataConnection(socket: Socket) {
+        try {
+            val input = socket.getInputStream()
+            while (!closed && !socket.isClosed) {
+                val header = ByteArray(128)
+                val headerRead = readUpTo(input, header, 128)
+                if (headerRead <= 0) break
+                if (headerRead < 128) {
+                    screenBytesCounter.addAndGet(headerRead.toLong())
                     synchronized(screenDataSignal) { screenDataSignal.notifyAll() }
+                    break
                 }
+                val bodyLen =
+                    (header[0].toInt() and 0xFF) or
+                        ((header[1].toInt() and 0xFF) shl 8) or
+                        ((header[2].toInt() and 0xFF) shl 16) or
+                        ((header[3].toInt() and 0xFF) shl 24)
+                val opcode = header[4].toInt() and 0xFF
+                if (bodyLen !in 0..4_000_000) {
+                    screenBytesCounter.addAndGet(128L)
+                    synchronized(screenDataSignal) { screenDataSignal.notifyAll() }
+                    drainRemainingBytes(input)
+                    break
+                }
+                val body = ByteArray(bodyLen)
+                val bodyRead = readUpTo(input, body, bodyLen)
+                screenBytesCounter.addAndGet(128L + bodyRead.toLong())
+                if (bodyRead < bodyLen) {
+                    synchronized(screenDataSignal) { screenDataSignal.notifyAll() }
+                    break
+                }
+                _receivedScreenPackets += ScreenPacket(header = header, opcode = opcode, body = body)
+                synchronized(screenDataSignal) { screenDataSignal.notifyAll() }
             }
         } catch (_: IOException) {
             // Normal close.
         } finally {
             runCatching { socket.close() }
+        }
+    }
+
+    private fun readUpTo(
+        input: java.io.InputStream,
+        dest: ByteArray,
+        target: Int,
+    ): Int {
+        var total = 0
+        while (total < target && !closed) {
+            val n = input.read(dest, total, target - total)
+            if (n < 0) break
+            total += n
+        }
+        return total
+    }
+
+    private fun drainRemainingBytes(input: java.io.InputStream) {
+        val buf = ByteArray(4096)
+        while (!closed) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n > 0) {
+                screenBytesCounter.addAndGet(n.toLong())
+                synchronized(screenDataSignal) { screenDataSignal.notifyAll() }
+            }
         }
     }
 
@@ -393,16 +592,20 @@ class VirtualAirPlayRtspReceiver(
                 val reqStreams = reqMap?.get("streams") as? List<*>
                 val firstStream = reqStreams?.firstOrNull() as? Map<*, *>
                 val streamType = (firstStream?.get("type") as? Long) ?: 110L
-                val respMap =
-                    mapOf(
-                        "streams" to
-                            listOf(
-                                mapOf(
-                                    "type" to streamType,
-                                    "dataPort" to screenDataPort.toLong(),
-                                ),
-                            ),
-                    )
+                val streamResp =
+                    if (streamType == 100L || streamType == 102L) {
+                        mapOf(
+                            "type" to streamType,
+                            "dataPort" to audioDataPort.toLong(),
+                            "controlPort" to 0L,
+                        )
+                    } else {
+                        mapOf(
+                            "type" to streamType,
+                            "dataPort" to screenDataPort.toLong(),
+                        )
+                    }
+                val respMap = mapOf("streams" to listOf(streamResp))
                 RtspResponse(status = 200, body = BinaryPlist.encode(respMap), contentType = PLIST_MIME)
             }
 

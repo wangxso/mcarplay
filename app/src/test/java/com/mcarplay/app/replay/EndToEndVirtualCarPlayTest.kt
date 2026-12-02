@@ -1,26 +1,54 @@
 package com.mcarplay.app.replay
 
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.AirPlayCrypto
+import com.mcarplay.app.airplay.ModeArbiter
+import com.mcarplay.app.audio.AudioCodec
+import com.mcarplay.app.audio.AudioSender
+import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.net.EndpointResolver
+import com.mcarplay.app.session.AttemptScope
+import com.mcarplay.app.session.EventCommandRouter
 import com.mcarplay.app.transport.Iap2LinkChannel
+import com.mcarplay.app.video.ExternalVideoFrame
+import com.mcarplay.app.video.ExternalVideoSource
+import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * TI-7: Automated end-to-end tests connecting [SimulatedCarWithMediaSource], [VirtualIap2Receiver],
- * [Iap2SenderSession], [AirPlayClient], [VirtualAirPlayRtspReceiver], and [FaultInjector].
+ * [Iap2SenderSession], [AirPlayClient], [VideoSender], [AudioSender], [EventCommandRouter],
+ * [VirtualAirPlayRtspReceiver], and [FaultInjector].
  */
 class EndToEndVirtualCarPlayTest {
     @Test
     fun endToEndColdStartBringupVideoAudioTouchAndOrderlyTeardown() {
-        VirtualAirPlayRtspReceiver().use { rtspReceiver ->
+        val touchUuid = "touch-1"
+        val receiverConfig =
+            VirtualAirPlayRtspReceiver.Config(
+                hidDevices =
+                    listOf(
+                        mapOf(
+                            "uuid" to touchUuid,
+                            "name" to "VirtualTouch",
+                            "hidDescriptor" to digitizerDescriptor(maxX = 1279, maxY = 719),
+                        ),
+                    ),
+            )
+        VirtualAirPlayRtspReceiver(receiverConfig).use { rtspReceiver ->
             val iap2Receiver =
                 VirtualIap2Receiver(
                     VirtualIap2Receiver.Config(
@@ -32,6 +60,9 @@ class EndToEndVirtualCarPlayTest {
                 )
             val channel = Iap2LinkChannel(iap2Receiver.stream, name = "e2e-iap2", role = Iap2LinkChannel.Role.INITIATOR)
             var client: AirPlayClient? = null
+            var videoSender: VideoSender? = null
+            var audioSender: AudioSender? = null
+            val scope = TestAttemptScope()
             try {
                 val session = Iap2SenderSession(channel, log = {}, bluetoothMac = "5C:40:71:A4:0A:90")
                 val endpoint = session.run(timeoutMillis = 10_000L)
@@ -49,27 +80,211 @@ class EndToEndVirtualCarPlayTest {
                 assertEquals(rtspReceiver.screenDataPort, screen!!.dataPort)
 
                 val mediaSource = SimulatedCarWithMediaSource(setup.displayWidth, setup.displayHeight)
-                val streamedBytes = mediaSource.streamVideoFramesTo("127.0.0.1", screen.dataPort, count = 5)
-                assertTrue(streamedBytes > 0)
-                assertTrue(
-                    "Virtual receiver must observe streamed H.264 bytes",
-                    rtspReceiver.awaitScreenDataBytes(streamedBytes.toLong(), timeoutMs = 3_000L),
-                )
-                repeat(3) {
-                    assertEquals(SimulatedCarWithMediaSource.PCM_20MS_BYTES, mediaSource.nextAudioPcmFrame().size)
+                val rawSps =
+                    SimulatedCarWithMediaSource.ANNEX_B_SPS.copyOfRange(
+                        4,
+                        SimulatedCarWithMediaSource.ANNEX_B_SPS.size,
+                    )
+                val rawPps =
+                    SimulatedCarWithMediaSource.ANNEX_B_PPS.copyOfRange(
+                        4,
+                        SimulatedCarWithMediaSource.ANNEX_B_PPS.size,
+                    )
+
+                // 1. Production VideoSender (128B headers + avcC config + encrypted frames)
+                val senderVideo =
+                    VideoSender(
+                        host = "127.0.0.1",
+                        dataPort = screen.dataPort,
+                        frameCipher = screen.cipher,
+                        width = setup.displayWidth,
+                        height = setup.displayHeight,
+                        log = {},
+                        externalVideoSource =
+                            object : ExternalVideoSource {
+                                override fun requestKeyFrame(): Boolean = true
+                            },
+                        uptimeMs = { System.nanoTime() / 1_000_000L },
+                    ).also { videoSender = it }
+                assertTrue(senderVideo.start {})
+                repeat(3) { idx ->
+                    val au = mediaSource.nextVideoAccessUnit()
+                    assertTrue(
+                        senderVideo.submitExternalFrame(
+                            ExternalVideoFrame(
+                                data = au,
+                                keyFrame = idx == 0,
+                                timestampUs = idx * 33_333L,
+                                sps = rawSps,
+                                pps = rawPps,
+                            ),
+                        ),
+                    )
                 }
-                mediaSource.emitTouch(SimulatedCarWithMediaSource.TouchEvent(action = 0, x = 640f, y = 360f, timestampMs = 100L))
-                mediaSource.emitTouch(SimulatedCarWithMediaSource.TouchEvent(action = 1, x = 640f, y = 360f, timestampMs = 140L))
-                assertEquals(5, mediaSource.videoFramesEmitted)
-                assertEquals(3, mediaSource.audioFramesEmitted)
-                assertEquals(2, mediaSource.touchEventsRecorded.size)
+                assertTrue(
+                    "Virtual receiver must receive VideoConfig (opcode=1) and 3 encrypted video frames (opcode=0)",
+                    rtspReceiver.awaitScreenPackets(minCount = 4, timeoutMs = 4_000L),
+                )
+                val screenPackets = rtspReceiver.receivedScreenPackets
+                assertEquals(1, screenPackets.first().opcode)
+                assertEquals(
+                    1,
+                    screenPackets
+                        .first()
+                        .body
+                        .firstOrNull()
+                        ?.toInt()
+                        ?.and(0xFF),
+                )
+                val videoFrames = screenPackets.filter { it.opcode == 0 }
+                assertTrue("Expected at least 3 opcode=0 video frames, got ${videoFrames.size}", videoFrames.size >= 3)
+                assertTrue(videoFrames.all { it.header.size == 128 && it.body.isNotEmpty() })
+
+                // 2. Production AudioSender (RTP header + ChaCha20-Poly1305 sealed big-endian PCM + 8B nonce)
+                val audioKey = ByteArray(32) { (it + 1).toByte() }
+                val senderAudio =
+                    AudioSender(
+                        host = "127.0.0.1",
+                        dataPort = rtspReceiver.audioDataPort,
+                        streamKey = audioKey,
+                        log = {},
+                        context = null,
+                        sampleRate = 48_000,
+                        codec = AudioCodec.PCM,
+                        streamType = 100L,
+                    ).also { audioSender = it }
+                assertTrue(senderAudio.startExternalSource())
+                repeat(3) {
+                    senderAudio.submitExternalPcm(mediaSource.nextAudioPcmFrame())
+                }
+                assertTrue(
+                    "Virtual receiver must observe encrypted RTP audio packets over UDP",
+                    rtspReceiver.awaitAudioPackets(minCount = 2, timeoutMs = 4_000L),
+                )
+                val audioPacket = rtspReceiver.receivedAudioPackets.first()
+                assertEquals(12 + AudioSender.PACKET_BYTES + 16 + 8, audioPacket.size)
+                assertEquals(0x80, audioPacket[0].toInt() and 0xC0)
+                assertEquals(100, audioPacket[1].toInt() and 0x7F)
+                assertTrue("First RTP audio packet must carry Marker bit", (audioPacket[1].toInt() and 0x80) != 0)
+                val nonce = ByteArray(12).also { audioPacket.copyInto(it, destinationOffset = 4, startIndex = audioPacket.size - 8) }
+                val aad = audioPacket.copyOfRange(4, 12)
+                val decryptedPcm =
+                    AirPlayCrypto.chachaOpen(
+                        key = audioKey,
+                        nonce = nonce,
+                        ciphertextAndTag = audioPacket.copyOfRange(12, audioPacket.size - 8),
+                        aad = aad,
+                    )
+                assertEquals(AudioSender.PACKET_BYTES, decryptedPcm.size)
+
+                // 3. Production EventChannel -> EventCommandRouter -> TouchReports -> TouchTarget
+                val deliveredTouches = CopyOnWriteArrayList<RecordedTouch>()
+                val touchesLatch = CountDownLatch(2)
+                val touchTarget =
+                    object : EventCommandRouter.TouchTarget {
+                        override val videoWidth: Int = setup.displayWidth
+                        override val videoHeight: Int = setup.displayHeight
+
+                        override fun sendTouch(
+                            x: Int,
+                            y: Int,
+                            down: Boolean,
+                        ): Boolean {
+                            deliveredTouches += RecordedTouch(x, y, down)
+                            touchesLatch.countDown()
+                            return true
+                        }
+                    }
+                val router =
+                    EventCommandRouter(
+                        scope = scope,
+                        setup = setup,
+                        isStaleClient = { false },
+                        client =
+                            object : EventCommandRouter.EventClient {
+                                override val modes = ModeArbiter()
+
+                                override fun onIapEventBytes(data: ByteArray) = Unit
+                            },
+                        counters =
+                            object : EventCommandRouter.EventCounters {
+                                override var touchLogCount: Int = 0
+                                override var consumerReleaseCount: Int = 0
+                                override var iapEventMessageCount: Int = 0
+                                override var forceKeyFrameCount: Int = 0
+                                override var requestUiCount: Int = 0
+                            },
+                        nowUptimeMillis = { System.nanoTime() / 1_000_000L },
+                        output =
+                            object : EventCommandRouter.EventOutput {
+                                override fun appendLog(line: String) = Unit
+
+                                override fun routeCarMediaKey(
+                                    keyCode: Int,
+                                    label: String,
+                                ) = Unit
+
+                                override fun injectNavigationKey(keyCode: Int) = Unit
+
+                                override fun enqueueModesAssert(
+                                    reason: String,
+                                    requestKeyFrame: Boolean,
+                                    retakeScreen: Boolean,
+                                    rebuildStream: Boolean,
+                                ) = Unit
+
+                                override fun runBackground(
+                                    name: String,
+                                    task: () -> Unit,
+                                ) = task()
+
+                                override fun retryAudioAfterClaimReturned() = Unit
+
+                                override fun onTouchSent() = Unit
+                            },
+                        currentVideoSender = { null },
+                        currentTouchTarget = { touchTarget },
+                        audioEnabled = { true },
+                        audioStreamRunning = { true },
+                        resolveScreenReturnRebuild = { false },
+                    )
+                client.connectEventChannel(sessionKey = null, setup = setup) { command ->
+                    router.onCommand(command)
+                }
+                assertTrue(rtspReceiver.awaitEventChannelConnected(3_000L))
+                assertTrue(
+                    rtspReceiver.sendEventCommand(
+                        mapOf(
+                            "type" to "hidSendReport",
+                            "uuid" to touchUuid,
+                            "hidReport" to singleAbsoluteTouchReport(x = 640, y = 360, down = true),
+                        ),
+                    ),
+                )
+                assertTrue(
+                    rtspReceiver.sendEventCommand(
+                        mapOf(
+                            "type" to "hidSendReport",
+                            "uuid" to touchUuid,
+                            "hidReport" to singleAbsoluteTouchReport(x = 640, y = 360, down = false),
+                        ),
+                    ),
+                )
+                assertTrue("Production EventCommandRouter must dispatch DOWN and UP touches", touchesLatch.await(3, TimeUnit.SECONDS))
+                assertEquals(listOf(true, false), deliveredTouches.map { it.down })
+                assertTrue(deliveredTouches.all { it.x in 638..642 && it.y in 358..362 })
 
                 client.startFeedbackLoop()
                 assertNotNull(rtspReceiver.awaitRequest(3_000L) { it.method == "POST" && it.path.endsWith("/feedback") })
 
+                audioSender?.stopExternalSource()
+                videoSender?.stop()
                 client.beginOrderlyStop()
                 assertTrue(client.stopLikeIphone())
             } finally {
+                scope.cancel(DiagnosticCode.USER_STOP)
+                runCatching { audioSender?.stopExternalSource() }
+                runCatching { videoSender?.stop() }
                 client?.close()
                 channel.close()
                 iap2Receiver.close()
@@ -88,74 +303,88 @@ class EndToEndVirtualCarPlayTest {
                 wifiChannel = 149,
             )
 
-        // Round 1: RTSP drops right after RECORD
-        VirtualAirPlayRtspReceiver(
-            VirtualAirPlayRtspReceiver.Config(dropAfterMethod = "RECORD"),
-        ).use { rtspRound1 ->
-            val iap2Round1 =
-                VirtualIap2Receiver(
-                    baseConfig.copy(airPlayIp = "127.0.0.1", airPlayPort = rtspRound1.port),
-                )
-            val ch1 = Iap2LinkChannel(iap2Round1.stream, name = "e2e-r1", role = Iap2LinkChannel.Role.INITIATOR)
-            var client1: AirPlayClient? = null
-            try {
-                val ep1 = Iap2SenderSession(ch1, log = {}).run(timeoutMillis = 10_000L)
-                client1 = AirPlayClient(ep1, log = {})
-                assertTrue(client1.reconnect())
-                val setup1 = client1.runSetup()!!
-                assertTrue(client1.record())
-                assertNull("Mid-stream drop after RECORD must fail screen SETUP cleanly", client1.runScreenStream(null, setup1.displayUuid))
-            } finally {
-                client1?.close()
-                ch1.close()
-                iap2Round1.close()
-            }
-        }
-
-        // Round 2: Rotate Wi-Fi credentials via FaultRule.CredentialRotation and recover cleanly
-        clock.advanceBy(1_000L)
-        val rotatedConfig =
-            injector.rotateReceiverConfig(
-                baseConfig,
-                FaultRule.CredentialRotation(
-                    newSsid = "CarWifi-Rotated",
-                    newPassphrase = "RotatedSecret456",
-                    newChannel = 36,
-                ),
-            )
-        VirtualAirPlayRtspReceiver().use { rtspRound2 ->
-            val iap2Round2 =
-                VirtualIap2Receiver(
-                    rotatedConfig.copy(airPlayIp = "127.0.0.1", airPlayPort = rtspRound2.port),
-                )
-            val ch2 = Iap2LinkChannel(iap2Round2.stream, name = "e2e-r2", role = Iap2LinkChannel.Role.INITIATOR)
-            var client2: AirPlayClient? = null
-            try {
-                val ep2 = Iap2SenderSession(ch2, log = {}).run(timeoutMillis = 10_000L)
-                assertEquals("CarWifi-Rotated", ep2.ssid)
-                assertEquals("RotatedSecret456", ep2.passphrase)
-                assertEquals(36, ep2.channel)
-
-                client2 = AirPlayClient(ep2, log = {})
-                assertTrue(client2.reconnect())
-                val setup2 = client2.runSetup()!!
-                assertTrue(client2.record())
-                assertNotNull(client2.runScreenStream(null, setup2.displayUuid))
-
-                val redacted =
-                    iap2Round2.buildRedactedTranscript(
-                        scenario = "credential_rotation_recovery",
-                        meta = mapOf("ssid" to ep2.ssid, "passphrase" to ep2.passphrase),
+        // Retain the same AirPlayClient across Round 1 mid-stream drop and Round 2 credential rotation
+        var retainedClient: AirPlayClient? = null
+        try {
+            // Round 1: RTSP drops right after RECORD
+            VirtualAirPlayRtspReceiver(
+                VirtualAirPlayRtspReceiver.Config(dropAfterMethod = "RECORD"),
+            ).use { rtspRound1 ->
+                val iap2Round1 =
+                    VirtualIap2Receiver(
+                        baseConfig.copy(airPlayIp = "127.0.0.1", airPlayPort = rtspRound1.port),
                     )
-                val jsonl = redacted.toJsonl()
-                listOf("OldPassword123", "RotatedSecret456", "CarWifi-Old", "CarWifi-Rotated").forEach { secret ->
-                    assertFalse("Leaked rotated credential: $secret", jsonl.contains(secret))
+                val ch1 = Iap2LinkChannel(iap2Round1.stream, name = "e2e-r1", role = Iap2LinkChannel.Role.INITIATOR)
+                try {
+                    val ep1 = Iap2SenderSession(ch1, log = {}).run(timeoutMillis = 10_000L)
+                    retainedClient = AirPlayClient(ep1, log = {})
+                    assertTrue(retainedClient.reconnect())
+                    val setup1 = retainedClient.runSetup()!!
+                    assertTrue(retainedClient.record())
+                    assertNull(
+                        "Mid-stream drop after RECORD must fail screen SETUP cleanly",
+                        retainedClient.runScreenStream(null, setup1.displayUuid),
+                    )
+                } finally {
+                    ch1.close()
+                    iap2Round1.close()
                 }
-            } finally {
-                client2?.close()
-                ch2.close()
-                iap2Round2.close()
             }
+
+            // Round 2: Rotate Wi-Fi credentials and merge into the existing AirPlayClient instance
+            clock.advanceBy(1_000L)
+            val rotatedConfig =
+                injector.rotateReceiverConfig(
+                    baseConfig,
+                    FaultRule.CredentialRotation(
+                        newSsid = "CarWifi-Rotated",
+                        newPassphrase = "RotatedSecret456",
+                        newChannel = 36,
+                    ),
+                )
+            VirtualAirPlayRtspReceiver().use { rtspRound2 ->
+                val iap2Round2 =
+                    VirtualIap2Receiver(
+                        rotatedConfig.copy(airPlayIp = "127.0.0.1", airPlayPort = rtspRound2.port),
+                    )
+                val ch2 = Iap2LinkChannel(iap2Round2.stream, name = "e2e-r2", role = Iap2LinkChannel.Role.INITIATOR)
+                try {
+                    val ep2 = Iap2SenderSession(ch2, log = {}).run(timeoutMillis = 10_000L)
+                    assertEquals("CarWifi-Rotated", ep2.ssid)
+                    assertEquals("RotatedSecret456", ep2.passphrase)
+                    assertEquals(36, ep2.channel)
+
+                    val client = requireNotNull(retainedClient)
+                    val merged = EndpointResolver.preferEndpoint(late = ep2, fallback = client.currentEndpoint)
+                    assertTrue("Existing client must absorb rotated endpoint", client.updateEndpoint(merged, "credential_rotation"))
+                    assertEquals("CarWifi-Rotated", client.currentEndpoint.ssid)
+                    assertEquals("RotatedSecret456", client.currentEndpoint.passphrase)
+                    assertEquals(36, client.currentEndpoint.channel)
+                    assertEquals(rtspRound2.port, client.currentEndpoint.airPlayPort)
+
+                    assertTrue("Retained client must reconnect after endpoint rotation", client.reconnect())
+                    val setup2 = client.runSetup()!!
+                    assertTrue(client.record())
+                    val screen2 = client.runScreenStream(null, setup2.displayUuid)
+                    assertNotNull(screen2)
+                    assertEquals(rtspRound2.screenDataPort, screen2!!.dataPort)
+
+                    val redacted =
+                        iap2Round2.buildRedactedTranscript(
+                            scenario = "credential_rotation_recovery",
+                            meta = mapOf("ssid" to ep2.ssid, "passphrase" to ep2.passphrase),
+                        )
+                    val jsonl = redacted.toJsonl()
+                    listOf("OldPassword123", "RotatedSecret456", "CarWifi-Old", "CarWifi-Rotated").forEach { secret ->
+                        assertFalse("Leaked rotated credential: $secret", jsonl.contains(secret))
+                    }
+                } finally {
+                    ch2.close()
+                    iap2Round2.close()
+                }
+            }
+        } finally {
+            retainedClient?.close()
         }
     }
 
@@ -236,4 +465,108 @@ class EndToEndVirtualCarPlayTest {
         val jsonl = transcript.toJsonl()
         assertEquals(jsonl, ProtocolTranscript.fromJsonl(jsonl).toJsonl())
     }
+
+    private data class RecordedTouch(
+        val x: Int,
+        val y: Int,
+        val down: Boolean,
+    )
+
+    private class TestAttemptScope : AttemptScope {
+        override val id: String = "e2e-attempt"
+        override val observation: ReceiverObservation? = null
+
+        @Volatile
+        override var isCurrent: Boolean = true
+
+        @Volatile
+        override var isActive: Boolean = true
+        override var cancelReason: DiagnosticCode? = null
+
+        override fun cancel(reason: DiagnosticCode) {
+            cancelReason = reason
+            isActive = false
+            isCurrent = false
+        }
+
+        override fun checkActive() = Unit
+
+        override fun <T : AutoCloseable> own(resource: T): T = resource
+
+        override fun await(
+            latch: CountDownLatch,
+            timeoutMs: Long,
+        ): Boolean = latch.await(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+
+        override fun sleep(ms: Long): Boolean = true
+    }
+
+    private fun singleAbsoluteTouchReport(
+        x: Int,
+        y: Int,
+        down: Boolean,
+    ): ByteArray {
+        val out = ByteArray(5)
+        out[0] = if (down) 1 else 0
+        out[1] = (x and 0xFF).toByte()
+        out[2] = ((x ushr 8) and 0xFF).toByte()
+        out[3] = (y and 0xFF).toByte()
+        out[4] = ((y ushr 8) and 0xFF).toByte()
+        return out
+    }
+
+    private fun digitizerDescriptor(
+        maxX: Int,
+        maxY: Int,
+    ): ByteArray =
+        byteArrayOf(
+            0x05,
+            0x0D, // Usage Page (Digitizers)
+            0x09,
+            0x04, // Usage (Touch Screen)
+            0xA1.toByte(),
+            0x01, // Collection (Application)
+            0x05,
+            0x0D, // Usage Page (Digitizers)
+            0x09,
+            0x22, // Usage (Finger)
+            0xA1.toByte(),
+            0x02, // Collection (Logical)
+            0x09,
+            0x42, // Usage (Tip Switch)
+            0x15,
+            0x00, // Logical Min (0)
+            0x25,
+            0x01, // Logical Max (1)
+            0x75,
+            0x08, // Report Size (8)
+            0x95.toByte(),
+            0x01, // Report Count (1)
+            0x81.toByte(),
+            0x02, // Input (Data,Var,Abs)
+            0x05,
+            0x01, // Usage Page (Generic Desktop)
+            0x09,
+            0x30, // Usage (X)
+            0x15,
+            0x00, // Logical Min (0)
+            0x26,
+            (maxX and 0xFF).toByte(),
+            ((maxX ushr 8) and 0xFF).toByte(), // Logical Max (maxX)
+            0x75,
+            0x10, // Report Size (16)
+            0x95.toByte(),
+            0x01, // Report Count (1)
+            0x81.toByte(),
+            0x02, // Input (Data,Var,Abs)
+            0x09,
+            0x31, // Usage (Y)
+            0x26,
+            (maxY and 0xFF).toByte(),
+            ((maxY ushr 8) and 0xFF).toByte(), // Logical Max (maxY)
+            0x81.toByte(),
+            0x02, // Input (Data,Var,Abs)
+            0xC0.toByte(),
+            0xC0.toByte(),
+        )
 }
