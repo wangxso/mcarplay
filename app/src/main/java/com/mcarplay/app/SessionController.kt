@@ -108,6 +108,7 @@ import com.mcarplay.app.service.ScreenPowerController
 import com.mcarplay.app.service.StreamingWifiLock
 import com.mcarplay.app.session.AttemptRegistry
 import com.mcarplay.app.session.AttemptScope
+import com.mcarplay.app.session.BluetoothDetachRequests
 import com.mcarplay.app.session.CarLifeStreamPorts
 import com.mcarplay.app.session.DashboardScreenRecovery
 import com.mcarplay.app.session.EventCommandRouter
@@ -884,6 +885,14 @@ object SessionController {
 
     /** 维护当前活跃轮次与 client -> scope 绑定（Phase 3a 并行双判前置缝，零行为变化）。 */
     private val attemptRegistry = AttemptRegistry()
+
+    /** Phase 4a-1a：两个非终态 BT 拆链请求；终态 DisconnectLive 仍直接走原 helper。 */
+    private val bluetoothDetachRequests =
+        object : BluetoothDetachRequests {
+            override fun retireBluetoothForPairingRetry() = this@SessionController.detachActiveBtSessions(eaStopReason = null)
+
+            override fun dropBluetoothAfterEndpointTimeout() = this@SessionController.detachActiveBtSessions(eaStopReason = "空端点等待超时")
+        }
 
     /** 会话级（跨轮次）取消信号：只由终态 disconnect 置位，新一轮 startConnection 换发新代次。 */
     private val sessionCancelSignal = SessionCancelSignal()
@@ -3355,7 +3364,7 @@ object SessionController {
                     ">>> [$source] 空端点等待 ${PENDING_START_SESSION_WAIT_MS / 60_000} 分钟超时——" +
                         "车机未下发 0x4301。拆掉保活链路让重连循环接管，请导出日志反馈",
                 )
-                detachActiveBtSessions(eaStopReason = "空端点等待超时")
+                bluetoothDetachRequests.dropBluetoothAfterEndpointTimeout()
             }
         }
     }
@@ -4309,7 +4318,7 @@ object SessionController {
                         // 端点未解析（无 IP）/端口未开时绝不值得断 BT（2026-10-11 踩过：
                         // mDNS 失败也触发 detach，白白拆掉车机窗口）。
                         // 这里只模拟交接后的退役状态，不结束 EA 会话。
-                        detachActiveBtSessions(eaStopReason = null)
+                        bluetoothDetachRequests.retireBluetoothForPairingRetry()
                         client = newClient()
                         if (!scope.isActive) {
                             client.close()
