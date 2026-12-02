@@ -9,6 +9,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class AirPlayLivenessMonitorTest {
@@ -261,6 +263,164 @@ class AirPlayLivenessMonitorTest {
                 assertFalse(client.livenessSnapshot().confirmedDisconnected)
             } finally {
                 client.close()
+            }
+        }
+    }
+
+    @Test
+    fun mediaStreamActivityAndDisconnectDriveLivenessWhileRtspStaysHealthy() {
+        val logs = CopyOnWriteArrayList<String>()
+        val clock = AtomicLong(1_000L)
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val client = loopbackClient(peer.port, logs)
+            client.configureLivenessForTest(nowMillis = { clock.get() }, sampleIntervalMs = 15L)
+            try {
+                assertTrue(client.reconnect())
+                assertTrue(client.record())
+                assertNotNull(peer.next())
+
+                val feedbackTicks = AtomicLong(0)
+                peer.reply = { req ->
+                    if (req.path == "/feedback") feedbackTicks.incrementAndGet()
+                    req.respond(200)
+                }
+                client.startFeedbackLoop()
+                assertEquals("/feedback", peer.next()!!.path)
+                awaitCondition(2_000L) {
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state ==
+                        AirPlayLivenessMonitor.State.HEALTHY
+                }
+
+                client.recordMediaStreamActive()
+                assertEquals(AirPlayLivenessMonitor.State.HEALTHY, client.livenessSnapshot().overallState)
+                assertEquals(
+                    AirPlayLivenessMonitor.State.HEALTHY,
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state,
+                )
+
+                // Wait for a fresh /feedback tick at t=10_000 so RTSP_FEEDBACK stays HEALTHY when MEDIA_STREAM hits 10s
+                clock.set(1_000L + 9_500L)
+                val ticksBeforeStall = feedbackTicks.get()
+                awaitCondition(2_500L) { feedbackTicks.get() > ticksBeforeStall }
+                clock.set(1_000L + 10_500L)
+                awaitCondition(2_000L) {
+                    val snap = client.livenessSnapshot()
+                    snap.channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state == AirPlayLivenessMonitor.State.HEALTHY &&
+                        snap.overallState == AirPlayLivenessMonitor.State.STALLED &&
+                        snap.dominantChannel == AirPlayLivenessMonitor.Channel.MEDIA_STREAM &&
+                        logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("overall=STALLED dominant=MEDIA_STREAM") }
+                }
+
+                // Wait for a fresh /feedback tick at t=180_500 so RTSP_FEEDBACK stays HEALTHY while MEDIA_STREAM hits 180s
+                clock.set(1_000L + 179_500L)
+                val ticksBeforeWatchdog = feedbackTicks.get()
+                awaitCondition(2_500L) { feedbackTicks.get() > ticksBeforeWatchdog }
+                clock.set(1_000L + 180_500L)
+                awaitCondition(2_000L) {
+                    val snap = client.livenessSnapshot()
+                    snap.channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state == AirPlayLivenessMonitor.State.HEALTHY &&
+                        snap.overallState == AirPlayLivenessMonitor.State.FAILED_WATCHDOG &&
+                        snap.dominantChannel == AirPlayLivenessMonitor.Channel.MEDIA_STREAM &&
+                        logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("overall=FAILED_WATCHDOG dominant=MEDIA_STREAM") }
+                }
+
+                client.recordMediaStreamDisconnected("video_ended")
+                val disconnectedSnap = client.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, disconnectedSnap.overallState)
+                assertEquals(AirPlayLivenessMonitor.Channel.MEDIA_STREAM, disconnectedSnap.dominantChannel)
+                assertTrue(disconnectedSnap.confirmedDisconnected)
+                assertEquals("video_ended", disconnectedSnap.confirmedDisconnectReason)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun mediaLivenessIgnoresUnconnectedStaleEpochStoppingAndClosedClients() {
+        val logs = CopyOnWriteArrayList<String>()
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val client = loopbackClient(peer.port, logs)
+            try {
+                // Before connect: ignored
+                client.recordMediaStreamActive()
+                assertEquals(
+                    AirPlayLivenessMonitor.State.IDLE,
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state,
+                )
+
+                assertTrue(client.reconnect())
+                val liveEpoch = client.connectionGeneration
+
+                // Stale epoch: ignored
+                client.recordMediaStreamActive(expectedEpoch = liveEpoch - 1)
+                assertEquals(
+                    AirPlayLivenessMonitor.State.IDLE,
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state,
+                )
+
+                // Stopping client: ignored
+                client.beginOrderlyStop()
+                client.recordMediaStreamActive(expectedEpoch = liveEpoch)
+                client.recordMediaStreamDisconnected("video_ended", expectedEpoch = liveEpoch)
+                assertEquals(
+                    AirPlayLivenessMonitor.State.IDLE,
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state,
+                )
+
+                // Closed client: ignored and preserves client_closed
+                client.close()
+                client.recordMediaStreamActive()
+                client.recordMediaStreamDisconnected("video_ended")
+                val closedSnap = client.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, closedSnap.overallState)
+                assertEquals("client_closed", closedSnap.confirmedDisconnectReason)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun concurrentReconnectAndCloseNeverLeavesClosedClientHealthy() {
+        val logs = CopyOnWriteArrayList<String>()
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            repeat(25) {
+                val client = loopbackClient(peer.port, logs)
+                val ready = CountDownLatch(2)
+                val go = CountDownLatch(1)
+                val reconnectThread =
+                    Thread {
+                        ready.countDown()
+                        assertTrue(go.await(2, TimeUnit.SECONDS))
+                        client.reconnect(timeoutMillis = 1_000)
+                    }
+                val closeThread =
+                    Thread {
+                        ready.countDown()
+                        assertTrue(go.await(2, TimeUnit.SECONDS))
+                        client.close()
+                    }
+                reconnectThread.start()
+                closeThread.start()
+                assertTrue(ready.await(2, TimeUnit.SECONDS))
+                go.countDown()
+                reconnectThread.join(2_000L)
+                closeThread.join(2_000L)
+                assertFalse(reconnectThread.isAlive)
+                assertFalse(closeThread.isAlive)
+
+                // Whenever close won (no current live connection), monitor must NOT remain HEALTHY
+                if (!client.isConnectionCurrent(client.connectionGeneration)) {
+                    val snap = client.livenessSnapshot()
+                    assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, snap.overallState)
+                    assertTrue(snap.confirmedDisconnected)
+                    assertEquals("client_closed", snap.confirmedDisconnectReason)
+                }
+                client.close()
+                val afterClose = client.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, afterClose.overallState)
+                assertEquals("client_closed", afterClose.confirmedDisconnectReason)
             }
         }
     }

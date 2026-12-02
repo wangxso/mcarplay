@@ -211,7 +211,6 @@ class AirPlayLivenessMonitor(
                 snapshots[ch] = evaluateChannel(ch, tracker, now)
             }
             val tcp = snapshots.getValue(Channel.TCP_CONTROL)
-            val confirmed = tcp.state == State.CONFIRMED_DISCONNECTED
             val dominant =
                 snapshots.values
                     .filter { it.state != State.IDLE }
@@ -219,6 +218,13 @@ class AirPlayLivenessMonitor(
                         compareBy<ChannelSnapshot> { effectiveSeverity(it) }
                             .thenBy { it.channel.priority },
                     )
+            val confirmedChannel =
+                when {
+                    tcp.state == State.CONFIRMED_DISCONNECTED -> tcp
+                    dominant?.state == State.CONFIRMED_DISCONNECTED -> dominant
+                    else -> null
+                }
+            val confirmed = confirmedChannel != null
             val overallState =
                 when {
                     confirmed -> State.CONFIRMED_DISCONNECTED
@@ -229,7 +235,7 @@ class AirPlayLivenessMonitor(
                 overallState = overallState,
                 dominantChannel = dominant?.channel,
                 confirmedDisconnected = confirmed,
-                confirmedDisconnectReason = if (confirmed) tcp.lastDetail else null,
+                confirmedDisconnectReason = confirmedChannel?.lastDetail,
                 channels = snapshots.toMap(),
                 stopping = stoppingIntent,
             )

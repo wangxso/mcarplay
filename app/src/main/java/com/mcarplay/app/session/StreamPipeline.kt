@@ -129,6 +129,7 @@ internal class StreamPipeline(
         screenInfo: AirPlayClient.ScreenStreamInfo,
     ): VideoSender {
         lateinit var created: VideoSender
+        val hooksVideoObserver = plan.hooks.newVideoFrameObserver()
         created =
             VideoSender(
                 host = plan.host,
@@ -141,7 +142,12 @@ internal class StreamPipeline(
                 log = { line -> ports.log(line) },
                 keepAliveWithStats = plan.keepAliveWithStats,
                 externalVideoSource = plan.externalVideoSource,
-                onVideoFrameSent = plan.hooks.newVideoFrameObserver(),
+                onVideoFrameSent = { bytes ->
+                    if (sender === created) {
+                        ports.currentClient()?.recordMediaStreamActive()
+                    }
+                    hooksVideoObserver(bytes)
+                },
                 receiverMaxFps = plan.receiverMaxFps,
                 transcodeFromStart = plan.transcodeFromStart,
                 // 车机拿走主屏（原车界面、倒车影像等）时暂停屏幕视频，归还后从新的 IDR 恢复
@@ -149,7 +155,12 @@ internal class StreamPipeline(
                 onScreenOutputSuspended = { suspended -> plan.hooks.onScreenOutputSuspended(suspended) },
                 transcodeOnGeometryMismatch = plan.transcodeOnGeometryMismatch,
                 transcodeOnAspectMismatch = plan.transcodeOnAspectMismatch,
-                onEnded = { plan.hooks.onEnded(created) },
+                onEnded = {
+                    if (sender === created) {
+                        ports.currentClient()?.recordMediaStreamDisconnected("video_ended")
+                    }
+                    plan.hooks.onEnded(created)
+                },
             )
         // 实验（issue #62，PR #78 评审 P2）：只在 VideoConfig 真正写出后判定，且尺寸变化时重新判定。
         // 观察器按 sender 各取一份，保留「最近上报尺寸」的逐 sender 语义。

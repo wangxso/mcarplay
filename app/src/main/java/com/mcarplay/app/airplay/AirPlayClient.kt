@@ -242,9 +242,42 @@ class AirPlayClient(
         nowMillis: () -> Long,
         sampleIntervalMs: Long = 1_000L,
     ) {
-        livenessMonitor = AirPlayLivenessMonitor(nowMillis)
-        livenessSampleIntervalMs = sampleIntervalMs.coerceAtLeast(1L)
-        lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
+        synchronized(this) {
+            livenessMonitor = AirPlayLivenessMonitor(nowMillis)
+            livenessSampleIntervalMs = sampleIntervalMs.coerceAtLeast(1L)
+            lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
+        }
+    }
+
+    fun recordMediaStreamActive(expectedEpoch: Long? = null) {
+        val recorded =
+            synchronized(this) {
+                val epochMatch = expectedEpoch == null || expectedEpoch == connectionEpoch
+                if (!epochMatch || sessionStopping || socket?.isClosed != false) {
+                    false
+                } else {
+                    livenessMonitor.recordMediaStreamActive()
+                    true
+                }
+            }
+        if (recorded) logLivenessTransitionIfChanged()
+    }
+
+    fun recordMediaStreamDisconnected(
+        reason: String = "media_closed",
+        expectedEpoch: Long? = null,
+    ) {
+        val recorded =
+            synchronized(this) {
+                val epochMatch = expectedEpoch == null || expectedEpoch == connectionEpoch
+                if (!epochMatch || sessionStopping || socket?.isClosed != false) {
+                    false
+                } else {
+                    livenessMonitor.recordMediaStreamDisconnected(reason)
+                    true
+                }
+            }
+        if (recorded) logLivenessTransitionIfChanged()
     }
 
     private fun logLivenessTransitionIfChanged() {
@@ -672,7 +705,16 @@ class AirPlayClient(
                         lastSentAt = now
                         val payload = ByteArray(4).also(java.security.SecureRandom()::nextBytes)
                         udp.send(java.net.DatagramPacket(payload, payload.size, address, port))
-                        livenessMonitor.recordUdpKeepAliveSent()
+                        val sentRecorded =
+                            synchronized(this) {
+                                if (isSessionAlive(epoch)) {
+                                    livenessMonitor.recordUdpKeepAliveSent()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        if (sentRecorded) logLivenessTransitionIfChanged()
                         sent++
                         if (sent <= 3 || sent % 60 == 0) {
                             log("AIRPLAY: keepAlive ping #$sent → $host:$port（间隔 ${gap}ms）")
@@ -681,7 +723,16 @@ class AirPlayClient(
                     }
                 } catch (_: InterruptedException) {
                 } catch (error: IOException) {
-                    livenessMonitor.recordUdpKeepAliveError(error.message)
+                    val errorRecorded =
+                        synchronized(this) {
+                            if (connectionEpoch == epoch && !sessionStopping) {
+                                livenessMonitor.recordUdpKeepAliveError(error.message)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    if (errorRecorded) logLivenessTransitionIfChanged()
                     log("AIRPLAY: keepAlive 结束 - ${error.message}")
                 } finally {
                     udp?.close()
@@ -713,9 +764,16 @@ class AirPlayClient(
                     while (isSessionAlive(epoch)) {
                         try {
                             val (status, body) = request("POST", "/feedback", ByteArray(0), expectedEpoch = epoch)
-                            logLivenessTransitionIfChanged()
-                            livenessMonitor.recordRtspFeedbackOk()
-                            logLivenessTransitionIfChanged()
+                            val okRecorded =
+                                synchronized(this) {
+                                    if (isSessionAlive(epoch)) {
+                                        livenessMonitor.recordRtspFeedbackOk()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            if (okRecorded) logLivenessTransitionIfChanged()
                             sent++
                             if (sent <= 6 || sent % 30 == 0) {
                                 log("AIRPLAY: feedback #$sent [$status]${if (body.isNotEmpty()) " body=${body.size}B" else ""}")
@@ -725,8 +783,16 @@ class AirPlayClient(
                                 logFeedbackBody(body)
                             }
                         } catch (error: IOException) {
-                            livenessMonitor.recordRtspFeedbackError(error.message)
-                            logLivenessTransitionIfChanged()
+                            val errorRecorded =
+                                synchronized(this) {
+                                    if (connectionEpoch == epoch && !sessionStopping) {
+                                        livenessMonitor.recordRtspFeedbackError(error.message)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            if (errorRecorded) logLivenessTransitionIfChanged()
                             break
                         }
                         try {
@@ -788,19 +854,17 @@ class AirPlayClient(
         val threads =
             synchronized(this) {
                 sessionStopping = true
+                livenessMonitor.recordOrderlyStopping("orderly_stop")
                 listOfNotNull(feedbackThread, keepAliveThread).also {
                     feedbackThread = null
                     keepAliveThread = null
                 }
             }
         threads.forEach(Thread::interrupt)
-        livenessMonitor.recordOrderlyStopping("orderly_stop")
         logLivenessTransitionIfChanged()
     }
 
     fun close() {
-        livenessMonitor.recordTcpConfirmedDisconnect("client_closed")
-        logLivenessTransitionIfChanged()
         initialSetupWritten.set(false)
         sessionSetupAccepted = false
         screenStreamUuid = null
@@ -814,6 +878,7 @@ class AirPlayClient(
                 closingConnections++
                 connectionEpoch++
                 sessionStopping = true
+                livenessMonitor.recordTcpConfirmedDisconnect("client_closed")
                 recordAttempt?.complete(false)
                 recordAttempt = null
                 sessionUri = null
@@ -832,6 +897,7 @@ class AirPlayClient(
                 }
             }
         try {
+            logLivenessTransitionIfChanged()
             // 只在本轮真发过 MIB3 突发时记录，避免给 DiPlay 隧道/老会话刷无用行。
             endingLink?.takeIf { it.mib3BurstSent }?.let { link ->
                 log("IAPLINK: MIB3 订阅汇总 " + link.mib3SubscriptionSummary())
@@ -3278,6 +3344,9 @@ class AirPlayClient(
                                 activeHost = addressLiteral(address)
                                 initialSetupWritten.set(false)
                                 sessionStopping = false
+                                livenessMonitor.resetForNewConnection()
+                                livenessMonitor.recordTcpConnected()
+                                lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
                                 true
                             }
                         }
@@ -3286,9 +3355,6 @@ class AirPlayClient(
                         return false
                     }
                     if (port != target.airPlayPort) endpoint = endpoint.copy(airPlayPort = port)
-                    livenessMonitor.resetForNewConnection()
-                    livenessMonitor.recordTcpConnected()
-                    lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
                     logLivenessTransitionIfChanged()
                     startLivenessSampler(connectEpoch)
                     log("AIRPLAY: TCP 已连通 $activeHost:$port（本机 ${newSocket.localAddress.hostAddress}）")
@@ -3560,8 +3626,16 @@ class AirPlayClient(
                 }
             if (waiting != null) {
                 failPendingResponses(waiting, "控制通道读线程结束")
-                if (!sessionStopping) {
-                    livenessMonitor.recordTcpConfirmedDisconnect("peer_closed")
+                val recordedPeerClose =
+                    synchronized(this) {
+                        if (socket === client && !sessionStopping) {
+                            livenessMonitor.recordTcpConfirmedDisconnect("peer_closed")
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                if (recordedPeerClose) {
                     logLivenessTransitionIfChanged()
                     onControlChannelClosed?.invoke()
                 }
