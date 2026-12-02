@@ -66,6 +66,69 @@ object DisplayGeometry {
         val normalizedY: Double,
     )
 
+    data class ShadowDiff(
+        val legacyWidth: Int?,
+        val legacyHeight: Int?,
+        val resolved: ResolutionResult?,
+        val diffs: List<String>,
+    )
+
+    /**
+     * C4-2 observe-only comparison between [resolve] and legacy `displays[0]` negotiation.
+     * Returns semantic diff tags without changing any active stream or touch path.
+     */
+    fun compareShadow(
+        input: DisplayInput?,
+        legacyWidth: Int? = null,
+        legacyHeight: Int? = null,
+        panelHeightMismatch: Boolean = false,
+    ): ShadowDiff {
+        if (input == null) {
+            return ShadowDiff(
+                legacyWidth = legacyWidth,
+                legacyHeight = legacyHeight,
+                resolved = null,
+                diffs = if (panelHeightMismatch) listOf("missing_display", "panel_mismatch") else listOf("missing_display"),
+            )
+        }
+        val resolved = resolve(input)
+        val swapped = resolved.effectiveRotationDegrees == 90 || resolved.effectiveRotationDegrees == 270
+        val effPixelW = if (swapped) input.pixelHeight else input.pixelWidth
+        val effPixelH = if (swapped) input.pixelWidth else input.pixelHeight
+
+        val diffs = ArrayList<String>()
+        if (resolved.squaredWidth != effPixelW || resolved.squaredHeight != effPixelH) {
+            diffs += "non_square_pixels"
+        }
+        if (resolved.effectiveRotationDegrees != 0) {
+            diffs += "rotation"
+        }
+        resolved.activeViewArea?.let { area ->
+            if (area.originX != 0 ||
+                area.originY != 0 ||
+                area.width != resolved.squaredWidth ||
+                area.height != resolved.squaredHeight
+            ) {
+                diffs += "view_area_subset"
+            }
+        }
+        if (legacyWidth != null &&
+            legacyHeight != null &&
+            (legacyWidth != resolved.squaredWidth || legacyHeight != resolved.squaredHeight)
+        ) {
+            diffs += "legacy_size_diff"
+        }
+        if (panelHeightMismatch) {
+            diffs += "panel_mismatch"
+        }
+        return ShadowDiff(
+            legacyWidth = legacyWidth,
+            legacyHeight = legacyHeight,
+            resolved = resolved,
+            diffs = diffs,
+        )
+    }
+
     fun hasValidPhysicalSize(
         widthMm: Double?,
         heightMm: Double?,
