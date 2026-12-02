@@ -2295,7 +2295,14 @@ object SessionController {
     /** 会话已建立且投影就绪、但音频尚未启动时，动态补启（投影授权晚于连接的场景）。 */
     @Synchronized
     fun maybeStartAudioNow(context: Context) {
-        audioChannelStarter.maybeStartAudioNow(context)
+        if (audioChannelStarter.maybeStartAudioNow(context)) {
+            val carLife = currentCarLifeSession ?: return
+            val scope = attemptRegistry.activeScope() ?: return
+            val ctx = appContext ?: return
+            if (!MediaPrefs.autoPlayOnConnect(ctx)) return
+            appendLog("AUTO-PLAY: 中途开启声音——等待音频桥就绪后补做自动起播")
+            armAutoPlayBehavior(carLife, scope)
+        }
     }
 
     /** 启动音频并在成功后补 RECORD；连接、动态补启和仲裁重试三条入口共用。 */

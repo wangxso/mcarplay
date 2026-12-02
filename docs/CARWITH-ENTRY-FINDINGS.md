@@ -1,5 +1,34 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-01 奔驰 MB_E-P-4：视频稳定、会话中开声 0 PCM、回主屏后无 `requestUI`
+
+- **来源：** 车主报告 `mcarplay-log-20261201-063621-686c6d96-diagnostics.txt`（报告不入库）。应用
+  `0.1.7 (1070000)` standard/release，APK SHA-256 `b0dd9005…`；手机 Xiaomi 24031PN0DC / Android 17 /
+  SDK 37，CarWith `4.0.23-20261016 (104000023)`、CarLife `8.8.5 (274)`；接收端
+  `Mercedes-Benz / MB_E-P-4`、AirPlay `480.7.4`，手动选择奔驰 MB_E 预设。
+- **视频链路正常：** `VIDEO_INIT_DONE 1624x1278@30`，约 113 秒会话发送 2181 帧、19 个 IDR，队满丢帧 0、
+  输出健康看门狗无停滞。06:35:48 车机以 `changeModes` 收回主屏后门控按预期暂停视频，最终由用户手动
+  `USER_STOP`，不是连接或解码掉线。
+- **声音止于 CarWith 上游：** 06:34:40 会话中动态开启声音，AirPlay 音频以
+  `type=102 media AAC-LC 48 kHz` SETUP 返回 200，同步包与外部 PCM 发送端均已启动；但整轮没有
+  `CARWITH_AUDIO_FORMAT`，`nativeAudioChunks=0`、`audioPacketsSent=0`。也就是说 CarWith 的 9240
+  没有送来任何 PCM，问题不在 AirPlay 编码、RTP 发包或车机音量。车机音量查询返回 501、随后下发音量
+  `-25.0 dB` 得到 456，也不能解释 0 个源帧。
+- **确认的本地缺口：** 连接时选择仅视频，因此上车自动播放按原逻辑打印
+  `本次连接未开启车机侧声音，不主动起播` 后永久跳过；06:34:40 再开声音时只建立 AirPlay 音频流，
+  没有补做 CarWith 媒体开始键。现已让动态音频启动返回“是否真正起播”，成功时对当前正式 CarWith 会话
+  补做同一套自动起播（仍遵守「上车自动播放音乐」开关）。定向 `AudioChannelStarterTest` 与源码契约测试
+  通过；完整离线验证另有 standard JVM 2038 项、remote bridge 25 项（均 0 失败/跳过）、
+  `spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug`。仍需实车确认按媒体开始键后
+  CarWith 是否产生 PCM。
+- **返回车机不是丢事件：** 06:35:48 车机发 `changeModes` 收回主屏，应用在 06:35:48.570 记录
+  `screenSuspended=true` 并暂停视频；直到 06:36:15.205 手动断开的约 27 秒内，事件统计始终没有新的
+  `requestUI`（首轮唯一一次在 06:34:30）。因此本报告不能证明“车机图标已点击但应用未处理”，也不能
+  证明主屏流重建失败；要验证重进，必须在车机主页点 CarPlay 图标后立即导出报告，确认是否出现
+  `requestUI`。若仍未出现，问题在车机侧未发出回屏事件，而不是 `ScreenOwnership` 的重建路径。
+- **证据边界：** 本报告证明的是“AirPlay 音频流已建立但 CarWith 源无 PCM”和“车机未发 `requestUI`”，
+  不证明动态自动起播修复已在车上解决声音，也不证明奔驰 MB_E 的重进问题已修复。
+
 ## 2026-11-27：自绘 UI 地图退出后的 Dock 恢复（#142）
 
 - 设备：小米 15（Android 17 / HyperOS 4.0.4.0），欧拉 03 原车无线 CarPlay；同本文实车记录中的 CarWith 4.0.23、CarLife 8.8.5，本轮使用自绘 UI。测试包为 `0.1.7.27`，不包含 #143 的网络试验。

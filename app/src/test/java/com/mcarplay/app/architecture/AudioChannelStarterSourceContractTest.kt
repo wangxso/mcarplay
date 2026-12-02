@@ -358,7 +358,11 @@ class AudioChannelStarterSourceContractTest {
     @Test
     fun s02AllFacadesAndInitialPolicyRemainAtOriginalEntrypoints() {
         contains(controller, "@Synchronized\n    fun maybeStartAudioNow(context: Context)")
-        contains(body(controller, "maybeStartAudioNow"), "audioChannelStarter.maybeStartAudioNow(context)")
+        contains(
+            body(controller, "maybeStartAudioNow"),
+            "if (audioChannelStarter.maybeStartAudioNow(context)) {",
+        )
+        contains(body(controller, "maybeStartAudioNow"), "armAutoPlayBehavior(carLife, scope)")
         contains(
             body(
                 controller,
@@ -404,7 +408,7 @@ class AudioChannelStarterSourceContractTest {
                 starter,
                 "maybeStartAudioNow",
             ),
-            "startAudioAndRecord(context, client, secret, session.host,",
+            "return startAudioAndRecord(context, client, secret, session.host,",
         )
         val scCode = code(controller)
         assertFalse(scCode.contains("activeAudioProfile"))
