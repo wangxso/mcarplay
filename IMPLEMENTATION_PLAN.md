@@ -151,6 +151,8 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
   离线改进评估与落地：① `Iap2LinkEngine` 在可靠流（RFCOMM / TCP）且与慢 MFi/慢 RTSP `SETUP` 共用写锁的架构下不能照搬对端 SYN 的 `500 ms` 短重传预算，保持 `4_000 ms × 4` 不变，并在 `Iap2LinkEngineTest` 新增 3 项回归单测锁死边界；② `tools/analyze_diagnostics.py` 新增 `--align-end` 多报告断链反向对齐与最小方差分析（默认剔除 `USER_STOP`/`SUPERSEDED`/`NONE`/`ENDPOINT_PENDING`，单报告无参数输出结构不变），同步更新 `tools/test_analyze_diagnostics.py`（+3 项）与 `docs/DIAGNOSTICS.md`；③ 多地址 Happy Eyeballs 竞速与非 MIB3 额外订阅应答留待自有支持报告确认同款现象后再评估。
   本地门禁通过：standard JVM 单测 1,968 项、remote bridge 单测 25 项、Python 工具 90 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 全部 0 失败 / 0 错误 / 0 跳过；外部项目实车观察不作为本项目兼容性证据。
 
+- **11 月 27 日自绘车机 UI（实验，移植至含 #140 的 `dev`）：** 复用媒体进度和混音，接入触控、返回车机及会话收尾；补上双虚拟屏释放、启动失败诊断和独立导航静音回退。1920×1080 分屏保留此前分支验证的调整；本次移植仍待实车复测。两种画面来源沿用 `dev` 的手机流量默认值。
+
 - **11 月 26–27 日会话编排层重构 Phase 3b（`dev` @ `9ac1b4c` / #135，对照 `main` @ `df4c81d` 完成 T2 实车与台架验收）：**
   本地完整门禁通过：standard JVM 单测 1,859 项、remote bridge 单测 25 项、Python 工具 87 项、Node debug-bridge 20 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 全部 0 失败 / 0 错误 / 0 跳过。
   使用同签名构建（`main` `b3479555` vs `dev` `2b57844b`）在 Xiaomi `2509FPN0BC`（Android 17 / HyperOS `V816` / CarWith `4.0.23-20261016` / CarLife `8.8.5`）完成跨接收端回归（报告脱敏归档在仓库外）：

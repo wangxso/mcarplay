@@ -28,6 +28,9 @@ import com.mcarplay.app.diagnostics.AutoConnectTraceStage
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.i18n.AppLanguage
+import com.mcarplay.app.settings.VideoSource
+import com.mcarplay.app.settings.VideoSourcePrefs
+import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
 
@@ -208,6 +211,12 @@ class CarPlayService : Service() {
                     cancelBeforeSession("manual_stop_cooldown")
                     return@run
                 }
+                if (VideoSourcePrefs.get(app) == VideoSource.DASHBOARD &&
+                    ShizukuGate.state(app) != ShizukuGate.State.READY
+                ) {
+                    cancelBeforeSession("dashboard_shizuku_unavailable")
+                    return@run
+                }
                 SessionController.ensure(app)
                 if (!stillAllowed()) {
                     cancelBeforeSession("during_session_init")
@@ -221,7 +230,11 @@ class CarPlayService : Service() {
                 // AirPlay 会话又带音频（issue #55）。
                 automaticAudioDefault(SessionController.isSessionRunning()) {
                     stillAllowed() &&
-                        (CarLifeLauncher.isAvailable(app) || acquireProjectionSilently())
+                        if (VideoSourcePrefs.get(app) == VideoSource.DASHBOARD) {
+                            mediaProjection != null
+                        } else {
+                            CarLifeLauncher.isAvailable(app) || acquireProjectionSilently()
+                        }
                 }?.let { SessionController.audioEnabledForSession = it }
                 if (!stillAllowed()) {
                     cancelBeforeSession("after_audio_setup")

@@ -290,9 +290,11 @@ class AttemptScopeWiringTest {
         )
         assertTrue(
             component.contains(
-                "if (!canRestore() || currentFormalSession() !== carLife() || sender !== replacement)",
+                "if (!canRestore() || !sourceIsCurrent() || sender !== replacement)",
             ),
         )
+        assertTrue(component.contains("dashboard.isCurrent()"))
+        assertTrue(component.contains("!port.isClientCancelled(client)"))
         assertEquals(
             "事件通道 guard 必须留在 router，且只保留一处",
             1,

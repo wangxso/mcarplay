@@ -1,11 +1,13 @@
 package com.mcarplay.app.media
 
 import android.content.ComponentName
+import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.view.KeyEvent
 import com.mcarplay.app.carlife.CarWithNotificationProbe
 
 /**
@@ -261,6 +263,8 @@ internal fun playbackPositionAnchor(
         ?: sampledAtMs
 
 /** 全局「正在播放」状态（本进程内共享）。 */
+internal enum class PlayerResumeStatus { PLAY_SENT, NO_SESSION, NOT_READY, NO_ACCESS }
+
 object MediaSessionsState {
     /** 日志出口（界面启动时接到主界面日志）。 */
     @Volatile
@@ -351,5 +355,82 @@ object MediaSessionsState {
 
     fun requestResync() {
         resyncHook?.invoke()
+    }
+
+    /**
+     * A dashboard cold start must target the saved player's package, never a different active
+     * session. Permission failures are distinct from a player that still needs to be opened.
+     */
+    internal fun tryResumePlayer(
+        context: Context,
+        playerPackage: String,
+        isActive: () -> Boolean,
+    ): PlayerResumeStatus {
+        if (!isActive()) return PlayerResumeStatus.NOT_READY
+        return try {
+            val manager = context.getSystemService(MediaSessionManager::class.java) ?: return PlayerResumeStatus.NO_ACCESS
+            val controllers =
+                manager
+                    .getActiveSessions(MediaListenerService.componentName(context))
+                    .filter { it.packageName == playerPackage }
+            if (controllers.isEmpty()) return PlayerResumeStatus.NO_SESSION
+            val states = controllers.map { it to it.playbackState }
+            if (states.any { (_, state) -> state?.state == PlaybackState.STATE_PLAYING || state?.state == PlaybackState.STATE_BUFFERING }) {
+                return PlayerResumeStatus.PLAY_SENT
+            }
+            val controller =
+                states
+                    .firstOrNull { (_, state) ->
+                        state != null && state.actions and (PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE) != 0L
+                    }?.first ?: return PlayerResumeStatus.NOT_READY
+            if (!isActive()) return PlayerResumeStatus.NOT_READY
+            controller.transportControls.play()
+            PlayerResumeStatus.PLAY_SENT
+        } catch (_: SecurityException) {
+            PlayerResumeStatus.NO_ACCESS
+        } catch (_: RuntimeException) {
+            PlayerResumeStatus.NOT_READY
+        }
+    }
+
+    /** Send controls to the session whose track is shown in the dashboard card. */
+    internal fun controlCurrentPlayer(
+        context: Context,
+        keyCode: Int,
+    ): Boolean {
+        val playerPackage = nowPlaying?.pkg ?: return false
+        return runCatching {
+            val sessions = context.getSystemService(MediaSessionManager::class.java) ?: return false
+            val controller =
+                sessions.getActiveSessions(MediaListenerService.componentName(context)).firstOrNull { it.packageName == playerPackage }
+                    ?: return false
+            val actions = controller.playbackState?.actions ?: return false
+            val controls = controller.transportControls
+            when (keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    if (actions and PlaybackState.ACTION_PLAY == 0L) return false
+                    controls.play()
+                }
+
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    if (actions and PlaybackState.ACTION_PAUSE == 0L) return false
+                    controls.pause()
+                }
+
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                    if (actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS == 0L) return false
+                    controls.skipToPrevious()
+                }
+
+                KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                    if (actions and PlaybackState.ACTION_SKIP_TO_NEXT == 0L) return false
+                    controls.skipToNext()
+                }
+
+                else -> return false
+            }
+            logSink?.invoke("MEDIA: 车机音乐卡片指令 key=$keyCode → $playerPackage")
+            true
+        }.getOrDefault(false)
     }
 }
