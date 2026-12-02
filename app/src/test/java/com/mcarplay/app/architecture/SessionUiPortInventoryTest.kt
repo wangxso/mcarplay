@@ -83,6 +83,7 @@ private object SourceUiPortInventory {
 
     val HINT_WRITES =
         listOf(
+            UiWriteSite(CONTROLLER, "startConnection", "ui.hint { t(R.string.car_dashboard_unavailable) }"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_tap_phone_on_receiver_hint, name) }"),
             UiWriteSite(JOINER, "waitForWifiEnabled", "ui.hint { t(R.string.sc_turn_on_wifi) }"),
@@ -95,6 +96,7 @@ private object SourceUiPortInventory {
                     "else { t(R.string.sc_audio_profile_rejected) } }",
             ),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.sc_record_unconfirmed) }"),
+            UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.car_dashboard_unavailable) }"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.sc_setup_rejected_hint) }"),
             UiWriteSite(JOINER, "waitForManualWifiThenContinue", "ui.hint { t(R.string.sc_not_joined_hint, wifi.ssid) }"),
         )
@@ -442,12 +444,12 @@ class SessionUiPortInventoryTest {
         assertEquals(46, SourceUiPortInventory.PHASE_WRITES.size)
         assertEquals(46, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
 
-        assertEquals(6, controllerProductionHint)
+        assertEquals(8, controllerProductionHint)
         assertEquals(3, joinerProductionHint)
         assertEquals(1, controllerBridgeHint)
         assertEquals(0, joinerParenHint)
-        assertEquals(9, SourceUiPortInventory.HINT_WRITES.size)
-        assertEquals(9, controllerProductionHint + joinerProductionHint)
+        assertEquals(11, SourceUiPortInventory.HINT_WRITES.size)
+        assertEquals(11, controllerProductionHint + joinerProductionHint)
 
         assertEquals(2, controllerSsidCount)
         assertEquals(0, joinerSsidCount)

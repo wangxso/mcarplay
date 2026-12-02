@@ -1,80 +1,8 @@
-# mcarplay：通用无线 CarPlay 发射端实施计划
+# mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-02
+更新：2026-12-02。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
-长期目标是构建一个**面向 Android 的高兼容、可自适应、可持续演进的通用无线 CarPlay
-发射端**，而不仅仅是一个 CarWith 转 CarPlay 工具。CarWith 是当前主要内容源，其原生媒体
-通过本机 CarLife 通道读取；发送端协议、连接生命周期、兼容引擎和显示几何是长期核心能力。
-
-首版及当前已发布范围仍是：手机内发起连接、CarWith 画面、车机扬声器声音和车机触控回传。
-车机麦克风、通话和语音上行不在当前承诺内。未在真实车机验证前，不声明任何车型“已适配”。
-
-## 当前基线（2026-12-02）
-
-| 项 | 当前值 |
-| --- | --- |
-| 正式发布 | `v0.1.7`，2026-11-30 |
-| `origin/dev` | `d7fc19d`，2026-12-01 |
-| R 轨道 | Phase 0–3c 已完成；Phase 4a-1a 为 PR #162，OPEN / MERGEABLE，尚未合并 |
-| Phase 4a 当前门槛 | 补齐 #162 的 T1 台架证据并合并 4a-1a |
-| Phase 4a 下一片 | 4a-1b：`ConnectionSession`、`Attempt`、身份委托与生命周期接入 |
-| Phase 4b/4c | 未开始 |
-| C 轨道 P0 | C0 zero-retry 回归审计、C1-1 SYN 参数真值表 |
-| C1–C4 | 待按 #164 拆分独立子 issue/PR；不得与 R 轨道共享行为变更 PR |
-| 最近设备证据 | CarWith AVD 矩阵 2026-11-04；台架/奇瑞手动路径 2026-10-31 |
-| 最近代码收敛 | 自动连接与日夜模式联动于 2026-12-01 合入；自动连接尚无完整锁屏/实车验收，日夜模式尚无实车验收 |
-
-> “已实现”表示存在对应代码路径，不代表所有接收端均已验证。本文件记录已实施事实与证据；
-> 唯一总路线图、依赖和完成条件由 [#164](https://github.com/wangxso/mcarplay/issues/164)
-> 维护，架构契约由 [docs/ARCHITECTURE-REFACTOR.md](docs/ARCHITECTURE-REFACTOR.md) 维护。
-> 本次文档修订未重新运行 Gradle、协议回放或实车测试。
-
-## 长期目标与架构
-
-目标不是复制 iPhone 私有资产，而是复刻其通用协议机制，让未知接收端尽可能减少因发送端
-实现差异导致的兼容问题：
-
-1. **协议行为接近 iPhone**：iAP2 窗口与容错、AirPlay 能力声明、认证顺序、保活、双栈发现、显示和触控协议。
-2. **能力自适应**：识别接收端身份和能力，生成策略，有界探测与回退，记忆已验证配置；不再默认要求每台新车增加一个 `VehiclePreset`。
-3. **生命周期可靠**：一次用户连接、一轮 endpoint 尝试、确定的资源所有权与取消机制，解决旧连接干扰、断链残留和重连失败。
-4. **媒体与几何统一**：视频尺寸、画布、物理尺寸、HID 坐标和 CarWith 源画面使用同一套几何模型，减少黑屏、裁切、拉伸和触控偏移。
-5. **研发自动化**：Agent 实施、协议回放、架构测试、独立审查和设备验收分层，实车证据始终独立。
-
-```mermaid
-flowchart TB
-    subgraph SOURCES["内容源层"]
-        CW["CarWith（当前）"]
-        CL["CarLife（未来）"]
-        OT["其他内容源（未来）"]
-    end
-    subgraph SENDER["Universal CarPlay Sender"]
-        MI["统一媒体源接口"]
-        CS["ConnectionSession<br/>状态机 · AttemptRunner · 生命周期"]
-        CE["自适应兼容引擎<br/>ReceiverProfile · Resolver · Memory"]
-        PROTO["iAP2 | AirPlay | Network | Media"]
-        GEO["DisplayGeometry / HID Mapping"]
-        DIAG["诊断 · 回归 · 协议回放"]
-    end
-    subgraph RECEIVERS["无线 CarPlay 接收端"]
-        OEM["原厂车机"]
-        AFTER["后装车机"]
-        SOFT["软件接收端"]
-    end
-    CW --> MI
-    CL -.-> MI
-    OT -.-> MI
-    MI --> CS
-    CS --> CE
-    CE --> PROTO
-    PROTO --> GEO
-    GEO --> OEM
-    GEO --> AFTER
-    GEO --> SOFT
-    DIAG -. 横切能力 .-> CS
-
-    classDef future stroke-dasharray: 6 4,stroke:#8a8a8a,color:#666666;
-    class CL,OT future;
-```
+首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
 实线 CarWith 是当前范围；虚线内容源是未来扩展点，不属于 #164 当前承诺。即使以后更换内容源，
 CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线中的 `CarLife` 指未来直接接入的
@@ -154,6 +82,12 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 ## 实施记录（倒序）
 
+- **12 月 2 日奇瑞蓝牙首次识别排查（固件静态核对，待同车抓包）：** iOS 26.0 的 CarPlay Gateway 分支追加 `2d8d2466…`，
+  手机侧现有 SDP 已注册该能力 UUID 和 `…cafe`。抓包摘要现在标识 WiAP 角色、Classic EIR 中的 `0xFC94` 和 SDP PnP 厂商字段，
+  方便将手机的命令及回复与车机的识别结果对照。艾瑞泽 8 雅仍缺车机对手机的 SDP 查询及该轮车机识别结果。
+  standard JVM 单测 2,097 项、remote bridge 单测 25 项、`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。
+  [固件核对与对照步骤](docs/ARRIZO8-PROTOCOL-REGRESSION.md#蓝牙首次识别2026-12-02)
+
 - **12 月 1 日 CarWith 日夜模式联动（#139，静态取证，未实车验证）：**
   从 AirPlay `/info nightMode` 与接收端 `/command setNightMode` 取得日/夜信号，经 CarLife
   `0x18078`（`CarlifeThemeChange.themeModes`，0=日、1=夜）触发 CarWith 的
@@ -216,6 +150,8 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
   `docs/ORANGECAR-RESEARCH-2026-11-28.md`：明确有线 USB OTG 角色翻转与内核 `cdc_ncm`/LPM 补丁不适用于免 root 安卓手机；梳理本仓库已覆盖的共享层机制（`0xAA05` 免芯片自报、`et=1` + AES-128-CTR 零密钥连续流、已存信任优先 `pair-verify` 与 `MAX_PEERS` 熔断、RTSP 按 `CSeq` 异步派发、`TimingServer` 早于 `SETUP` 启动、`ModeArbiter` 资源仲裁、HID 描述符动态解析及大端 PCM）以及不可照搬到无线场景的 4 条单车/有线结论（仅走 `fe80::`、`_carplay-ctrl` `srcvers=566.25.21` 与不等邀请、`0x0007` 硬门控、固定 32B MFi 挑战）。
   离线改进评估与落地：① `Iap2LinkEngine` 在可靠流（RFCOMM / TCP）且与慢 MFi/慢 RTSP `SETUP` 共用写锁的架构下不能照搬对端 SYN 的 `500 ms` 短重传预算，保持 `4_000 ms × 4` 不变，并在 `Iap2LinkEngineTest` 新增 3 项回归单测锁死边界；② `tools/analyze_diagnostics.py` 新增 `--align-end` 多报告断链反向对齐与最小方差分析（默认剔除 `USER_STOP`/`SUPERSEDED`/`NONE`/`ENDPOINT_PENDING`，单报告无参数输出结构不变），同步更新 `tools/test_analyze_diagnostics.py`（+3 项）与 `docs/DIAGNOSTICS.md`；③ 多地址 Happy Eyeballs 竞速与非 MIB3 额外订阅应答留待自有支持报告确认同款现象后再评估。
   本地门禁通过：standard JVM 单测 1,968 项、remote bridge 单测 25 项、Python 工具 90 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 全部 0 失败 / 0 错误 / 0 跳过；外部项目实车观察不作为本项目兼容性证据。
+
+- **11 月 27 日自绘车机 UI（实验，移植至含 #140 的 `dev`）：** 复用媒体进度和混音，接入触控、返回车机及会话收尾；补上双虚拟屏释放、启动失败诊断和独立导航静音回退。1920×1080 分屏保留此前分支验证的调整；本次移植仍待实车复测。两种画面来源沿用 `dev` 的手机流量默认值。
 
 - **11 月 26–27 日会话编排层重构 Phase 3b（`dev` @ `9ac1b4c` / #135，对照 `main` @ `df4c81d` 完成 T2 实车与台架验收）：**
   本地完整门禁通过：standard JVM 单测 1,859 项、remote bridge 单测 25 项、Python 工具 87 项、Node debug-bridge 20 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 全部 0 失败 / 0 错误 / 0 跳过。

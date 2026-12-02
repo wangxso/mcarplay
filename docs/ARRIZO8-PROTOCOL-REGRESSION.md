@@ -1,6 +1,6 @@
 # 艾瑞泽 8：协议报告适用性与回归矩阵
 
-更新：2026-11-06。本文把用户提供的固件/协议报告转换为 mcarplay **手机发送端**的检查点和测试项。
+更新：2026-12-02。本文把用户提供的固件/协议报告转换为 mcarplay **手机发送端**的检查点和测试项。
 报告中的真 iPhone 成功会话是接收端行为参考；本轮仅做源码核对和离线测试，没有新增 MCarPlay 实车验收。
 
 ## 对当前链路的帮助
@@ -44,6 +44,47 @@ MCU 为 `M1E_IC2172_18_01_41.11_250609_R`，与仓库已有艾瑞泽 8 证据的
 - 本轮没有 pcap、pair HTTP body、plist/TLV 原始材料；新增数据包、声明清单、凭据和时间线是合成数据，不能称为逐字节实车回放。
 - 2172/2182 的 SOC payload 相同，但 MCU/型号不同，且均早于当前车机版本；不导入固件或第三方 APK，不将旧库替换到当前环境。
   USB 驱动、`StartWiredCarPlay` 仅为 B 级设计能力，本轮有线实测状态仍为“未验证”，无线失败也没有自动切 USB 的证据。
+
+## 蓝牙首次识别（2026-12-02）
+
+`iPhone18,3` 的 iOS 26.0 `23A341` 中，`bluetoothd`（SHA-256 `fe004304e935…`）在同一个 EIR 构造流程里
+按条件追加以下 UUID。几段代码依次执行并共享写入位置，部分分支共用条件，无法用一个四选一的模式表示。
+
+| 固件中的分支日志 | 此分支追加的 UUID | 日志引用地址 |
+| --- | --- | --- |
+| `Advertising LE CarPlay` | 16 位 `0xFC94` | `0x10059edf4` |
+| `Advertising WiAP` | `00000000-deca-fade-deca-deafdecacafe`、`02030302-1d19-415f-86f2-22a2106a0a77` | `0x10059efb0` |
+| `Advertising WiAP Sink and Classic CarPlay` | `00000000-deca-fade-deca-deafdecacaff`、`ec884348-cd41-40a2-9727-575d50bf1fd3` | `0x10059f090` |
+| `Advertising  CarPlay Gateway` | `2d8d2466-e14d-451c-88bc-7301abea291a` | `0x10059f178` |
+
+- 手机侧已注册 `…cafe` 与 `2d8d2466…`。`…cafe` 承载 iAP2，`2d8d2466…` 声明能力。两个 WiAP v2 注册错误字符串
+  分别来自不同角色的实现，车机报告里的 `ec884348…` 对应上表的 Sink 分支。Android 公共 RFCOMM API 接收服务名和服务 UUID，
+  EIR 载荷由系统蓝牙管理。[PhoneSdpRecords](../app/src/main/java/com/mcarplay/app/bt/PhoneSdpRecords.kt)
+- `DeviceIdVendorSource`、`DeviceIdVendor`、`AppleDevFeatures`、`GAPAFlags` 在 `bluetoothd` 中有设备属性读写引用，
+  如 `0x10041a794`、`0x10041a7ac`、`0x10041a804` 和 `0x10041aa74`。要验证奇瑞会不会读取其中的字段，需要车机查询和回复。
+  标准 SDP Device ID 的服务类为 PnP Information (`0x1200`)，`VendorID` (`0x0201`) 与 `VendorIDSource` (`0x0205`) 一起解释。
+  `VendorIDSource=0x0001` 使用蓝牙 SIG 公司编号，`0x004C` 在该编号空间代表 Apple。
+- `carkitd`（同构建，SHA-256 `b118befc306d…`）在 `0x100010c1c` 把蓝牙标识置空，`0x100010d48` 仍转交原来的
+  `wirelessCarPlayAvailable` 布尔对象。`0x100030654` 有显式传 `kCFBooleanFalse` 的调用路径。mcarplay 的 `0x4300`
+  发送组 1 的 `available=1` 与本机蓝牙标识。`0x1D01` 是车机回给手机的 IdentificationInformation，手机的响应为 `0x1D02`。
+  Wireless CarPlay transport component 属于车机身份声明。两条消息都在 RFCOMM 建链后出现。
+  [Iap2SenderSession](../app/src/main/java/com/mcarplay/app/iap2/Iap2SenderSession.kt#L1086)
+- 10 月 31 日一台艾瑞泽 8 在临时增加 `2d8d2466…` 公告并配对后，`isSupportCarplay()` 由 `false` 变为 `true`，随后由车机回连
+  `…cafe`，经 `0x5703` 和 mDNS 出画。11 月 2 日另一台「雅」三轮本机均注册成功，仍未观察到车机回连。现有报告缺少该车的识别结果和
+  车机读取手机侧 SDP 的记录，无法判断它用到了哪项 EIR 或 SDP 证据，也无法确认车机缓存或 denylist 的影响。
+  [实车记录](CARWITH-ENTRY-FINDINGS.md)
+- 用户终止连接时，两条本机记录随监听一起撤销。`disableBluetooth` 属于 SETUP 之后让车机关闭其蓝牙的可选命令。直接熄火后
+  车机可能保持蓝牙关闭，该设置默认关闭。
+
+同一台车机的下一次对照，从扫描前开始抓 Android 蓝牙 HCI 日志，同时记下配对状态、车机是否显示无线入口、点选时刻及是否发起
+RFCOMM。拿成功轮（如可取得的真 iPhone 车机侧记录）和失败轮比较。[蓝牙抓包说明](DIAGNOSTICS.md#bluetooth-capture-analysis-btsnoop)
+
+1. 按时间找本机 Write EIR 是否出现 `2d8d2466…` 和 `…cafe`。`0xFC94` 是这条 Classic EIR 命令里可观察的 UUID，BLE 广播需另有观测。
+2. 核对 `对端查本机` 的 SDP 查询模式、是否续传完、回复中的服务类、PnP 厂商及来源。手机侧抓包记录命令和本机发出的回复，
+   以同一时段车机 `isSupportCarplay()` 或界面结果核对接收侧判定。
+3. 用 `BT-DIAG` 中 `event=INCOMING` 的 `service=IAP2` 或 `service=CARPLAY` 核对车机连的是哪条记录。`…cafe` 回连后再看 `0x1D01`、
+   `0x5703`、`0x4300` 和 `0x4301`。若已发 `0x4300` 却迟迟无 `0x4301`，结合车机声明的消息清单，核对 `0x4300` 中的本机标识
+   是否为该次 RFCOMM 对端看到的手机地址。
 
 ## 断开后约 20 秒崩溃：机制、候选与验收
 

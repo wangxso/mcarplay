@@ -46,6 +46,7 @@ class AudioChannelStarterTest {
         var claimHook: () -> Unit = {}
         var setupHook: (AudioProfile) -> AudioSetup? = { AudioSetup(123, 40000, 40001, byteArrayOf(9), 44_100) }
         var recordHook: () -> Boolean = { true }
+        val mediaActiveGenerations = mutableListOf<Long>()
     }
 
     private class FakeSender {
@@ -259,6 +260,14 @@ class AudioChannelStarterTest {
                     ) = (client.current && client.generation == generation).also { trace += "current:$generation" }
 
                     override fun isStopping(client: FakeClient) = client.stopping.also { trace += "stopping" }
+
+                    override fun onMediaActive(
+                        client: FakeClient,
+                        generation: Long,
+                    ) {
+                        trace += "mediaActive:$generation"
+                        client.mediaActiveGenerations += generation
+                    }
 
                     override fun receiverIdentity(client: FakeClient) = client.identity.also { trace += "identity" }
 
@@ -1346,5 +1355,14 @@ class AudioChannelStarterTest {
                 pool.shutdownNow()
             }
         }
+    }
+
+    @Test
+    fun packetCallbackReportsMediaActivityWithConnectionGeneration() {
+        val r = Rig()
+        assertTrue(r.start())
+        r.source.packet.invoke()
+        assertEquals(listOf(r.client.generation), r.client.mediaActiveGenerations)
+        assertTrue(r.trace.contains("mediaActive:${r.client.generation}"))
     }
 }
