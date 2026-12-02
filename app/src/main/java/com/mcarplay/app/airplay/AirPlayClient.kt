@@ -3838,6 +3838,7 @@ class AirPlayClient(
         if (displays != null || panels != null) {
             log("AIRPLAY: /info 显示表面 → ${DisplaySurfaceReport.describe(displays?.firstOrNull() as? Map<*, *>, panels)}")
         }
+        log("AIRPLAY: /info C4-0 显示能力 → ${DisplaySurfaceReport.describeCapabilities(root)}")
         // 音频能力逐条打印（整行 /info 的日志会被截断，audioFormats 恰好落在截断处）：
         // 各车机为 type=100 声明的 audioType 档位与位图差异很大，协商依赖这些明细
         (root["audioFormats"] as? List<*>)?.forEachIndexed { index, entry ->

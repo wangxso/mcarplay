@@ -61,6 +61,60 @@ internal object DisplaySurfaceReport {
     }
 
     /**
+     * C4-0 observe-only capability snapshot for `/info`: summarizes PPID, sourceVersion,
+     * model/manufacturer/firmware, physical dimensions (mm), `viewAreas`, `displayPanels`
+     * (via [describe] UUID aliasing), and optional final canvas dimensions without exposing
+     * raw receiver UUIDs or altering display negotiation.
+     */
+    fun describeCapabilities(
+        infoRoot: Map<*, *>?,
+        canvasWidth: Int? = null,
+        canvasHeight: Int? = null,
+    ): String {
+        if (infoRoot == null) return "无 /info 能力（infoRoot=null）"
+        val displays = infoRoot["displays"] as? List<*>
+        val primaryDisplay = displays?.firstOrNull() as? Map<*, *>
+        val panels = infoRoot["displayPanels"] as? List<*>
+
+        val ppid = (infoRoot["ppid"] ?: infoRoot["PPID"])?.toString()?.takeIf { it.isNotBlank() } ?: "缺"
+        val sourceVersion = infoRoot["sourceVersion"]?.toString()?.takeIf { it.isNotBlank() } ?: "缺"
+        val model = infoRoot["model"]?.toString()?.takeIf { it.isNotBlank() } ?: "缺"
+        val manufacturer = infoRoot["manufacturer"]?.toString()?.takeIf { it.isNotBlank() } ?: "缺"
+        val firmware =
+            (infoRoot["firmwareRevision"] ?: infoRoot["firmwareVersion"] ?: infoRoot["fwVersion"])
+                ?.toString()
+                ?.takeIf { it.isNotBlank() } ?: "缺"
+
+        val wPhys = (primaryDisplay?.get("widthPhysical") as? Number)?.toDouble()
+        val hPhys = (primaryDisplay?.get("heightPhysical") as? Number)?.toDouble()
+        val physText =
+            if (wPhys != null && hPhys != null) {
+                "${wPhys.toInt()}x${hPhys.toInt()}mm"
+            } else {
+                "缺"
+            }
+
+        val viewAreas = DisplayGeometry.parseViewAreas(primaryDisplay?.get("viewAreas"))
+        val viewAreasText =
+            if (viewAreas.isEmpty()) {
+                "0"
+            } else {
+                viewAreas.joinToString(",", prefix = "${viewAreas.size}[", postfix = "]") {
+                    "${it.width}x${it.height}@(${it.originX},${it.originY})"
+                }
+            }
+        val surfaceSummary = describe(primaryDisplay, panels)
+        val canvasText =
+            if (canvasWidth != null && canvasHeight != null) {
+                " canvas=${canvasWidth}x$canvasHeight"
+            } else {
+                ""
+            }
+        return "ppid=$ppid sourceVersion=$sourceVersion manufacturer=$manufacturer model=$model " +
+            "firmware=$firmware physicalMm=$physText viewAreas=$viewAreasText$canvasText | $surfaceSummary"
+    }
+
+    /**
      * 表面 UUID 的可报告写法：缺失 / 与 `displays[0]` 相同 / 报告内稳定别名。
      * [otherAliases] 让同一接收端 UUID 在多个表面条目上始终得到同一个 `<DISPLAY-N>`，
      * 同时不把这个标识本身写进日志。
