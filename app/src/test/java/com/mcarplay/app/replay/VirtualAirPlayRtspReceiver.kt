@@ -12,6 +12,7 @@ import java.net.SocketException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * TI-4: Loopback AirPlay RTSP virtual receiver for L2 tests.
@@ -94,6 +95,8 @@ class VirtualAirPlayRtspReceiver(
     private val sockets = CopyOnWriteArrayList<Socket>()
     private val _receivedRequests = CopyOnWriteArrayList<RtspRequest>()
     private val requestSignal = Object()
+    private val screenBytesCounter = AtomicLong(0L)
+    private val screenDataSignal = Object()
     private val transcriptLock = Any()
     private val transcriptEntries = ArrayList<ProtocolTranscript.Entry>()
     private val startedAtMs = System.nanoTime() / 1_000_000L
@@ -104,14 +107,35 @@ class VirtualAirPlayRtspReceiver(
     val port: Int get() = rtspServer.localPort
     val eventPort: Int get() = eventServer.localPort
     val screenDataPort: Int get() = screenDataServer.localPort
+    val totalScreenDataBytesReceived: Long get() = screenBytesCounter.get()
 
     val receivedRequests: List<RtspRequest>
         get() = _receivedRequests.toList()
 
     init {
         startAcceptLoop(rtspServer) { socket -> handleRtspConnection(socket) }
-        startAcceptLoop(eventServer) { socket -> drainSocket(socket) }
-        startAcceptLoop(screenDataServer) { socket -> drainSocket(socket) }
+        startAcceptLoop(eventServer) { socket -> drainSocket(socket, countScreenBytes = false) }
+        startAcceptLoop(screenDataServer) { socket -> drainSocket(socket, countScreenBytes = true) }
+    }
+
+    fun awaitScreenDataBytes(
+        minBytes: Long,
+        timeoutMs: Long = 3_000L,
+    ): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        synchronized(screenDataSignal) {
+            while (!closed && screenBytesCounter.get() < minBytes) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0) return screenBytesCounter.get() >= minBytes
+                try {
+                    screenDataSignal.wait(remainingMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return screenBytesCounter.get() >= minBytes
+        }
     }
 
     fun awaitRequest(
@@ -201,6 +225,7 @@ class VirtualAirPlayRtspReceiver(
         runCatching { screenDataServer.close() }
         sockets.forEach { runCatching { it.close() } }
         synchronized(requestSignal) { requestSignal.notifyAll() }
+        synchronized(screenDataSignal) { screenDataSignal.notifyAll() }
         executor.shutdownNow()
     }
 
@@ -221,12 +246,20 @@ class VirtualAirPlayRtspReceiver(
         }
     }
 
-    private fun drainSocket(socket: Socket) {
+    private fun drainSocket(
+        socket: Socket,
+        countScreenBytes: Boolean,
+    ) {
         try {
             val input = socket.getInputStream()
             val buf = ByteArray(4096)
             while (!closed && !socket.isClosed) {
-                if (input.read(buf) < 0) break
+                val read = input.read(buf)
+                if (read < 0) break
+                if (countScreenBytes && read > 0) {
+                    screenBytesCounter.addAndGet(read.toLong())
+                    synchronized(screenDataSignal) { screenDataSignal.notifyAll() }
+                }
             }
         } catch (_: IOException) {
             // Normal close.
