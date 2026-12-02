@@ -224,6 +224,7 @@ class ProtocolTranscriptRedactor(
                         when {
                             rawStr != null && MAC_REGEX.matches(rawStr.trim()) -> Iap2Csm.string(p.id, aliasMac(rawStr.trim()))
                             p.value.size == 6 -> Iap2Csm.param(p.id, syntheticMacBytes())
+                            Iap2Csm.parseParams(p.value).isNotEmpty() -> Iap2Csm.param(p.id, redactTransportComponent(p.value))
                             else -> encodeParam(p)
                         }
                     out.write(encoded)
