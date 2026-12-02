@@ -4,6 +4,11 @@
 `AGENTS.md` 要求在 `CARWITH-ENTRY-FINDINGS.md` 留下带日期的实机证据后，某一行才能标为通过。
 「公开线索」列来自外部调研（2026-10-28 整理），本项目尚未逐条核实，只作测试优先级参考。
 
+长期目标是让这张表成为 `ReceiverProfile`、兼容解析器和有界记忆的证据输入，而不是运行时
+按车型查表的预设数据库。协议指纹相同而品牌不同时，应优先复用能力模型；只有确有专用协议
+缺陷的接收端才保留兼容规则。总路线见
+[Issue #164](https://github.com/wangxso/mcarplay/issues/164)。
+
 提交新结果请使用 GitHub issue 表单「Vehicle compatibility report / 车机适配报告」，并附导出的脱敏诊断报告。
 
 ## 为什么按供应链分族

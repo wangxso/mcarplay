@@ -1,7 +1,87 @@
-# 会话编排层重构方案（草案）
+# 会话编排与通用兼容架构
 
-基线：`main` @ `ab0cb93`（v0.1.6，文中行号与统计均以此为准，搬移后会漂移）。
-状态：**Phase 0 的代码护栏已在 `refactor/session-phase0-guardrails` 完成（只加测试与工具，不改生产代码）；基线实车报告待采集；
+基线：`origin/dev` @ `d7fc19d`（2026-12-01），当前正式版 `v0.1.7`。
+
+状态：**Active**。Phase 0–3c 已完成并合入；Phase 4a-1a 为 PR #162，OPEN / MERGEABLE，
+待 T1 台架证据后合并；Phase 4a-1b / 4a-2a / 4a-2b、4b、4c 未开始。C0/C1 是下一批
+兼容性前置审计，C2–C4 尚未开始。
+
+长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
+发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
+边界和阶段不变量；唯一总路线图与验收状态由
+[Issue #164](https://github.com/wangxso/mcarplay/issues/164) 维护，已实施事实与历史证据见
+[`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md)。
+
+## 0. 当前状态与长期架构
+
+| 项 | 当前值 |
+| --- | --- |
+| R 轨道 | Phase 0–3c 已完成；4a-1a PR #162 待 T1 与合并；随后进入 4a-1b |
+| Phase 4b/4c | shadow 状态机、UI 快照均未开始 |
+| C 轨道 | C0 zero-retry 审计与 C1-1 SYN 真值表为 P0；C2–C4 待拆 |
+| 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
+
+### 0.1 长期目标架构
+
+```mermaid
+flowchart TB
+    subgraph SOURCES["内容源层"]
+        CW["CarWith（当前）"]
+        CL["CarLife（未来）"]
+        OT["其他内容源（未来）"]
+    end
+    subgraph SENDER["Universal CarPlay Sender"]
+        MI["统一媒体源接口"]
+        CS["ConnectionSession<br/>状态机 · AttemptRunner · 生命周期"]
+        CE["自适应兼容引擎<br/>ReceiverProfile · Resolver · Memory"]
+        PROTO["iAP2 | AirPlay | Network | Media"]
+        GEO["DisplayGeometry / HID Mapping"]
+        DIAG["诊断 · 回归 · 协议回放"]
+    end
+    subgraph RECEIVERS["无线 CarPlay 接收端"]
+        OEM["原厂车机"]
+        AFTER["后装车机"]
+        SOFT["软件接收端"]
+    end
+    CW --> MI
+    CL -.-> MI
+    OT -.-> MI
+    MI --> CS
+    CS --> CE
+    CE --> PROTO
+    PROTO --> GEO
+    GEO --> OEM
+    GEO --> AFTER
+    GEO --> SOFT
+    DIAG -. 横切能力 .-> CS
+
+    classDef future stroke-dasharray: 6 4,stroke:#8a8a8a,color:#666666;
+    class CL,OT future;
+```
+
+实线 CarWith 是当前实施范围；虚线内容源仅表示未来扩展点，不属于 #164 当前承诺。
+虚线中的 `CarLife` 指未来直接接入的内容源；CarWith 当前使用的本机 CarLife 通道仍属于
+现有路径。
+
+### 0.2 R/C 轨道职责
+
+- **R 轨道：会话编排重构（行为保持）**：削薄 `SessionController`，显式化用户会话、连接尝试、
+  取消和收尾；不顺手修正协议或车型缺陷。日志、诊断时间线和公开门面语义保持。
+- **C 轨道：通用兼容性（行为变更）**：每个 PR 只改变一个可观察行为，必须有单元测试、
+  协议回放或台架/实车证据、回滚策略，且不得混入 R 轨道重构。
+- `ReceiverCompatibility.Policy`、`VehiclePreset` 和既有已验车型规则是迁移起点和兜底，
+  不粗暴删除；目标是逐步收敛到统一 `ReceiverProfile`、解析器和有界记忆。
+
+### 0.3 历史阶段进度（截至 2026-11-30，保留追溯）
+
+以下原始进度来自讨论稿时期，用于追溯各 Phase 的上下文；当前状态以 0 节、Issue #164 和
+`IMPLEMENTATION_PLAN.md` 为准。
+
+<details>
+<summary>展开历史阶段详细进度</summary>
+
+历史基线：`main` @ `ab0cb93`（v0.1.6，文中早期行号与统计均以此为准，搬移后会漂移）。
+状态：Phase 0 的代码护栏已在 `refactor/session-phase0-guardrails` 完成（只加测试与工具，不改生产代码）；基线实车报告待采集；
 Phase 1a 进行中：`AttemptScope`/`LegacyAttemptScope` 与 `SessionUiPort` 已在此 PR 栈实现（仍待 dev 合入），`SessionLog` 待做；
 本 PR 的 S1 已接入后台断连尾段，S2 已接入完成发布与延后 start（未抽 USER_STOP 记账），S3 已接入视频结束处理（未抽
 `attributeAudioTeardown`）；统一 `endAttempt` 待做，尚无实车证据。
@@ -52,8 +132,8 @@ Phase 3a（本 PR，2026-11-25，基线 `dev` @ `9772b7f`，已合入 2h / #132�
 `session/AttemptRegistry`（活跃轮次槽与对象身份 `client -> scope` 绑定）；在 `SessionController` 的 7 处精确生命周期点接线，
 严格保持 `retireSession()` 不取消当前活跃轮次、`EndAttemptTraceTest` 顺序不变、引擎包生产代码零改动、
 `SessionUiPort` 45/10/2/1/1 与 `ArchitectureRulesTest` 允许清单不变；未迁移阻塞等待（留待 3b），未删除旧归属判断（留待 3c），未做设备或实车验证。
-Phase 3b（2026-11-26，已合入 `dev` @ `9ac1b4c` / #135）把阻塞等待迁移到可取消 `AttemptScope` 端口并完成 T0/T2 验收（2026-11-26–27，对照 `main` @ `df4c81d`）：16 份 `dev` 候选报告（DiPlay S1–S5、WinPlay S1–S5、艾瑞泽 8 S1–S6）全局 `SCOPE_MISMATCH = 0`；艾瑞泽 8 实车 S1–S6 通过且 S1/S2/S3 时间线 `tl_fails=0`；MacPlay `1.2.4` 仅测 `main` S1/S2 后跳过，30 分钟长测与空端点未测；已具备进入 Phase 3c 的设备前提。**
-Phase 3c（本 PR，2026-11-30，基线 `dev` @ `faf46b6`）删除控制器内的 `DualCheckAttemptScope`/`LegacyAttemptScope` 双判接线：
+Phase 3b（2026-11-26，已合入 `dev` @ `9ac1b4c` / #135）把阻塞等待迁移到可取消 `AttemptScope` 端口并完成 T0/T2 验收（2026-11-26–27，对照 `main` @ `df4c81d`）：16 份 `dev` 候选报告（DiPlay S1–S5、WinPlay S1–S5、艾瑞泽 8 S1–S6）全局 `SCOPE_MISMATCH = 0`；艾瑞泽 8 实车 S1–S6 通过且 S1/S2/S3 时间线 `tl_fails=0`；MacPlay `1.2.4` 仅测 `main` S1/S2 后跳过，30 分钟长测与空端点未测；已具备进入 Phase 3c 的设备前提。
+Phase 3c（已合入 #161，2026-11-30，基线 `dev` @ `faf46b6`）删除控制器内的 `DualCheckAttemptScope`/`LegacyAttemptScope` 双判接线：
 `RealAttemptScope` 注入 `isObservationCurrent` 守卫（检测 epoch/session 每次活读），直接成为轮次归属权威；
 `onCarPlayEndpoint` 内不再读取 `connectCancelled`（只保留 handoff `onAcquired` 的清零写入），`runInitialSetup`、断流邀请、
 推流邀请与接收端身份提示改读 scope。`handoffOwnership`、CarLife `registry`/lease、`AirPlayClient.connectionGeneration`
@@ -61,10 +141,16 @@ Phase 3c（本 PR，2026-11-30，基线 `dev` @ `faf46b6`）删除控制器内�
 `Phase3cSourceContractTest`。`DialogSpec`、`SessionUiPort` 45/10/2/1/1、日志文案/顺序、诊断时间线与协议常量不变；
 未做设备或实车验证。`currentClient ===/!== client` 的 10 处身份判据因同一 scope 内 BT 退役重试会重建 client，
 无法在不改变语义的前提下折进 scope，保留并登记为 Phase 4 边界。
-2026-11-10 对照代码复查后修订过一次，改动见文末
-「修订记录」。本文仍是讨论稿：第 9 节的问题确认后再定稿、拆 PR。
+2026-11-10 对照代码复查后修订过一次，改动见文末「修订记录」。本文已从讨论稿转为
+Active 架构契约；当前路线以上文和 Issue #164 为准。
+
+</details>
 
 ## 1. 背景与目标
+
+产品级目标是通用无线 CarPlay 发送端：协议行为接近真实 iPhone，兼容方式从车型预设迁移到
+能力识别与有界自适应，生命周期、媒体和显示几何都有明确边界。R 轨道负责先把现有可用链路
+改造成可测试的基础；C 轨道在不破坏既有接收端的前提下逐步改变可观察行为。
 
 协议层（`carlife/`、`iap2/`、`airplay/`、`bt/`、`net/`、`video/`、`audio/`）的分包和单测覆盖整体健康；问题集中在把它们串起来的
 编排层 [`SessionController.kt`](../app/src/main/java/com/mcarplay/app/SessionController.kt)。近几个版本的回归（「连上约 3 秒即断」
@@ -77,7 +163,8 @@ Phase 3c（本 PR，2026-11-30，基线 `dev` @ `faf46b6`）删除控制器内�
    按结束原因执行的清单，现在写在注释里的「这里绝不能做 X」由结构和单测守住。
 2. **轮次归属只有一种机制**：取代现在并存的 8 种标志/代际/身份比较（见 2.3）。
 3. **编排逻辑可单测**：阶段转移、取消、晚到事件、收尾竞态能在 JVM 单测里复现。
-4. **车型差异只经 `ReceiverCompatibility.Policy` 进入流程**，流程代码不出现车型名。
+4. **车型差异在迁移期只经 `ReceiverCompatibility.Policy` 进入流程**，目标逐步收敛到
+   `ResolvedPolicy`；流程代码不出现车型名，也不直接读取 `VehiclePreset`。
 
 非目标：不重写协议实现；不改变任何对车机可见的行为；不迁移到协程；不拆 Gradle 多模块（见 3.5、3.7）；
 不顺手修正重构中发现的疑似缺陷（单独开「行为变更」PR）。
@@ -95,6 +182,9 @@ Phase 3c（本 PR，2026-11-30，基线 `dev` @ `faf46b6`）删除控制器内�
   「socket I/O 与定时器在 `CarLifeSession`，本类只管协议顺序、一次性守卫与转移」。CarPlay 侧照此分离。
 
 ### 2.2 问题与数据
+
+下列统计来自 2026-10 的重构起点，只用于说明为什么需要拆分；当前行数、字段数和嵌套深度
+以源码为准，不作为 2026-12 的验收结果。
 
 | 项 | 数据（基线） |
 | --- | --- |
@@ -207,13 +297,8 @@ compat/（唯一出现接收端家族/车型名的地方）   diagnostics/（被
 - 引擎层 `airplay/ audio/ bt/ carlife/ compat/ diagnostics/ i18n/ iap2/ input/ media/ net/ shizuku/ transport/ util/ video/`
   **不得**引用根包的 `SessionController`/`MainActivity`/`SettingsContentActivity`/`SenderApp`，也不得引用
   `session/ service/ ui/ settings/ update/ legal/`，只通过构造参数里的回调/接口与上层通信。`R`、`BuildConfig` 不受限。
-- 基线已有 6 处例外，登记在测试的允许清单里，计划在 Phase 2h 消除：
-  - `carlife/CarLifeDiagnostics` → `SessionController`、`service`
-  - `carlife/ExternalHuController` → `SessionController`（这两处直接调用 `appendLog/claimCarLifeSession/releaseCarLifeSession`，
-    改为注入 `log` 与 `CarLifeSessionRegistry`）
-  - `diagnostics/SupportReport` → `SessionController`（读取蓝牙诊断摘要，改为由调用方传入）
-  - `diagnostics/btsnoop/BtSnoopActivity` → `ui`（本身是界面，考虑移到 `ui/`）
-  - `bt/CarBluetoothReceiver` → `service`（系统广播入口，负责拉起前台服务，可保留并注明）
+- 允许清单只保留唯一登记的例外：`bt/CarBluetoothReceiver` → `service`。这是清单静态注册的
+  系统蓝牙广播入口，冷启动后负责拉起前台服务；其余 Phase 2h 已消除的反向依赖不得重新引入。
 - 新增顶层包必须在测试里归类为引擎层或编排/界面层，否则测试失败。
 - `session/` 内的流程代码只读 `Policy` 字段，不按车型名分支。
 
@@ -340,6 +425,9 @@ fun transition(phase: SessionPhase, event: SessionEvent, policy: Policy?): Pair<
 ### 3.6 车型差异规则
 
 - 流程代码（`session/`、`net/CarWifiJoiner`、`audio/AudioChannelStarter`、`airplay/ScreenOwnership`）只能读 `Policy` 字段。
+- `VehiclePreset` 与既有车型规则保留为迁移起点、用户显式兜底和回归基线；C 轨道的目标不是
+  立即删除它们，而是把默认路径迁移到 `ReceiverProfile`、能力探测和有界记忆，只有确有必要
+  的接收端例外才保留专用规则。
 - 现有直接分支（Phase 2e 已把 `passatReturnStrategy()`/`applyPassatReturnStrategy` 改为
   `currentScreenReturnPolicy()`/`applyScreenReturnStrategy` 并收敛到 `Policy.screenReturn`；音频/RECORD 里的车型判断仍留待后续阶段）
   改为 `Policy` 上的具名字段，
@@ -375,6 +463,37 @@ interface SessionEnvironment {
 按需引入：抽哪个模块，就只把它用到的那几个对象收进来，不一次性包完。`WifiCarPlayConnector` 这类直接依赖
 `ConnectivityManager` 的具体类同理，抽 `CarWifiJoiner` 时先提取它用到的方法为 `CarWifiLink` 接口。
 
+### 3.9 自适应兼容目标（C 轨道）
+
+C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`ReceiverCompatibility.Policy`
+和记忆组件上补齐统一决策边界：
+
+- **`ReceiverProfile`**：接收端身份、固件、协议能力和显示能力的客观事实，不直接产生副作用。
+- **`CompatibilityResolver`**：把 profile、用户设置和策略来源解析为本轮可执行规则。
+- **`CompatibilityMemory`**：有界、可过期、按统一 `receiverKey` 隔离的成功/失败经验，禁止用
+  `"unknown"` 等不稳定键跨设备共享。
+- **`ResolvedPolicy`**：每轮冻结的策略及来源，供 iAP2、AirPlay、Network、Media、Display 和
+  Input 读取；流程代码不得自行按品牌或版本猜测。
+
+策略优先级从高到低：
+
+| 优先级 | 来源 |
+| ---: | --- |
+| 1 | 本端真实能力与不可突破的安全约束 |
+| 2 | 用户显式设置（在合法能力范围内） |
+| 3 | 有证据支撑的接收端强制兼容规则 |
+| 4 | 已验证的本地接收端记忆 |
+| 5 | 现有自动识别策略 |
+| 6 | 通用默认策略 |
+
+自适应必须满足以下上限：
+
+- 同一轮连接内的探测次数、单次用户连接的总尝试次数均有界；
+- 明确拒绝、网络故障和用户取消分类记录，不把不可归因失败写入接收端记忆；
+- 已知可用配置优先，失败记忆有 TTL，固件或能力变化后失效；
+- 一次成功只证明该接收端/固件/能力组合，不自动扩大为车型族支持；
+- C4 几何和 C3 记忆均先观察或实验开启，失败只回滚对应接收端，不全局关闭通用路径。
+
 ## 4. 不变量（每个 PR 都必须保持）
 
 1. **日志文本是契约**：[`tools/logbot/rules.py`](../tools/logbot/rules.py) 按日志文本匹配（如 `CARLIFE:` 前缀、
@@ -401,7 +520,7 @@ interface SessionEnvironment {
 已完成（`app/src/test/java/com/mcarplay/app/architecture/`）：
 
 - `ArchitectureRulesTest`：扫描主源码中去掉注释与字符串后的代码，断言 3.1 的依赖方向，并执行 3.6 的车型名规则；
-  允许清单登记 6 处现有例外，例外修复后若不删清单条目，测试同样失败；每个顶层包都必须归类。
+  允许清单只保留 `bt/CarBluetoothReceiver.kt -> service`，例外修复后若不删清单条目，测试同样失败；每个顶层包都必须归类。
 - `LogContractTest`：解析 `tools/logbot/rules.py`。`LOG_PATTERNS` 的每条规则都要归入「依赖应用措辞」或「只看系统文本」；
   依赖应用措辞的短语（`CARLIFE:`、`VIDEO: 车机关闭了屏幕数据口`、`VIDEO: CarWith 参数集`、`STREAM_END_SCREEN_OFF`、
   `POWER: 未豁免电池优化`、`VIDEO: 转码统计`）必须仍出现在主源码的字符串字面量里；`STAGE_LABELS` 与 `ConnectionStage` 的名称和
@@ -415,7 +534,7 @@ interface SessionEnvironment {
 
 待完成：
 
-- **基线实车报告**：按附录 A 在当前 `main` 上跑一遍四台接收端，留存脱敏支持报告（不进仓库）。这也是 `main` 本来就欠的回归。
+- **基线实车报告**：按附录 A 在新阶段起点上跑接收端矩阵，留存脱敏支持报告（不进仓库）。
 
 完成标准：门禁通过；对比脚本可用；基线报告已归档。
 
@@ -445,29 +564,32 @@ interface SessionEnvironment {
 | 2f（已完成） | `airplay/ScreenOwnership`：`ModesAction` 队列、`enqueueModesAssert`、`scheduleModesReclaim`、`scheduleTakeBackCheck`、回屏策略、推流中邀请重连 | M | 合并语义、让出/拿回间隔；附录 B-11、B-17 |
 | 2g-1（已合入 #130） | `session/StreamPipeline` 的 CarLife 半：正式源构造/路由、`CarLifeSessionRegistry` 租约、输出槽（`CarLifeOutput`）与 `stopFormal`；控制器保留 `videoSender`、`newScreenSender`、`screenStreamRecovery` 与尺寸/几何/fps 计算 | M | `StreamPipelineCarLifeTest`/`StreamPipelineCarLifeIntegrationTest`、`StreamPipelineSourceContractTest`；入流门控、旧源迟到回调隔离；附录 B-18 |
 | 2g-2（已合入 #131） | `session/StreamPipeline` 的发送端半：`sender` 槽、`newScreenSender` 工厂与主屏流重建闭包（`recovery`），恢复闭包内的锁改为注入的 `withControllerLock`（绑定控制器监视器） | M | `StreamPipelineScreenTest`/`StreamPipelineIntegrationTest`；恢复三态/原子发布/回滚；改写 `EndAttemptTraceTest` 2 测与 `ScreenOwnershipSourceContractTest` 1 测的扫描目标 |
-| 2h（本 PR） | `session/SessionLog`、`service/ScreenPowerController`；消除 3.1 列出的反向依赖（`CarLifeDiagnostics`、`ExternalHuController`、`BtSnoopActivity`） | S | `SessionLogTest`、`ScreenPowerControllerTest`（含 B-13 与三路径恢复）、`Phase2hSourceContractTest`；`ArchitectureRulesTest` 允许清单删去 4 项，仅保留 3.1 注明之 `CarBluetoothReceiver` |
+| 2h（已合入 #132） | `session/SessionLog`、`service/ScreenPowerController`；消除 3.1 列出的反向依赖（`CarLifeDiagnostics`、`ExternalHuController`、`BtSnoopActivity`） | S | `SessionLogTest`、`ScreenPowerControllerTest`（含 B-13 与三路径恢复）、`Phase2hSourceContractTest`；`ArchitectureRulesTest` 允许清单删去 4 项，仅保留 3.1 注明之 `CarBluetoothReceiver` |
 
 完成标准：`SessionController` 的 `@Volatile` 字段从 46 降到 15 以内；全局单例的直接调用只剩在 `SessionEnvironment` 的生产实现里；T2 回归通过。
 
 ### Phase 3：统一轮次归属（中风险）
 
 - 用真正的 `AttemptScope` 实现替换 `LegacyAttemptScope`，按 3.3 的映射处理 #1–#8；先让新旧两套并行判断并在不一致时记
-  `SCOPE_MISMATCH` 日志，跑一轮实车后再删旧判断。（Phase 3a–3b 已完成；Phase 3c 已删除双判接线。）
-- 把 24 处阻塞等待改为 `scope.await/scope.sleep`，取消时立即返回。（M）
-- 测试：在假环境上覆盖「各阶段中途取消」「配对中 BT 断开」「收尾窗口内晚到 0x4301」「断开后立即重连」「旧 CarLife 源迟到回调」；附录 B-5、B-7。
+  `SCOPE_MISMATCH` 日志，跑一轮实车后再删旧判断。**Phase 3a–3b 已完成；Phase 3c 已删除双判接线。**
+- 把 24 处阻塞等待改为 `scope.await/scope.sleep`，取消时立即返回。**Phase 3b 已完成。**
+- 测试：在假环境上覆盖「各阶段中途取消」「配对中 BT 断开」「收尾窗口内晚到 0x4301」「断开后立即重连」「旧 CarLife 源迟到回调」；附录 B-5、B-7。**Phase 3c 已补 B-5/B-7、晚到端点、拔线/取消和旧 client 回调测试。**
 
 完成标准：归属机制从 8 种降到 `AttemptScope` 加 CarLife lease 与客户端内部代际；`connectCancelled`、`ownsConnection()`、
 `currentClient !== client` 在流程代码中归零；`SCOPE_MISMATCH` 在 T2 回归中未出现。Phase 3c 已让
 `onCarPlayEndpoint` 流程内的 `connectCancelled` 读取归零，但 `currentClient` 身份判据与跨轮/空端点路径的
 `connectCancelled` 门面仍保留，其中 10 处 client 身份判据作为 Phase 4 的 `ConnectionSession` 边界处理。
 
-### Phase 4：显式状态（中高风险，拆三步）
+### Phase 4：显式状态（中高风险，拆片实施）
 
-| PR | 内容 | 规模 | 测试 |
-| --- | --- | --- | --- |
-| 4a | `ConnectionSession` / `Attempt` / `AttemptRunner`：`onCarPlayEndpoint` 拆为 `joinWifi → discover → pair → setup → stream` 五个阶段方法；两处具名 BT detach 请求（3.2） | L | 阶段顺序；附录 B-12、B-16 |
-| 4b | `SessionPhase` + `transition` + `SessionStateHolder`，接管 3.4 列出的跨轮决策 | M | 附录 B 中标为 `transition` 的事故逐条成为具名测试 |
-| 4c | UI 改读 `SessionSnapshot`；删除 `sessionStarting`、`videoSender` 等对外可变字段；调整两处直接改写单例字段的测试 | M | 快照在门面方法返回前已更新 |
+| 切片 | 内容 | 状态 | 规模 | 测试 |
+| --- | --- | --- | --- | --- |
+| 4a-1a | 两个具名非终态蓝牙 detach 请求；只替换配对回退和空端点超时两处；不改 join/discover/pair/setup/stream 算法 | PR #162 OPEN；JVM/Remote/Python 通过，T1 待补 | S | B-12 与 timeout 调用条件、原有 server-before-client 顺序 |
+| 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 身份测试与四个生命周期委托；`Attempt` 只封装一轮输入和原始 `RealAttemptScope` | 未开始 | M | 同 scope A→B client、同 client 旧 generation、空端点 detach；附录 B-6 |
+| 4a-2a | `AttemptRunner` 迁移 join/discover/pair/setup；控制器保留入口接纳、拒绝、暂存和跨轮恢复 | 未开始 | M | 阶段顺序；附录 B-16 |
+| 4a-2b | 媒体启动、事件接线与屏幕计划工厂；删除 4a-2a 临时媒体委托，但仍只保留一条执行路径 | 未开始 | M | RECORD→SETUP→dataPort→隧道/恢复→视频→音频顺序；初始音频不补第二次 RECORD |
+| 4b | `SessionPhase` + `transition` + `SessionStateHolder`，先 shadow 对比状态和预期决策，不得同时执行两套副作用 | 未开始 | M | 8 类事件矩阵；附录 B 中 transition 事故逐条成为具名测试 |
+| 4c | UI 改读 `SessionSnapshot`；删除 `sessionStarting`、`videoSender` 等对外可变字段；调整直接改写单例字段的测试 | 未开始 | M | 快照在门面方法返回前已更新；高频帧计数不逐帧回调 UI |
 
 完成标准：`onCarPlayEndpoint` 的最深嵌套从 16 层降到 4 层以内，单个阶段方法不超过约 150 行；附录 B 的事故都有对应测试；
 `SessionController` 只剩门面；T2 回归通过且与基准一致。
@@ -483,6 +605,27 @@ interface SessionEnvironment {
 
 把连接前置检查链（`ensureBluetoothReady` → `ensureWifiLocationReady` → … → `continueAfterBackgroundStartCheck`）收成
 `ui/ConnectPrecheckFlow`，Shizuku 与残留显示状态收成独立控制器，沿用现有 `ui/*Controller` 的写法。
+
+### Phase C0–C4：通用兼容性（C 轨道）
+
+C 轨道不等待整个 Phase 4 完成；诊断采集、协议回放和纯函数几何可以并行，但不得同时改写
+`SessionController`/`AirPlayClient` 主流程。每个子任务必须有独立 issue、`allowed_files`/
+`forbidden_files`、T0/T2 验证和回滚策略。
+
+| 工作流 | 核心交付 | 状态与门槛 |
+| --- | --- | --- |
+| C0 | iAP2 zero-retry 回归审计：`window=1`、普通窗口、`0x4E0E` 借槽、ACK 缺失、backlog 推进 | P0；若现有实现已覆盖，记录证据后关闭，不产生生产修改 |
+| C1 | SYN 参数真值表、ACK 边界与序号回绕、CSM 分段/重组、`0x1D03` 降级、`0x4E0D/0x4E0E` 幂等 | C1-1 未确认前禁止按字段名直接改发送窗口 |
+| C2 | 分通道 Liveness Monitor、KeepAlive、IPv6 link-local 与 IPv4 候选、Happy Eyeballs、Wi-Fi 身份和凭据安全 | 先只观察；180 s 失败不得阻断已确认的 socket 断开 |
+| C3 | 能力声明、MFi 长度、隧道失败归因、主屏接管和有界自适应 | 保留现有策略；统一 `receiverKey`；探测次数、重试预算和记忆 TTL 有界 |
+| C4 | 显示能力采集、纯函数 `DisplayGeometry`、shadow 差异、HID 三层映射、记忆与回滚 | C4-0/C4-1 可先做；C4-3 以后必须实验开关，禁止未灰度直接默认开启 |
+
+验收边界：
+
+- C 轨道每个 PR 只改变一个可观察行为，并在 PR 中写明基准、差异、回滚方式和未验证范围。
+- 没有 T1/T2 证据时只能标为“实验”或“未验证”，不能标记为“已适配”或“通用兼容”。
+- 参考 Apple 固件规则时只使用字段 schema、数值分布和测试向量，不把私有 plist/db 或原始资产
+  打包进运行时。
 
 ## 6. 回归方案
 
@@ -528,12 +671,16 @@ python3 tools/compare_diagnostics.py 基准报告.txt 候选报告.txt
 
 ## 7. 与发布的关系
 
-- 门槛按条件而不是版本号：当前 `main`（v0.1.6，2026-11-06）欠的四台接收端回归做完，Phase 1 即可开始。那次回归同时是 Phase 0 的基线，
-  与下一个正式版叫什么无关。
-- Phase 0 只加测试与工具，可随时合入。
-- Phase 1 起从 `main` 切 `refactor/session-*` 分支逐个合入；每个 Phase 结束跟一个 `-test.N` 预发布，拿到 T2 结果再进下一阶段。
-- 重构期间其他功能/修复照常进 `main`；改到尚未抽取的 `SessionController` 段落时，抽取 PR 以最新 `main` 为准重做该段，不长期保留大分支。
-- 每个 Phase 结束时更新 `IMPLEMENTATION_PLAN.md` 的当前基线，并在本文标记进度。
+- 当前发布基线是 `v0.1.7`；架构基线是 `dev` @ `d7fc19d`。Phase 0–3c 已合入，
+  Phase 4a-1a 以 PR #162 等待 T1 和合并。
+- R 轨道每个行为保持 PR 至少过 T1；每个 Phase 结束跑 T2 并更新本文和
+  `IMPLEMENTATION_PLAN.md`。不能仅凭 JVM/Remote/Python 通过视为完成。
+- C 轨道每个行为变更 PR 独立开子 issue，以最新 `dev` 为基准，写明可观察行为、回滚和
+  T1/T2 结果；不与 R 轨道混用分支或 PR。
+- 重构和 C 轨道工作期间，其他功能/修复照常进 `dev`；抽取 PR 以最新 `dev` 为准重做冲突段落，
+  不长期保留大分支。
+- 每个 Phase 结束时更新 Issue #164、`IMPLEMENTATION_PLAN.md` 的当前基线和本文进度；
+  文档状态不一致时以 Issue #164 为准并立即修正另外两处。
 
 ## 8. 风险
 
@@ -544,16 +691,18 @@ python3 tools/compare_diagnostics.py 基准报告.txt 候选报告.txt
 | 收尾合一时无意改变某条路径的步骤 | 1c 先写三种原因的步骤集合测试并让它在旧代码的包装上通过，再合并实现；疑似遗漏不在此修 |
 | Phase 3 新旧归属判断不一致 | 并行判断 + `SCOPE_MISMATCH` 日志，确认一轮实车后再删旧逻辑 |
 | 状态锁内执行了阻塞动作 | `transition` 是纯函数，动作一律在锁外执行；单测断言 `dispatch` 不调用环境接口 |
-| 抽取 PR 与并行的功能修复冲突 | PR 保持小（S/M 为主），以最新 `main` 为准；L 级的 2c、2g、4a 避开发布窗口 |
+| 抽取 PR 与并行的功能修复冲突 | PR 保持小（S/M 为主），以最新 `dev` 为准；L 级的 2c、2g、4a 避开发布窗口 |
 | 测试台外车型回归无法覆盖 | 附录 B 的测试；见第 6 节；不在 release 说明里声称这些车型已验证 |
+| 自适应记忆跨设备污染或被错误放大 | 统一 `receiverKey`、禁止不稳定身份持久化、TTL、按接收端隔离回滚 |
+| 几何规则直接默认开启导致黑屏/触控偏移 | C4 先采集和 shadow，实验开关后按接收端灰度和回滚，不保存原始 Apple 资产 |
+| C 轨道失败被误写成重构完成 | R/C 分 PR；T1/T2 与实车证据分开记录，未验证只能标“实验” |
 
 ## 9. 待确认问题
 
-1. 新包名用 `session/` 是否可以，还是倾向放在根包 `com.mcarplay.app` 下？
-2. `SessionSnapshot` 用简单的监听器回调（与现有 `logListener` 一致），还是引入 `androidx.lifecycle` 的 `LiveData`/`StateFlow`？
-   方案默认前者，不新增依赖。
-3. 分级回归（T1 只跑一台测试台接收端的 3 个场景）是否可以接受？这改变了「合并 main 必跑四台」的惯例，仅限标为行为保持的 PR。
-4. 2.5 表里车机拆流路径不停 `AudioSender`、不关 `AirPlayClient`，是有意为之还是遗漏？方案默认原样保留。
+1. 新包名用 `session/`（已定，保持现有包边界）。
+2. `SessionSnapshot` 使用单一 listener/`AtomicReference`，不引入 `LiveData`/`StateFlow` 新依赖（已定）。
+3. T1 只跑一台测试台接收端的三个冒烟场景，Phase 结束和 C 轨道行为变更跑 T2（已接受）。
+4. 2.5 表里车机拆流路径不停 `AudioSender`、不关 `AirPlayClient`，在行为变更 PR 明确前原样保留。
 5. 测试台之外的车型（奥迪、帕萨特、ID7、本田、凯迪拉克）有没有可以联系上做 test 版验证的车主？
 6. Phase 5（拆 `AirPlayClient`）是否纳入计划，还是视 Phase 4 后的维护情况再定？
 
@@ -622,6 +771,16 @@ CarWith：<版本>    小米 CarLife：<版本>
 `AUDIO_PROFILE_PROBE_MS` 20 秒（2026-10-19，拆链发生在起流后 6.5 秒）、`WIFI_BIND_WAIT_S` 15 秒。
 
 ## 修订记录
+
+**2026-12-02 第二次修订**（基线对齐 `dev` @ `d7fc19d`）：
+
+- 标题从“会话编排层重构方案（草案）”改为“会话编排与通用兼容架构”，状态转为 Active。
+- 增加长期产品目标、通用发送端分层、R/C 双轨和当前 Phase/C 状态。
+- 将 Phase 3a–3c 标记为完成，将 Phase 4 拆为 4a-1a/1b、4a-2a/2b、4b、4c，并同步 PR #162 状态。
+- 增加 3.9 自适应兼容目标，明确 `ReceiverProfile`、`CompatibilityResolver`、
+  `CompatibilityMemory`、`ResolvedPolicy` 和策略优先级。
+- 增加 C0–C4 工作流、各阶段门槛和“不复制 Apple 私有资产”的边界。
+- 修正过期的允许清单、`main`/`v0.1.6` 发布门槛和已解决的待确认问题。
 
 **2026-11-10 第一次修订**（对照 `ab0cb93` 复查后）：
 

@@ -763,6 +763,103 @@ class Iap2LinkEngineTest {
         assertEquals("ACK 以上的陈旧包都必须清除，不允许跨半区间回卷", 0, parseFrames(phone.takeOutput()).size)
     }
 
+    /** 普通窗口（peer.maxOutgoing=4）+ maxRetransmissions=0：突发超过窗口且全程无 ACK，不得卡死或死亡。 */
+    @Test
+    fun zeroMaxRetransmissionsNormalWindowFlushesBurstLargerThanWindowWithoutDead() {
+        val responder = Iap2LinkEngine()
+        responder.startBluetoothResponder()
+        responder.feed(synFrameWithParams(peerSequence = 10, maxOutgoing = 4, maxRetransmissions = 0), 1)
+        val synAck = parseFrames(responder.takeOutput()).single()
+        responder.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, responder.state)
+
+        repeat(10) { index -> assertTrue(responder.sendControl(Iap2Csm.encode(0x5000 + index), 10)) }
+        assertEquals(10, parseFrames(responder.takeOutput()).size)
+
+        for (step in 1..6) {
+            responder.advanceTime(10L + step * 5_000L)
+            assertTrue("零重传不得重发", responder.takeOutput().isEmpty())
+            assertFalse(responder.isDead)
+        }
+
+        // Initiator 路径（本地 maxOutgoing=4）：10 包 > 窗口 4，且无追踪直接推进 lastSentAcknowledged
+        val initiator = Iap2LinkEngine(maxOutgoing = 4)
+        initiator.start(0)
+        val phoneSyn = parseFrames(initiator.takeOutput()).single()
+        val peerSynAck =
+            synFrameWithParams(peerSequence = 20, maxOutgoing = 4, maxRetransmissions = 0)
+                .drop(Iap2LinkEngine.MARKER.size)
+                .toByteArray()
+        peerSynAck[4] = 0xC0.toByte()
+        peerSynAck[6] = phoneSyn.sequence.toByte()
+        var sum = 0
+        for (i in 0 until 8) sum += peerSynAck[i].toInt() and 0xFF
+        peerSynAck[8] = (-sum and 0xFF).toByte()
+        initiator.feed(peerSynAck, 5)
+        assertEquals(Iap2LinkEngine.State.NORMAL, initiator.state)
+
+        repeat(10) { index -> assertTrue(initiator.sendControl(Iap2Csm.encode(0x5100 + index), 10)) }
+        assertEquals(10, parseFrames(initiator.takeOutput()).size)
+        initiator.advanceTime(30_000L)
+        assertTrue(initiator.takeOutput().isEmpty())
+        assertFalse(initiator.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, initiator.state)
+    }
+
+    /** 普通窗口 + maxRetransmissions=0 + 0x4E0E 借槽：后继 0x5702 立即放行，500ms 到期释槽不重传、不杀链。 */
+    @Test
+    fun zeroMaxRetransmissionsNormalWindowReleasesStopAndWaitHoldWithoutRetransmit() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+        phone.feed(synFrameWithParams(peerSequence = 30, maxOutgoing = 4, maxRetransmissions = 0), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x4E0E), 10, awaitAck = false, holdStopAndWaitSlot = true))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5702), 10))
+        val burst = parseFrames(phone.takeOutput())
+        assertEquals(2, burst.size)
+
+        phone.advanceTime(520L)
+        assertTrue("到期仅清理槽位，不得重传 0x4E0E", phone.takeOutput().isEmpty())
+        phone.advanceTime(10_000L)
+        assertTrue(phone.takeOutput().isEmpty())
+        assertFalse(phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    /** 停等 + 零重传：第 1 包超时释槽并放出第 2 包后，迟到的第 1 包 ACK 不得误放行第 3 包。 */
+    @Test
+    fun stopAndWaitZeroRetryIgnoresLateAckAfterTimeoutAdvancedBacklog() {
+        val phone = Iap2LinkEngine()
+        phone.start(0)
+        phone.takeOutput()
+        phone.feed(synFrameWithParams(peerSequence = 40, maxOutgoing = 1, maxRetransmissions = 0), 1)
+        val synAck = parseFrames(phone.takeOutput()).single()
+        phone.feed(ackFrame(ack = synAck.sequence), 2)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), 10))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5002), 10))
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5003), 10))
+
+        val first = parseFrames(phone.takeOutput()).single()
+        phone.advanceTime(4_040L)
+        val second = parseFrames(phone.takeOutput()).single()
+        assertEquals((first.sequence + 1) and 0xFF, second.sequence)
+
+        // 迟到的第 1 包 ACK 到达：第 2 包仍在途，不得提前放行第 3 包
+        phone.feed(ackFrame(ack = first.sequence), 4_060L)
+        assertTrue("第 2 包尚未被 ACK，第 3 包必须继续等待", phone.takeOutput().isEmpty())
+
+        phone.feed(ackFrame(ack = second.sequence), 4_080L)
+        val third = parseFrames(phone.takeOutput()).single()
+        assertEquals((second.sequence + 1) and 0xFF, third.sequence)
+        assertFalse(phone.isDead)
+    }
+
     private fun parseFrames(bytes: ByteArray): List<ParsedFrame> {
         val frames = ArrayList<ParsedFrame>()
         var offset = 0
