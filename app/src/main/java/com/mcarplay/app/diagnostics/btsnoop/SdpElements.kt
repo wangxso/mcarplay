@@ -173,9 +173,12 @@ internal object SdpRecords {
     private const val ATTR_PNP_VENDOR_ID_SOURCE = 0x0205L
 
     /** 一条属性列表（`[id, value, id, value…]` 序列）→ 记录摘要。 */
-    fun summarize(record: SdpSequence): SdpRecordSummary {
+    fun summarize(
+        record: SdpSequence,
+        requestedDeviceId: Boolean,
+    ): SdpRecordSummary {
         var handle: Long? = null
-        var classes = emptyList<UUID>()
+        var classes: List<UUID>? = null
         var channel: Int? = null
         var vendor: Int? = null
         var vendorSource: Int? = null
@@ -193,10 +196,10 @@ internal object SdpRecords {
             }
             index += 2
         }
-        val isDeviceId = BtUuids.PNP_INFORMATION in classes
+        val isDeviceId = classes?.contains(BtUuids.PNP_INFORMATION) ?: requestedDeviceId
         return SdpRecordSummary(
             handle,
-            classes,
+            classes.orEmpty(),
             SdpElements.uuids(record).toSet(),
             channel,
             record.size,
@@ -212,9 +215,10 @@ internal object SdpRecords {
     fun summarizeLists(
         bytes: ByteArray,
         length: Int,
+        requestedDeviceId: Boolean,
     ): List<SdpRecordSummary> {
         val outer = SdpElements.parse(bytes, 0, length, lenient = true) as? SdpSequence ?: return emptyList()
-        return outer.items.filterIsInstance<SdpSequence>().map { summarize(it) }
+        return outer.items.filterIsInstance<SdpSequence>().map { summarize(it, requestedDeviceId) }
     }
 
     private fun rfcommChannel(descriptors: SdpElement): Int? {

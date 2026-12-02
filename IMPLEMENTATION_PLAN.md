@@ -9,7 +9,7 @@
 - **12 月 2 日奇瑞蓝牙首次识别排查（固件静态核对，待同车抓包）：** iOS 26.0 的 CarPlay Gateway 分支追加 `2d8d2466…`，
   手机侧现有 SDP 已注册该能力 UUID 和 `…cafe`。抓包摘要现在标识 WiAP 角色、Classic EIR 中的 `0xFC94` 和 SDP PnP 厂商字段，
   方便将手机的命令及回复与车机的识别结果对照。艾瑞泽 8 雅仍缺车机对手机的 SDP 查询及该轮车机识别结果。
-  standard JVM 单测 2,094 项、remote bridge 单测 25 项、`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。
+  standard JVM 单测 2,097 项、remote bridge 单测 25 项、`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。
   [固件核对与对照步骤](docs/ARRIZO8-PROTOCOL-REGRESSION.md#蓝牙首次识别2026-12-02)
 
 - **12 月 1 日 CarWith 日夜模式联动（#139，静态取证，未实车验证）：**

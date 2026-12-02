@@ -56,7 +56,7 @@ class BtSnoopAnalyzerTest {
     ): ByteArray = be16(bytes.size) + bytes + continuation
 
     @Test
-    fun eirWithCarPlayDuringDiscoverableWindow() {
+    fun eirWithCarPlayDuringRequestedDiscoveryWindow() {
         val capture = BtSnoopFixtures()
         capture.command(0x0c24, BtSnoopFixtures.le24(0x5a020c))
         capture.command(0x0c13, "Secret Phone Name".toByteArray() + ByteArray(231))
@@ -80,6 +80,7 @@ class BtSnoopAnalyzerTest {
         assertEquals(0x5a020c, analysis.result.localClassOfDevice)
 
         val text = BtSnoopReport.format(analysis, utc).joinToString("\n")
+        assertTrue(text, text.contains("Inquiry Scan 命令启用窗口 1 个"))
         assertTrue(text, text.contains("EIR命令含CarPlay=是"))
         assertTrue(text, text.contains("结论 EIR：最后一条写入命令含 CarPlay UUID"))
         assertTrue(text, text.contains("LE CarPlay(0xFC94)=是"))
@@ -182,6 +183,37 @@ class BtSnoopAnalyzerTest {
     }
 
     @Test
+    fun sdpContinuationErrorPreservesPreviouslyCapturedRecords() {
+        val capture = BtSnoopFixtures()
+        carQueriesPhone(capture)
+        val records = phoneRecords()
+        val continuation = byteArrayOf(2, 0, 1)
+        capture.sdp(handle, incoming = true, cid = 0x0041, pduId = 0x06, params = searchAttributeRequest())
+        capture.sdp(
+            handle,
+            incoming = false,
+            cid = 0x0040,
+            pduId = 0x07,
+            params = attributeResponse(records.copyOf(records.size - 5), continuation),
+        )
+        capture.sdp(handle, incoming = true, cid = 0x0041, pduId = 0x06, params = searchAttributeRequest(continuation))
+        capture.sdp(handle, incoming = false, cid = 0x0040, pduId = 0x01, params = be16(0x0005))
+
+        val analysis = analyze(capture)
+        val query =
+            analysis.result.peers
+                .single()
+                .queries
+                .single()
+        assertEquals(QueryStatus.ERROR, query.status)
+        assertEquals(0x0005, query.errorCode)
+        assertEquals(listOf(BtUuids.CARPLAY), query.records.last().serviceClasses)
+        assertFalse(query.records.last().complete)
+        val report = BtSnoopReport.format(analysis, utc).joinToString("\n")
+        assertTrue(report, report.contains("抓到本机发出含 CarPlay UUID 的 SDP 回复"))
+    }
+
+    @Test
     fun reportsVendorAndSourceOnlyForDeviceIdRecords() {
         val capture = BtSnoopFixtures()
         carQueriesPhone(capture)
@@ -212,6 +244,67 @@ class BtSnoopAnalyzerTest {
         assertTrue(report, report.contains("WiAP Sink(车机)"))
         assertFalse(report, report.contains("0x1234"))
         assertFalse(report, report.contains("Private SDP name"))
+    }
+
+    private fun deviceIdAttributes() = des(uint16(0x0201), uint16(0x004c), uint16(0x0205), uint16(0x0001))
+
+    @Test
+    fun directDeviceIdSearchCanOmitServiceClassFromReply() {
+        val capture = BtSnoopFixtures()
+        carQueriesPhone(capture)
+        val request = des(uuid16(0x1200)) + be16(512) + des(uint16(0x0201), uint16(0x0205)) + byteArrayOf(0)
+        capture.sdp(handle, incoming = true, cid = 0x0041, pduId = 0x06, params = request)
+        capture.sdp(
+            handle,
+            incoming = false,
+            cid = 0x0040,
+            pduId = 0x07,
+            params = attributeResponse(des(deviceIdAttributes()), byteArrayOf(0)),
+        )
+
+        val analysis = analyze(capture)
+        val record =
+            analysis.result.peers
+                .single()
+                .queries
+                .single()
+                .records
+                .single()
+        assertTrue(record.serviceClasses.isEmpty())
+        val report = BtSnoopReport.format(analysis, utc).joinToString("\n")
+        assertTrue(report, report.contains("PnP(VendorIDSource=0x0001 VendorID=0x004C)"))
+    }
+
+    @Test
+    fun deviceIdAttributeLookupUsesHandlePreviouslyReturnedBySearch() {
+        val capture = BtSnoopFixtures()
+        carQueriesPhone(capture)
+        val deviceIdHandle = 0x10009L
+        val search = des(uuid16(0x1200)) + be16(10) + byteArrayOf(0)
+        val searchReply = be16(1) + be16(1) + BtSnoopFixtures.be32(deviceIdHandle) + byteArrayOf(0)
+        capture.sdp(handle, incoming = true, cid = 0x0041, pduId = 0x02, params = search)
+        capture.sdp(handle, incoming = false, cid = 0x0040, pduId = 0x03, params = searchReply)
+        for (recordHandle in listOf(deviceIdHandle, deviceIdHandle + 1)) {
+            val attributeRequest = BtSnoopFixtures.be32(recordHandle) + be16(512) + des(uint16(0x0201), uint16(0x0205)) + byteArrayOf(0)
+            capture.sdp(handle, incoming = true, cid = 0x0041, pduId = 0x04, params = attributeRequest)
+            capture.sdp(
+                handle,
+                incoming = false,
+                cid = 0x0040,
+                pduId = 0x05,
+                params = attributeResponse(deviceIdAttributes(), byteArrayOf(0)),
+            )
+        }
+
+        val queries =
+            analyze(capture)
+                .result.peers
+                .single()
+                .queries
+        assertEquals(0x004c, queries[1].records.single().deviceIdVendor)
+        assertEquals(0x0001, queries[1].records.single().deviceIdVendorSource)
+        assertNull(queries[2].records.single().deviceIdVendor)
+        assertNull(queries[2].records.single().deviceIdVendorSource)
     }
 
     @Test
@@ -322,7 +415,7 @@ class BtSnoopAnalyzerTest {
         assertNull(SdpElements.parse(partial, 0, partial.size))
         val outer = SdpElements.parse(partial, 0, partial.size, lenient = true) as SdpSequence
         assertFalse(outer.complete)
-        val records = SdpRecords.summarizeLists(partial, partial.size)
+        val records = SdpRecords.summarizeLists(partial, partial.size, requestedDeviceId = false)
         assertEquals(3, records.size)
         assertTrue(records[0].complete)
         assertFalse(records[2].complete)

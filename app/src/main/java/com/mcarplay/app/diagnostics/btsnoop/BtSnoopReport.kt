@@ -9,7 +9,7 @@ import java.util.TimeZone
 
 /** 一个 btsnoop 文件的分析结果。 */
 internal class BtSnoopFileAnalysis(
-    /** 文件名（不含目录）。 */
+    /** 诊断中显示的固定抓包名称。 */
     val name: String,
     val stats: BtSnoopFile.Stats,
     val result: BtSnoopAnalyzer.Result,
@@ -59,11 +59,11 @@ internal object BtSnoopReport {
             val windows =
                 result.discoverableWindows.take(MAX_WINDOWS).joinToString("，") { (start, end) ->
                     val carPlay = eirDuring(result, start, end)
-                    "${time(start)}–${end?.let { time(it) } ?: "结束仍开"}(EIR命令含CarPlay=${carPlay?.let { yes(it) } ?: "未知"})"
+                    "${time(start)}–${end?.let { time(it) } ?: "未见关闭命令"}(EIR命令含CarPlay=${carPlay?.let { yes(it) } ?: "未知"})"
                 }
-            lines += "本机可被发现 ${result.discoverableWindows.size} 次：$windows"
+            lines += "本机 Inquiry Scan 命令启用窗口 ${result.discoverableWindows.size} 个：$windows"
         } else {
-            lines += "本机可被发现：抓包期间没有打开"
+            lines += "本机 Inquiry Scan：抓包期间未见启用命令"
         }
 
         var printed = 0
@@ -172,8 +172,9 @@ internal object BtSnoopReport {
             .mapIndexed { index, record ->
                 val start = offset
                 offset += record.bytes
-                val classes = record.serviceClasses.ifEmpty { record.allUuids.filter { BtUuids.isCarPlay(it) } }
-                val name = classes.firstOrNull()?.let { BtUuids.label(it) } ?: "?"
+                val deviceIdClass = BtUuids.PNP_INFORMATION.takeIf { record.deviceIdVendor != null || record.deviceIdVendorSource != null }
+                val serviceClass = record.serviceClasses.firstOrNull() ?: deviceIdClass ?: record.allUuids.firstOrNull(BtUuids::isCarPlay)
+                val name = serviceClass?.let(BtUuids::label) ?: "?"
                 val marks =
                     buildList {
                         if (record.allUuids.any(BtUuids::isCarPlay) ||

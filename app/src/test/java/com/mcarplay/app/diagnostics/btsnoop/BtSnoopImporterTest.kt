@@ -30,17 +30,19 @@ class BtSnoopImporterTest {
     }
 
     @Test
-    fun bugreportZipYieldsCurrentAndRotatedCaptures() {
+    fun bugreportZipKeepsCanonicalCaptureNamesAndRedactsCustomNames() {
         val bugreport =
             zip(
                 "bugreport-device-2026-11-02.txt" to "BTSNOOP_LOG_SUMMARY text".toByteArray(),
                 "FS/data/misc/bluetooth/logs/btsnoop_hci.log" to capture(),
                 "FS/data/misc/bluetooth/logs/btsnoop_hci.log.last" to capture(),
+                "FS/data/misc/bluetooth/logs/btsnoop_hci.log-private-device" to capture(),
             )
         val outcome = BtSnoopImporter.analyze(ByteArrayInputStream(bugreport))
         outcome as BtSnoopImporter.Outcome.Analyzed
-        assertEquals(setOf("btsnoop_hci.log", "btsnoop_hci.log.last"), outcome.files.map { it.name }.toSet())
+        assertEquals(setOf("btsnoop_hci.log", "btsnoop_hci.log.last", "btsnoop"), outcome.files.map { it.name }.toSet())
         assertTrue(outcome.files.all { it.result.eirWrites.size == 1 })
+        assertFalse(outcome.files.flatMap { BtSnoopReport.format(it) }.any { it.contains("private-device") })
     }
 
     @Test

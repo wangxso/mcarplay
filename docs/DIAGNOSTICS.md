@@ -259,18 +259,20 @@ Each analyzed file appends `BTSNOOP:` lines to the debug log, so later exports i
 
 - local class of device, local name length, counts of Write EIR commands containing
   CarPlay `2d8d2466` or LE CarPlay UUID `0xFC94`, the last command's UUIDs and list
-  completeness, and CarPlay UUID presence in the commands associated with each discovery window;
+  completeness, and CarPlay UUID presence in the EIR commands around Inquiry Scan enable and disable commands;
 - per peer, numbered by first appearance: class of device, ACL connections by initiator,
   Simple Pairing results and L2CAP connections by PSM;
 - each SDP query in both directions: PDU, search pattern, byte limit, responses,
   continuation requests, status (`完成`, `请求方中止续传`, error, unanswered, open at end),
   attribute bytes and records by service class, with index, byte offset and RFCOMM
-  channel for CarPlay, iAP2 and WiAP records. PnP Information records can include
-  `VendorIDSource` and `VendorID` when those attributes are present.
+  channel for CarPlay, iAP2 and WiAP records. PnP replies can include `VendorIDSource` and `VendorID`
+  when the reply identifies its service class or the query targets PnP, including a handle returned
+  by a PnP search on the same SDP channel. The report keeps decodable records from earlier fragments
+  when a continuation ends in an error.
 
 The summary reports host-side HCI commands and SDP traffic. Correlate them with the receiver's
 recognition result and RFCOMM callback. `0xFC94` in a Classic EIR command describes that command's
-UUID list. Addresses, device names, service names, link keys and raw packets are omitted.
+UUID list. Addresses, device names, service names, custom capture names, link keys and raw packets are omitted.
 
 ## Maintainer workflow
 
@@ -428,7 +430,8 @@ standard 和所有 release 保持脱敏；服务器只读日志 API 仍按原规
 开发者选项里把「蓝牙 HCI 信息收集日志」设为「已启用」（Android 13 的「已过滤」等于关闭），关开一次蓝牙后复现，
 再「提交错误报告」并分享给 mcarplay，或在页面里选择 zip / `btsnoop_hci.log`。文件只在本机流式解析，不复制、不保存、不上传；
 结果以 `BTSNOOP:` 写入诊断日志，包含时间、计数、CoD、EIR 命令中的 CarPlay/WiAP UUID、SDP 查询与续传，以及 PnP 记录里的
-`VendorIDSource` / `VendorID`。手机侧日志记录发出的命令和 SDP 回复，车机入口和 RFCOMM 回连需结合车机侧结果。请分享分析摘要，保留错误报告原件。
+`VendorIDSource` / `VendorID`。定向查 PnP 时，即使回复只含所请求的厂商字段，也会显示这些字段。续传报错时仍保留已解出的记录。
+摘要使用固定的抓包名称。手机侧日志记录发出的命令和 SDP 回复，车机入口和 RFCOMM 回连需结合车机侧结果。请分享分析摘要，保留错误报告原件。
 
 
 ### CarWith system-log export (remote flavor only, 2026-11-04)
