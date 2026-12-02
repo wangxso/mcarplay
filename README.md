@@ -242,13 +242,7 @@ themselves. Touch coordinates follow the HID descriptor's logical range, which c
 
 ## Architecture
 
-```text
-Xiaomi CarWith / CarLife
-    -> authenticated local CarLife channels
-    -> H.264 + native PCM + touch translation
-    -> Bluetooth iAP2 + Wi-Fi / AirPlay
-    -> wireless CarPlay receiver
-```
+![mcarplay architecture. Xiaomi CarWith sends video and audio over local CarLife. mcarplay sets up the receiver connection over Bluetooth iAP2, forwards media over Wi-Fi / AirPlay and relays HID touch back to CarWith.](docs/diagrams/architecture.svg)
 
 CarWith creates the source display and encoder; mcarplay consumes its media and
 handles the receiver transport. No CarWith, CarLife, OcarPlay or receiver APK is

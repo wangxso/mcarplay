@@ -209,13 +209,7 @@ Debug 包通常无法覆盖更新为正式签名包；未记录发行标签的�
 
 ## 工作原理
 
-```text
-小米 CarWith / CarLife
-    → 本机鉴权后的 CarLife 通道
-    → H.264、原生 PCM 与触控转换
-    → 蓝牙 iAP2 + Wi-Fi / AirPlay
-    → 无线 CarPlay 接收端
-```
+![mcarplay 架构图。小米 CarWith 通过本机 CarLife 发送音视频。mcarplay 用蓝牙 iAP2 建立接收端连接，经 Wi-Fi / AirPlay 转发音视频，并把 HID 触控回传给 CarWith。](docs/diagrams/architecture.zh-CN.svg)
 
 源虚拟显示和编码器由 CarWith 创建，mcarplay 读取其媒体并处理接收端传输。
 源码分发包不包含 CarWith、CarLife、OcarPlay 或接收端 APK。
