@@ -249,14 +249,34 @@ class AirPlayClient(
         }
     }
 
-    fun recordMediaStreamActive(expectedEpoch: Long? = null) {
+    fun recordMediaStreamActive(
+        expectedEpoch: Long? = null,
+        clearSuspended: Boolean = true,
+    ) {
         val recorded =
             synchronized(this) {
                 val epochMatch = expectedEpoch == null || expectedEpoch == connectionEpoch
                 if (!epochMatch || sessionStopping || socket?.isClosed != false) {
                     false
                 } else {
-                    livenessMonitor.recordMediaStreamActive()
+                    livenessMonitor.recordMediaStreamActive(clearSuspended = clearSuspended)
+                    true
+                }
+            }
+        if (recorded) logLivenessTransitionIfChanged()
+    }
+
+    fun recordMediaStreamSuspended(
+        suspended: Boolean,
+        expectedEpoch: Long? = null,
+    ) {
+        val recorded =
+            synchronized(this) {
+                val epochMatch = expectedEpoch == null || expectedEpoch == connectionEpoch
+                if (!epochMatch || sessionStopping || socket?.isClosed != false) {
+                    false
+                } else {
+                    livenessMonitor.recordMediaStreamSuspended(suspended)
                     true
                 }
             }
@@ -809,12 +829,19 @@ class AirPlayClient(
             }, "airplay-feedback").apply {
                 isDaemon = true
             }
-        synchronized(this) {
-            if (!isSessionAlive(epoch)) return
-            feedbackThread?.interrupt()
-            feedbackThread = thread
-            thread.start()
-        }
+        val started =
+            synchronized(this) {
+                if (!isSessionAlive(epoch)) {
+                    false
+                } else {
+                    feedbackThread?.interrupt()
+                    feedbackThread = thread
+                    livenessMonitor.recordRtspFeedbackStarted()
+                    thread.start()
+                    true
+                }
+            }
+        if (started) logLivenessTransitionIfChanged()
     }
 
     /** 解析并打印 /feedback 应答（bplist）。字段对照 catplay `StreamFeedback`：

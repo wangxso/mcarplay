@@ -425,6 +425,86 @@ class AirPlayLivenessMonitorTest {
         }
     }
 
+    @Test
+    fun screenPauseSuspendsMediaWatchdogAndResetsSilenceOnResume() {
+        var now = 1_000L
+        val monitor = AirPlayLivenessMonitor(nowMillis = { now })
+        monitor.recordTcpConnected()
+        monitor.recordRtspFeedbackOk()
+        monitor.recordMediaStreamActive()
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, monitor.snapshot().overallState)
+
+        // Screen taken by receiver UI/reverse camera: suspend media watchdog
+        now = 2_000L
+        monitor.recordMediaStreamSuspended(true)
+
+        // Advance well past 180s and keep RTSP healthy + simulate background audio activity (clearSuspended = false)
+        now = 302_000L
+        monitor.recordRtspFeedbackOk()
+        monitor.recordMediaStreamActive(clearSuspended = false)
+        val pausedSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, pausedSnap.overallState)
+        assertEquals(AirPlayLivenessMonitor.State.IDLE, pausedSnap.channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state)
+
+        // Screen returns to phone: watchdog resumes from fresh timestamp (0ms silent -> HEALTHY)
+        now = 303_000L
+        monitor.recordMediaStreamSuspended(false)
+        val resumedSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, resumedSnap.overallState)
+        val mediaResumed = resumedSnap.channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, mediaResumed?.state)
+        assertEquals(0L, mediaResumed?.silentMs)
+
+        // Silence after resume still trips 10s STALLED once resumed
+        now = 313_000L
+        monitor.recordRtspFeedbackOk()
+        val stalledSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, stalledSnap.overallState)
+        assertEquals(AirPlayLivenessMonitor.Channel.MEDIA_STREAM, stalledSnap.dominantChannel)
+
+        // Real disconnect while suspended must still confirm immediately
+        monitor.recordMediaStreamSuspended(true)
+        monitor.recordMediaStreamDisconnected("video_ended")
+        val disconnectedSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, disconnectedSnap.overallState)
+        assertEquals("video_ended", disconnectedSnap.confirmedDisconnectReason)
+        assertTrue(disconnectedSnap.confirmedDisconnected)
+    }
+
+    @Test
+    fun unansweredFirstFeedbackTriggersStalledAtTenSecondsWithoutResettingOnTimeout() {
+        val logs = CopyOnWriteArrayList<String>()
+        val clock = AtomicLong(1_000L)
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val client = loopbackClient(peer.port, logs)
+            client.configureLivenessForTest(nowMillis = { clock.get() }, sampleIntervalMs = 15L)
+            try {
+                assertTrue(client.reconnect())
+                // Leave first /feedback unanswered
+                peer.reply = { req ->
+                    if (req.path != "/feedback") req.respond(200)
+                }
+                client.startFeedbackLoop()
+                assertEquals("/feedback", peer.next()!!.path)
+
+                clock.set(1_000L + AirPlayLivenessMonitor.PROBE_THRESHOLD_MS)
+                awaitCondition(2_000L) {
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state ==
+                        AirPlayLivenessMonitor.State.PROBE_DUE
+                }
+
+                clock.set(1_000L + AirPlayLivenessMonitor.STALLED_THRESHOLD_MS)
+                awaitCondition(2_000L) {
+                    val snap = client.livenessSnapshot()
+                    snap.channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state == AirPlayLivenessMonitor.State.STALLED &&
+                        snap.overallState == AirPlayLivenessMonitor.State.STALLED
+                }
+            } finally {
+                client.close()
+            }
+        }
+    }
+
     private fun awaitCondition(
         timeoutMs: Long,
         condition: () -> Boolean,

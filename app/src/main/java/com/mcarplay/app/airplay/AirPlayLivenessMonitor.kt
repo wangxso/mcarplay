@@ -73,6 +73,7 @@ class AirPlayLivenessMonitor(
         var lastActivityMs: Long = 0L,
         var errorCount: Int = 0,
         var confirmedDisconnect: Boolean = false,
+        var suspended: Boolean = false,
         var lastDetail: String? = null,
     ) {
         fun reset() {
@@ -80,6 +81,7 @@ class AirPlayLivenessMonitor(
             lastActivityMs = 0L
             errorCount = 0
             confirmedDisconnect = false
+            suspended = false
             lastDetail = null
         }
     }
@@ -132,6 +134,19 @@ class AirPlayLivenessMonitor(
         }
     }
 
+    fun recordRtspFeedbackStarted() {
+        val now = nowMillis()
+        synchronized(lock) {
+            val feedback = trackers.getValue(Channel.RTSP_FEEDBACK)
+            if (!feedback.active) {
+                feedback.active = true
+                feedback.lastActivityMs = now
+                feedback.confirmedDisconnect = false
+                feedback.lastDetail = "started"
+            }
+        }
+    }
+
     fun recordRtspFeedbackOk() {
         val now = nowMillis()
         synchronized(lock) {
@@ -180,14 +195,30 @@ class AirPlayLivenessMonitor(
         }
     }
 
-    fun recordMediaStreamActive() {
+    fun recordMediaStreamActive(clearSuspended: Boolean = true) {
         val now = nowMillis()
         synchronized(lock) {
             val media = trackers.getValue(Channel.MEDIA_STREAM)
             media.active = true
             media.lastActivityMs = now
             media.confirmedDisconnect = false
+            if (clearSuspended) media.suspended = false
             media.lastDetail = "active"
+        }
+    }
+
+    fun recordMediaStreamSuspended(suspended: Boolean) {
+        val now = nowMillis()
+        synchronized(lock) {
+            val media = trackers.getValue(Channel.MEDIA_STREAM)
+            if (media.confirmedDisconnect) return
+            media.suspended = suspended
+            if (suspended) {
+                media.lastDetail = "suspended"
+            } else if (media.active) {
+                media.lastActivityMs = now
+                media.lastDetail = "resumed"
+            }
         }
     }
 
@@ -198,6 +229,7 @@ class AirPlayLivenessMonitor(
             media.active = true
             media.lastActivityMs = now
             media.confirmedDisconnect = true
+            media.suspended = false
             media.lastDetail = reason ?: "media_closed"
         }
     }
@@ -256,6 +288,15 @@ class AirPlayLivenessMonitor(
                 channel = channel,
                 state = State.CONFIRMED_DISCONNECTED,
                 silentMs = silentMs,
+                errorCount = tracker.errorCount,
+                lastDetail = tracker.lastDetail,
+            )
+        }
+        if (tracker.suspended) {
+            return ChannelSnapshot(
+                channel = channel,
+                state = State.IDLE,
+                silentMs = 0L,
                 errorCount = tracker.errorCount,
                 lastDetail = tracker.lastDetail,
             )
