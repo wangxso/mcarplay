@@ -3,8 +3,11 @@ package com.mcarplay.app.iap2
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import com.mcarplay.app.compat.ReceiverFingerprint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
@@ -167,6 +170,51 @@ class MfiLengthMemoryTest {
     fun contradictedSuccessGetsNoLongWindow() {
         val entry = MfiLengthMemory.Entry(succeeded = 20, rejected = setOf(20))
         assertEquals(6_000L, MfiLengthMemory.challengeWindow(20, entry, 6_000L, 1_500L))
+    }
+
+    @Test
+    fun nonPersistableIdentitiesNeverPersistOrCollideAcrossUnknownReceivers() {
+        val invalidIdentities = listOf(null, "", "   ", "---", "unknown", "UNKNOWN", "tunnel", "unknown tunnel")
+        invalidIdentities.forEach { raw ->
+            assertNull("expected null persistable key for '$raw'", MfiLengthMemory.persistableReceiverKey(raw))
+            assertNull("expected null tunnel identity for '$raw'", MfiLengthMemory.tunnelIdentityText(raw))
+        }
+
+        val values = mutableMapOf<String, Any>()
+        val context = preferenceContext(values)
+        listOf("", "---", "unknown", "UNKNOWN", "tunnel", "unknown tunnel").forEach { identity ->
+            MfiLengthMemory.recordSuccess(context, identity, 32)
+            MfiLengthMemory.recordSilent(context, identity, 20)
+            MfiLengthMemory.recordLinkDrop(context, identity, 32)
+            MfiLengthMemory.recordRejected(context, identity, 16)
+            val (entry, order) = MfiLengthMemory.beginAttempts(context, identity, baselineCar)
+            assertEquals(MfiLengthMemory.Entry(), entry)
+            assertEquals(baselineCar, order)
+            assertEquals(MfiLengthMemory.Entry(), MfiLengthMemory.load(null, identity))
+            assertEquals(MfiLengthMemory.Entry(), MfiLengthMemory.load(context, identity))
+        }
+        assertTrue("unknown/blank identities must not write SharedPreferences: $values", values.isEmpty())
+    }
+
+    @Test
+    fun tunnelAndBluetoothIdentitiesStayDistinctWithUnifiedProvider() {
+        val base = "Audi_MMI_3315 AUDI 5163 DELPHI"
+        val tunnel = MfiLengthMemory.tunnelIdentityText(base)
+        assertNotEquals(MfiLengthMemory.persistableReceiverKey(base), MfiLengthMemory.persistableReceiverKey(tunnel))
+
+        val signals =
+            ReceiverProfile.Signals(
+                name = "Audi_MMI_3315",
+                model = "AUDI 5163",
+                manufacturer = "DELPHI",
+                firmwareVersion = "1.0",
+            )
+        val stable = ReceiverProfile.stableIdentityKeyOf(signals)
+        assertEquals(base, stable)
+        assertEquals(MfiLengthMemory.receiverKey(base), MfiLengthMemory.persistableReceiverKey(stable))
+
+        val handshakeKey = ReceiverFingerprint.handshake("binding", signals)!!
+        assertEquals(MfiLengthMemory.receiverKey(handshakeKey), MfiLengthMemory.persistableReceiverKey(handshakeKey))
     }
 
     private fun preferenceContext(values: MutableMap<String, Any>): Context {
