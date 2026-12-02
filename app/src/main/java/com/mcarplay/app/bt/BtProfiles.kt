@@ -1,11 +1,14 @@
 package com.mcarplay.app.bt
 
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -157,6 +160,107 @@ object BtProfiles {
         address: String,
     ): List<String> = connectedNames(context, address)
 
+    enum class MediaDisconnect { ALREADY_DISCONNECTED, DISCONNECTED, FAILED, CANCELLED }
+
+    /** Only disconnect an active A2DP link after its recovery marker can be persisted. */
+    internal fun disconnectMedia(
+        context: Context,
+        address: String,
+        isActive: () -> Boolean,
+        recordRecovery: () -> Boolean,
+        clearRecovery: () -> Unit,
+    ): MediaDisconnect =
+        withMediaProxy(context) media@{ media, _ ->
+            if (!isActive()) return@media MediaDisconnect.CANCELLED
+            val device =
+                media.connectedDevices.firstOrNull { it.address.equals(address, ignoreCase = true) }
+                    ?: return@media MediaDisconnect.ALREADY_DISCONNECTED
+            if (!isActive()) return@media MediaDisconnect.CANCELLED
+            if (!recordRecovery()) return@media MediaDisconnect.FAILED
+            if (!isActive()) return@media MediaDisconnect.CANCELLED
+            if (!disconnectProfile(media, device)) {
+                clearRecovery()
+                return@media MediaDisconnect.FAILED
+            }
+            val deadline = SystemClock.elapsedRealtime() + 1_000L
+            while (isActive()) {
+                if (media.getConnectionState(device) == BluetoothProfile.STATE_DISCONNECTED) return@media MediaDisconnect.DISCONNECTED
+                if (SystemClock.elapsedRealtime() >= deadline) return@media MediaDisconnect.FAILED
+                Thread.sleep(60L)
+            }
+            MediaDisconnect.CANCELLED
+        } ?: if (isActive()) MediaDisconnect.FAILED else MediaDisconnect.CANCELLED
+
+    /** Best effort: never change the Bluetooth connection policy or use a device-wide connect fallback. */
+    internal fun restoreMedia(
+        context: Context,
+        address: String,
+        canRestore: () -> Boolean,
+    ): Boolean =
+        withMediaProxy(context) media@{ media, adapter ->
+            if (!adapter.isEnabled) return@media false
+            val device = adapter.bondedDevices.firstOrNull { it.address.equals(address, ignoreCase = true) } ?: return@media true
+            val state = media.getConnectionState(device)
+            if (state == BluetoothProfile.STATE_CONNECTED) return@media true
+            if (!canRestore() || media.connectedDevices.isNotEmpty()) return@media false
+            if (state != BluetoothProfile.STATE_CONNECTING && !connectMediaProfile(media, device)) return@media false
+            val deadline = SystemClock.elapsedRealtime() + 1_000L
+            while (canRestore() && SystemClock.elapsedRealtime() < deadline) {
+                if (media.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) return@media true
+                Thread.sleep(60L)
+            }
+            false
+        } == true
+
+    private fun connectMediaProfile(
+        media: BluetoothProfile,
+        device: BluetoothDevice,
+    ): Boolean =
+        runCatching { media.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(media, device) == true }
+            .getOrDefault(false)
+
+    /** Acquire a short-lived proxy without touching the shared iAP2 compatibility proxy cache. */
+    private fun <T> withMediaProxy(
+        context: Context,
+        block: (BluetoothProfile, BluetoothAdapter) -> T,
+    ): T? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return null
+        val ready = CompletableFuture<BluetoothProfile>()
+        return try {
+            if (!adapter.isEnabled) return null
+            val requested =
+                adapter.getProfileProxy(
+                    context.applicationContext,
+                    object : BluetoothProfile.ServiceListener {
+                        override fun onServiceConnected(
+                            id: Int,
+                            service: BluetoothProfile,
+                        ) {
+                            ready.complete(service)
+                        }
+
+                        override fun onServiceDisconnected(id: Int) = Unit
+                    },
+                    BluetoothProfile.A2DP,
+                )
+            if (!requested) return null
+            block(ready.get(1_200L, TimeUnit.MILLISECONDS), adapter)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: java.util.concurrent.TimeoutException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        } finally {
+            // If the callback arrives after a timeout/cancellation it still closes the proxy.
+            ready.thenAccept { profile ->
+                runCatching { adapter.closeProfileProxy(BluetoothProfile.A2DP, profile) }
+            }
+        }
+    }
+
     private fun awaitDisconnected(
         context: Context,
         address: String,
@@ -213,7 +317,7 @@ object BtProfiles {
         // `getProfileProxy` 的回调经**主线程 Handler** 投递：若本方法跑在主线程，
         // 回调永远无法执行 → 必然白等到超时（1.2s）并返回 null。宁可显式失败也不
         // 静默卡顿——调用方必须转到后台线程（本对象所有入口都是后台调用）。
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             Log.w(TAG, "proxy() 在主线程调用——getProfileProxy 回调会被阻塞，返回 null")
             return null
         }

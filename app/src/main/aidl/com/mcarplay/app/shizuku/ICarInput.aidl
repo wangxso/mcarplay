@@ -2,6 +2,7 @@
 // 相比每次 spawn `input` 命令（约 200-400ms），injectInputEvent 直连系统服务。
 package com.mcarplay.app.shizuku;
 
+import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 
 interface ICarInput {
@@ -55,4 +56,9 @@ interface ICarInput {
 
     // 仅用于自有生命周期的屏；null 暂时解绑输出，不释放屏或屏上的任务。
     boolean setDisplaySurface(int displayId, in @nullable Surface surface);
+
+    @nullable ParcelFileDescriptor openNavigationAudio(int sampleRate, IBinder owner, in int[] mapUids);
+    void closeNavigationAudio(IBinder owner);
+    // -1 when Android does not expose playback ownership; otherwise 0 idle / 1 playing.
+    int navigationPlaybackState(IBinder owner);
 }

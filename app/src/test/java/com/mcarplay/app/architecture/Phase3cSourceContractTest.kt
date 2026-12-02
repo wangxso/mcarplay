@@ -175,7 +175,10 @@ class Phase3cSourceContractTest {
 
     @Test
     fun clientIdentityChecksRemainForPhase4() {
-        val identityChecks = Regex("""currentClient (===|!==) client""").findAll(controllerCode).count()
-        assertEquals("Phase 3c 不猜 client 身份语义；保留 10 处留待 Phase 4", 10, identityChecks)
+        val dashboardGuard = "handoffCancelled() || currentClient !== client || videoSender !== sessionVideoSender"
+        val identityPattern = Regex("""currentClient (===|!==) client""")
+        val identityChecks = identityPattern.findAll(controllerCode.replace(dashboardGuard, "")).count()
+        assertEquals("保留上游的 10 处 client 身份检查", 10, identityChecks)
+        assertEquals("仪表盘在发布前和编码器启动后都必须检查会话归属", 2, Regex(Regex.escape(dashboardGuard)).findAll(controllerCode).count())
     }
 }
