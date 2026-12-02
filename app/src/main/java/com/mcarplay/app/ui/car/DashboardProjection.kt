@@ -168,6 +168,7 @@ internal class DashboardProjection(
         height: Int,
         reuseVisibleApp: Boolean,
         verifyMap: Boolean,
+        canLaunch: () -> Boolean = { true },
         completed: (Boolean) -> Unit,
     ) {
         fun finish(success: Boolean) {
@@ -175,10 +176,12 @@ internal class DashboardProjection(
             completed(success)
         }
         if (!enqueue {
+                if (closed.get() || !canLaunch()) return@enqueue completed(false)
                 val previousDisplay = appDisplay?.id
                 val display =
                     runCatching { ensureAppDisplay(texture, width, height) }.getOrNull()
                 if (display == null || closed.get()) return@enqueue finish(false)
+                if (!canLaunch()) return@enqueue completed(false)
                 if (reuseVisibleApp && previousDisplay == display.id && hasVisibleApp(display, component.packageName) != false) {
                     return@enqueue finish(true)
                 }

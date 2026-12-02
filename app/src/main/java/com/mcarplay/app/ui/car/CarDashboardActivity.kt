@@ -84,6 +84,32 @@ class CarDashboardActivity :
     private var homeMap: ComponentName? = null
     private var panelDialog: AlertDialog? = null
     private val statusHandler = Handler(Looper.getMainLooper())
+    private val playerResume by lazy {
+        DashboardPlayerResume(
+            tryPlay = { playerPackage, isActive, result ->
+                val dashboardDisplayId = display?.displayId ?: -1
+                Bg.run("dashboard-resume-playback") {
+                    val status =
+                        MediaSessionsState.tryResumePlayer(applicationContext, playerPackage) {
+                            isActive() && SessionController.dashboardFor(dashboardDisplayId) === projection
+                        }
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing && !finishIfStale()) result(status)
+                    }
+                }
+            },
+            launch = ::openPreferredPlayer,
+            schedule = { delay, task -> statusHandler.postDelayed({ task() }, delay) },
+            onFinished = { result ->
+                when (result) {
+                    DashboardPlayerResume.Result.PLAY_SENT -> MediaSessionsState.requestResync()
+                    DashboardPlayerResume.Result.LAUNCH_FAILED -> notice(R.string.car_app_start_failed)
+                    DashboardPlayerResume.Result.TIMED_OUT -> notice(R.string.car_player_resume_timeout)
+                    DashboardPlayerResume.Result.NO_ACCESS -> notice(R.string.car_player_resume_no_access)
+                }
+            },
+        )
+    }
     private val refreshStatus =
         object : Runnable {
             override fun run() {
@@ -405,11 +431,13 @@ class CarDashboardActivity :
     }
 
     private fun showAppDrawer() {
+        playerResume.cancel()
         projection.setAppInputBounds(null)
         appDrawer.visibility = View.VISIBLE
     }
 
     private fun openNavigation(showSideMusic: Boolean) {
+        playerResume.cancel()
         appDrawer.visibility = View.GONE
         if (showSideMusic) {
             val map = homeMap
@@ -433,6 +461,7 @@ class CarDashboardActivity :
     }
 
     override fun onStop() {
+        playerResume.cancel()
         statusHandler.removeCallbacks(refreshStatus)
         statusHandler.removeCallbacks(refreshProgress)
         if (::networkStatus.isInitialized) simSignals.stop()
@@ -562,6 +591,7 @@ class CarDashboardActivity :
     }
 
     private fun returnFromApp() {
+        playerResume.cancel()
         if (foregroundApp == null) {
             showHome()
             return
@@ -575,6 +605,7 @@ class CarDashboardActivity :
     }
 
     private fun selectApp(component: ComponentName) {
+        playerResume.cancel()
         pendingApp = component
         launchPendingApp()
     }
@@ -582,13 +613,25 @@ class CarDashboardActivity :
     private fun launchPendingApp(reuseVisibleApp: Boolean = false) {
         if (finishIfStale()) return
         val component = pendingApp ?: return
-        val texture = appView.surfaceTexture ?: return
-        if (appView.width <= 0 || appView.height <= 0) return
+        launchInAppArea(component, reuseVisibleApp, installedMaps.any { (_, map) -> map == component })
+    }
+
+    private fun launchInAppArea(
+        component: ComponentName,
+        reuseVisibleApp: Boolean = false,
+        isMap: Boolean = false,
+        canLaunch: () -> Boolean = { true },
+        onLaunched: ((Boolean) -> Unit)? = null,
+    ): Boolean {
+        val texture = appView.surfaceTexture ?: return false
+        if (appView.width <= 0 || appView.height <= 0) return false
         val generation = ++launchGeneration
-        val isMap = installedMaps.any { (_, map) -> map == component }
-        projection.openApp(component, texture, appView.width, appView.height, reuseVisibleApp, isMap) { ok ->
+        projection.openApp(component, texture, appView.width, appView.height, reuseVisibleApp, isMap, canLaunch) { ok ->
             runOnUiThread {
-                if (isDestroyed || isFinishing || generation != launchGeneration) return@runOnUiThread
+                if (isDestroyed || isFinishing || generation != launchGeneration || !canLaunch() || finishIfStale()) {
+                    onLaunched?.invoke(false)
+                    return@runOnUiThread
+                }
                 if (ok) {
                     pendingApp = null
                     foregroundApp = component
@@ -596,12 +639,27 @@ class CarDashboardActivity :
                     homeView.visibility = View.GONE
                     backButton.isEnabled = true
                     updateAppInputBounds()
-                } else {
+                } else if (onLaunched == null) {
                     showHome()
                     notice(if (isMap) R.string.car_map_start_failed_retry else R.string.car_app_start_failed)
                 }
+                onLaunched?.invoke(ok)
             }
         }
+        return true
+    }
+
+    private fun openPreferredPlayer(
+        playerPackage: String,
+        canLaunch: () -> Boolean,
+        onLaunched: (Boolean) -> Unit,
+    ) {
+        if (finishIfStale()) {
+            onLaunched(false)
+            return
+        }
+        val component = launcher(playerPackage)
+        if (component == null || !launchInAppArea(component, canLaunch = canLaunch, onLaunched = onLaunched)) onLaunched(false)
     }
 
     private fun updateAppInputBounds() {
@@ -665,7 +723,15 @@ class CarDashboardActivity :
                     notice(R.string.car_no_players)
                     return@runOnUiThread
                 }
-                showPanel(R.string.car_choose_player, players.map { (name, component) -> name to { selectApp(component) } })
+                showPanel(
+                    R.string.car_choose_player,
+                    players.map { (name, component) ->
+                        name to {
+                            getPreferences(MODE_PRIVATE).edit().putString(PREFERRED_PLAYER, component.packageName).apply()
+                            selectApp(component)
+                        }
+                    },
+                )
             }
         }
     }
@@ -707,10 +773,16 @@ class CarDashboardActivity :
         totalTime.text = duration?.let { DateUtils.formatElapsedTime(it / 1_000L) } ?: unavailable
     }
 
-    private fun togglePlayback() =
-        mediaKey(
-            if (MediaSessionsState.nowPlaying?.playing == true) KeyEvent.KEYCODE_MEDIA_PAUSE else KeyEvent.KEYCODE_MEDIA_PLAY,
-        )
+    private fun togglePlayback() {
+        if (finishIfStale()) return
+        if (MediaSessionsState.nowPlaying?.playing == true) {
+            playerResume.cancel()
+            mediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
+        } else {
+            val player = getPreferences(MODE_PRIVATE).getString(PREFERRED_PLAYER, null)
+            if (player != null) playerResume.play(player) else mediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+        }
+    }
 
     private fun mediaKey(keyCode: Int) {
         Bg.run("dashboard-media") {
@@ -827,12 +899,14 @@ class CarDashboardActivity :
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     override fun onDestroy() {
+        playerResume.cancel()
         MediaSessionsState.removeListener(refreshMedia)
         panelDialog?.dismiss()
         super.onDestroy()
     }
 
     private companion object {
+        const val PREFERRED_PLAYER = "music_player_package"
         val MEDIA_PACKAGES =
             listOf(
                 "com.spotify.music",

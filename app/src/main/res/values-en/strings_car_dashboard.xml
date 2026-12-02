@@ -42,4 +42,6 @@
     <string name="car_next">Next</string>
     <string name="car_app_start_failed">Could not open the app on the car display.</string>
     <string name="car_map_start_failed_retry">Could not open the map. Tap the map icon in the dock or reselect the map to retry.</string>
+    <string name="car_player_resume_timeout">Could not resume automatically. Open the music app and press Play.</string>
+    <string name="car_player_resume_no_access">Grant mcarplay notification access on the phone to resume playback from the dashboard.</string>
 </resources>
