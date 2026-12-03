@@ -10,6 +10,7 @@ class AudioChannelStarterSourceContractTest {
     private val controller get() = SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText()
     private val starter get() = SourceTree.mainKotlinFiles.getValue("audio/AudioChannelStarter.kt").readText()
     private val state get() = SourceTree.mainKotlinFiles.getValue("audio/AudioChannelState.kt").readText()
+    private val mediaStartup get() = SourceTree.mainKotlinFiles.getValue("session/AttemptMediaStartup.kt").readText()
 
     private fun norm(s: String) =
         s
@@ -397,11 +398,13 @@ class AudioChannelStarterSourceContractTest {
             """startAudioAndRecord( context, client, sessionKey, host, "", recordAfterSetup = false, )""",
         )
         contains(
-            code(controller),
-            """if (audioEnabledForSession && !audioStarted &&
+            code(mediaStartup),
+            """if (port.audioEnabled() && !audioStarted &&
             !client.modes.audioClaimAwaitingReturn && client.modes.phoneOwnsAudio) {
-            ConnectionDiagnostics.timeline.issue(diagnosticAttempt, DiagnosticCode.AUDIO_UNAVAILABLE)""",
+            port.reportAudioUnavailable()""",
         )
+        contains(code(controller), "override fun audioEnabled(): Boolean = audioEnabledForSession")
+        contains(code(controller), "ConnectionDiagnostics.timeline.issue(diagnosticAttempt, DiagnosticCode.AUDIO_UNAVAILABLE)")
         contains(controller, "this@SessionController.retryAudioAfterClaimReturned(client)")
         contains(
             body(

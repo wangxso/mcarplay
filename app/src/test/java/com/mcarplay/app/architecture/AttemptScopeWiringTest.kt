@@ -33,6 +33,14 @@ class AttemptScopeWiringTest {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/StreamPipeline.kt").readText()).code
     }
 
+    private val planFactoryCode: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptScreenPlanFactory.kt").readText()).code
+    }
+
+    private val mediaStartupCode: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptMediaStartup.kt").readText()).code
+    }
+
     private val endpointBody: String by lazy { functionBody(controllerCode, "private fun onCarPlayEndpoint(") }
 
     private val controllerLines: List<String> by lazy { controller.lines() }
@@ -216,14 +224,18 @@ class AttemptScopeWiringTest {
 
     @Test
     fun controllerHasSevenCurrentAndTwentyThreeActiveChecks() {
-        val combined = controllerCode + "\n" + runnerCode
+        val combined = controllerCode + "\n" + runnerCode + "\n" + planFactoryCode + "\n" + mediaStartupCode
         val current = Regex("""(?<![A-Za-z0-9_.])scope\.isCurrent\b""").findAll(combined).count()
         val negatedActive = Regex("""!scope\.isActive\b""").findAll(combined).count()
         val plainActive = Regex("""(?<![!A-Za-z0-9_.])scope\.isActive\b""").findAll(combined).count()
-        assertEquals("SessionController + AttemptRunner 的 isCurrent 迁移点", 7, current)
-        // 10 处取反 + 13 处直查；总数保持 Phase 3c 的 23 个活跃判断。
-        assertEquals("SessionController + AttemptRunner 的取反 isActive 迁移点", 11, negatedActive)
-        assertEquals("SessionController + AttemptRunner 的直查 isActive 判断", 12, plainActive)
+        assertEquals("SessionController + AttemptRunner + AttemptScreenPlanFactory + AttemptMediaStartup 的 isCurrent 迁移点", 7, current)
+        // 11 处取反 + 12 处直查；总数保持 Phase 3c 的 23 个活跃判断。
+        assertEquals(
+            "SessionController + AttemptRunner + AttemptScreenPlanFactory + AttemptMediaStartup 的取反 isActive 迁移点",
+            11,
+            negatedActive,
+        )
+        assertEquals("SessionController + AttemptRunner + AttemptScreenPlanFactory + AttemptMediaStartup 的直查 isActive 判断", 12, plainActive)
         assertEquals("活跃判断合计", 23, negatedActive + plainActive)
 
         val helperActive = Regex("""!scope\.isActive\b""").findAll(helperCode).count()
@@ -231,7 +243,7 @@ class AttemptScopeWiringTest {
         val routerActive = Regex("""!scope\.isActive\b""").findAll(routerCode).count()
         assertEquals("事件 router 的活跃判断", 1, routerActive)
         assertEquals(
-            "32 处总计 = 7 current + 23 controller/runner active + router active + helper active",
+            "32 处总计 = 7 current + 23 active + router active + helper active",
             32,
             current + negatedActive + plainActive + routerActive + helperActive,
         )
@@ -273,10 +285,16 @@ class AttemptScopeWiringTest {
         requireOrder(
             endpointBody,
             "if (usb == null && scope.isActive && recordAutoReconnectOutcome(",
-            "if (scope.isCurrent && currentClient === client)",
-            "if (scope.isActive &&",
+            "attemptMediaStartup.start(",
+            "attemptScreenPlanFactory.build(",
             "if (scope.isCurrent && videoSender?.isRunning != true)",
             "if (pending != null && scope.isActive)",
+        )
+        assertTrue(mediaStartupCode.contains("if (scope.isCurrent && port.isCurrentClient(client))"))
+        requireOrder(
+            planFactoryCode,
+            "scope.isActive",
+            "if (scope.isActive &&",
         )
         val join = functionBody(runnerCode, "private fun onJoinResult(")
         assertTrue("join 失败回调必须保留 !scope.isActive", join.contains("!scope.isActive"))
