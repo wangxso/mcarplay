@@ -4,8 +4,9 @@ import android.content.Context
 
 /**
  * 主页手动选择的车型适配。[AUTO] 按车机自报信号自动判定；其余在自动结果之上叠加该车型已登记的适配开关，
- * 供自动判定认不出（固件号未登记、型号字段缺失）的车机使用。选项只对应仓库里已有的例外规则，
+ * 供自动判定认不出（固件号未登记、型号字段缺失）的车机使用。选项只对应仓库里已有的策略，
  * 不代表该车型已被实车验证，见 docs/CARWITH-ENTRY-FINDINGS.md。
+ * 手动选择 [GENERIC] 会关闭按当前连接行为触发的主屏接管策略。
  *
  * [MERCEDES_MB_E] 是 issue #62（`MB_E-P-4 / 480.7.4`）的**实验开关**：保持 `displays[0]` 车机几何；
  * issue #127 起 `DISABLE_RESOLUTION_OPTION=1` 已是所有接收端在取得合法 displays[0] 几何时的自动策略，

@@ -1533,10 +1533,10 @@ class AirPlayClient(
                 initialScreenClaimAwaitingAck.set(claim.allowed)
                 if (claim.allowed) {
                     log(
-                        "MODE: GS3 用户手动启动且主屏约束≤userInitiated——仅接管主屏（主音频保持原归属）",
+                        "MODE: 用户手动启动且主屏约束≤userInitiated——仅接管主屏（主音频保持原归属）",
                     )
                 } else {
-                    log("MODE: GS3 用户手动启动但主屏约束高于 userInitiated——保持车机归属")
+                    log("MODE: 用户手动启动但主屏约束高于 userInitiated——保持车机归属")
                 }
             } else if (explicitStart && compat.claimScreenOnExplicitStart && modes.phoneOwnsScreen) {
                 // 主屏本就归手机；首个资源声明仍是对该手动启动意图的有效确认。
