@@ -253,7 +253,12 @@ class VirtualIap2LinkTest {
         // 0x1D01 → 0x1D02 + 0xAA00
         assertEquals(
             listOf(0x1D02, 0xAA00),
-            h.carSends(0x1D01, Iap2Csm.string(0, "Audi_MMI_3315") + Iap2Csm.string(1, "AUDI 5163")),
+            h.carSends(
+                0x1D01,
+                Iap2Csm.string(0, "ConfigCapableCar") +
+                    Iap2Csm.param(6, byteArrayOf(0x57, 0x03)) +
+                    Iap2Csm.param(7, byteArrayOf(0x57, 0x02)),
+            ),
         )
 
         // 0xAA06（auth serial）→ 再发 0xAA00
@@ -275,7 +280,7 @@ class VirtualIap2LinkTest {
             listOf(0xAA05, 0x4E0C, 0x5702, 0xA100, 0x4E0A, 0x4E0B, 0x4E09, 0xFFFA, 0xFFF0),
             h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96))),
         )
-        // HyperCar 0.1.0.588 的认证后问候里，0x5702 是空体；0x5703 只作链路 ACK。
+        // 0x5702 是空体。
         assertEquals(6, h.lastRawFrameOf(0x5702)!!.size)
         assertEquals(1, authenticated)
 
@@ -284,6 +289,28 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(0x4158), h.carSends(0x4157))
         assertEquals(listOf(0x4155), h.carSends(0x4154))
         assertEquals(listOf(0x4171), h.carSends(0x4170))
+    }
+
+    @Test
+    fun wifiConfigurationRequestRequiresBothTunnelDeclarations() {
+        val sends = Iap2Csm.param(6, byteArrayOf(0x57, 0x03))
+        val receives = Iap2Csm.param(7, byteArrayOf(0x57, 0x02))
+        val otherMessages = Iap2Csm.param(6, byteArrayOf(0x41, 0x54)) + Iap2Csm.param(7, byteArrayOf(0x41, 0x55))
+
+        for (capabilities in listOf(ByteArray(0), sends, receives, otherMessages)) {
+            val h = Harness()
+            h.link.setGeneration(ReceiverProfile.LinkGeneration.EVENT_LINK)
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            h.carSends(0x1D01, Iap2Csm.string(0, "HeadUnit-1") + capabilities)
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+
+            assertEquals(
+                listOf(0xAA05, 0x4E0C, 0xA100, 0x4E0A, 0x4E0B, 0x4E09, 0xFFFA, 0xFFF0),
+                h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96))),
+            )
+        }
     }
 
     @Test

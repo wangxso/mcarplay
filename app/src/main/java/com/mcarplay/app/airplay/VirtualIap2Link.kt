@@ -84,6 +84,7 @@ class VirtualIap2Link(
     private var mib3SynAckQueued = false
     private var mib3CsmStarted = false
     private var mib3Identified = false
+    private var mib3WifiConfigurationSupported = false
     private var mib3AuthStage = 0
     private var mib3MarkerIgnores = 0
     private var mib3DeferredLogs = 0
@@ -617,8 +618,9 @@ class VirtualIap2Link(
                 // 参 6/7 = 车机声明「它会发 / 它可收」的消息清单。媒体键排查就靠这两行：
                 // 若 0x6800/0x6802 不在发送清单里，说明这台车机根本不用 iAP2 HID 送按键，
                 // 不必再在这条通路上耗（改查蓝牙/AVRCP 侧）。
-                params[6]?.value?.let { raw ->
-                    val sends = u16List(raw)
+                val sends = params[6]?.value?.let(::u16List)
+                val receives = params[7]?.value?.let(::u16List)
+                if (sends != null) {
                     log(
                         "IAPLINK: 车机发送清单(${sends.size})=" +
                             sends.joinToString(" ") { "0x%04x".format(it) } +
@@ -626,14 +628,16 @@ class VirtualIap2Link(
                             " 含0x6802=${sends.contains(Iap2MessageIds.ACCESSORY_HID_REPORT)}",
                     )
                 }
-                params[7]?.value?.let { raw ->
-                    val receives = u16List(raw)
+                if (receives != null) {
                     log(
                         "IAPLINK: 车机可收清单(${receives.size})=" +
                             receives.joinToString(" ") { "0x%04x".format(it) },
                     )
                 }
                 if (mib3) {
+                    mib3WifiConfigurationSupported =
+                        receives?.contains(ids.REQUEST_ACCESSORY_WIFI_CONFIGURATION) == true &&
+                        sends?.contains(ids.ACCESSORY_WIFI_CONFIGURATION) == true
                     // 通过 ReceiverProfile.stableIdentityKeyOf + MfiLengthMemory.tunnelIdentityText 统一生成隔离记忆键；
                     // 未知身份返回 null，跳过记忆读写避免 "unknown"/"tunnel" 跨设备碰撞。
                     mfiIdentity = mfiIdentityOf(params)
@@ -837,11 +841,10 @@ class VirtualIap2Link(
             DEVICE_UUID_OR_SESSION,
             Iap2Csm.param(0, sessionId.toByteArray(Charsets.UTF_8)),
         )
-        // 认证后的 AirPlay 端点会再请求一次配件 Wi-Fi 配置。HyperCar 0.1.0.588 在
-        // 同一台 MB_E-P-4（480.7.4）上固定发这条空 0x5702，随后收到 0x4301、0x5000
-        // 与 StartHID；我们此前跳过它，车机在突发后 43s 内没有任何订阅。0x5703 只作
-        // 链路 ACK，不触发重新入网。仅 MIB3/事件链路走这里，不影响蓝牙或 DiPlay。
-        sendCsmLocked(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
+        // Wi-Fi 配置交换按当前 iAP2 端点的能力清单启用；0x5703 由链路确认。
+        if (mib3WifiConfigurationSupported) {
+            sendCsmLocked(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
+        }
         sendCsmLocked(AUX_STATUS_NOTIFICATION, Iap2Csm.param(0x0006, ByteArray(0)))
         sendCsmLocked(
             DEVICE_LANGUAGE,
