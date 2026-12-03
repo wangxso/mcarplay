@@ -17,24 +17,24 @@ internal class AudioChannelStarter<C : Any, K : Any, P : Any, S : Any, B : Any>(
 ) {
     private val audioStartGate = AudioStartGate()
 
-    fun maybeStartAudioNow(context: K) {
+    fun maybeStartAudioNow(context: K): Boolean {
         val client =
             session.currentClient ?: run {
                 log("MODE: 已启用声音（当前无会话，下次连接时接入）")
-                return
+                return false
             }
         if (clients.isStopping(client)) {
             log("AUDIO: 会话正在结束——跳过动态开启声音")
-            return
+            return false
         }
         val secret = session.secret
         if (secret == null) {
             log("MODE: 明文会话（未配对）无共享密钥——不补启音频")
-            return
+            return false
         }
-        if (session.sender?.let(source::isRunning) == true) return
+        if (session.sender?.let(source::isRunning) == true) return false
         log("MODE: 会话进行中，动态补启音频通道…")
-        startAudioAndRecord(context, client, secret, session.host, "AUDIO: 动态加入音频流——检查会话激活")
+        return startAudioAndRecord(context, client, secret, session.host, "AUDIO: 动态加入音频流——检查会话激活")
     }
 
     /** 启动音频并在成功后补 RECORD；连接、动态补启和仲裁重试三条入口共用。 */
