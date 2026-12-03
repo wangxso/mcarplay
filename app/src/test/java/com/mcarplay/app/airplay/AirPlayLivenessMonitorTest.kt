@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 class AirPlayLivenessMonitorTest {
     @Test
-    fun thresholdsTransitionAt2017ms10sAnd180sOnFeedbackAndMediaChannels() {
+    fun thresholdsTransitionAt2017ms10sAndRepeatStallNoticesEvery180s() {
         var now = 1_000L
         val monitor = AirPlayLivenessMonitor(nowMillis = { now })
 
@@ -33,37 +33,122 @@ class AirPlayLivenessMonitorTest {
         val probeSnap = monitor.snapshot()
         assertEquals(AirPlayLivenessMonitor.State.PROBE_DUE, probeSnap.overallState)
         assertEquals(AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK, probeSnap.dominantChannel)
+        assertEquals(0, probeSnap.stalledNotificationCount)
 
         now = 1_000L + 10_000L
-        assertEquals(AirPlayLivenessMonitor.State.STALLED, monitor.snapshot().overallState)
+        val firstStallSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, firstStallSnap.overallState)
+        assertEquals(1, firstStallSnap.stalledNotificationCount)
+        assertFalse(firstStallSnap.confirmedDisconnected)
 
-        now = 1_000L + 180_000L
-        val failedSnap = monitor.snapshot()
-        assertEquals(AirPlayLivenessMonitor.State.FAILED_WATCHDOG, failedSnap.overallState)
-        assertFalse(failedSnap.confirmedDisconnected)
+        now = 1_000L + 189_999L
+        val beforeRepeatSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, beforeRepeatSnap.overallState)
+        assertEquals(1, beforeRepeatSnap.stalledNotificationCount)
+
+        now = 1_000L + 190_000L
+        val secondStallSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, secondStallSnap.overallState)
+        assertEquals(2, secondStallSnap.stalledNotificationCount)
+        assertFalse(secondStallSnap.confirmedDisconnected)
+        val secondDescribe = secondStallSnap.describe()
+        assertTrue(secondDescribe.contains("stallNotice=2"))
+        assertTrue(secondDescribe.contains("notice=2"))
+        assertEquals(secondDescribe, DiagnosticRedactor().redact(secondDescribe))
+
+        now = 1_000L + 370_000L
+        val thirdStallSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, thirdStallSnap.overallState)
+        assertEquals(3, thirdStallSnap.stalledNotificationCount)
+        assertFalse(thirdStallSnap.confirmedDisconnected)
     }
 
     @Test
-    fun confirmedTcpDisconnectIsImmediateAndNeverBlockedBy180sWatchdog() {
+    fun confirmedTcpDisconnectIsImmediateAndNeverBlockedBy180sRepeatWindow() {
         var now = 0L
         val monitor = AirPlayLivenessMonitor(nowMillis = { now })
         monitor.recordTcpConnected()
         monitor.recordRtspFeedbackOk()
 
-        // Confirmed socket close at t = 100 ms must not wait for 180_000 ms watchdog
+        // Confirmed socket close at t = 100 ms must not wait for any stall/repeat timeout
         now = 100L
         monitor.recordTcpConfirmedDisconnect("eof")
         val earlyDisconnect = monitor.snapshot()
         assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, earlyDisconnect.overallState)
         assertEquals(AirPlayLivenessMonitor.Channel.TCP_CONTROL, earlyDisconnect.dominantChannel)
         assertTrue(earlyDisconnect.confirmedDisconnected)
+        assertEquals(0, earlyDisconnect.stalledNotificationCount)
         assertEquals("eof", earlyDisconnect.confirmedDisconnectReason)
 
-        // Even after 180 s watchdog window, confirmed disconnect remains dominant
+        // Even after 180 s repeat stall window, confirmed disconnect remains dominant
         now = 200_000L
         val lateDisconnect = monitor.snapshot()
         assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, lateDisconnect.overallState)
         assertEquals(AirPlayLivenessMonitor.Channel.TCP_CONTROL, lateDisconnect.dominantChannel)
+        assertEquals(0, lateDisconnect.stalledNotificationCount)
+    }
+
+    @Test
+    fun udpKeepAliveThresholdsAlignWithFiveSecondSendIntervalAndStayAdvisory() {
+        var now = 0L
+        val monitor = AirPlayLivenessMonitor(nowMillis = { now })
+        monitor.recordTcpConnected()
+        monitor.recordRtspFeedbackOk()
+        monitor.recordUdpKeepAliveSent()
+
+        // Normal 5 s UDP send cadence must stay HEALTHY past 2_017 ms and up to 6_999 ms
+        now = 2_017L
+        assertEquals(
+            AirPlayLivenessMonitor.State.HEALTHY,
+            monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+        )
+        now = 5_000L
+        assertEquals(
+            AirPlayLivenessMonitor.State.HEALTHY,
+            monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+        )
+        now = AirPlayLivenessMonitor.UDP_KEEPALIVE_PROBE_THRESHOLD_MS - 1L
+        assertEquals(
+            AirPlayLivenessMonitor.State.HEALTHY,
+            monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+        )
+
+        now = AirPlayLivenessMonitor.UDP_KEEPALIVE_PROBE_THRESHOLD_MS
+        monitor.recordRtspFeedbackOk()
+        val probeSnap = monitor.snapshot()
+        assertEquals(
+            AirPlayLivenessMonitor.State.PROBE_DUE,
+            probeSnap.channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+        )
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, probeSnap.overallState)
+
+        now = AirPlayLivenessMonitor.UDP_KEEPALIVE_STALLED_THRESHOLD_MS
+        monitor.recordRtspFeedbackOk()
+        val stalledSnap = monitor.snapshot()
+        val udpStalled = stalledSnap.channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, udpStalled?.state)
+        assertEquals(0, udpStalled?.stalledNotificationCount)
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, stalledSnap.overallState)
+        assertEquals(0, stalledSnap.stalledNotificationCount)
+
+        // Even when UDP_KEEPALIVE is the sole active channel, it remains strictly advisory past 200 s
+        var udpOnlyNow = 0L
+        val udpOnlyMonitor = AirPlayLivenessMonitor(nowMillis = { udpOnlyNow })
+        udpOnlyMonitor.recordUdpKeepAliveSent()
+        udpOnlyNow = 200_000L
+        val udpOnlySnap = udpOnlyMonitor.snapshot()
+        assertEquals(
+            AirPlayLivenessMonitor.State.STALLED,
+            udpOnlySnap.channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+        )
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, udpOnlySnap.overallState)
+        assertEquals(0, udpOnlySnap.stalledNotificationCount)
+        assertFalse(udpOnlySnap.confirmedDisconnected)
+
+        // Custom interval scales derived thresholds cleanly
+        val custom = AirPlayLivenessMonitor(udpKeepAliveIntervalMs = 8_000L)
+        assertEquals(10_000L, custom.udpProbeThresholdMs)
+        assertEquals(16_000L, custom.udpStalledThresholdMs)
     }
 
     @Test
@@ -91,17 +176,21 @@ class AirPlayLivenessMonitorTest {
         monitor.recordTcpConnected()
         monitor.recordRtspFeedbackOk()
 
-        now = 12_000L
-        assertEquals(AirPlayLivenessMonitor.State.STALLED, monitor.snapshot().overallState)
+        now = 190_000L
+        val stalledSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, stalledSnap.overallState)
+        assertEquals(2, stalledSnap.stalledNotificationCount)
 
         monitor.recordRtspFeedbackOk()
-        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, monitor.snapshot().overallState)
+        val recoveredSnap = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, recoveredSnap.overallState)
+        assertEquals(0, recoveredSnap.stalledNotificationCount)
 
         monitor.recordTcpConfirmedDisconnect("peer_reset")
         assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, monitor.snapshot().overallState)
 
         // Reset on reconnect clears previous disconnect
-        now = 15_000L
+        now = 195_000L
         monitor.resetForNewConnection()
         monitor.recordTcpConnected()
         assertEquals(AirPlayLivenessMonitor.State.HEALTHY, monitor.snapshot().overallState)
@@ -173,11 +262,8 @@ class AirPlayLivenessMonitorTest {
                 val req = peer.next()!!
                 req.connection.socket.close()
 
-                val deadline = System.nanoTime() + 2_000_000_000L
-                while (System.nanoTime() < deadline &&
-                    client.livenessSnapshot().overallState != AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED
-                ) {
-                    Thread.sleep(10)
+                awaitCondition(2_000L) {
+                    logs.any { it.startsWith("AIRPLAY-LIVENESS:") && it.contains("reason=peer_closed") }
                 }
                 val peerSnap = client.livenessSnapshot()
                 assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, peerSnap.overallState)
@@ -187,7 +273,6 @@ class AirPlayLivenessMonitorTest {
                 client.close()
                 val afterCloseSnap = client.livenessSnapshot()
                 assertEquals("peer_closed", afterCloseSnap.confirmedDisconnectReason)
-                assertTrue(logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("reason=peer_closed") })
             } finally {
                 client.close()
             }
@@ -223,7 +308,7 @@ class AirPlayLivenessMonitorTest {
     }
 
     @Test
-    fun periodicSamplerEmitsWatchdogTransitionEvenWithoutFurtherFeedback() {
+    fun periodicSamplerEmitsInitialAndRepeatStallNotificationsEvery180s() {
         val logs = CopyOnWriteArrayList<String>()
         val clock = AtomicLong(1_000L)
         AirPlayRecordLifecycleTest.Peer().use { peer ->
@@ -244,23 +329,46 @@ class AirPlayLivenessMonitorTest {
                     }
                 }
                 client.startFeedbackLoop()
-                assertEquals("/feedback", peer.next()!!.path)
+                assertEquals("/feedback", peer.next()?.path)
                 awaitCondition(2_000L) {
-                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state ==
-                        AirPlayLivenessMonitor.State.HEALTHY
+                    val feedback = client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]
+                    feedback?.lastDetail == "ok" && feedback.state == AirPlayLivenessMonitor.State.HEALTHY
                 }
 
-                // Advance virtual clock without waiting 180s in real time; sampler must emit STALLED & FAILED_WATCHDOG
+                // Enter STALLED at +12s (notice #1)
                 clock.set(1_000L + 12_000L)
                 awaitCondition(2_000L) {
-                    logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("overall=STALLED") }
+                    logs.any {
+                        it.contains("AIRPLAY-LIVENESS:") &&
+                            it.contains("overall=STALLED") &&
+                            it.contains("stallNotice=1")
+                    }
                 }
+
+                // At +185s (175s after entering STALLED), repeat notice must NOT have fired yet
                 clock.set(1_000L + 185_000L)
+                Thread.sleep(60L)
+                val beforeRepeat = client.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.STALLED, beforeRepeat.overallState)
+                assertEquals(1, beforeRepeat.stalledNotificationCount)
+                assertFalse(beforeRepeat.confirmedDisconnected)
+                assertFalse(logs.any { it.contains("stallNotice=2") })
+
+                // At +195s (185s after entering STALLED), sampler emits repeat stall notice #2
+                clock.set(1_000L + 195_000L)
                 awaitCondition(2_000L) {
-                    logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("overall=FAILED_WATCHDOG") }
+                    logs.any {
+                        it.contains("AIRPLAY-LIVENESS:") &&
+                            it.contains("overall=STALLED") &&
+                            it.contains("stallNotice=2")
+                    }
                 }
-                assertEquals(AirPlayLivenessMonitor.State.FAILED_WATCHDOG, client.livenessSnapshot().overallState)
-                assertFalse(client.livenessSnapshot().confirmedDisconnected)
+                val afterRepeat = client.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.STALLED, afterRepeat.overallState)
+                assertEquals(2, afterRepeat.stalledNotificationCount)
+                assertFalse(afterRepeat.confirmedDisconnected)
+                val repeatLog = logs.last { it.contains("stallNotice=2") }
+                assertEquals(repeatLog, DiagnosticRedactor().redact(repeatLog))
             } finally {
                 client.close()
             }
@@ -308,21 +416,30 @@ class AirPlayLivenessMonitorTest {
                     snap.channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state == AirPlayLivenessMonitor.State.HEALTHY &&
                         snap.overallState == AirPlayLivenessMonitor.State.STALLED &&
                         snap.dominantChannel == AirPlayLivenessMonitor.Channel.MEDIA_STREAM &&
-                        logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("overall=STALLED dominant=MEDIA_STREAM") }
+                        snap.stalledNotificationCount == 1 &&
+                        logs.any {
+                            it.contains("AIRPLAY-LIVENESS:") &&
+                                it.contains("overall=STALLED dominant=MEDIA_STREAM stallNotice=1")
+                        }
                 }
 
-                // Wait for a fresh /feedback tick at t=180_500 so RTSP_FEEDBACK stays HEALTHY while MEDIA_STREAM hits 180s
-                clock.set(1_000L + 179_500L)
-                val ticksBeforeWatchdog = feedbackTicks.get()
-                awaitCondition(2_500L) { feedbackTicks.get() > ticksBeforeWatchdog }
-                clock.set(1_000L + 180_500L)
+                // Wait for a fresh /feedback tick at t=190_500 so RTSP_FEEDBACK stays HEALTHY while MEDIA_STREAM hits repeat 180s
+                clock.set(1_000L + 189_500L)
+                val ticksBeforeRepeat = feedbackTicks.get()
+                awaitCondition(2_500L) { feedbackTicks.get() > ticksBeforeRepeat }
+                clock.set(1_000L + 190_500L)
                 awaitCondition(2_000L) {
                     val snap = client.livenessSnapshot()
                     snap.channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state == AirPlayLivenessMonitor.State.HEALTHY &&
-                        snap.overallState == AirPlayLivenessMonitor.State.FAILED_WATCHDOG &&
+                        snap.overallState == AirPlayLivenessMonitor.State.STALLED &&
                         snap.dominantChannel == AirPlayLivenessMonitor.Channel.MEDIA_STREAM &&
-                        logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("overall=FAILED_WATCHDOG dominant=MEDIA_STREAM") }
+                        snap.stalledNotificationCount == 2 &&
+                        logs.any {
+                            it.contains("AIRPLAY-LIVENESS:") &&
+                                it.contains("overall=STALLED dominant=MEDIA_STREAM stallNotice=2")
+                        }
                 }
+                assertFalse(client.livenessSnapshot().confirmedDisconnected)
 
                 client.recordMediaStreamDisconnected("video_ended")
                 val disconnectedSnap = client.livenessSnapshot()
@@ -444,6 +561,7 @@ class AirPlayLivenessMonitorTest {
         monitor.recordMediaStreamActive(clearSuspended = false)
         val pausedSnap = monitor.snapshot()
         assertEquals(AirPlayLivenessMonitor.State.HEALTHY, pausedSnap.overallState)
+        assertEquals(0, pausedSnap.stalledNotificationCount)
         assertEquals(AirPlayLivenessMonitor.State.IDLE, pausedSnap.channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state)
 
         // Screen returns to phone: watchdog resumes from fresh timestamp (0ms silent -> HEALTHY)
@@ -451,6 +569,7 @@ class AirPlayLivenessMonitorTest {
         monitor.recordMediaStreamSuspended(false)
         val resumedSnap = monitor.snapshot()
         assertEquals(AirPlayLivenessMonitor.State.HEALTHY, resumedSnap.overallState)
+        assertEquals(0, resumedSnap.stalledNotificationCount)
         val mediaResumed = resumedSnap.channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]
         assertEquals(AirPlayLivenessMonitor.State.HEALTHY, mediaResumed?.state)
         assertEquals(0L, mediaResumed?.silentMs)
@@ -461,6 +580,7 @@ class AirPlayLivenessMonitorTest {
         val stalledSnap = monitor.snapshot()
         assertEquals(AirPlayLivenessMonitor.State.STALLED, stalledSnap.overallState)
         assertEquals(AirPlayLivenessMonitor.Channel.MEDIA_STREAM, stalledSnap.dominantChannel)
+        assertEquals(1, stalledSnap.stalledNotificationCount)
 
         // Real disconnect while suspended must still confirm immediately
         monitor.recordMediaStreamSuspended(true)

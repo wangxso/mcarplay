@@ -20,6 +20,10 @@ class Phase3aSourceContractTest {
 
     private val controllerCode: String by lazy { KotlinSource.scan(controllerRaw).code }
 
+    private val runnerCode: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val roundRetirementCode: String by lazy {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("RoundRetirement.kt").readText()).code
     }
@@ -205,19 +209,17 @@ class Phase3aSourceContractTest {
         requireOrder(
             onEndpoint,
             "val realScope = RealAttemptScope(",
-            "attemptRegistry.activate(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
+            "realScope,",
             "val scope: AttemptScope = realScope",
-            "attemptRegistry.detachIfActive(realScope)",
+            "connectionSession.detachEmptyEndpointAttempt(attempt)",
             "releaseHandoff()",
-            "currentClient = client",
-            "attemptRegistry.bindClient(client, realScope)",
-            "currentClient = client",
-            "attemptRegistry.bindClient(client, realScope)",
         )
+        val pair = functionBody(runnerCode, "private fun pair(")
         assertEquals(
-            "onCarPlayEndpoint 必须在两处 currentClient = client 后绑定 client",
+            "AttemptRunner.pair 必须保留两次 client 发布委托",
             2,
-            Regex("""attemptRegistry\.bindClient\(client,\s*realScope\)""").findAll(onEndpoint).count(),
+            Regex("""session\.publishClient\(attempt,\s*client\)""").findAll(pair).count(),
         )
     }
 

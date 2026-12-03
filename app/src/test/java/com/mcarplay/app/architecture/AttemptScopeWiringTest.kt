@@ -2,7 +2,6 @@ package com.mcarplay.app.architecture
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -13,6 +12,10 @@ class AttemptScopeWiringTest {
     }
 
     private val controllerCode: String by lazy { KotlinSource.scan(controller).code }
+
+    private val runnerCode: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
 
     private val router: String by lazy {
         SourceTree.mainKotlinFiles.getValue("session/EventCommandRouter.kt").readText()
@@ -171,9 +174,10 @@ class AttemptScopeWiringTest {
             "val diagnosticAttempt = ConnectionDiagnostics.receiverAttempt()",
             "ReceiverDetectionRuntime.attach(endpoint.observation, diagnosticAttempt)",
             "val realScope = RealAttemptScope(",
-            "attemptRegistry.activate(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
+            "AttemptInput(",
+            "realScope,",
             "val scope: AttemptScope = realScope",
-            "fun handoffCancelled(): Boolean = attemptHandoffCancelled(scope)",
         )
     }
 
@@ -191,9 +195,9 @@ class AttemptScopeWiringTest {
         )
         requireOrder(
             endpointBody,
-            "attemptRegistry.activate(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
             "genericReceiverIdentityWarningPeer = null",
-            "updateGenericReceiverIdentityWarning(context, client, peerAddress, realScope)",
+            "updateGenericReceiverIdentityWarning(",
         )
         requireOrder(
             functionBody(controllerCode, "private fun updateGenericReceiverIdentityWarning("),
@@ -211,23 +215,22 @@ class AttemptScopeWiringTest {
 
     @Test
     fun controllerHasSevenCurrentAndTwentyThreeActiveChecks() {
-        val current = Regex("""(?<![A-Za-z0-9_.])scope\.isCurrent\b""").findAll(controllerCode).count()
-        val negatedActive = Regex("""!scope\.isActive\b""").findAll(controllerCode).count()
-        val plainActive = Regex("""(?<![!A-Za-z0-9_.])scope\.isActive\b""").findAll(controllerCode).count()
-        assertEquals("SessionController 的 isCurrent 迁移点", 7, current)
-        // Phase 2g-2：恢复闭包的 10 处 !scope.isActive 迁入组件，改经 ScreenRecoveryPort.isScopeActive()。
-        // Phase 3c：runInitialSetup 的全局取消检查改走 scope，新增 1 处取反判断。
-        assertEquals("SessionController 的取反 isActive 迁移点", 11, negatedActive)
-        // 9 处原判断 + 1 处让出主屏后视频端口关闭 + runInitialSetup 循环 + onEnded 收尾门。
-        assertEquals("SessionController 的直查 isActive 判断", 12, plainActive)
-        assertEquals("SessionController 活跃判断合计", 23, negatedActive + plainActive)
+        val combined = controllerCode + "\n" + runnerCode
+        val current = Regex("""(?<![A-Za-z0-9_.])scope\.isCurrent\b""").findAll(combined).count()
+        val negatedActive = Regex("""!scope\.isActive\b""").findAll(combined).count()
+        val plainActive = Regex("""(?<![!A-Za-z0-9_.])scope\.isActive\b""").findAll(combined).count()
+        assertEquals("SessionController + AttemptRunner 的 isCurrent 迁移点", 7, current)
+        // 10 处取反 + 13 处直查；总数保持 Phase 3c 的 23 个活跃判断。
+        assertEquals("SessionController + AttemptRunner 的取反 isActive 迁移点", 11, negatedActive)
+        assertEquals("SessionController + AttemptRunner 的直查 isActive 判断", 12, plainActive)
+        assertEquals("活跃判断合计", 23, negatedActive + plainActive)
 
         val helperActive = Regex("""!scope\.isActive\b""").findAll(helperCode).count()
         assertEquals("第33处真实 helper 的活跃判断", 1, helperActive)
         val routerActive = Regex("""!scope\.isActive\b""").findAll(routerCode).count()
         assertEquals("事件 router 的活跃判断", 1, routerActive)
         assertEquals(
-            "32 处总计 = 7 current + 23 Controller active + router active + helper active",
+            "32 处总计 = 7 current + 23 controller/runner active + router active + helper active",
             32,
             current + negatedActive + plainActive + routerActive + helperActive,
         )
@@ -245,25 +248,43 @@ class AttemptScopeWiringTest {
 
     @Test
     fun everyControllerCallSiteKeepsItsLegacyPredicateMapping() {
-        assertEquals("控制器迁移点（恢复闭包已迁入组件，Phase 3c 增 onEnded 收尾门）", 26, migrationSites.size)
-        assertEquals("current 点", 7, migrationSites.count { it.legacy == "ownsConnection()" })
-        assertEquals("取消点", 10, migrationSites.count { it.legacy == "wasCancelled()" })
-        assertEquals("活跃点", 9, migrationSites.count { it.legacy == "!wasCancelled()" })
-        var cursor = 0
-        migrationSites.forEach { site ->
-            val index =
-                (cursor until controllerLines.size).firstOrNull {
-                    controllerLines[it].trim() == site.expectedText
-                }
-            assertNotNull("找不到按源码顺序排列的调用点：${site.expectedText}", index)
-            val lineNumber = index!! + 1
-            val actual = controllerLines[index].trim()
-            val expectedNew = legacyToScope.getValue(site.legacy)
-            assertTrue("$lineNumber 行缺少 $expectedNew：$actual", actual.contains(expectedNew))
-            assertEquals("$lineNumber 行调用点上下文漂移", site.expectedText, actual)
-            cursor = index + 1
-        }
-        requireOrder(endpointBody, *migrationSites.map { it.expectedText }.toTypedArray())
+        val discover = functionBody(runnerCode, "private fun discover(")
+        val pair = functionBody(runnerCode, "private fun pair(")
+        val setup = functionBody(runnerCode, "private fun setup(")
+        requireOrder(
+            discover,
+            "if (!scope.isActive) {",
+            "network.awaitInvite(attempt, ctrlInviteWaitMs)",
+            "network.resolve(",
+            "network.mergePending(",
+            "if (!scope.isActive) {",
+        )
+        requireOrder(
+            pair,
+            "if (scope.isCurrent) lifecycle.retireRound()",
+            "if (!scope.isActive) {",
+            "if (!scope.isActive) {",
+            "if (scope.isCurrent) lifecycle.retireRound()",
+            "if (!scope.isActive) {",
+            "if (scope.isCurrent) lifecycle.retireRound()",
+        )
+        requireOrder(setup, "if (!scope.isActive) {", "if (setup != null && client.controlChannelClosed)")
+        requireOrder(
+            endpointBody,
+            "if (scope.isActive && recordAutoReconnectOutcome(",
+            "if (scope.isCurrent && currentClient === client)",
+            "if (scope.isActive &&",
+            "if (scope.isCurrent && videoSender?.isRunning != true)",
+            "if (pending != null && scope.isActive)",
+        )
+        val join = functionBody(runnerCode, "private fun onJoinResult(")
+        assertTrue("join 失败回调必须保留 !scope.isActive", join.contains("!scope.isActive"))
+        requireOrder(
+            functionBody(controllerCode, "private fun dispatchJoinHandoff("),
+            "targetCurrent = { scope.isCurrent }",
+            "scopeActive = { scope.isActive }",
+            "cachedRetryCancelled = { !scope.isActive }",
+        )
     }
 
     @Test
@@ -316,9 +337,9 @@ class AttemptScopeWiringTest {
             "if (scope.isCurrent && videoSender?.isRunning != true)",
             "ConnectionDiagnostics.timeline.abandon(",
             "!scope.isActive,",
-            "if (!airPlayConnected.get() && scope.isActive)",
+            "if (!facts.airPlayConnected.get() && scope.isActive)",
             "val abandonCode = ConnectionDiagnostics.timeline.snapshot()?.code",
-            "recovered = recoverHandoff(abandonCode, retry = !airPlayConnected.get())",
+            "recovered = recoverHandoff(abandonCode, retry = !facts.airPlayConnected.get())",
             "BtSessionGate.sessionActive = false",
             "pendingEndpointUpdate.takeIfAndRelease(",
             "scope.isActive &&",
