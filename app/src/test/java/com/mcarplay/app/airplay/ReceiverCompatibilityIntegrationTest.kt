@@ -92,7 +92,7 @@ class ReceiverCompatibilityIntegrationTest {
                 assertNotNull(setup)
                 assertTrue(client.modes.phoneOwnsScreen)
                 assertFalse("Taking the screen for GS3 must leave main audio with the head unit", client.modes.phoneOwnsAudio)
-                assertTrue(logs.any { it.contains("MODE: GS3 用户手动启动且主屏约束≤userInitiated") })
+                assertTrue(logs.any { it.contains("MODE: 用户手动启动且主屏约束≤userInitiated") })
                 assertTrue("The intent must survive until modesChanged is acknowledged", claim.isPending())
                 assertTrue(client.assertModes(acknowledgeInitialScreenClaim = true))
                 assertFalse(claim.isPending())

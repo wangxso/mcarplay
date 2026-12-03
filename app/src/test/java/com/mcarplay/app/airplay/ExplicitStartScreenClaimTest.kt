@@ -39,13 +39,19 @@ class ExplicitStartScreenClaimTest {
     )
 
     @Test
-    fun onlyGs3PresetEnablesThePolicy() {
+    fun gs3PresetAndDetectedAudiProfileEnableThePolicy() {
         assertTrue(policy(VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW).claimScreenOnExplicitStart)
         VehiclePreset.entries
             .filter { it != VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW }
             .forEach { preset ->
                 assertFalse("${preset.name} must not claim the screen on start", policy(preset).claimScreenOnExplicitStart)
             }
+        val audiPolicy = ReceiverCompatibility.resolve(audiMib3Signals())
+        assertTrue(audiPolicy.claimScreenOnExplicitStart)
+        assertTrue("audi.classic-mib3.explicit-start-screen-claim" in audiPolicy.rules)
+        assertFalse(
+            ReceiverCompatibility.resolve(audiMib3Signals(), preset = VehiclePreset.GENERIC).claimScreenOnExplicitStart,
+        )
     }
 
     @Test
@@ -66,6 +72,26 @@ class ExplicitStartScreenClaimTest {
 
         assertTrue(arbiter.phoneOwnsScreen)
         assertFalse("Explicit start must not take main audio", arbiter.phoneOwnsAudio)
+        assertEquals(
+            mapOf(ModeArbiter.SCREEN to ModeArbiter.Entity.CONTROLLER.code, ModeArbiter.MAIN_AUDIO to ModeArbiter.Entity.ACCESSORY.code),
+            entities(arbiter),
+        )
+    }
+
+    @Test
+    fun explicitAudiStartReclaimsA500ScreenWithoutTakingAudio() {
+        val intent = ExplicitStartScreenClaim()
+        intent.manualStart()
+        val lease = requireNotNull(intent.lease())
+        val arbiter = ModeArbiter()
+        arbiter.applyInitial(initialModes(500))
+
+        val audiPolicy = ReceiverCompatibility.resolve(audiMib3Signals())
+        assertTrue(needsExplicitStartScreenClaim(lease.consume(), audiPolicy, arbiter.phoneOwnsScreen))
+        arbiter.onUserRequestedUi(takeAudio = false)
+
+        assertTrue(arbiter.phoneOwnsScreen)
+        assertFalse("Audi explicit start must not take main audio", arbiter.phoneOwnsAudio)
         assertEquals(
             mapOf(ModeArbiter.SCREEN to ModeArbiter.Entity.CONTROLLER.code, ModeArbiter.MAIN_AUDIO to ModeArbiter.Entity.ACCESSORY.code),
             entities(arbiter),
@@ -97,7 +123,7 @@ class ExplicitStartScreenClaimTest {
     }
 
     @Test
-    fun automaticOrNonGs3StartDoesNotClaim() {
+    fun automaticStartDoesNotClaimForGs3OrAudi() {
         val intent = ExplicitStartScreenClaim()
         assertFalse(intent.lease()?.consume() == true)
 
@@ -105,11 +131,20 @@ class ExplicitStartScreenClaimTest {
         val genericExplicitStart = requireNotNull(intent.lease()).consume()
         val autoIntent = ExplicitStartScreenClaim()
         val autoExplicitStart = autoIntent.lease()?.consume() == true
+        val audiPolicy = ReceiverCompatibility.resolve(audiMib3Signals())
         assertFalse(needsExplicitStartScreenClaim(genericExplicitStart, policy(VehiclePreset.GENERIC), phoneOwnsScreen = false))
         assertFalse(
-            needsExplicitStartScreenClaim(autoExplicitStart, policy(VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW), phoneOwnsScreen = false),
+            needsExplicitStartScreenClaim(autoExplicitStart, audiPolicy, phoneOwnsScreen = false),
         )
     }
+
+    private fun audiMib3Signals() =
+        ReceiverProfile.Signals(
+            model = "AUDI 3810",
+            manufacturer = "DELPHI",
+            sendIds = setOf(0x4301, 0xea03),
+            receiveIds = setOf(0x5703, 0x4e09, 0x4e0b, 0x4e0d, 0x4e0e),
+        )
 
     @Test
     fun alreadyPhoneOwnedScreenDoesNotTriggerAReleaseRetake() {

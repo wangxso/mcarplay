@@ -1,5 +1,14 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-03：奥迪 3810 连接后黑屏，初始主屏归属
+
+- **环境与报告：** 脱敏报告 `9d31df1c`，mcarplay `0.1.7`；手机为 Xiaomi（型号已脱敏）、Android 17 / SDK 37；CarWith `4.0.23-20261016 (104000023)`、小米 CarLife `8.8.5 (274)`。iAP2 身份自报 `AUDI 3810 / DELPHI`，按严格的稀疏清单信号识别为 `CLASSIC_MIB3`。报告未提供 HyperOS 版本、车机固件和连接步骤；用户反馈连接后黑屏。
+- **屏幕归属证据：** 最新会话 `87d55e45` 的 `/info` 将主屏交给车机，约束 `500`；首个 CarWith 帧到达后 `ScreenOutputGate` 暂停发送。约 13.56 s 收到车机 `requestUI`（用户点 CarPlay 图标），手机以主屏约束 `500` 接管，约 14.52 s 通过新 IDR 恢复视频发送。该轮之后继续发送视频帧，但诊断计数不能证明车机实际解码或显示。
+- **历史复现：** 会话 `8dfaf8e6` 推流后再次将主屏交回车机。视频写入停在 `84090` 帧，CarWith 源帧继续从 `85879` 增至 `88711`，音频包从 `67160` 增至 `69465`；屏幕保持挂起，最终以 `VIDEO_CLOSED` 结束。这与主屏被车机占用时视频门控暂停、音频独立继续的表现一致。
+- **几何边界：** `/info displays[0]` 为 `1412x654`，CarWith 已声明 `DISABLE_RESOLUTION_OPTION=1` 并实际返回 `1412x654@30`。本报告没有发现 #127 类尺寸协商不匹配证据。
+- **对应修改（待奥迪实车复测）：** 仅对严格识别的 Audi `CLASSIC_MIB3` profile 启用 `claimScreenOnExplicitStart`。用户手动发起连接且车机初始以不高于 `userInitiated(500)` 的约束持有主屏时，复用 `requestUI` 的主屏接管逻辑；不接管主音频。自动连接、手动「通用」预设、车机主动返回原车界面及 `501/1000` 约束保持原行为。
+- **验证边界：** 完整 Gradle 门禁通过：标准单测 `1995` 项 / `244` suites、remote 桥接单测 `25` 项 / `6` suites，Spotless、lint 和标准 APK 构建均通过。代码回归只能验证策略门控和模式声明，不能证明实车出画。若接管主屏并持续发送 IDR 后仍黑屏，需另查接收端解码/渲染；当前报告没有接收端画面确认、触控结果或固件信息，不能声称奥迪兼容已验证。
+
 ## 2026-11-28：上汽荣威（`SAIC / ROEWE / 490.0`）白屏排查与开局转码实车验证
 
 - **测试环境：** 手机 Xiaomi `2602BRT18C`（Android `17` / SDK `37` / `CP2A.260605.016`）；CarWith `4.0.23-20261016 (104000023)`，小米 CarLife `8.8.5 (274)`；车机 iAP2 自报 `ROEWE / SAIC`，`/info` 自报 `ROEWE / Saicmotor Passenger Vehicle Co. Ltd.`，AirPlay `srcvers=490.0`、`features=0x6104040280`，`displays[0]=2560x1200@30`、`displayPanels[0].initialVideoStreams[0]=2560x1440`。

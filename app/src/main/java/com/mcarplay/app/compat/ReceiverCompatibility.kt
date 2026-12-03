@@ -153,11 +153,10 @@ object ReceiverCompatibility {
          * 用户明确发起连接时，是否允许在初始 `/info` 车机持有主屏且约束不高于 userInitiated 时
          * 由手机接管主屏。
          *
-         * 2023 款传祺 GS3 影速偶发白屏（2026-11-26 报告 `36a2e771`）：CarWith 持续出帧、音频始终
-         * 正常，但 `/info modes` 以 500/500 把主屏交给车机，[com.mcarplay.app.video.ScreenOutputGate]
-         * 因主屏不归手机连续跳过 3016 / 2796 帧。车机之后发 `requestUI` 时现有请求路径能正常恢复，
-         * 故此开关只在用户点击连接后的首轮协商补一次同语义的主屏接管，且始终不接管主音频。
-         * 自动重连、CarWith 主动返回车机和 501/1000 约束保持原行为。
+         * GS3（报告 `36a2e771`）和奥迪 `CLASSIC_MIB3`（报告 `9d31df1c`）均记录到主屏先归车机、
+         * 视频因此暂停、用户请求 UI 后恢复。仅对明确用户启动且经过兼容策略确认的接收端启用，
+         * 并复用 userInitiated 约束门控；只接管主屏，不接管主音频。自动重连、车机主动返回原车界面、
+         * 以及 501/1000 约束保持原行为。
          */
         val claimScreenOnExplicitStart: Boolean = false,
         /**
@@ -246,7 +245,7 @@ object ReceiverCompatibility {
                     autoRequestCarplayUi = false,
                     transcodeFromStart = false,
                     screenReturn = ScreenReturnStrategy.OFF,
-                    rules = policy.rules + "manual.generic",
+                    rules = policy.rules.filterNot { it == "audi.classic-mib3.explicit-start-screen-claim" } + "manual.generic",
                 )
             VehiclePreset.CHERY ->
                 policy.copy(
@@ -470,7 +469,10 @@ object ReceiverCompatibility {
                 add("protocol.${pairing.name.lowercase()}")
                 if (winPlayHandoff) add("winplay.$winPlayFirmware.network-handoff")
                 if (diPlayWire010) add("diplay.wire-0.1.0.bt-retire-retry")
-                if (family == Family.CLASSIC_MIB3) add("iap2.classic-mib3")
+                if (family == Family.CLASSIC_MIB3) {
+                    add("iap2.classic-mib3")
+                    add("audi.classic-mib3.explicit-start-screen-claim")
+                }
                 if (winPlay && !winPlayHandoff) add("winplay.unverified-firmware")
                 if (diPlay && !diPlayWire010) add("diplay.unverified-firmware")
                 if (cheryReleasesBluetooth) add("chery.disable-bluetooth")
@@ -502,6 +504,7 @@ object ReceiverCompatibility {
             pinnedMfiChallengeLength = if (chery) 32 else null,
             arrizo8ConnectWindowHint = arrizo8ConnectWindowHint,
             reconnectOnStreamingInvite = vwStreamingInvite,
+            claimScreenOnExplicitStart = family == Family.CLASSIC_MIB3,
             // issue #127：出画协商不再限定 WinPlay/奔驰例外。任何接收端都可能出现主屏几何
             // 超出默认 1920 长边上限（2560x1200 等），统一打开策略；实际是否声明由流程按
             // 本轮 /info displays[0] 的合法几何门控（CarWithVideoNegotiation）。

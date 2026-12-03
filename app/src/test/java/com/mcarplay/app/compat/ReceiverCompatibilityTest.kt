@@ -54,8 +54,17 @@ class ReceiverCompatibilityTest {
         val android = ReceiverCompatibility.resolve(diPlay)
         assertEquals(ReceiverCompatibility.Family.DIPLAY, android.family)
         assertTrue(android.allowBluetoothRetireRetry)
-        assertEquals(ReceiverCompatibility.Family.CLASSIC_MIB3, ReceiverCompatibility.resolve(mib3).family)
-        assertFalse(ReceiverCompatibility.resolve(mib3).allowBluetoothRetireRetry)
+        val classicMib3 = ReceiverCompatibility.resolve(mib3)
+        assertEquals(ReceiverCompatibility.Family.CLASSIC_MIB3, classicMib3.family)
+        assertFalse(classicMib3.allowBluetoothRetireRetry)
+        assertTrue(classicMib3.claimScreenOnExplicitStart)
+        assertTrue("audi.classic-mib3.explicit-start-screen-claim" in classicMib3.rules)
+        val genericOverride = ReceiverCompatibility.resolve(mib3, preset = VehiclePreset.GENERIC)
+        assertFalse(genericOverride.claimScreenOnExplicitStart)
+        assertFalse("audi.classic-mib3.explicit-start-screen-claim" in genericOverride.rules)
+        val mismatchedIdentity = ReceiverCompatibility.resolve(mib3.copy(manufacturer = "OTHER"))
+        assertEquals(ReceiverCompatibility.Family.GENERIC, mismatchedIdentity.family)
+        assertFalse(mismatchedIdentity.claimScreenOnExplicitStart)
     }
 
     /** issue #127：出画协商对所有接收端自动启用，只有手动「通用」预设关闭。 */
