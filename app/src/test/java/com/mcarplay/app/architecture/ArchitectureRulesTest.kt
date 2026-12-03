@@ -27,6 +27,7 @@ class ArchitectureRulesTest {
             "net",
             "shizuku",
             "transport",
+            "usb",
             "util",
             "video",
         )

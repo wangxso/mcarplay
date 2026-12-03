@@ -465,11 +465,16 @@ class EndpointResolverWiringTest {
                 "pendingEndpointUpdate .takeIf { it.endpoint.observation === attempt.input.endpoint.observation }",
             ),
         )
+        val normalizedController = normalizeWhitespace(controllerCode)
         assertTrue(
-            "生产 client 工厂必须保留 endpointRefresher",
-            normalizeWhitespace(controllerCode).contains(
-                "endpointRefresher = { current -> enrichEndpointFromBrowser(current, attempt.input.source) }",
-            ),
+            "无线 client 必须保留 endpointRefresher，有线 USB client 不刷新 Wi-Fi 发现端点",
+            normalizedController.contains(
+                "endpointRefresher = if (usb == null) {",
+            ) &&
+                normalizedController.contains(
+                    "enrichEndpointFromBrowser(current, attempt.input.source)",
+                ) &&
+                normalizedController.contains("} else { null },"),
         )
         val betweenInviteAndResolve =
             discover

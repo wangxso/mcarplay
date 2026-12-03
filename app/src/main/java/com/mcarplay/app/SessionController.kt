@@ -147,6 +147,7 @@ import com.mcarplay.app.shizuku.Shell
 import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.ui.ScreenDimmer
 import com.mcarplay.app.ui.car.DashboardProjection
+import com.mcarplay.app.usb.UsbMediaEndpoint
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
 import com.mcarplay.app.video.ExternalVideoSource
@@ -1029,6 +1030,20 @@ object SessionController {
      */
     private val pendingStartSessionEndpoint = AtomicReference<PendingCarPlayEndpoint?>(null)
 
+    /** USB NCM media session owned by the experimental wired entry. */
+    @Volatile
+    private var usbMediaEndpoint: UsbMediaEndpoint? = null
+
+    @Volatile
+    private var usbMediaCleanup: (() -> Unit)? = null
+
+    @Volatile
+    private var usbMediaStartedCallback: (() -> Unit)? = null
+
+    internal fun isUsbMediaBenchConnected(): Boolean = usbMediaEndpoint != null
+
+    internal fun hasUsbMediaCleanup(): Boolean = usbMediaCleanup != null
+
     /** 主界面最近一次被盖住的时刻（uptimeMillis）；null = 主界面在前台或尚未显示。 */
     @Volatile
     private var uiPausedAtMs: Long? = null
@@ -1487,6 +1502,98 @@ object SessionController {
             bluetoothServer?.isRunning == true ||
             bluetoothClient?.isRunning == true
 
+    /** Root has already prepared the NCM interface and route. This method starts only the shared media session. */
+    @Synchronized
+    internal fun startUsbMediaBench(
+        context: Context,
+        endpoint: UsbMediaEndpoint,
+        audioEnabled: Boolean = true,
+        cleanup: (() -> Unit)? = null,
+        onMediaStarted: (() -> Unit)? = null,
+    ) {
+        ensure(context)
+        check(!isSessionRunning() && !sessionStarting.get() && runningDiagnosticCarLifeSession == null) {
+            "请先停止现有连接或自检"
+        }
+        check(usbMediaEndpoint == null) { "USB 有线会话已在运行" }
+
+        wifiConnector?.release()
+        ctrlAdvertiser?.stop()
+        endpointBrowser?.stop()
+        val diagnosticAttempt = ConnectionDiagnostics.begin("usb_ncm_media_bench")
+        try {
+            ReceiverDetectionRuntime.connectionStarted(diagnosticAttempt)
+            CarPlayService.start(context)
+        } catch (error: Exception) {
+            ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.SETUP_FAILED, true, error.message.orEmpty())
+            ReceiverDetectionRuntime.stop(DiagnosticCode.SETUP_FAILED.name, cancelled = false)
+            throw error
+        }
+        usbMediaEndpoint = endpoint
+        usbMediaCleanup = cleanup
+        usbMediaStartedCallback = onMediaStarted
+        audioEnabledForSession = audioEnabled
+        appendLog(
+            "USB-BENCH: ${endpoint.interfaceName} scope=${endpoint.scopeId ?: "auto"} " +
+                "addresses=${endpoint.addresses} audio=$audioEnabled；仅为 USB NCM 台架媒体连接",
+        )
+        sessionStarting.set(true)
+
+        Bg.run("usb-media-ready") {
+            try {
+                val deadline = SystemClock.uptimeMillis() + 10_000L
+                while (usbMediaEndpoint === endpoint) {
+                    if (runCatching { endpoint.requireActiveInterface() }.isSuccess) {
+                        val admitted =
+                            synchronized(this) {
+                                if (usbMediaEndpoint !== endpoint) {
+                                    false
+                                } else {
+                                    sessionStarting.set(false)
+                                    onCarPlayEndpoint(
+                                        endpoint.receiver,
+                                        "USB NCM 实验入口",
+                                        usb = endpoint,
+                                        claimLease = null,
+                                    )
+                                }
+                            }
+                        if (!admitted && usbMediaEndpoint === endpoint) {
+                            disconnect(context, DiagnosticCode.SETUP_FAILED)
+                        }
+                        return@run
+                    }
+                    check(SystemClock.uptimeMillis() < deadline) { "USB 网卡未就绪" }
+                    Thread.sleep(200L)
+                }
+            } catch (error: Exception) {
+                synchronized(this) {
+                    if (usbMediaEndpoint === endpoint) {
+                        appendLog("USB-BENCH: ${error.message ?: error.javaClass.simpleName}")
+                        disconnect(context, DiagnosticCode.SETUP_FAILED)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Ends the experimental USB media session and restores the root-managed USB gadget. */
+    private fun finishUsbMediaBench(
+        endpoint: UsbMediaEndpoint,
+        reason: DiagnosticCode,
+    ) {
+        val context = appContext ?: return
+        Bg.run("usb-media-finish") {
+            synchronized(this) {
+                if (usbMediaEndpoint !== endpoint) return@run
+                appendLog("USB-BENCH: 会话结束（${reason.name}），正在恢复 Android USB")
+                disconnect(context, reason)
+            }
+        }
+    }
+
+    private fun finishUsbMediaJoinFailure(endpoint: UsbMediaEndpoint) = finishUsbMediaBench(endpoint, DiagnosticCode.WIFI_JOIN_FAILED)
+
     internal fun hasGenericReceiverIdentityWarning(selectedPeer: String?): Boolean =
         !connectCancelled &&
             (selectedPeer ?: activePeerAddress)?.equals(genericReceiverIdentityWarningPeer, ignoreCase = true) == true
@@ -1854,6 +1961,7 @@ object SessionController {
         val retiringWifi = wifiConnector
         val retiringVideo = videoSender
         val hadProjection = CarPlayService.mediaProjection != null
+        val usbCleanup = usbMediaCleanup
         try {
             ConnectionDiagnostics.finishCurrent(reason, false)
             recordAutoReconnectOutcome(autoAttempt, reason)
@@ -1865,6 +1973,12 @@ object SessionController {
             attemptRegistry.supersedeAll()
             pendingEndpointUpdate.clear()
             pendingStartSessionEndpoint.set(null)
+            usbMediaEndpoint = null
+            usbMediaCleanup = null
+            usbMediaStartedCallback = null
+            // An interface waiter may still be polling. Release the shared start gate here so it
+            // exits without being able to reopen a session after this disconnect.
+            sessionStarting.set(false)
             retireSession(closeClient = false, preserveScreenSocket = true)
             BtSessionGate.sessionActive = true
             // BT 控制会话只在这里（用户终态）退役，socket close 让保活读循环立刻退出：
@@ -1885,6 +1999,7 @@ object SessionController {
                     stopCapturedVideo = { retiringVideo?.stop() },
                     releaseCapturedWifi = { retiringWifi?.release() },
                     completed = completed,
+                    cleanupUsbMedia = usbCleanup,
                 ),
                 disconnectLive,
             )
@@ -3050,7 +3165,7 @@ object SessionController {
         vararg args: Any,
     ): String = appContext?.let { AppLanguage.localized(it).getString(id, *args) }.orEmpty()
 
-    private fun audioBaselineAllowed(): Boolean = appContext?.let(CompatibilityPrefs::audioBaseline) == true
+    private fun audioBaselineAllowed(): Boolean = usbMediaEndpoint != null || appContext?.let(CompatibilityPrefs::audioBaseline) == true
 
     /** 该车机上「所有可能用到的档位键」——用于判断是否已全部试穿。 */
     private fun audioCandidateKeys(identity: String): Set<String> = audioChannelStarter.audioCandidateKeys(identity)
@@ -3844,6 +3959,7 @@ object SessionController {
         attempt: Attempt,
         effectiveEndpoint: Iap2SenderSession.CarPlayEndpoint,
         onMilestone: (ConnectionMilestone, String) -> Unit,
+        usb: UsbMediaEndpoint? = null,
     ): AirPlayClient =
         AirPlayClient(
             effectiveEndpoint,
@@ -3852,28 +3968,36 @@ object SessionController {
             // 链路代际：蓝牙侧 0x1D01 画像已判定（CLASSIC_MIB3/EVENT_LINK），
             // AirPlay 阶段的 MIB3 布防据此分派 marker 策略（2026-10-23 分代重构）
             linkGeneration = ReceiverProfile.linkGenerationOf(effectiveEndpoint.receiverSignals),
-            endpointRefresher = { current -> enrichEndpointFromBrowser(current, attempt.input.source) },
+            endpointRefresher =
+                if (usb == null) {
+                    { current -> enrichEndpointFromBrowser(current, attempt.input.source) }
+                } else {
+                    null
+                },
             initialInfoRequest = ReceiverDetectionRuntime.infoRequest(effectiveEndpoint.observation),
             detecting = ReceiverDetectionRuntime.collecting(effectiveEndpoint.observation),
             explicitStartScreenClaim = attempt.input.claimLease,
-            retryTick = { attemptNumber ->
-                // 配对重试期间车机仍可能没探测到 ctrl（Bonjour 漏掉首次公告）：
-                // 周期性强制重播一次，并把 mDNS 现状写进日志——否则排查时
-                // 只看得到「端口未开」的重试刷屏，无法判断是车机没邀请还是
-                // 地址不对（2026-10-19 奥迪 0.1.7 日志就缺这两条信息）。
-                ctrlAdvertiser?.ensureForNetwork(
-                    attempt.input.endpoint.ssid,
-                    force = true,
-                    network = wifiConnector?.currentNetwork,
-                )
-                val invites = ctrlAdvertiser?.inviteCount ?: 0
-                val found = endpointBrowser?.awaitEndpoint(0)
-                appendLog(
-                    "AIRPLAY: 重试 #$attemptNumber —— 已重新公告 ctrl；" +
-                        "车机邀请=$invites 次，mDNS _airplay._tcp=" +
-                        (found?.let { "${it.host?.hostAddress}:${it.port}" } ?: "未发现"),
-                )
-            },
+            retryTick =
+                if (usb == null) {
+                    { attemptNumber ->
+                        // 配对重试期间车机仍可能没探测到 ctrl（Bonjour 漏掉首次公告）：
+                        // 周期性强制重播一次，并把 mDNS 现状写进日志。
+                        ctrlAdvertiser?.ensureForNetwork(
+                            attempt.input.endpoint.ssid,
+                            force = true,
+                            network = wifiConnector?.currentNetwork,
+                        )
+                        val invites = ctrlAdvertiser?.inviteCount ?: 0
+                        val found = endpointBrowser?.awaitEndpoint(0)
+                        appendLog(
+                            "AIRPLAY: 重试 #$attemptNumber —— 已重新公告 ctrl；" +
+                                "车机邀请=$invites 次，mDNS _airplay._tcp=" +
+                                (found?.let { "${it.host?.hostAddress}:${it.port}" } ?: "未发现"),
+                        )
+                    }
+                } else {
+                    null
+                },
         ).also { created ->
             created.onControlChannelClosed = { retryBufferedInvite(created) }
             created.onMilestone = onMilestone
@@ -3898,6 +4022,7 @@ object SessionController {
         verifiedCurrentNetwork: Network? = null,
         requireCurrentBinding: Boolean = false,
         claimLease: ExplicitStartScreenClaim.Lease? = claimLeaseForEndpoint(endpoint.observation),
+        usb: UsbMediaEndpoint? = null,
     ): Boolean {
         val explicitStartScreenClaimLease = claimLease
 
@@ -3917,16 +4042,23 @@ object SessionController {
         }
 
         // 熔断按实际发起本轮的控制链路对端隔离；未选定目标车机时也不会误拦其它车机。
-        val peerAddress = endpoint.peerAddress ?: TargetDevicePrefs.get(context)?.address
+        val peerAddress =
+            if (usb == null) {
+                endpoint.peerAddress ?: TargetDevicePrefs.get(context)?.address
+            } else {
+                null
+            }
 
         // 入口在构造 attempt scope 之前直查检测归属：过期端点不得触碰交接互斥。
-        if (!ReceiverDetectionRuntime.isCurrent(endpoint.observation)) {
-            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-            rejectPreAcquired()
-            return false
+        if (usb == null) {
+            if (!ReceiverDetectionRuntime.isCurrent(endpoint.observation)) {
+                explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
+                rejectPreAcquired()
+                return false
+            }
         }
         // 自动重连熔断中：车机回连的端点也忽略。手动连接会先清空熔断，不受影响。
-        if (reconnectAttribution.block(peerAddress) != null) {
+        if (usb == null && reconnectAttribution.block(peerAddress) != null) {
             appendLog(">>> [$source] 自动重连已暂停——忽略车机回连端点（手动连接可解除）")
             explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
             rejectPreAcquired()
@@ -4001,7 +4133,13 @@ object SessionController {
             RealAttemptScope(
                 id = diagnosticAttempt,
                 observation = endpoint.observation,
-                isObservationCurrent = { ReceiverDetectionRuntime.isCurrent(endpoint.observation) },
+                isObservationCurrent = {
+                    if (usb == null) {
+                        ReceiverDetectionRuntime.isCurrent(endpoint.observation)
+                    } else {
+                        usbMediaEndpoint === usb
+                    }
+                },
             )
         val attempt =
             connectionSession.activateAttempt(
@@ -4129,18 +4267,22 @@ object SessionController {
             code: DiagnosticCode?,
             retry: Boolean = true,
         ): Boolean =
-            recoverWifiHandoffFailure(
-                recordFailure = {
-                    recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress) ||
-                        (retry && scope.isActive && reconnectAttribution.block(peerAddress) != null)
-                },
-                retryBluetooth = { retry && scope.isActive && retryAfterWifiHandoff(endpoint.observation, diagnosticAttempt) },
-                stop = {
-                    appContext?.let { app ->
-                        Bg.run("auto-reconnect-trip") { disconnect(app, code ?: DiagnosticCode.CONNECTION_INCOMPLETE) }
-                    }
-                },
-            )
+            if (usb != null) {
+                false
+            } else {
+                recoverWifiHandoffFailure(
+                    recordFailure = {
+                        recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress) ||
+                            (retry && scope.isActive && reconnectAttribution.block(peerAddress) != null)
+                    },
+                    retryBluetooth = { retry && scope.isActive && retryAfterWifiHandoff(endpoint.observation, diagnosticAttempt) },
+                    stop = {
+                        appContext?.let { app ->
+                            Bg.run("auto-reconnect-trip") { disconnect(app, code ?: DiagnosticCode.CONNECTION_INCOMPLETE) }
+                        }
+                    },
+                )
+            }
 
         fun reportJoinFailure() {
             if (scope.isActive) {
@@ -4157,10 +4299,10 @@ object SessionController {
                 network =
                     object : AttemptNetworkPort {
                         override fun endpointSelfContained(endpoint: Iap2SenderSession.CarPlayEndpoint): Boolean =
-                            endpoint.airPlayPort > 0 && EndpointHosts.hasUsable(endpoint.ipAddresses)
+                            usb != null || (endpoint.airPlayPort > 0 && EndpointHosts.hasUsable(endpoint.ipAddresses))
 
                         override fun hasUsableAddresses(endpoint: Iap2SenderSession.CarPlayEndpoint): Boolean =
-                            EndpointHosts.hasUsable(endpoint.ipAddresses)
+                            usb != null || EndpointHosts.hasUsable(endpoint.ipAddresses)
 
                         override fun awaitInvite(
                             attempt: Attempt,
@@ -4178,19 +4320,24 @@ object SessionController {
                             attempt: Attempt,
                             allowGatewayFallback: Boolean,
                         ): Iap2SenderSession.CarPlayEndpoint =
-                            resolveEndpointHost(
-                                attempt.input.endpoint,
-                                attempt.input.source,
-                                allowGatewayFallback = allowGatewayFallback,
-                            )
+                            if (usb != null) {
+                                attempt.input.endpoint
+                            } else {
+                                resolveEndpointHost(
+                                    attempt.input.endpoint,
+                                    attempt.input.source,
+                                    allowGatewayFallback = allowGatewayFallback,
+                                )
+                            }
 
                         override fun wifiDetached(attempt: Attempt): Boolean =
-                            handoffOwnership.wifiDetached(attempt.input.endpoint.observation)
+                            usb == null && handoffOwnership.wifiDetached(attempt.input.endpoint.observation)
 
                         override fun mergePending(
                             attempt: Attempt,
                             resolved: Iap2SenderSession.CarPlayEndpoint,
                         ): Iap2SenderSession.CarPlayEndpoint {
+                            if (usb != null) return resolved
                             var merged = resolved
                             pendingEndpointUpdate
                                 .takeIf { it.endpoint.observation === attempt.input.endpoint.observation }
@@ -4208,7 +4355,7 @@ object SessionController {
                         }
 
                         override fun drainPending(client: AirPlayClient) {
-                            drainPendingEndpoint(client)
+                            if (usb == null) drainPendingEndpoint(client)
                         }
                     },
                 join =
@@ -4216,7 +4363,13 @@ object SessionController {
                         override fun dispatch(
                             attempt: Attempt,
                             onResult: (Boolean) -> Unit,
-                        ): Boolean = dispatchJoinHandoff(attempt, onResult)
+                        ): Boolean =
+                            if (usb != null) {
+                                onResult(true)
+                                true
+                            } else {
+                                dispatchJoinHandoff(attempt, onResult)
+                            }
 
                         override fun reportJoinFailure(attempt: Attempt) = reportJoinFailure()
 
@@ -4225,11 +4378,17 @@ object SessionController {
                             code: DiagnosticCode?,
                         ): Boolean = recoverHandoff(code)
 
-                        override fun finishFailedJoin(attempt: Attempt) = finishFailedJoinHandoff(attempt)
+                        override fun finishFailedJoin(attempt: Attempt) {
+                            if (usb != null) {
+                                finishUsbMediaJoinFailure(usb)
+                            } else {
+                                finishFailedJoinHandoff(attempt)
+                            }
+                        }
 
                         override fun cancelClaim(attempt: Attempt) = cancelJoinClaim(attempt)
 
-                        override fun prepareDiscovery(attempt: Attempt): Boolean = prepareAttemptDiscovery(attempt)
+                        override fun prepareDiscovery(attempt: Attempt): Boolean = usb != null || prepareAttemptDiscovery(attempt)
                     },
                 clients =
                     object : AttemptClientPort {
@@ -4237,7 +4396,7 @@ object SessionController {
                             attempt: Attempt,
                             endpoint: Iap2SenderSession.CarPlayEndpoint,
                             onMilestone: (ConnectionMilestone, String) -> Unit,
-                        ): AirPlayClient = createAttemptClient(attempt, endpoint, onMilestone)
+                        ): AirPlayClient = createAttemptClient(attempt, endpoint, onMilestone, usb)
 
                         override fun runPairing(client: AirPlayClient): PairVerifyClient.ControlKeys? = client.runPairing()
 
@@ -4291,11 +4450,12 @@ object SessionController {
                         }
 
                         override fun scheduleInviteRetry(attempt: Attempt): Boolean =
-                            scheduleInviteRetry(
-                                attempt.input.endpoint,
-                                attempt.input.source,
-                                attempt.input.claimLease,
-                            )
+                            usb == null &&
+                                scheduleInviteRetry(
+                                    attempt.input.endpoint,
+                                    attempt.input.source,
+                                    attempt.input.claimLease,
+                                )
 
                         override fun setupRejected(
                             attempt: Attempt,
@@ -4304,11 +4464,12 @@ object SessionController {
                             ui.phase(t(R.string.sc_setup_rejected))
                             ConnectionDiagnostics.timeline.finish(attempt.diagnosticAttempt, DiagnosticCode.SETUP_FAILED, true)
                             val tripped =
-                                recordAutoReconnectOutcome(
-                                    attempt.diagnosticAttempt,
-                                    DiagnosticCode.SETUP_FAILED,
-                                    attempt.input.peerAddress,
-                                )
+                                usb == null &&
+                                    recordAutoReconnectOutcome(
+                                        attempt.diagnosticAttempt,
+                                        DiagnosticCode.SETUP_FAILED,
+                                        attempt.input.peerAddress,
+                                    )
                             appendLog("AIRPLAY: 会话建立失败——主动关闭控制通道，本轮结束")
                             ui.hint { t(R.string.sc_setup_rejected_hint) }
                             runCatching { client.close() }
@@ -4391,7 +4552,10 @@ object SessionController {
                                 synchronized(this) {
                                     if (currentClient !== client) return
                                     ConnectionDiagnostics.timeline.finish(diagnosticAttempt, code, true, detail)
-                                    if (scope.isActive && recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress)) {
+                                    if (usb == null &&
+                                        scope.isActive &&
+                                        recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress)
+                                    ) {
                                         disconnect(context, code)
                                         return
                                     }
@@ -4733,6 +4897,13 @@ object SessionController {
                                                     return { bytes ->
                                                         ConnectionDiagnostics.timeline.media(diagnosticAttempt, true, bytes)
                                                         if (firstFrameSent.compareAndSet(false, true)) {
+                                                            if (usb != null && usbMediaEndpoint === usb) {
+                                                                val onMediaStarted = usbMediaStartedCallback
+                                                                usbMediaStartedCallback = null
+                                                                runCatching { onMediaStarted?.invoke() }.onFailure {
+                                                                    appendLog("USB-BENCH: 首帧状态通知失败：${it.message}")
+                                                                }
+                                                            }
                                                             // 真出画了：清空自动重连熔断计数（本轮已是健康会话）
                                                             appContext?.let { app ->
                                                                 if (defaultRouteLogged.compareAndSet(false, true)) {
@@ -4820,6 +4991,9 @@ object SessionController {
                                                             }
                                                         },
                                                     )
+                                                    if (usb != null) {
+                                                        finishUsbMediaBench(usb, DiagnosticCode.VIDEO_CLOSED)
+                                                    }
                                                     if (scope.isActive &&
                                                         currentClient === client &&
                                                         videoSender === sender &&
@@ -5082,8 +5256,16 @@ object SessionController {
                             )
                             // 配对/加入/异常等失败都从这里收尾，且不经过 disconnect：按实际结束码记账。
                             val abandonCode = ConnectionDiagnostics.timeline.snapshot()?.code
-                            recovered = recoverHandoff(abandonCode, retry = !facts.airPlayConnected.get())
+                            recovered =
+                                if (usb == null) {
+                                    recoverHandoff(abandonCode, retry = !facts.airPlayConnected.get())
+                                } else {
+                                    false
+                                }
                             BtSessionGate.sessionActive = false
+                            if (usb != null && usbMediaEndpoint === usb) {
+                                finishUsbMediaBench(usb, abandonCode ?: DiagnosticCode.CONNECTION_INCOMPLETE)
+                            }
                         }
                     } finally {
                         val canReplayPending =

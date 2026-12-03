@@ -101,4 +101,14 @@
     <string name="main_internet_default_offline">当前默认网络未验证可上网，仍可使用离线地图。</string>
     <string name="main_internet_car_using_cellular">已选择车机网络，但系统目前仍用手机流量上网。</string>
     <string name="main_internet_car_other_route">已选择车机网络，但系统目前用其他网络上网。</string>
+    <string name="main_wired_title">USB 有线连接（实验 · 需 Root）</string>
+    <string name="main_wired_desc">经 USB 数据线直连接收端；需要 Root，未经实车验证</string>
+    <string name="lay_wired_usb">实验：USB 有线连接（需 Root）</string>
+    <string name="lay_wired_usb_desc">开启后主界面出现入口。需要 Root：临时切换为 NCM + FunctionFS USB 设备，停止或退出后自动恢复；不写 Type-C 角色节点，没有任何实车兼容性证据。</string>
+    <string name="sf_wired_usb_on">已开启实验性 USB 有线入口</string>
+    <string name="sf_wired_usb_off">已关闭实验性 USB 有线入口</string>
+    <string name="wired_title">USB 有线 CarPlay（实验）</string>
+    <string name="wired_risk_banner">实验功能，需要 Root。会临时把手机 USB 切换为 iPhone 兼容的 NCM 复合设备，音视频经 USB NCM 上的 AirPlay 传输；失败或停止会回滚并恢复 Android USB。仅台架验证，不代表任何实车兼容。</string>
+    <string name="wired_confirm_title">启动实验性 USB 有线连接？</string>
+    <string name="wired_confirm_message">将申请 Root 权限并临时切换 USB 设备（断开或退出后自动恢复）。</string>
 </resources>

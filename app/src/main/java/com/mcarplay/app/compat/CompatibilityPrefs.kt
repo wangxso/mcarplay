@@ -18,6 +18,9 @@ object CompatibilityPrefs {
     private const val KEY_CHERY_DISABLE_BLUETOOTH = "compat_chery_disable_bluetooth"
     private const val KEY_TRANSCODE_ON_GEOMETRY_MISMATCH = "compat_transcode_geometry_mismatch"
 
+    private const val KEY_EXPERIMENTAL_WIRED_USB = "compat_experimental_wired_usb"
+
+    const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
     const val PLAIN_FALLBACK_DEFAULT = false
     const val AUDIO_BASELINE_DEFAULT = false
     const val CHERY_DISABLE_BLUETOOTH_DEFAULT = false
@@ -50,6 +53,21 @@ object CompatibilityPrefs {
         val decision = ReceiverCompatibility.receiverIdentityDecision(prefs.getBoolean(key, false), identity)
         if (decision.rememberExpected) prefs.edit().putBoolean(key, true).apply()
         return decision.showWarning
+    }
+
+    /** 实验：USB 有线连接入口（需 root，默认关闭）。 */
+    fun experimentalWiredUsb(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_EXPERIMENTAL_WIRED_USB, EXPERIMENTAL_WIRED_USB_DEFAULT)
+
+    fun setExperimentalWiredUsb(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_EXPERIMENTAL_WIRED_USB, enabled)
+            .apply()
     }
 
     /** 配对失败（非 403）但 RTSP 连上过时，再试一次 et=NONE 明文会话。 */

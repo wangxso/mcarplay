@@ -32,6 +32,7 @@ import com.mcarplay.app.bt.TargetDevicePrefs
 import com.mcarplay.app.carlife.CarLifeDiagnostics
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.ExternalHuController
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverDetection
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.VehiclePreset
@@ -1241,6 +1242,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        findViewById<LinearLayout>(R.id.btnWiredConnect).setOnClickListener {
+            startActivity(Intent().setClassName(this, "com.mcarplay.app.ui.UsbWiredConnectActivity"))
+        }
+        updateWiredConnectEntry()
+
         findViewById<LinearLayout>(R.id.rowBtIdentity).setOnClickListener {
             BtIdentityDialog.show(this) { updateReadyRow() }
         }
@@ -1840,6 +1846,10 @@ class MainActivity : AppCompatActivity() {
         val elapsed = SystemClock.elapsedRealtime() - connectedAt
         val mm = elapsed / 60_000
         val ss = elapsed % 60_000 / 1_000
+        if (SessionController.isUsbMediaBenchConnected()) {
+            heroSubline.text = getString(R.string.ma_connected_usb_subline, mm, ss)
+            return
+        }
         val ssid =
             ssidInput.text
                 .toString()
@@ -1853,6 +1863,11 @@ class MainActivity : AppCompatActivity() {
         }
         val connected = getString(R.string.ma_connected_subline, ssid, mm, ss)
         heroSubline.text = internetHint?.let { "$connected\n${getString(it)}" } ?: connected
+    }
+
+    private fun updateWiredConnectEntry() {
+        findViewById<LinearLayout>(R.id.btnWiredConnect).visibility =
+            if (BuildConfig.FLAVOR == "remote" && CompatibilityPrefs.experimentalWiredUsb(this)) View.VISIBLE else View.GONE
     }
 
     private fun updateAudioTag() {
@@ -2380,6 +2395,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        updateWiredConnectEntry()
         SessionController.onMainUiVisibilityChanged(true)
         mainHandler.post(heroTick)
         updateNotificationAccessRow()

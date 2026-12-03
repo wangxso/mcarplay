@@ -26,6 +26,7 @@ internal data class DisconnectSnapshot(
     val stopCapturedVideo: () -> Unit,
     val releaseCapturedWifi: () -> Unit,
     val completed: CountDownLatch,
+    val cleanupUsbMedia: (() -> Unit)? = null,
 )
 
 internal interface DisconnectLive {
@@ -93,6 +94,11 @@ internal class DisconnectTail(
                 runCatching { snapshot.releaseCapturedWifi() }
             }
             runCatching { live.cleanupShellFallback() }
+            snapshot.cleanupUsbMedia?.let { cleanup ->
+                runCatching { cleanup() }.onFailure {
+                    live.log("USB-BENCH: root 资源释放失败：${it.message}")
+                }
+            }
             live.completeOuter(snapshot.completed)
         }
     }

@@ -40,6 +40,7 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 | --- | --- | --- |
 | 蓝牙 iAP2 | 已实现 | 身份、窗口、链路协商、MFi、EA 和媒体键路径存在；仅在已记录接收端上验证 |
 | 无线 Wi-Fi 交接 | 已实现 | 台架和奇瑞手动路径已到达音画触控；自动热点/冷启动未广泛验收 |
+| USB 有线实验入口 | 仅 `remoteDebug`，默认关闭 | MacPlay/DiPlay USB 台架记录见 `docs/WIRED-CARPLAY.md`；真实车机 USB 角色切换仍未验证 |
 | mDNS 与端点发现 | 已实现 | 与蓝牙身份、晚到 `0x4301` 和 ctrl 邀请共同工作；未知接收端仍有差异 |
 | MFi 认证流程 | 已实现，发送端侧 | 挑战长度、auth-setup 和隧道认证；mcarplay 不是 MFi 认证产品 |
 | AirPlay 配对与加密 | 已实现 | pair-setup、pair-verify、流加密与信任恢复均有协议测试与设备证据 |

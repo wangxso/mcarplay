@@ -159,4 +159,5 @@
     <string name="ma_shell_reset_result">复位结果：\n%1$s\n残留虚拟屏: 释放 %2$d/%3$d（保留当前会话屏）\n提示：letterbox 调优会在下次连接时自动重新应用</string>
     <string name="ma_overlay_title">需要「显示在其他应用上层」权限</string>
     <string name="ma_overlay_body">%1$s\n\n用途：无操作时真息屏（屏幕断电但不锁屏，防止手机锁屏后车机触摸失效）。不会读取或遮挡其他应用内容，点击屏幕立即恢复。</string>
+    <string name="ma_connected_usb_subline">已连接 · USB 有线 · %1$02d:%2$02d · 正在推送画面</string>
 </resources>
