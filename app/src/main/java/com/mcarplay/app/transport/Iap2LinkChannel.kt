@@ -26,7 +26,7 @@ class Iap2LinkChannel(
 
     private val engine = Iap2LinkEngine(maxOutgoing = initialMaxOutgoing, waitForPeerMarker = waitForPeerMarker)
     private val lock = Object()
-    private val controls = LinkedBlockingQueue<ByteArray?>()
+    private val controls = LinkedBlockingQueue<Iap2LinkEngine.Event.Control>()
     private val readyLatch = CountDownLatch(1)
     private val terminatedLatch = CountDownLatch(1)
 
@@ -53,6 +53,18 @@ class Iap2LinkChannel(
     private var probeReadLogs = 0
 
     val isAlive: Boolean get() = !terminated
+
+    /** 测试用读线程栅栏：输入序号快照已取、引擎锁尚未获取。 */
+    @Volatile
+    internal var beforeInboundFeed: ((ByteArray) -> Unit)? = null
+
+    /** 测试用读线程栅栏：模拟 read 已返回、输入序号快照尚未取的调度暂停。 */
+    @Volatile
+    internal var beforeInboundSnapshot: ((ByteArray, Int) -> Unit)? = null
+
+    /** 测试用写线程栅栏：输出已取出、尚未交给同步传输层。 */
+    @Volatile
+    internal var beforeOutputHandoff: ((ByteArray) -> Unit)? = null
 
     init {
         log("LINK: local initial maxOutgoing=$initialMaxOutgoing waitForPeerMarker=$waitForPeerMarker")
@@ -121,17 +133,20 @@ class Iap2LinkChannel(
         bytes: ByteArray,
         awaitAck: Boolean = true,
         holdStopAndWaitSlot: Boolean = false,
+        onSent: ((Int) -> Unit)? = null,
     ): Boolean {
         synchronized(lock) {
             if (terminated) return false
-            val accepted = engine.sendControl(bytes, nowMillis(), awaitAck, holdStopAndWaitSlot)
+            val accepted = engine.sendControl(bytes, nowMillis(), awaitAck, holdStopAndWaitSlot, onSent)
             drainOutputLocked()
             return accepted
         }
     }
 
     /** 取下一个控制载荷；超时或链路结束返回 null。 */
-    fun recvControl(timeoutMillis: Long): ByteArray? {
+    fun recvControl(timeoutMillis: Long): ByteArray? = recvControlPacket(timeoutMillis)?.bytes
+
+    internal fun recvControlPacket(timeoutMillis: Long): Iap2LinkEngine.Event.Control? {
         if (timeoutMillis == 0L && terminated && controls.isEmpty()) return null
         val polled =
             try {
@@ -166,15 +181,18 @@ class Iap2LinkChannel(
                     return
                 }
                 if (count == 0) continue
+                beforeInboundSnapshot?.invoke(buffer, count)
+                val sentSequenceAtArrival = engine.sentSequenceAtWireSnapshot()
+                val bytes = buffer.copyOf(count)
+                beforeInboundFeed?.invoke(bytes)
                 synchronized(lock) {
                     if (terminated) return
                     if (waitForPeerMarker && !readySignalled && probeReadLogs < PROBE_READ_LOG_LIMIT) {
                         probeReadLogs++
                         log("LINK probe rx: bytes=$count")
                     }
-                    val bytes = buffer.copyOf(count)
                     dumpInbound(bytes)
-                    engine.feed(bytes, nowMillis())
+                    engine.feed(bytes, nowMillis(), sentSequenceAtArrival)
                     processEventsLocked()
                     drainOutputLocked()
                     signalReadyLocked()
@@ -230,7 +248,7 @@ class Iap2LinkChannel(
         while (true) {
             when (val event = engine.pollEvent() ?: return) {
                 is Iap2LinkEngine.Event.Control -> {
-                    if (!controls.offer(event.bytes)) {
+                    if (!controls.offer(event)) {
                         engine.feedEof()
                         return
                     }
@@ -246,11 +264,13 @@ class Iap2LinkChannel(
     }
 
     private fun drainOutputLocked() {
-        val bytes = engine.takeOutput()
+        val bytes = engine.takeOutput(markAsHandedToWire = false)
         if (bytes.isEmpty()) return
         dumpOutbound(bytes)
+        beforeOutputHandoff?.invoke(bytes)
         try {
             stream.write(bytes)
+            engine.markOutputHandedToWire()
         } catch (error: IOException) {
             finishLocked(error)
         }
@@ -308,6 +328,6 @@ class Iap2LinkChannel(
         const val FRAME_LOG_LIMIT = 40
 
         /** 链路终结哨兵；真实控制载荷至少包含一段 CSM 帧，不会为空。 */
-        val POISON = ByteArray(0)
+        val POISON = Iap2LinkEngine.Event.Control(ByteArray(0), null)
     }
 }

@@ -328,11 +328,16 @@ class Iap2LinkEngine(
 
     fun feedEof() = die(null)
 
-    fun takeOutput(): ByteArray {
+    fun takeOutput(markAsHandedToWire: Boolean = true): ByteArray {
         val bytes = output.toByteArray()
-        if (bytes.isNotEmpty()) lastSequenceHandedToWire = sentSequence
+        if (markAsHandedToWire && bytes.isNotEmpty()) lastSequenceHandedToWire = sentSequence
         output.reset()
         return bytes
+    }
+
+    /** 将刚取出的输出标记为已交给同步传输层。 */
+    internal fun markOutputHandedToWire() {
+        lastSequenceHandedToWire = sentSequence
     }
 
     fun pollEvent(): Event? = if (pendingEvents.isEmpty()) null else pendingEvents.removeFirst()
