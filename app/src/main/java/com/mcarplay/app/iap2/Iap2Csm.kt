@@ -40,40 +40,49 @@ object Iap2Csm {
     }
 
     /** 增量解析器：喂入任意分片的 CSM 字节流，弹出完整帧。 */
-    class Parser {
-        private var buffer = ByteArray(0)
+    class Parser(
+        private val onInvalidLength: ((Int) -> Unit)? = null,
+    ) {
+        private var buffer = ByteArray(HEADER_BYTES)
+        private var size = 0
+
+        internal val hasIncompleteFrame: Boolean get() = size != 0
 
         fun offer(chunk: ByteArray): List<Frame> {
-            buffer += chunk
             val frames = ArrayList<Frame>()
-            while (true) {
-                val start = indexOfStart(buffer)
-                if (start < 0) {
-                    // 没有帧头：保留最后 1 字节以防跨 chunk 的 0x40
-                    buffer = buffer.takeLast(1).toByteArray()
-                    break
+            var offset = 0
+            while (offset < chunk.size) {
+                // 一次至多保留一条 u16 长度的 CSM；粘包可以比这个上限大。
+                val count = minOf(chunk.size - offset, MAX_FRAME_BYTES - size)
+                if (size + count > buffer.size) {
+                    buffer = buffer.copyOf(maxOf(size + count, (buffer.size * 2).coerceAtMost(MAX_FRAME_BYTES)))
                 }
-                if (start > 0) buffer = buffer.copyOfRange(start, buffer.size)
-                if (buffer.size < HEADER_BYTES) break
-                val length = readU16(buffer, 2)
-                if (length < HEADER_BYTES || length > MAX_FRAME_BYTES) {
-                    buffer = buffer.copyOfRange(1, buffer.size)
-                    continue
+                chunk.copyInto(buffer, size, offset, offset + count)
+                size += count
+                offset += count
+                var start = 0
+                while (start < size) {
+                    if (buffer[start] != 0x40.toByte() || (start + 1 < size && buffer[start + 1] != 0x40.toByte())) {
+                        start++
+                        continue
+                    }
+                    if (size - start < 4) break // 包含跨分片的单字节 marker
+                    val length = readU16(buffer, start + 2)
+                    if (length < HEADER_BYTES) {
+                        onInvalidLength?.invoke(length)
+                        start++
+                        continue
+                    }
+                    if (size - start < length) break
+                    frames += Frame(readU16(buffer, start + 4), buffer.copyOfRange(start + HEADER_BYTES, start + length))
+                    start += length
                 }
-                if (buffer.size < length) break
-                val messageId = readU16(buffer, 4)
-                frames += Frame(messageId, buffer.copyOfRange(HEADER_BYTES, length))
-                buffer = buffer.copyOfRange(length, buffer.size)
+                if (start > 0) {
+                    buffer.copyInto(buffer, 0, start, size)
+                    size -= start
+                }
             }
             return frames
-        }
-
-        private fun indexOfStart(bytes: ByteArray): Int {
-            if (bytes.size < 2) return -1
-            for (index in 0..bytes.size - 2) {
-                if (bytes[index] == 0x40.toByte() && bytes[index + 1] == 0x40.toByte()) return index
-            }
-            return -1
         }
     }
 
