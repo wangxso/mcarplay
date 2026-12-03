@@ -154,11 +154,18 @@ class VirtualIdentificationRejectionTest {
 
     @Test
     fun mfiReplyHeaderSplitAcrossTheRequestBoundaryIsRejected() {
-        withPeer(receiver.copy(mfiResponseTiming = VirtualIap2Receiver.MfiResponseTiming.EARLY_PREFIX)) { peer, channel ->
-            val session = Iap2SenderSession(channel, log = {})
-            assertThrows(IOException::class.java) { session.run(1_200L, allowIdentificationDowngrade = true) }
-            assertTrue(0xAA02 in peer.receivedCsmIds)
-            assertFalse(0xAA05 in peer.receivedCsmIds)
+        val earlyReplies =
+            listOf(
+                VirtualIap2Receiver.MfiResponseTiming.EARLY_PREFIX,
+                VirtualIap2Receiver.MfiResponseTiming.EARLY_PREFIX_WITH_FUTURE_ACK,
+            )
+        for (timing in earlyReplies) {
+            withPeer(receiver.copy(mfiResponseTiming = timing)) { peer, channel ->
+                val session = Iap2SenderSession(channel, log = {})
+                assertThrows(IOException::class.java) { session.run(1_200L, allowIdentificationDowngrade = true) }
+                assertTrue(0xAA02 in peer.receivedCsmIds)
+                assertFalse(0xAA05 in peer.receivedCsmIds)
+            }
         }
     }
 

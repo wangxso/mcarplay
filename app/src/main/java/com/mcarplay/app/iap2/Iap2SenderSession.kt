@@ -155,8 +155,10 @@ class Iap2SenderSession(
         @Volatile
         var sequence: Int? = null
 
-        fun matches(received: Iap2ControlStream.Message): Boolean =
-            sequence == received.firstAcknowledgement && sequence == received.lastAcknowledgement
+        fun matches(received: Iap2ControlStream.Message): Boolean {
+            val sent = sequence ?: return false
+            return sent == received.firstAcknowledgement && sent == received.lastAcknowledgement
+        }
     }
 
     /** 链路终止原因（由 Iap2LinkChannel 填充），用于在上层记录有界重建的触发点。 */

@@ -89,7 +89,7 @@ class InMemoryDuplexStream(
 class VirtualIap2Receiver(
     val config: Config = Config(),
 ) : Closeable {
-    enum class MfiResponseTiming { WHOLE, FRAGMENTED, EARLY_PREFIX }
+    enum class MfiResponseTiming { WHOLE, FRAGMENTED, EARLY_PREFIX, EARLY_PREFIX_WITH_FUTURE_ACK }
 
     enum class AckMode {
         ALL,
@@ -388,12 +388,7 @@ class VirtualIap2Receiver(
             }
 
             Iap2MessageIds.MFI_REQUEST_CERTIFICATE -> {
-                if (config.answerMfiCertificate) {
-                    sendCsmLocked(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
-                }
-                if (config.mfiResponseTiming == MfiResponseTiming.EARLY_PREFIX) {
-                    sendControlPayloadLocked(mfiResponse.copyOfRange(0, 3))
-                }
+                if (config.answerMfiCertificate) sendMfiCertificateLocked()
             }
 
             Iap2MessageIds.MFI_REQUEST_CHALLENGE -> {
@@ -473,6 +468,19 @@ class VirtualIap2Receiver(
         body: ByteArray = ByteArray(0),
     ) = sendControlPayloadLocked(Iap2Csm.encode(messageId, body))
 
+    private fun sendMfiCertificateLocked() {
+        val certificate = Iap2Csm.encode(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
+        val prefixAck =
+            when (config.mfiResponseTiming) {
+                MfiResponseTiming.EARLY_PREFIX -> lastReceivedPhoneSeq
+                MfiResponseTiming.EARLY_PREFIX_WITH_FUTURE_ACK -> (lastReceivedPhoneSeq + 1) and 0xFF
+                else -> null
+            }
+        val wire = encodeControlPayloadLocked(certificate, lastReceivedPhoneSeq)
+        // 保证证书和提前的前缀一起读入，测试前缀出现时挑战仍未发送。
+        stream.feed(if (prefixAck == null) wire else wire + encodeControlPayloadLocked(mfiResponse.copyOfRange(0, 3), prefixAck))
+    }
+
     private fun sendMfiResponseLocked() {
         when (config.mfiResponseTiming) {
             MfiResponseTiming.WHOLE -> sendControlPayloadLocked(mfiResponse)
@@ -480,17 +488,23 @@ class VirtualIap2Receiver(
                 sendControlPayloadLocked(mfiResponse.copyOfRange(0, 3))
                 sendControlPayloadLocked(mfiResponse.copyOfRange(3, mfiResponse.size))
             }
-            MfiResponseTiming.EARLY_PREFIX -> sendControlPayloadLocked(mfiResponse.copyOfRange(3, mfiResponse.size))
+            MfiResponseTiming.EARLY_PREFIX, MfiResponseTiming.EARLY_PREFIX_WITH_FUTURE_ACK ->
+                sendControlPayloadLocked(mfiResponse.copyOfRange(3, mfiResponse.size))
         }
     }
 
-    private fun sendControlPayloadLocked(payload: ByteArray) {
+    private fun sendControlPayloadLocked(payload: ByteArray) = stream.feed(encodeControlPayloadLocked(payload, lastReceivedPhoneSeq))
+
+    private fun encodeControlPayloadLocked(
+        payload: ByteArray,
+        acknowledgement: Int,
+    ): ByteArray {
         peerSeq = (peerSeq + 1) and 0xFF
-        val raw = Iap2WireCodec.encodeData(peerSeq, lastReceivedPhoneSeq, controlSessionId, payload)
+        val raw = Iap2WireCodec.encodeData(peerSeq, acknowledgement, controlSessionId, payload)
         Iap2WireCodec.parseWireStream(raw).second.forEach {
             recordWireFrameLocked(ProtocolTranscript.Direction.TX, it)
         }
-        stream.feed(raw)
+        return raw
     }
 
     private fun buildIdentInfoBody(): ByteArray {

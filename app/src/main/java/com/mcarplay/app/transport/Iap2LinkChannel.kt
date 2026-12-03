@@ -311,6 +311,6 @@ class Iap2LinkChannel(
         const val FRAME_LOG_LIMIT = 40
 
         /** 链路终结哨兵；真实控制载荷至少包含一段 CSM 帧，不会为空。 */
-        val POISON = Iap2LinkEngine.Event.Control(ByteArray(0), 0)
+        val POISON = Iap2LinkEngine.Event.Control(ByteArray(0), null)
     }
 }
