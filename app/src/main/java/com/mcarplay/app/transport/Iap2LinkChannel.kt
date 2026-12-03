@@ -54,6 +54,10 @@ class Iap2LinkChannel(
 
     val isAlive: Boolean get() = !terminated
 
+    /** 测试用读线程栅栏：输入序号快照已取、引擎锁尚未获取。 */
+    @Volatile
+    internal var beforeInboundFeed: ((ByteArray) -> Unit)? = null
+
     init {
         log("LINK: local initial maxOutgoing=$initialMaxOutgoing waitForPeerMarker=$waitForPeerMarker")
         if (waitForPeerMarker) engine.onPeerMarkerReceived = { log("LINK probe rx: peer marker") }
@@ -164,20 +168,22 @@ class Iap2LinkChannel(
             val buffer = ByteArray(4096)
             while (true) {
                 val count = stream.read(buffer)
+                val sentSequenceAtArrival = engine.sentSequenceAtWireSnapshot()
                 if (count < 0) {
                     finish(null)
                     return
                 }
                 if (count == 0) continue
+                val bytes = buffer.copyOf(count)
+                beforeInboundFeed?.invoke(bytes)
                 synchronized(lock) {
                     if (terminated) return
                     if (waitForPeerMarker && !readySignalled && probeReadLogs < PROBE_READ_LOG_LIMIT) {
                         probeReadLogs++
                         log("LINK probe rx: bytes=$count")
                     }
-                    val bytes = buffer.copyOf(count)
                     dumpInbound(bytes)
-                    engine.feed(bytes, nowMillis())
+                    engine.feed(bytes, nowMillis(), sentSequenceAtArrival)
                     processEventsLocked()
                     drainOutputLocked()
                     signalReadyLocked()

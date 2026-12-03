@@ -1,6 +1,7 @@
 package com.mcarplay.app.iap2
 
 import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
 
 /** 手机端回显 SYN|ACK 时声明的发送窗口（真机 iPhone / AADisplay 同值 0x7F）。 */
 private const val PHONE_DECLARED_MAX_OUTGOING = Iap2LinkEngine.MAX_OUTGOING_LIMIT
@@ -117,6 +118,8 @@ class Iap2LinkEngine(
         private set
 
     private var sentSequence = INITIAL_SEQUENCE
+
+    @Volatile
     private var lastSequenceHandedToWire: Int? = null
     private var lastSentAcknowledged: Int? = null
     private var lastReceivedInOrder = 0
@@ -193,6 +196,9 @@ class Iap2LinkEngine(
     private var lastEchoAck = 0
 
     val isDead: Boolean get() = state == State.DEAD
+
+    /** 无锁快照供读线程在等待引擎锁前记录输入到达时已发出的序号。 */
+    internal fun sentSequenceAtWireSnapshot(): Int? = lastSequenceHandedToWire
 
     /** 本引擎是否发起过 SYN（start=发起方；enterNegotiating/startResponder=响应方）。 */
     private var originatedSyn = false
@@ -285,6 +291,7 @@ class Iap2LinkEngine(
     fun feed(
         bytes: ByteArray,
         nowMillis: Long,
+        sentSequenceAtArrival: Int? = lastSequenceHandedToWire,
     ) {
         if (state == State.DEAD) return
         var offset = 0
@@ -295,7 +302,7 @@ class Iap2LinkEngine(
                 return
             }
             val count = minOf(room, bytes.size - offset)
-            receive.append(bytes, offset, count)
+            receive.append(bytes, offset, count, sentSequenceAtArrival)
             offset += count
             while (parseAvailable(nowMillis) && state != State.DEAD) {
                 // 排空所有完整帧
@@ -429,6 +436,7 @@ class Iap2LinkEngine(
         }
         if (receive.size < length) return false
         val frame = receive.peek(length)
+        val sentSequenceAtArrival = receive.sentSequenceAt(6)
         val payloadWithChecksum = frame.copyOfRange(HEADER_BYTES, length)
         if (payloadWithChecksum.isNotEmpty() && !checksumValid(payloadWithChecksum)) {
             receive.discard(1)
@@ -448,6 +456,7 @@ class Iap2LinkEngine(
             sessionId = u8(frame[7]),
             payload = payload,
             nowMillis = nowMillis,
+            sentSequenceAtArrival = sentSequenceAtArrival,
         )
         return true
     }
@@ -459,6 +468,7 @@ class Iap2LinkEngine(
         sessionId: Int,
         payload: ByteArray?,
         nowMillis: Long,
+        sentSequenceAtArrival: Int?,
     ) {
         onFrameReceived?.invoke(control, sequence, ack, sessionId, payload?.size ?: 0)
         if (control and CONTROL_RESET != 0) {
@@ -564,7 +574,10 @@ class Iap2LinkEngine(
             return
         }
         val acknowledgedSequence =
-            if (control and CONTROL_ACKNOWLEDGEMENT != 0 && handleAcknowledgement(ack, nowMillis)) {
+            if (
+                control and CONTROL_ACKNOWLEDGEMENT != 0 &&
+                handleAcknowledgement(ack, nowMillis, sentSequenceAtArrival)
+            ) {
                 // 同一次 feed 中可能因 ACK 产生新出站包，此时对端还没有收到这些包。
                 ack.takeIf { lastSequenceHandedToWire?.let { sent -> sequenceDistance(sent, ack) < 0x80 } == true }
             } else {
@@ -681,7 +694,9 @@ class Iap2LinkEngine(
     private fun handleAcknowledgement(
         acknowledgement: Int,
         nowMillis: Long,
+        sentSequenceAtArrival: Int?,
     ): Boolean {
+        if (sentSequenceAtArrival?.let { sequenceDistance(it, acknowledgement) < 0x80 } != true) return false
         completeNegotiationIfPending(nowMillis)
         val prevAck = lastSentAcknowledged
         if (prevAck != null && acknowledgement == prevAck) return true
@@ -887,7 +902,13 @@ class Iap2LinkEngine(
     }
 
     private class ReceiveBuffer {
+        private class Segment(
+            var size: Int,
+            val sentSequenceAtArrival: Int?,
+        )
+
         private val bytes = ByteArray(0xFFFF + 8)
+        private val segments = ArrayDeque<Segment>()
         private var head = 0
         private var tail = 0
 
@@ -904,13 +925,41 @@ class Iap2LinkEngine(
             source: ByteArray,
             offset: Int,
             count: Int,
+            sentSequenceAtArrival: Int?,
         ) {
             source.copyInto(bytes, tail, offset, offset + count)
             tail += count
+            val last = segments.peekLast()
+            if (last != null && last.sentSequenceAtArrival == sentSequenceAtArrival) {
+                last.size += count
+            } else {
+                segments.addLast(Segment(count, sentSequenceAtArrival))
+            }
+        }
+
+        fun sentSequenceAt(index: Int): Int? {
+            if (index !in 0 until size) return null
+            var remaining = index
+            for (segment in segments) {
+                if (remaining < segment.size) return segment.sentSequenceAtArrival
+                remaining -= segment.size
+            }
+            return null
         }
 
         fun discard(count: Int) {
             val clamped = count.coerceIn(0, size)
+            var remaining = clamped
+            while (remaining > 0) {
+                val first = segments.peekFirst() ?: break
+                if (remaining >= first.size) {
+                    remaining -= first.size
+                    segments.removeFirst()
+                } else {
+                    first.size -= remaining
+                    remaining = 0
+                }
+            }
             head += clamped
             if (head == tail) {
                 head = 0

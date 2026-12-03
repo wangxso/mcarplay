@@ -2,6 +2,7 @@ package com.mcarplay.app.replay
 
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.iap2.Iap2Csm
+import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.asString
 import com.mcarplay.app.transport.Iap2LinkChannel
@@ -11,6 +12,10 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class VirtualIdentificationRejectionTest {
     private val rejection = Iap2Csm.Frame(0x1D03, "0004000a00060006680000060007ea01".hexToBytes())
@@ -166,6 +171,54 @@ class VirtualIdentificationRejectionTest {
                 assertTrue(0xAA02 in peer.receivedCsmIds)
                 assertFalse(0xAA05 in peer.receivedCsmIds)
             }
+        }
+    }
+
+    @Test
+    fun futureAckReadBeforeChallengeCannotBeReboundAfterChallengeIsWritten() {
+        withPeer(receiver.copy(mfiResponseTiming = VirtualIap2Receiver.MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK)) {
+                peer,
+                channel,
+            ->
+            val prefixRead = CountDownLatch(1)
+            val releasePrefix = CountDownLatch(1)
+            val completed = AtomicBoolean(false)
+            val failure = AtomicReference<Throwable?>()
+            channel.beforeInboundFeed = { bytes ->
+                if (bytes.size == 7 && bytes[0] == 0xFF.toByte() && bytes[1] == 0x5A.toByte()) {
+                    prefixRead.countDown()
+                    releasePrefix.await(5, TimeUnit.SECONDS)
+                }
+            }
+            val sessionThread =
+                Thread {
+                    try {
+                        Iap2SenderSession(channel, log = {}).run(5_000L, allowIdentificationDowngrade = true)
+                        completed.set(true)
+                    } catch (error: Throwable) {
+                        failure.set(error)
+                    }
+                }.apply { start() }
+
+            try {
+                assertTrue(prefixRead.await(5, TimeUnit.SECONDS))
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (
+                    Iap2MessageIds.MFI_REQUEST_CHALLENGE !in peer.receivedCsmIds &&
+                    System.nanoTime() < deadline
+                ) {
+                    Thread.sleep(5)
+                }
+                assertTrue(Iap2MessageIds.MFI_REQUEST_CHALLENGE in peer.receivedCsmIds)
+            } finally {
+                releasePrefix.countDown()
+            }
+
+            sessionThread.join(7_000L)
+            assertFalse(sessionThread.isAlive)
+            assertFalse(completed.get())
+            assertTrue(failure.get() is IOException)
+            assertFalse(0xAA05 in peer.receivedCsmIds)
         }
     }
 

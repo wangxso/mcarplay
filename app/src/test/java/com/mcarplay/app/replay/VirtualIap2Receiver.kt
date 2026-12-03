@@ -89,7 +89,7 @@ class InMemoryDuplexStream(
 class VirtualIap2Receiver(
     val config: Config = Config(),
 ) : Closeable {
-    enum class MfiResponseTiming { WHOLE, FRAGMENTED, EARLY_PREFIX, EARLY_PREFIX_WITH_FUTURE_ACK }
+    enum class MfiResponseTiming { WHOLE, FRAGMENTED, EARLY_PREFIX, EARLY_PREFIX_WITH_FUTURE_ACK, RACE_EARLY_PREFIX_FUTURE_ACK }
 
     enum class AckMode {
         ALL,
@@ -474,11 +474,25 @@ class VirtualIap2Receiver(
             when (config.mfiResponseTiming) {
                 MfiResponseTiming.EARLY_PREFIX -> lastReceivedPhoneSeq
                 MfiResponseTiming.EARLY_PREFIX_WITH_FUTURE_ACK -> (lastReceivedPhoneSeq + 1) and 0xFF
+                MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK -> (lastReceivedPhoneSeq + 1) and 0xFF
                 else -> null
             }
         val wire = encodeControlPayloadLocked(certificate, lastReceivedPhoneSeq)
-        // 保证证书和提前的前缀一起读入，测试前缀出现时挑战仍未发送。
-        stream.feed(if (prefixAck == null) wire else wire + encodeControlPayloadLocked(mfiResponse.copyOfRange(0, 3), prefixAck))
+        if (prefixAck == null) {
+            stream.feed(wire)
+            return
+        }
+        val prefixLength = if (config.mfiResponseTiming == MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK) 5 else 3
+        val prefix = encodeControlPayloadLocked(mfiResponse.copyOfRange(0, prefixLength), prefixAck)
+        if (config.mfiResponseTiming == MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK) {
+            // 第 7 个原始字节包含 ACK；测试可在读到它后暂停、让 challenge 先发出，再继续解析。
+            stream.feed(wire)
+            stream.feed(prefix.copyOfRange(0, 7))
+            stream.feed(prefix.copyOfRange(7, prefix.size))
+        } else {
+            // 保证证书和提前的前缀一起读入，测试前缀出现时挑战仍未发送。
+            stream.feed(wire + prefix)
+        }
     }
 
     private fun sendMfiResponseLocked() {
@@ -490,6 +504,8 @@ class VirtualIap2Receiver(
             }
             MfiResponseTiming.EARLY_PREFIX, MfiResponseTiming.EARLY_PREFIX_WITH_FUTURE_ACK ->
                 sendControlPayloadLocked(mfiResponse.copyOfRange(3, mfiResponse.size))
+            MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK ->
+                sendControlPayloadLocked(mfiResponse.copyOfRange(5, mfiResponse.size))
         }
     }
 
