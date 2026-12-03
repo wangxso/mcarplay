@@ -95,6 +95,7 @@ class Iap2SenderSession(
     private val onMilestone: (ConnectionMilestone) -> Unit = {},
     /** 有新邀请但尚无法安全关联当前链路时，保活交由主控请求用户确认。 */
     private val unverifiedInvitePending: () -> Boolean = { false },
+    private val notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
 ) {
     /** 从 0x5703 + 0x4301 解析出的接收端信息。 */
     data class CarPlayEndpoint(
@@ -150,6 +151,7 @@ class Iap2SenderSession(
     }
 
     private val parser = Iap2ControlStream()
+    private val notifications = Iap2Notifications(notificationIdempotence)
 
     private class SentRequest {
         @Volatile
@@ -194,6 +196,9 @@ class Iap2SenderSession(
     /** 0x4301 原始体是否已记录（每轮会话一次，避免周期补发刷屏）。 */
     private var startSessionRawLogged = false
 
+    /** 首条晚到的 0x4301 和同一报文的重发可以触发一次传输标识补发。 */
+    private var lastStartSessionForNotification: Iap2Csm.Frame? = null
+
     /** 0x4300 本轮是否已发（车机可收时会在凭据窗口内提前发，Phase 1 末尾幂等）。 */
     private var carPlayAvailabilitySent = false
 
@@ -212,6 +217,9 @@ class Iap2SenderSession(
 
     /** 识别帧是否真的带了接收清单（空清单与「未提供」必须区分）。 */
     private var receiveListDeclared = false
+
+    /** 0x4E0E 区分参数 7 缺席与空清单。Wi-Fi/EA 分派继续沿用原解码规则。 */
+    private var transportIdentifierDeclared: Boolean? = null
 
     private var receiverSignals = ReceiverProfile.Signals()
 
@@ -521,11 +529,7 @@ class Iap2SenderSession(
                 eaProtocols.isEmpty() &&
                 !declaresAnyEaMessage()
         if (earlyTransportIdentifier) {
-            sendFireAndForget(
-                Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
-                Iap2Csm.string(0, bluetoothMac),
-                holdStopAndWaitSlot = true,
-            )
+            sendTransportIdentifier(holdStopAndWaitSlot = true)
             log("iap2 tx=0x4e0e 设备传输标识（纯旧协议车机声明可收，提前于 0x5702 发送）")
         }
         if (!legacyWifiExchange) {
@@ -572,6 +576,7 @@ class Iap2SenderSession(
                 }
                 var startSessionWhileWaiting = startSessionPending()
                 if (wifiConfiguration == null && channel.isAlive && !startSessionWhileWaiting) {
+                    if (earlyTransportIdentifier) sendTransportIdentifier(holdStopAndWaitSlot = true, retry = true)
                     send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                     log("iap2 0x5702 重发一次（首次仅链路 ACK）")
                     // 分片等待并检查 ctrl 邀请：帕萨特 2025（2026-10-31 23:50）入网后 26 秒即发邀请，
@@ -784,6 +789,7 @@ class Iap2SenderSession(
         }
         if (startSession != null) {
             logStartSessionRaw(startSession)
+            if (notificationIdempotence) lastStartSessionForNotification = startSession
             log(
                 "iap2 rx=0x4301 airPlayPort=${endpoint.airPlayPort} " +
                     "device=${endpoint.deviceIdentifier} publicKey=${endpoint.publicKey?.take(16)}… " +
@@ -796,10 +802,7 @@ class Iap2SenderSession(
         // 否则重传看门狗在 +20s 把整条蓝牙链路杀掉（EA 会话/触摸载体随之丢失）。
         if (!earlyTransportIdentifier) {
             sendBeforeHandoff(endpoint.hasCompleteWifiCredentials) {
-                sendFireAndForget(
-                    Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
-                    Iap2Csm.string(0, bluetoothMac),
-                )
+                sendTransportIdentifier()
             }
         }
         log("iap2 0x4e0d/0x4e0e/0x4300 —— Phase 1 完成：拿到热点凭据与（可能的）AirPlay 端点")
@@ -966,6 +969,16 @@ class Iap2SenderSession(
                     "——交给主控热更新端点/重试配对",
             )
         }
+        val firstLateOrRepeated = lastStartSessionForNotification == null || frame == lastStartSessionForNotification
+        if (notificationIdempotence) lastStartSessionForNotification = frame
+        if (notificationIdempotence && firstLateOrRepeated) {
+            try {
+                sendTransportIdentifier(retry = true)
+            } catch (error: IOException) {
+                // 可选补发失败仍把已收到的 Wi-Fi 端点交给主控。
+                log("iap2 0x4e0e 补发未入队：${error.message}")
+            }
+        }
         onEndpointUpdate?.invoke(endpoint)
     }
 
@@ -1103,7 +1116,11 @@ class Iap2SenderSession(
     private fun sendDeviceStateGreetings(force: Boolean = false) {
         if (greetingsSent && !force) return
         greetingsSent = true
-        send(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, Iap2Csm.u8(0, 1))
+        val wirelessUpdate =
+            notifications.sendWirelessAvailability(available = true) { body ->
+                send(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, body)
+                true
+            }
         send(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE, Iap2Csm.string(0, "zh-CN"))
         send(Iap2MessageIds.DEVICE_INFORMATION_UPDATE, Iap2Csm.string(0, deviceName))
         val epochSeconds = System.currentTimeMillis() / 1000L
@@ -1122,9 +1139,23 @@ class Iap2SenderSession(
             Iap2Csm.string(0, deviceUuid()),
         )
         log(
-            "iap2 tx=0x4e0d/0x4e0a/0x4e09/0x4e0b/0x4e0c 设备状态问候" +
+            "iap2 tx=${if (wirelessUpdate) "0x4e0d/" else ""}0x4e0a/0x4e09/0x4e0b/0x4e0c 设备状态问候" +
                 "（name=$deviceName mac=$bluetoothMac）",
         )
+    }
+
+    private fun sendTransportIdentifier(
+        holdStopAndWaitSlot: Boolean = false,
+        retry: Boolean = false,
+    ) {
+        val id = Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER
+        val declared = transportIdentifierDeclared
+        val queued =
+            notifications.sendTransportIdentifier(declared, retry) {
+                sendFireAndForget(id, Iap2Csm.string(0, bluetoothMac), holdStopAndWaitSlot)
+            }
+        if (queued && retry) log("iap2 tx=0x4e0e 本轮一次补发已入队")
+        if (!queued && !retry && declared == false) log("iap2 0x4e0e 已跳过（车机接收清单未列出）")
     }
 
     /**
@@ -1630,6 +1661,7 @@ class Iap2SenderSession(
         // 参 7（它可接收）直接告诉我们它是否认可 0x4300 —— 真车排查的关键证据。
         val sends = params[6]?.value?.asU16List()
         val receives = params[7]?.value?.asU16List()
+        transportIdentifierDeclared = params[7]?.let { Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER in receives.orEmpty() }
         receiverSignals =
             ReceiverProfile.Signals(
                 name = name,

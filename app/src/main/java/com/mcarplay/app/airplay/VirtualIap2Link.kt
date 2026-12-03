@@ -6,6 +6,7 @@ import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.Iap2LinkPacket
 import com.mcarplay.app.iap2.Iap2MessageIds
+import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.MfiLengthMemory
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.input.ConsumerKeys
@@ -50,7 +51,9 @@ class VirtualIap2Link(
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     /** true 表示控制 iAP 写回调在返回前已同步交给传输层；异步 POST 路径必须保持 false。 */
     private val controlIapOutputIsSynchronous: Boolean = false,
+    notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
 ) {
+    private val notifications = Iap2Notifications(notificationIdempotence)
     private val lock = Any()
     private val engine = Iap2LinkEngine()
     private var invalidCsmLengthLogged = false
@@ -622,7 +625,10 @@ class VirtualIap2Link(
         synchronized(lock) {
             val controlSessionUp = tunnelCsmStarted || eventCsmStarted || mib3CsmStarted
             if (engine.state != Iap2LinkEngine.State.NORMAL || !controlSessionUp) return@synchronized false
-            sendCsmLocked(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, Iap2Csm.u8(0, 0))
+            notifications.sendWirelessAvailability(available = false) { body ->
+                sendCsmLocked(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, body)
+                !engine.isDead
+            }
             flushOutputLocked()
             true
         }

@@ -2,9 +2,12 @@ package com.mcarplay.app.airplay
 
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
+import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.MfiLengthMemory
 import com.mcarplay.app.iap2.ReceiverProfile
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -54,7 +57,9 @@ private fun resetLinkFrame(): ByteArray {
 }
 
 class VirtualIap2LinkTest {
-    private class Harness {
+    private class Harness(
+        notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
+    ) {
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
         val eventSent = ArrayList<ByteArray>()
@@ -74,6 +79,7 @@ class VirtualIap2LinkTest {
                 // 关闭节拍线程：测试内确定性驱动（无重传干扰）
                 alive = { false },
                 nowMillis = { clock },
+                notificationIdempotence = notificationIdempotence,
             )
         var clock = 0L
         var now = 1L
@@ -151,6 +157,23 @@ class VirtualIap2LinkTest {
                         .first()
                         .value.size
                 }
+    }
+
+    @Test
+    fun wirelessUnavailableIsQueuedOncePerReadyTunnelWithExperimentEnabled() {
+        for ((h, expectedCount) in listOf(Harness() to 2, Harness(true) to 1, Harness(true) to 1)) {
+            assertFalse(h.link.announceWirelessUnavailable())
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            assertTrue(h.link.announceWirelessUnavailable())
+            assertTrue(h.link.announceWirelessUnavailable())
+            val updates = h.controlFrames().filter { it.second == 0x4E0D }
+            assertEquals(expectedCount, updates.size)
+            updates.forEach { (raw, _) ->
+                assertArrayEquals(byteArrayOf(0x40, 0x40, 0, 11, 0x4E, 0x0D, 0, 5, 0, 0, 0), raw)
+            }
+        }
     }
 
     @Test
