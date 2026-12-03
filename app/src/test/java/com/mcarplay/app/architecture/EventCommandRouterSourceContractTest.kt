@@ -29,7 +29,7 @@ class EventCommandRouterSourceContractTest {
     private val controllerWiring: String by lazy {
         val start = controller.indexOf("attemptEventWiring.wire(")
         check(start >= 0) { "找不到 Controller 对 AttemptEventWiring.wire 的委托" }
-        val end = controller.indexOf("// 像 iPhone", start)
+        val end = controller.indexOf("override fun onRecordUnconfirmed(", start)
         check(end > start) { "找不到事件注册后的 Controller 边界" }
         controller.substring(start, end)
     }

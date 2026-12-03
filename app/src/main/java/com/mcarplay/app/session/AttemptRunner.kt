@@ -182,8 +182,8 @@ internal interface AttemptOutput {
 /**
  * 一轮端点交接的发现、配对与 SETUP 执行器。
  *
- * 本阶段不拥有资源、不取消 scope、不处理跨轮恢复；返回 [PreparedAttempt] 后由控制器继续现有媒体启动，
- * 媒体与事件接线在 4a-2b 再迁出。
+ * 本阶段不拥有资源、不取消 scope、不处理跨轮恢复；返回 [PreparedAttempt] 后由控制器委托
+ * [AttemptMediaStartup] 继续媒体启动，媒体与事件接线已在 4a-2b 迁入 `session/`。
  */
 internal class AttemptRunner(
     private val session: ConnectionSession,

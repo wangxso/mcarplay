@@ -51,6 +51,10 @@ class EndAttemptTraceTest {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptScreenPlanFactory.kt").readText()).code
     }
 
+    private val mediaStartup: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptMediaStartup.kt").readText()).code
+    }
+
     private val runner: String by lazy {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
     }
@@ -693,7 +697,7 @@ class EndAttemptTraceTest {
         val normalizedController = normalize(controller)
         requireContains(
             normalizedController,
-            "override fun carLife(): CarLifeSession? = carLife",
+            "override fun carLife(): CarLifeSession? = carLife()",
             "Controller 端口活读本轮 CarLife 绑定",
         )
         requireContains(
@@ -965,8 +969,9 @@ class EndAttemptTraceTest {
         )
         requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-cancel 默认参数")
         requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-hack 默认参数")
-        val recordScope = lambdaAfter(endpointBody, "if (!client.record())")
-        requireContains(recordScope, "failMediaStartup(DiagnosticCode.SETUP_FAILED)", "record 失败委托 failMediaStartup")
+        val recordScope = lambdaAfter(mediaStartup, "if (!client.record())")
+        requireContains(recordScope, "port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)", "record 失败委托 port.failMediaStartup")
+        requireContains(normalize(controller), "failMediaStartup(code, detail)", "Controller 端口转发 failMediaStartup")
     }
 
     @Test

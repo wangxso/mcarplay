@@ -16,6 +16,7 @@ class StreamPipelineSourceContractTest {
     private val controller: String by lazy { SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText() }
     private val pipeline: String by lazy { SourceTree.mainKotlinFiles.getValue("session/StreamPipeline.kt").readText() }
     private val planFactory: String by lazy { SourceTree.mainKotlinFiles.getValue("session/AttemptScreenPlanFactory.kt").readText() }
+    private val mediaStartup: String by lazy { SourceTree.mainKotlinFiles.getValue("session/AttemptMediaStartup.kt").readText() }
 
     private fun code(source: String): String = KotlinSource.scan(source).code
 
@@ -111,11 +112,15 @@ class StreamPipelineSourceContractTest {
             "画布资源上限收敛必须留在 AttemptScreenPlanFactory",
             code(planFactory).contains("DisplaySurfaceReport.fitWithinCanvasLimits("),
         )
+        assertTrue(
+            "视频尺寸局部变量必须留在 AttemptMediaStartup",
+            code(mediaStartup).contains("val videoW = builtPlan.width"),
+        )
         val body = code(controller)
         listOf(
             "attemptScreenPlanFactory.build(",
             "activeScalePercent = builtPlan.scalePercent",
-            "pendingVideoW = builtPlan.width",
+            "activeTargetFps = builtPlan.targetFps",
             "reportPanelExperiment(",
             "VideoEndedHandling(",
             "startAudioAndRecord(",

@@ -2,8 +2,8 @@
 
 架构分析基线：`origin/dev` @ `d7fc19d`（2026-12-01），当前正式版 `v0.1.7`。
 
-状态：**Active**。Phase 0–3c 与 4a-1a 已合入 `dev`，其中 4a-1a（PR #162）已通过 DiPlay T1 台架验收。
-Phase 4a-1b、4a-2a 已在 PR #167 实现，待 T1 台架验收和合入。Phase 4a-2b、4b、4c 未开始。
+状态：**Active**。Phase 0–3c、4a-1a、4a-1b 与 4a-2a 已合入 `dev`（PR #162 / #167）。
+Phase 4a-2b 已在 `r-track/phase4a2b-media-startup` 实现，待 T1 台架验收和合入。Phase 4b、4c 未开始。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
@@ -15,7 +15,7 @@ Phase 4a-1b、4a-2a 已在 PR #167 实现，待 T1 台架验收和合入。Phase
 
 | 项 | 当前值 |
 | --- | --- |
-| R 轨道 | Phase 0–3c 与 4a-1a 已合入 `dev`。PR #167 已实现 4a-1b、4a-2a，待 T1 台架验收和合入 |
+| R 轨道 | Phase 0–3c、4a-1a、4a-1b 与 4a-2a 已合入 `dev`（PR #162 / #167）。Phase 4a-2b 已实现，待 T1 台架验收和合入 |
 | Phase 4b/4c | shadow 状态机、UI 快照均未开始 |
 | C 轨道 | C0 zero-retry 审计与 C1-1 SYN 真值表为 P0；C2–C4 待拆 |
 | 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
@@ -584,9 +584,9 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 | 切片 | 内容 | 状态 | 规模 | 测试 |
 | --- | --- | --- | --- | --- |
 | 4a-1a | 两个具名非终态蓝牙 detach 请求；只替换配对回退和空端点超时两处；不改 join/discover/pair/setup/stream 算法 | DiPlay 0.2.22 T1 通过，PR #162 已合入 `dev`（`e4e3e11`） | S | B-12 与 timeout 调用条件、原有 server-before-client 顺序 |
-| 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 身份测试与四个生命周期委托；`Attempt` 只封装一轮输入和原始 `RealAttemptScope` | PR #167 已实现，待 T1 台架验收和合入 `dev` | M | 同 scope A→B client、同 client 旧 generation、空端点 detach；附录 B-6 |
-| 4a-2a | `AttemptRunner` 迁移 join/discover/pair/setup；控制器保留入口接纳、拒绝、暂存和跨轮恢复 | PR #167 已实现，待 T1 台架验收和合入 `dev` | M | 阶段顺序；附录 B-16 |
-| 4a-2b | 媒体启动、事件接线与屏幕计划工厂；删除 4a-2a 临时媒体委托，但仍只保留一条执行路径 | 未开始 | M | RECORD→SETUP→dataPort→隧道/恢复→视频→音频顺序；初始音频不补第二次 RECORD |
+| 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 身份测试与四个生命周期委托；`Attempt` 只封装一轮输入和原始 `RealAttemptScope` | 已合入 `dev`（`1529eb9`，PR #167） | M | 同 scope A→B client、同 client 旧 generation、空端点 detach；附录 B-6 |
+| 4a-2a | `AttemptRunner` 迁移 join/discover/pair/setup；控制器保留入口接纳、拒绝、暂存和跨轮恢复 | 已合入 `dev`（`1529eb9`，PR #167） | M | 阶段顺序；附录 B-16 |
+| 4a-2b | 媒体启动、事件接线与屏幕计划工厂（`AttemptEventWiring`、`AttemptScreenPlanFactory`、`AttemptMediaStartup`）；仍只保留一条执行路径 | 已在 `r-track/phase4a2b-media-startup` 实现，待 T1 台架验收和合入 `dev` | M | RECORD→SETUP→dataPort→隧道/恢复→视频→音频顺序；初始音频不补第二次 RECORD |
 | 4b | `SessionPhase` + `transition` + `SessionStateHolder`，先 shadow 对比状态和预期决策，不得同时执行两套副作用 | 未开始 | M | 8 类事件矩阵；附录 B 中 transition 事故逐条成为具名测试 |
 | 4c | UI 改读 `SessionSnapshot`；删除 `sessionStarting`、`videoSender` 等对外可变字段；调整直接改写单例字段的测试 | 未开始 | M | 快照在门面方法返回前已更新；高频帧计数不逐帧回调 UI |
 

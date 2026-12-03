@@ -186,13 +186,20 @@ class Phase3cSourceContractTest {
                 .scan(SourceTree.mainKotlinFiles.getValue("session/AttemptScreenPlanFactory.kt").readText())
                 .code
                 .replace(Regex("""\s+"""), " ")
+        val mediaStartupCode =
+            KotlinSource
+                .scan(SourceTree.mainKotlinFiles.getValue("session/AttemptMediaStartup.kt").readText())
+                .code
+                .replace(Regex("""\s+"""), " ")
         val dashboardGuard =
             "connectionSession.handoffCancelled(attempt) || currentClient !== client || videoSender !== sessionVideoSender"
         val identityPattern = Regex("""currentClient (===|!==) client""")
         val identityChecks = identityPattern.findAll(code.replace(dashboardGuard, "")).count()
         val planFactoryIdentityChecks = Regex("""port\.isCurrentClient\(\)""").findAll(planFactoryCode).count()
+        val mediaStartupIdentityChecks = Regex("""port\.isCurrentClient\(client\)""").findAll(mediaStartupCode).count()
         assertEquals("SessionController 保留 9 处 client 身份检查", 9, identityChecks)
         assertEquals("AttemptScreenPlanFactory 承接 2 处 client 身份检查（含 port.isCurrentClient 委托）", 2, planFactoryIdentityChecks)
+        assertEquals("AttemptMediaStartup 承接 1 处 client 身份检查（含 port.isCurrentClient(client) 委托）", 1, mediaStartupIdentityChecks)
         assertEquals("仪表盘在发布前和编码器启动后都必须检查会话归属", 2, Regex(Regex.escape(dashboardGuard)).findAll(code).count())
     }
 }
