@@ -107,6 +107,9 @@ import com.mcarplay.app.service.ScreenPowerController
 import com.mcarplay.app.service.StreamingWifiLock
 import com.mcarplay.app.session.Attempt
 import com.mcarplay.app.session.AttemptClientPort
+import com.mcarplay.app.session.AttemptEventCarLife
+import com.mcarplay.app.session.AttemptEventDashboard
+import com.mcarplay.app.session.AttemptEventWiring
 import com.mcarplay.app.session.AttemptInput
 import com.mcarplay.app.session.AttemptJoinPort
 import com.mcarplay.app.session.AttemptLifecyclePort
@@ -116,6 +119,8 @@ import com.mcarplay.app.session.AttemptRegistry
 import com.mcarplay.app.session.AttemptRunFacts
 import com.mcarplay.app.session.AttemptRunner
 import com.mcarplay.app.session.AttemptScope
+import com.mcarplay.app.session.AttemptScreenPlanFactory
+import com.mcarplay.app.session.AttemptScreenPlanPort
 import com.mcarplay.app.session.BluetoothDetachRequests
 import com.mcarplay.app.session.CarLifeStreamPorts
 import com.mcarplay.app.session.ConnectionSession
@@ -127,8 +132,6 @@ import com.mcarplay.app.session.PairingPreferences
 import com.mcarplay.app.session.RealAttemptScope
 import com.mcarplay.app.session.ScreenRecoveryPort
 import com.mcarplay.app.session.ScreenRecoveryResult
-import com.mcarplay.app.session.ScreenSenderHooks
-import com.mcarplay.app.session.ScreenSenderPlan
 import com.mcarplay.app.session.SessionCancelSignal
 import com.mcarplay.app.session.SessionLog
 import com.mcarplay.app.session.SessionUiPort
@@ -149,7 +152,6 @@ import com.mcarplay.app.ui.ScreenDimmer
 import com.mcarplay.app.ui.car.DashboardProjection
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
-import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -915,6 +917,10 @@ object SessionController {
 
     /** Phase 4a-1b：代理现有 scope、交接、client 槽与具名 BT 请求，不新增生命周期状态。 */
     private val connectionSession = ConnectionSession(attemptRegistry, handoffOwnership, currentClientSlot, bluetoothDetachRequests)
+
+    /** Phase 4a-2b-1：单轮事件通道装配与屏幕发送计划工厂。 */
+    private val attemptEventWiring = AttemptEventWiring()
+    private val attemptScreenPlanFactory = AttemptScreenPlanFactory(environmentSampleMs = ENVIRONMENT_SAMPLE_MS)
 
     /** 会话级（跨轮次）取消信号：只由终态 disconnect 置位，新一轮 startConnection 换发新代次。 */
     private val sessionCancelSignal = SessionCancelSignal()
@@ -4428,162 +4434,121 @@ object SessionController {
                         val useDashboard = videoSource == VideoSource.DASHBOARD
                         val dashboard = AtomicReference<DashboardProjection?>()
                         ConnectionDiagnostics.timeline.note(diagnosticAttempt, "VIDEO_SOURCE ${videoSource.id}")
-                        // 每通道一个 router；媒体键边沿与旧轮隔离。
-                        val eventCommandRouter =
-                            EventCommandRouter(
-                                scope = scope,
-                                setup = setup,
-                                isStaleClient = { currentClient !== client },
-                                client =
-                                    object : EventCommandRouter.EventClient {
-                                        override val modes = client.modes
-
-                                        override fun onIapEventBytes(data: ByteArray) = client.onIapEventBytes(data)
-                                    },
-                                counters =
-                                    object : EventCommandRouter.EventCounters {
-                                        override var touchLogCount: Int
-                                            get() = this@SessionController.touchLogCount
-                                            set(value) {
-                                                this@SessionController.touchLogCount = value
-                                            }
-
-                                        override var consumerReleaseCount: Int
-                                            get() = this@SessionController.consumerReleaseCount
-                                            set(value) {
-                                                this@SessionController.consumerReleaseCount = value
-                                            }
-
-                                        override var iapEventMessageCount: Int
-                                            get() = this@SessionController.iapEventMessageCount
-                                            set(value) {
-                                                this@SessionController.iapEventMessageCount = value
-                                            }
-
-                                        override var forceKeyFrameCount: Int
-                                            get() = this@SessionController.forceKeyFrameCount
-                                            set(value) {
-                                                this@SessionController.forceKeyFrameCount = value
-                                            }
-
-                                        override var requestUiCount: Int
-                                            get() = this@SessionController.requestUiCount
-                                            set(value) {
-                                                this@SessionController.requestUiCount = value
-                                            }
-                                    },
-                                nowUptimeMillis = { SystemClock.uptimeMillis() },
-                                output =
-                                    object : EventCommandRouter.EventOutput {
-                                        override fun appendLog(line: String) = this@SessionController.appendLog(line)
-
-                                        override fun routeCarMediaKey(
-                                            keyCode: Int,
-                                            label: String,
-                                        ) = this@SessionController.routeCarMediaKey(keyCode, label)
-
-                                        override fun injectNavigationKey(keyCode: Int) {
-                                            if (useDashboard) {
-                                                dashboard.get()?.takeIf { dashboardProjection.get() === it }?.key(keyCode)
-                                            } else {
-                                                this@SessionController.routeCarNavigationKey(keyCode)
-                                            }
+                        attemptEventWiring.wire(
+                            scope = scope,
+                            setup = setup,
+                            client = client,
+                            sessionKey = sessionKey,
+                            isStaleClient = { currentClient !== client },
+                            counters =
+                                object : EventCommandRouter.EventCounters {
+                                    override var touchLogCount: Int
+                                        get() = this@SessionController.touchLogCount
+                                        set(value) {
+                                            this@SessionController.touchLogCount = value
                                         }
 
-                                        override fun onSiriButtonPressed() {
-                                            val sent =
-                                                currentCarLifeSession?.sendHardKey(CarLifeProtocol.HARD_KEY_VR_START) == true
-                                            appendLog(
-                                                "EVENT: 方向盘语音键 → CarLife VR_START " +
-                                                    if (sent) "已发送" else "未发送",
-                                            )
+                                    override var consumerReleaseCount: Int
+                                        get() = this@SessionController.consumerReleaseCount
+                                        set(value) {
+                                            this@SessionController.consumerReleaseCount = value
                                         }
 
-                                        override fun enqueueModesAssert(
-                                            reason: String,
-                                            requestKeyFrame: Boolean,
-                                            retakeScreen: Boolean,
-                                            rebuildStream: Boolean,
-                                        ) {
-                                            this@SessionController.enqueueModesAssert(
-                                                client,
-                                                reason,
-                                                requestKeyFrame = requestKeyFrame,
-                                                retakeScreen = retakeScreen,
-                                                rebuildStream = rebuildStream,
-                                            )
+                                    override var iapEventMessageCount: Int
+                                        get() = this@SessionController.iapEventMessageCount
+                                        set(value) {
+                                            this@SessionController.iapEventMessageCount = value
                                         }
 
-                                        override fun runBackground(
-                                            name: String,
-                                            task: () -> Unit,
-                                        ) = Bg.run(name, task)
-
-                                        override fun retryAudioAfterClaimReturned() =
-                                            this@SessionController.retryAudioAfterClaimReturned(client)
-
-                                        override fun onTouchSent() = ReceiverDetectionRuntime.touch(client.currentEndpoint.observation)
-
-                                        override fun onNightModeChanged(nightMode: Boolean) {
-                                            val label = AirPlayNightMode.label(nightMode)
-                                            synchronized(receiverNightModeLock) {
-                                                this@SessionController.receiverNightMode = nightMode
-                                                val carLife = currentCarLifeSession
-                                                if (carLife == null) {
-                                                    appendLog("EVENT: 车机日夜模式 → $label，等待 CarWith 会话")
-                                                } else {
-                                                    appendLog("EVENT: 车机日夜模式 → $label")
-                                                    carLife.setNightMode(nightMode)
-                                                }
-                                            }
+                                    override var forceKeyFrameCount: Int
+                                        get() = this@SessionController.forceKeyFrameCount
+                                        set(value) {
+                                            this@SessionController.forceKeyFrameCount = value
                                         }
-                                    },
-                                currentVideoSender = {
-                                    videoSender?.let { sender ->
-                                        object : EventCommandRouter.KeyFrameSender {
-                                            override fun requestKeyFrame(): Boolean = sender.requestKeyFrame()
 
-                                            override val lastReceiverRequestIdrGapMs: Long?
-                                                get() = sender.lastReceiverRequestIdrGapMs
+                                    override var requestUiCount: Int
+                                        get() = this@SessionController.requestUiCount
+                                        set(value) {
+                                            this@SessionController.requestUiCount = value
+                                        }
+                                },
+                            nowUptimeMillis = { SystemClock.uptimeMillis() },
+                            useDashboard = useDashboard,
+                            currentDashboard = {
+                                dashboard.get()?.takeIf { dashboardProjection.get() === it }?.let { active ->
+                                    object : AttemptEventDashboard {
+                                        override val videoWidth: Int
+                                            get() = active.videoWidth
 
-                                            override val isExternalPassthrough: Boolean
-                                                get() = sender.isExternalPassthrough
+                                        override val videoHeight: Int
+                                            get() = active.videoHeight
 
-                                            override val isTranscoding: Boolean
-                                                get() = sender.isTranscoding
+                                        override fun sendTouch(
+                                            x: Int,
+                                            y: Int,
+                                            down: Boolean,
+                                        ): Boolean = active.sendTouch(x, y, down)
+
+                                        override fun key(keyCode: Int) {
+                                            active.key(keyCode)
                                         }
                                     }
-                                },
-                                currentTouchTarget = {
-                                    if (useDashboard) {
-                                        dashboard.get()?.takeIf { dashboardProjection.get() === it }
+                                }
+                            },
+                            currentCarLife = {
+                                currentCarLifeSession?.let { carLife ->
+                                    object : AttemptEventCarLife {
+                                        override val videoWidth: Int
+                                            get() = carLife.videoWidth
+
+                                        override val videoHeight: Int
+                                            get() = carLife.videoHeight
+
+                                        override fun sendTouch(
+                                            x: Int,
+                                            y: Int,
+                                            down: Boolean,
+                                        ): Boolean = carLife.sendTouch(x, y, down)
+
+                                        override fun sendHardKey(keyCode: Int): Boolean = carLife.sendHardKey(keyCode)
+                                    }
+                                }
+                            },
+                            currentVideoSender = { videoSender },
+                            audioEnabled = { audioEnabledForSession },
+                            audioStreamRunning = { audioSender?.isRunning == true },
+                            resolveScreenReturnRebuild = { requested ->
+                                ScreenReturnPolicy.rebuildStream(currentScreenReturnPolicy(client).screenReturn, requested)
+                            },
+                            appendLog = ::appendLog,
+                            routeCarMediaKey = ::routeCarMediaKey,
+                            routeCarNavigationKey = ::routeCarNavigationKey,
+                            enqueueModesAssert = { reason, requestKeyFrame, retakeScreen, rebuildStream ->
+                                this@SessionController.enqueueModesAssert(
+                                    client,
+                                    reason,
+                                    requestKeyFrame = requestKeyFrame,
+                                    retakeScreen = retakeScreen,
+                                    rebuildStream = rebuildStream,
+                                )
+                            },
+                            runBackground = { name, task -> Bg.run(name, task) },
+                            retryAudioAfterClaimReturned = { this@SessionController.retryAudioAfterClaimReturned(client) },
+                            onTouchSent = { ReceiverDetectionRuntime.touch(client.currentEndpoint.observation) },
+                            onNightModeChanged = { nightMode ->
+                                val label = AirPlayNightMode.label(nightMode)
+                                synchronized(receiverNightModeLock) {
+                                    this@SessionController.receiverNightMode = nightMode
+                                    val carLife = currentCarLifeSession
+                                    if (carLife == null) {
+                                        appendLog("EVENT: 车机日夜模式 → $label，等待 CarWith 会话")
                                     } else {
-                                        currentCarLifeSession?.let { carLife ->
-                                            object : EventCommandRouter.TouchTarget {
-                                                override val videoWidth: Int
-                                                    get() = carLife.videoWidth
-
-                                                override val videoHeight: Int
-                                                    get() = carLife.videoHeight
-
-                                                override fun sendTouch(
-                                                    x: Int,
-                                                    y: Int,
-                                                    down: Boolean,
-                                                ): Boolean = carLife.sendTouch(x, y, down)
-                                            }
-                                        }
+                                        appendLog("EVENT: 车机日夜模式 → $label")
+                                        carLife.setNightMode(nightMode)
                                     }
-                                },
-                                audioEnabled = { audioEnabledForSession },
-                                audioStreamRunning = { audioSender?.isRunning == true },
-                                resolveScreenReturnRebuild = { requested ->
-                                    ScreenReturnPolicy.rebuildStream(currentScreenReturnPolicy(client).screenReturn, requested)
-                                },
-                            )
-                        client.connectEventChannel(sessionKey, setup) { command ->
-                            eventCommandRouter.onCommand(command)
-                        }
+                                }
+                            },
+                        )
                         // 初始 SETUP 完成后先激活会话，再协商各条媒体流。
                         if (!client.record()) {
                             appendLog("AIRPLAY: RECORD 未确认——结束本轮，不启动视频或音频")
@@ -4639,199 +4604,118 @@ object SessionController {
                                 // 「显示」偏好：流画布/虚拟屏按车机分辨率百分比生成。
                                 // 只在会话建立时生效——编码器与虚拟屏尺寸此时定型；
                                 // 密度同步缩放，逻辑布局（dp）与 100% 完全一致。
-                                val scalePct =
-                                    appContext
-                                        ?.let {
-                                            DisplayPrefs
-                                                .scalePercent(it)
-                                        } ?: 100
-                                val scale = scalePct / 100f
-                                // 缩放后向下对齐偶数（H.264 要求）：虚拟屏/合成器/编码器
-                                // 三方必须同一尺寸，故在源头对齐（VideoSender 内另有兜底）
-                                val streamW =
-                                    ((setup.displayWidth * scale).toInt().coerceAtLeast(320) / 2) * 2
-                                val streamH =
-                                    ((setup.displayHeight * scale).toInt().coerceAtLeast(180) / 2) * 2
-                                val fps =
-                                    appContext
-                                        ?.let {
-                                            DisplayPrefs
-                                                .fps(it)
-                                        } ?: 30
-                                // 缩放后的画布才是交给编码器的最终尺寸。实验面板可能把它推到编码器
-                                // 无法承受的规模（2288×1728@160% ≈ 10.1MP），这里按资源上限收敛；
-                                // 被缩小时「实际发送尺寸」判定会如实报告实验未生效（PR #78 P2）。
-                                val (fittedW, fittedH) =
-                                    if (setup.experimentalPanelGeometry != null) {
-                                        DisplaySurfaceReport.fitWithinCanvasLimits(streamW, streamH)
-                                    } else {
-                                        streamW to streamH
-                                    }
-                                if (fittedW != streamW || fittedH != streamH) {
-                                    appendLog(
-                                        "DISPLAY: 实验画布 ${streamW}x$streamH 超出资源上限 → 收敛为 " +
-                                            "${fittedW}x$fittedH（不会再请求 ${streamW}x$streamH）",
-                                    )
-                                }
-                                val effectiveW = fittedW
-                                val effectiveH = fittedH
-                                activeScalePercent = scalePct
-                                activeTargetFps = fps
-                                appendLog(
-                                    "DISPLAY: 流 ${setup.displayWidth}x${setup.displayHeight} → " +
-                                        "${effectiveW}x$effectiveH（$scalePct%）@${fps}fps",
-                                )
-                                // 实验（issue #62）：面板几何同时成为触摸映射的源尺寸。目前没有证据
-                                // 证明车机 HID 坐标范围也随之变化；若它仍按 displays[0] 上报，触摸会偏移。
-                                // 这里明确写出待验证点，避免把「实验已开启」误读成「触摸已适配」。
-                                if (setup.experimentalPanelGeometry != null) {
-                                    appendLog(
-                                        "EVENT: 实验面板几何 ${setup.displayWidth}x${setup.displayHeight} " +
-                                            "仅作为无 HID 触摸范围时的回退；有描述符时优先按 HID Logical Min/Max 映射",
-                                    )
-                                }
-                                pendingVideoW = effectiveW
-                                pendingVideoH = effectiveH
-                                val carLifeSource =
-                                    object : ExternalVideoSource {
-                                        override fun requestKeyFrame(): Boolean = currentCarLifeSession?.requestKeyFrame() == true
-                                    }
-
-                                val senderContext =
-                                    java.util.Collections.synchronizedMap(
-                                        java.util.IdentityHashMap<VideoSender, Pair<Network?, CtrlInviteEvidence<Network>?>>(),
-                                    )
+                                val scalePct = appContext?.let(DisplayPrefs::scalePercent) ?: 100
+                                val fps = appContext?.let(DisplayPrefs::fps) ?: 30
                                 val defaultRouteLogged = AtomicBoolean(false)
-                                val screenPlan =
-                                    ScreenSenderPlan(
+                                val builtPlan =
+                                    attemptScreenPlanFactory.build(
+                                        attempt = attempt,
+                                        client = client,
+                                        setup = setup,
                                         host = host,
-                                        width = effectiveW,
-                                        height = effectiveH,
+                                        screenPolicy = screenPolicy,
+                                        useDashboard = useDashboard,
+                                        scalePercent = scalePct,
                                         targetFps = fps,
-                                        keepAliveWithStats = setup.keepAliveSendStatsAsBody,
-                                        receiverMaxFps = setup.maxFps,
-                                        transcodeFromStart = client.receiverCompatibility().transcodeFromStart,
-                                        externalVideoSource = carLifeSource.takeUnless { useDashboard },
-                                        phoneOwnsScreen = {
-                                            client.modes.phoneOwnsScreen &&
-                                                !(screenPolicy.rebuildScreenOnResourceReturn && client.modes.screenNeedsRebuild)
-                                        },
-                                        transcodeOnGeometryMismatch =
-                                            client.receiverCompatibility().transcodeOnGeometryMismatch && setup.displayFromInfo,
-                                        // 宽高比自动转码同样受 Policy 约束：手动「通用」关闭，
-                                        // WinPlay/DiPlay 等软件接收端由 Policy 排除。
-                                        transcodeOnAspectMismatch =
-                                            client.receiverCompatibility().transcodeOnAspectMismatch && setup.displayFromInfo,
-                                        hooks =
-                                            object : ScreenSenderHooks {
+                                        port =
+                                            object : AttemptScreenPlanPort {
+                                                override var lastEnvironmentSampleAtMs: Long
+                                                    get() = this@SessionController.lastEnvironmentSampleAt
+                                                    set(value) {
+                                                        this@SessionController.lastEnvironmentSampleAt = value
+                                                    }
+
+                                                override fun carLife(): CarLifeSession? = carLife
+
+                                                override fun currentCarLife(): CarLifeSession? = currentCarLifeSession
+
+                                                override fun closeDashboard() {
+                                                    dashboard.get()?.let {
+                                                        if (dashboardProjection.compareAndSet(it, null)) it.close()
+                                                    }
+                                                }
+
+                                                override fun isCurrentClient(): Boolean = currentClient === client
+
+                                                override fun isCurrentVideoSender(sender: VideoSender): Boolean = videoSender === sender
+
+                                                override fun currentNetwork(): Network? = wifiConnector?.currentNetwork
+
+                                                override fun currentCtrlInviteEvidence(): CtrlInviteEvidence<Network>? = ctrlInviteEvidence
+
                                                 override fun onScreenOutputSuspended(suspended: Boolean) {
                                                     ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
                                                 }
 
-                                                override fun newVideoFrameObserver(): (Int) -> Unit {
-                                                    val firstFrameSent = AtomicBoolean(false)
-                                                    return { bytes ->
-                                                        ConnectionDiagnostics.timeline.media(diagnosticAttempt, true, bytes)
-                                                        if (firstFrameSent.compareAndSet(false, true)) {
-                                                            // 真出画了：清空自动重连熔断计数（本轮已是健康会话）
-                                                            appContext?.let { app ->
-                                                                if (defaultRouteLogged.compareAndSet(false, true)) {
-                                                                    val mode = preferredInternetNetwork()
-                                                                    val projection = wifiConnector?.currentNetwork
-                                                                    val carSsid = boundCarSsid
-                                                                    Bg.run("projection-internet") {
-                                                                        appendLog(
-                                                                            ProjectionInternetStatus
-                                                                                .read(
-                                                                                    app,
-                                                                                    mode,
-                                                                                    projection,
-                                                                                    carSsid,
-                                                                                ).logLine(),
-                                                                        )
-                                                                    }
-                                                                }
-                                                                AutoReconnectGuard.recordHealthy(
-                                                                    app,
-                                                                    peerAddress,
-                                                                    diagnosticAttempt,
+                                                override fun onVideoFrameSent(bytes: Int) {
+                                                    ConnectionDiagnostics.timeline.media(diagnosticAttempt, true, bytes)
+                                                }
+
+                                                override fun onFirstVideoFrame() {
+                                                    // 真出画了：清空自动重连熔断计数（本轮已是健康会话）
+                                                    appContext?.let { app ->
+                                                        if (defaultRouteLogged.compareAndSet(false, true)) {
+                                                            val mode = preferredInternetNetwork()
+                                                            val projection = wifiConnector?.currentNetwork
+                                                            val carSsid = boundCarSsid
+                                                            Bg.run("projection-internet") {
+                                                                appendLog(
+                                                                    ProjectionInternetStatus
+                                                                        .read(
+                                                                            app,
+                                                                            mode,
+                                                                            projection,
+                                                                            carSsid,
+                                                                        ).logLine(),
                                                                 )
                                                             }
                                                         }
-                                                        val now = android.os.SystemClock.uptimeMillis()
-                                                        if (lastEnvironmentSampleAt == 0L ||
-                                                            now - lastEnvironmentSampleAt >= ENVIRONMENT_SAMPLE_MS
-                                                        ) {
-                                                            lastEnvironmentSampleAt = now
-                                                            appContext?.let { app ->
-                                                                Bg.run("stream-environment") {
-                                                                    appendLog("ENV: ${StreamEnvironment.describe(app)}")
-                                                                }
-                                                            }
+                                                        AutoReconnectGuard.recordHealthy(
+                                                            app,
+                                                            peerAddress,
+                                                            diagnosticAttempt,
+                                                        )
+                                                    }
+                                                }
+
+                                                override fun onEnvironmentSampleDue() {
+                                                    appContext?.let { app ->
+                                                        Bg.run("stream-environment") {
+                                                            appendLog("ENV: ${StreamEnvironment.describe(app)}")
                                                         }
                                                     }
                                                 }
 
-                                                override fun newVideoConfigObserver(): ((Int, Int) -> Unit)? {
-                                                    // 实验（issue #62，PR #78 评审 P2）：只在 VideoConfig 真正写出后判定，
-                                                    // 且尺寸变化时重新判定——首个源帧可能未发送，之后还可能切转码/主屏恢复。
-                                                    val target = setup.experimentalPanelGeometry ?: return null
-                                                    val lastReported = AtomicReference<Pair<Int, Int>?>(null)
-                                                    return { actualWidth, actualHeight ->
-                                                        reportPanelExperiment(target, actualWidth, actualHeight, lastReported)
-                                                    }
+                                                override fun reportPanelExperiment(
+                                                    target: Pair<Int, Int>,
+                                                    actualWidth: Int,
+                                                    actualHeight: Int,
+                                                    lastReported: AtomicReference<Pair<Int, Int>?>,
+                                                ) = this@SessionController.reportPanelExperiment(
+                                                    target,
+                                                    actualWidth,
+                                                    actualHeight,
+                                                    lastReported,
+                                                )
+
+                                                override fun handleVideoEnded(capture: VideoEndCapture<VideoSender, CarLifeSession>) =
+                                                    videoEndedHandling.handle(capture)
+
+                                                override fun onScreenStreamEndedOnSameNetwork(
+                                                    inviteBeforeStream: CtrlInviteEvidence<Network>?,
+                                                ) {
+                                                    endedScreen = EndedScreen(client, inviteBeforeStream, handoffOwnership)
+                                                    retryBufferedInvite(client)
                                                 }
 
-                                                override fun onSenderCreated(sender: VideoSender) {
-                                                    senderContext[sender] = wifiConnector?.currentNetwork to ctrlInviteEvidence
-                                                }
-
-                                                override fun onEnded(sender: VideoSender) {
-                                                    val (sessionNetwork, inviteBeforeStream) =
-                                                        senderContext.remove(sender) ?: (null to null)
-                                                    if (screenPolicy.rebuildScreenOnResourceReturn &&
-                                                        client.modes.screenNeedsRebuild &&
-                                                        currentClient === client &&
-                                                        videoSender === sender &&
-                                                        client.sessionActive &&
-                                                        !client.controlChannelClosed &&
-                                                        scope.isActive
-                                                    ) {
-                                                        appendLog("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏")
-                                                        return
-                                                    }
-                                                    videoEndedHandling.handle(
-                                                        object : VideoEndCapture<VideoSender, CarLifeSession> {
-                                                            override val senderIdentity: () -> VideoSender = { sender }
-
-                                                            override val carLifeBinding: () -> CarLifeSession? = { carLife }
-
-                                                            override val mediaObservation: () -> Any? =
-                                                                { client.currentEndpoint.observation }
-
-                                                            override val attempt: String = diagnosticAttempt
-
-                                                            override val peerAddress: String? = peerAddress
-
-                                                            override fun closeDashboard() {
-                                                                dashboard.get()?.let {
-                                                                    if (dashboardProjection.compareAndSet(it, null)) it.close()
-                                                                }
-                                                            }
-                                                        },
-                                                    )
-                                                    if (scope.isActive &&
-                                                        currentClient === client &&
-                                                        videoSender === sender &&
-                                                        sessionNetwork != null &&
-                                                        wifiConnector?.currentNetwork == sessionNetwork
-                                                    ) {
-                                                        endedScreen = EndedScreen(client, inviteBeforeStream, handoffOwnership)
-                                                        retryBufferedInvite(client)
-                                                    }
-                                                }
+                                                override fun appendLog(line: String) = this@SessionController.appendLog(line)
                                             },
                                     )
+                                activeScalePercent = builtPlan.scalePercent
+                                activeTargetFps = builtPlan.targetFps
+                                pendingVideoW = builtPlan.width
+                                pendingVideoH = builtPlan.height
+                                val screenPlan = builtPlan.plan
                                 sessionVideoSender = streamPipeline.newScreenSender(screenPlan, screen)
                                 videoSender = sessionVideoSender
                                 // 屏幕流 SETUP 后立即连接数据口，满足车机等待窗口。

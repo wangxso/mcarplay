@@ -15,6 +15,7 @@ import org.junit.Test
 class StreamPipelineSourceContractTest {
     private val controller: String by lazy { SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText() }
     private val pipeline: String by lazy { SourceTree.mainKotlinFiles.getValue("session/StreamPipeline.kt").readText() }
+    private val planFactory: String by lazy { SourceTree.mainKotlinFiles.getValue("session/AttemptScreenPlanFactory.kt").readText() }
 
     private fun code(source: String): String = KotlinSource.scan(source).code
 
@@ -105,12 +106,16 @@ class StreamPipelineSourceContractTest {
             "internal enum class ScreenRecoveryResult",
         ).forEach { assertTrue("2g-2 内容必须迁入组件：$it", component.contains(it)) }
 
-        // 尺寸/几何/fps、record 失败分支（含 ui.*）、实验面板上报、S3 收尾与音频仍留在控制器。
+        // 画布收敛迁入 AttemptScreenPlanFactory；控制器保留结果字段写回、实验面板上报、S3 收尾与音频/record 失败分支。
+        assertTrue(
+            "画布资源上限收敛必须留在 AttemptScreenPlanFactory",
+            code(planFactory).contains("DisplaySurfaceReport.fitWithinCanvasLimits("),
+        )
         val body = code(controller)
         listOf(
-            "DisplaySurfaceReport.fitWithinCanvasLimits(",
-            "activeScalePercent = scalePct",
-            "pendingVideoW = effectiveW",
+            "attemptScreenPlanFactory.build(",
+            "activeScalePercent = builtPlan.scalePercent",
+            "pendingVideoW = builtPlan.width",
             "reportPanelExperiment(",
             "VideoEndedHandling(",
             "startAudioAndRecord(",

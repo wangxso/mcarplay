@@ -19,13 +19,16 @@ class Phase4a2a2SourceContractTest {
 
     @Test
     fun controllerOnlyDispatchesThroughTheRunnerAndKeepsTheMediaContinuation() {
+        val eventWiring =
+            KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptEventWiring.kt").readText()).code
         requireOrder(
             endpointBody,
             "fun startPreparedAttempt(facts: AttemptRunFacts) {",
             "Bg.run(",
-            "EventCommandRouter(",
+            "attemptEventWiring.wire(",
             "return attemptRunner.joinWifi(attempt, ::startPreparedAttempt)",
         )
+        assertTrue("EventCommandRouter 构造必须留在 AttemptEventWiring", eventWiring.contains("EventCommandRouter("))
         assertEquals(
             "onCarPlayEndpoint 只能调用一次 runner join",
             1,

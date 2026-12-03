@@ -181,11 +181,18 @@ class Phase3cSourceContractTest {
     @Test
     fun clientIdentityChecksRemainForPhase4() {
         val code = controllerCode.replace(Regex("""\s+"""), " ")
+        val planFactoryCode =
+            KotlinSource
+                .scan(SourceTree.mainKotlinFiles.getValue("session/AttemptScreenPlanFactory.kt").readText())
+                .code
+                .replace(Regex("""\s+"""), " ")
         val dashboardGuard =
             "connectionSession.handoffCancelled(attempt) || currentClient !== client || videoSender !== sessionVideoSender"
         val identityPattern = Regex("""currentClient (===|!==) client""")
         val identityChecks = identityPattern.findAll(code.replace(dashboardGuard, "")).count()
-        assertEquals("保留上游的 10 处 client 身份检查", 10, identityChecks)
+        val planFactoryIdentityChecks = Regex("""port\.isCurrentClient\(\)""").findAll(planFactoryCode).count()
+        assertEquals("SessionController 保留 9 处 client 身份检查", 9, identityChecks)
+        assertEquals("AttemptScreenPlanFactory 承接 2 处 client 身份检查（含 port.isCurrentClient 委托）", 2, planFactoryIdentityChecks)
         assertEquals("仪表盘在发布前和编码器启动后都必须检查会话归属", 2, Regex(Regex.escape(dashboardGuard)).findAll(code).count())
     }
 }
