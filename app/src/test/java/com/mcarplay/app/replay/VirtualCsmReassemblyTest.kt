@@ -11,6 +11,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class VirtualCsmReassemblyTest {
     @Test
@@ -281,6 +284,58 @@ class VirtualCsmReassemblyTest {
     }
 
     @Test
+    fun earlyFutureAckCannotBeReboundAfterConcurrentTailSend() {
+        val peer = Peer(29, enableProbe = true)
+        val head = peer.identifyAndSendCertificate().single()
+        val tailSequence = (head.sequence + 1) and 0xFF
+        val response = Iap2Csm.encode(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.u8(0, 1))
+        val responseRead = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+
+        peer.beforeInboundFeed { bytes ->
+            val payload =
+                Iap2WireCodec
+                    .parseWireStream(bytes)
+                    .second
+                    .singleOrNull()
+                    ?.payload
+            if (payload?.contentEquals(response) == true) {
+                responseRead.countDown()
+                releaseResponse.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val responseThread =
+            Thread {
+                try {
+                    peer.send(response, ackSequence = tailSequence)
+                } catch (error: Throwable) {
+                    failure.set(error)
+                }
+            }.apply { start() }
+
+        try {
+            assertTrue(responseRead.await(5, TimeUnit.SECONDS))
+            val tail = peer.ack(head.sequence).single()
+            assertEquals(1, tail.payload!!.size)
+            assertTrue(tail.isData)
+            val sentBeforeResponseResumes = peer.sentFrames().size
+            releaseResponse.countDown()
+            responseThread.join(5_000)
+            assertFalse(responseThread.isAlive)
+            failure.get()?.let { throw AssertionError("early response processing failed", it) }
+            assertTrue(peer.sentFrames().drop(sentBeforeResponseResumes).none { it.isData })
+        } finally {
+            releaseResponse.countDown()
+        }
+
+        assertTrue(peer.advance(6_001).isEmpty())
+        assertEquals(0, peer.authenticated)
+        assertEquals(0, peer.controlSessionCompleted)
+        assertFalse(peer.logs.any { "已确认出向 CSM 重组" in it })
+    }
+
+    @Test
     fun singlePacketFallbackDoesNotReportCompletionWhenRequiredBurstCannotFit() {
         val peer = Peer(29, enableProbe = true)
         peer.drainReplies(peer.identifyAndSendCertificate())
@@ -390,6 +445,12 @@ class VirtualCsmReassemblyTest {
             )
             return request(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.u8(0, 1))
         }
+
+        fun beforeInboundFeed(hook: ((ByteArray) -> Unit)?) {
+            link.beforeInboundFeed = hook
+        }
+
+        fun sentFrames(): List<Iap2WireFrame> = frames.toList()
 
         fun request(
             id: Int,

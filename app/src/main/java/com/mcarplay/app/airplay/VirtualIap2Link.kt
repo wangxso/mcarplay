@@ -69,6 +69,9 @@ class VirtualIap2Link(
     @Volatile
     internal var probeOversizedCsm: Boolean = CSM_REASSEMBLY_PROBE_ENABLED
 
+    @Volatile
+    internal var beforeInboundFeed: ((ByteArray) -> Unit)? = null
+
     private enum class CsmReassembly { UNKNOWN, PROBING, CONFIRMED, SINGLE_PACKET }
 
     private var csmReassembly = CsmReassembly.UNKNOWN
@@ -312,6 +315,8 @@ class VirtualIap2Link(
 
     /** 车机链路字节入口（事件通道 iAPSendMessage 的 data）。 */
     fun onCarBytes(bytes: ByteArray) {
+        val sentSequenceAtArrival = engine.sentSequenceAtWireSnapshot()
+        beforeInboundFeed?.invoke(bytes)
         synchronized(lock) {
             // 隧道存在时切换「回显先行」协商语义（DiPlay 对端引擎硬性期望）
             engine.echoFirst = tunnelWriter() != null
@@ -383,7 +388,7 @@ class VirtualIap2Link(
                     return
                 }
             }
-            engine.feed(bytes, System.nanoTime() / 1_000_000L)
+            engine.feed(bytes, System.nanoTime() / 1_000_000L, sentSequenceAtArrival)
             drainLocked()
         }
     }
