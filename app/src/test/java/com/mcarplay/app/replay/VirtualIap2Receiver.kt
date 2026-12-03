@@ -109,6 +109,7 @@ class VirtualIap2Receiver(
         val initialPeerSequence: Int = 50,
         val extraSynSequences: List<Int> = emptyList(),
         val ackMode: AckMode = AckMode.ALL,
+        val dropFirstTransportIdentifier: Boolean = false,
         val name: String = "VirtualHU",
         val model: String = "TestModel",
         val manufacturer: String = "TestOEM",
@@ -119,7 +120,8 @@ class VirtualIap2Receiver(
                 Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION,
                 Iap2MessageIds.CARPLAY_START_SESSION,
             ),
-        val receiveIds: IntArray =
+        /** null omits identification parameter 7; an empty array declares an empty list. */
+        val receiveIds: IntArray? =
             intArrayOf(
                 Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION,
                 Iap2MessageIds.CARPLAY_AVAILABILITY,
@@ -137,6 +139,7 @@ class VirtualIap2Receiver(
         val wifiChannel: Int = 149,
         val wifiSecurity: Int = 2,
         val answerWifi5702: Boolean = true,
+        val wifiRequiresTransportIdentifier: Boolean = false,
         val sendStartSession4301: Boolean = true,
         val airPlayPort: Int = 7000,
         val airPlayIp: String = "192.168.50.1",
@@ -160,6 +163,7 @@ class VirtualIap2Receiver(
             .firstOrNull { it.kind == 0 }
             ?.id ?: Iap2LinkEngine.SESSION_CONTROL
     private var closed = false
+    private var transportIdentifierDropped = false
 
     private val _receivedCsmIds = ArrayList<Int>()
     private val _mfiChallengeLengths = ArrayList<Int>()
@@ -192,10 +196,10 @@ class VirtualIap2Receiver(
     }
 
     /** Injects a late 0x4301 CarPlayStartSession frame while the link is active (e.g. during keep-alive). */
-    fun pushLateStartSession() {
+    fun pushLateStartSession(airPlayPort: Int = config.airPlayPort) {
         synchronized(lock) {
             if (closed) return
-            sendCsmLocked(Iap2MessageIds.CARPLAY_START_SESSION, buildStartSession4301Body())
+            sendCsmLocked(Iap2MessageIds.CARPLAY_START_SESSION, buildStartSession4301Body(airPlayPort))
             startSessionSentCount++
         }
     }
@@ -333,9 +337,13 @@ class VirtualIap2Receiver(
             return
         }
         if (frame.isData) {
-            lastReceivedPhoneSeq = frame.sequence
             val frames = csmParser.offer(frame.payload!!)
             val contains4E0E = frames.any { it.messageId == Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER }
+            if (contains4E0E && config.dropFirstTransportIdentifier && !transportIdentifierDropped) {
+                transportIdentifierDropped = true
+                return // On the wire, but neither acknowledged nor delivered to the accessory.
+            }
+            lastReceivedPhoneSeq = frame.sequence
             val shouldAck =
                 when (config.ackMode) {
                     AckMode.ALL -> true
@@ -394,7 +402,7 @@ class VirtualIap2Receiver(
             }
 
             Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION -> {
-                if (config.answerWifi5702) {
+                if (config.answerWifi5702 && (!config.wifiRequiresTransportIdentifier || transportIdentifierCount > 0)) {
                     sendCsmLocked(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION, buildWifiConfig5703Body())
                 }
             }
@@ -468,9 +476,7 @@ class VirtualIap2Receiver(
         if (config.sendIds.isNotEmpty()) {
             out.write(Iap2Csm.u16List(6, config.sendIds))
         }
-        if (config.receiveIds.isNotEmpty()) {
-            out.write(Iap2Csm.u16List(7, config.receiveIds))
-        }
+        config.receiveIds?.let { out.write(Iap2Csm.u16List(7, it)) }
         config.eaProtocols.forEachIndexed { index, (id, protocolName) ->
             out.write(Iap2Csm.group(10 + index, Iap2Csm.u8(0, id), Iap2Csm.string(1, protocolName)))
         }
@@ -483,7 +489,7 @@ class VirtualIap2Receiver(
             Iap2Csm.u8(3, config.wifiSecurity) +
             Iap2Csm.u8(4, config.wifiChannel)
 
-    private fun buildStartSession4301Body(): ByteArray =
+    private fun buildStartSession4301Body(airPlayPort: Int = config.airPlayPort): ByteArray =
         Iap2Csm.group(
             1,
             Iap2Csm.string(0, config.wifiSsid),
@@ -492,7 +498,7 @@ class VirtualIap2Receiver(
             Iap2Csm.string(3, config.airPlayIp),
             Iap2Csm.u8(4, config.wifiSecurity),
         ) +
-            Iap2Csm.u32(2, config.airPlayPort.toLong()) +
+            Iap2Csm.u32(2, airPlayPort.toLong()) +
             Iap2Csm.string(3, config.deviceIdentifier) +
             Iap2Csm.string(4, config.publicKey) +
             Iap2Csm.string(5, config.sourceVersion)
