@@ -180,13 +180,36 @@ class VirtualIdentificationRejectionTest {
                 peer,
                 channel,
             ->
+            val challengeExtracted = CountDownLatch(1)
+            val releaseChallenge = CountDownLatch(1)
             val prefixRead = CountDownLatch(1)
+            val releaseSnapshot = CountDownLatch(1)
+            val prefixSnapshotted = CountDownLatch(1)
             val releasePrefix = CountDownLatch(1)
             val completed = AtomicBoolean(false)
             val failure = AtomicReference<Throwable?>()
+            channel.beforeOutputHandoff = { bytes ->
+                val challenge =
+                    Iap2WireCodec
+                        .parseWireStream(bytes)
+                        .second
+                        .any { frame ->
+                            frame.decodeCsm().any { it.messageId == Iap2MessageIds.MFI_REQUEST_CHALLENGE }
+                        }
+                if (challenge) {
+                    challengeExtracted.countDown()
+                    releaseChallenge.await(5, TimeUnit.SECONDS)
+                }
+            }
+            channel.beforeInboundSnapshot = { buffer, count ->
+                if (count == 7 && buffer[0] == 0xFF.toByte() && buffer[1] == 0x5A.toByte()) {
+                    prefixRead.countDown()
+                    releaseSnapshot.await(5, TimeUnit.SECONDS)
+                }
+            }
             channel.beforeInboundFeed = { bytes ->
                 if (bytes.size == 7 && bytes[0] == 0xFF.toByte() && bytes[1] == 0x5A.toByte()) {
-                    prefixRead.countDown()
+                    prefixSnapshotted.countDown()
                     releasePrefix.await(5, TimeUnit.SECONDS)
                 }
             }
@@ -201,7 +224,11 @@ class VirtualIdentificationRejectionTest {
                 }.apply { start() }
 
             try {
+                assertTrue(challengeExtracted.await(5, TimeUnit.SECONDS))
                 assertTrue(prefixRead.await(5, TimeUnit.SECONDS))
+                releaseSnapshot.countDown()
+                assertTrue(prefixSnapshotted.await(5, TimeUnit.SECONDS))
+                releaseChallenge.countDown()
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
                 while (
                     Iap2MessageIds.MFI_REQUEST_CHALLENGE !in peer.receivedCsmIds &&
@@ -211,6 +238,8 @@ class VirtualIdentificationRejectionTest {
                 }
                 assertTrue(Iap2MessageIds.MFI_REQUEST_CHALLENGE in peer.receivedCsmIds)
             } finally {
+                releaseSnapshot.countDown()
+                releaseChallenge.countDown()
                 releasePrefix.countDown()
             }
 

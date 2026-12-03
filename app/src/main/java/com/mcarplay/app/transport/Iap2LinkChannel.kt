@@ -58,6 +58,14 @@ class Iap2LinkChannel(
     @Volatile
     internal var beforeInboundFeed: ((ByteArray) -> Unit)? = null
 
+    /** 测试用读线程栅栏：模拟 read 已返回、输入序号快照尚未取的调度暂停。 */
+    @Volatile
+    internal var beforeInboundSnapshot: ((ByteArray, Int) -> Unit)? = null
+
+    /** 测试用写线程栅栏：输出已取出、尚未交给同步传输层。 */
+    @Volatile
+    internal var beforeOutputHandoff: ((ByteArray) -> Unit)? = null
+
     init {
         log("LINK: local initial maxOutgoing=$initialMaxOutgoing waitForPeerMarker=$waitForPeerMarker")
         if (waitForPeerMarker) engine.onPeerMarkerReceived = { log("LINK probe rx: peer marker") }
@@ -168,12 +176,13 @@ class Iap2LinkChannel(
             val buffer = ByteArray(4096)
             while (true) {
                 val count = stream.read(buffer)
-                val sentSequenceAtArrival = engine.sentSequenceAtWireSnapshot()
                 if (count < 0) {
                     finish(null)
                     return
                 }
                 if (count == 0) continue
+                beforeInboundSnapshot?.invoke(buffer, count)
+                val sentSequenceAtArrival = engine.sentSequenceAtWireSnapshot()
                 val bytes = buffer.copyOf(count)
                 beforeInboundFeed?.invoke(bytes)
                 synchronized(lock) {
@@ -255,11 +264,13 @@ class Iap2LinkChannel(
     }
 
     private fun drainOutputLocked() {
-        val bytes = engine.takeOutput()
+        val bytes = engine.takeOutput(markAsHandedToWire = false)
         if (bytes.isEmpty()) return
         dumpOutbound(bytes)
+        beforeOutputHandoff?.invoke(bytes)
         try {
             stream.write(bytes)
+            engine.markOutputHandedToWire()
         } catch (error: IOException) {
             finishLocked(error)
         }
