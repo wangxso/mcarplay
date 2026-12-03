@@ -98,6 +98,21 @@ Builds and bench results do not establish vehicle compatibility. For device chan
 and Xiaomi CarLife versions, the receiver and firmware, connection steps, and observed video, audio and touch, then add dated
 evidence to `docs/CARWITH-ENTRY-FINDINGS.md`. Never claim a vehicle or phone is supported without that evidence.
 
+### Compatibility Fix Scope
+
+Apply the root-cause-first, capability-driven, behavior-driven, receiver-exception-last policy in
+[`docs/RECEIVER-COMPATIBILITY.md`](docs/RECEIVER-COMPATIBILITY.md) to every compatibility issue. Classify each fix as G0
+(public implementation defect), G1 (capability-driven), G2 (runtime-behavior-driven), or G3 (receiver-specific exception).
+Before implementing a compatibility fix, search historical Issues, the existing compatibility policy and protocol regression
+tests for related cases; record what was checked and why similar symptoms do or do not share a root cause. G0/G1/G2 fixes need
+receiver-identity coverage for an unknown receiver, another brand and a negative case that preserves normal behavior. G3 fixes
+must document why a safe protocol-capability or runtime-behavior rule is insufficient, constrain the match to verified evidence,
+and test that the exception does not leak to neighboring or unknown receivers. Keep applicability separate from release scope;
+when evidence is incomplete, validate general algorithms behind a default-off experiment. Record a reproducible protocol behavior
+test and failure mode for each fix. An independent Reviewer must assess both unnecessary receiver restrictions and
+over-generalization risk. Revisit existing exceptions when evidence and regression coverage support generalizing, merging or
+removing them.
+
 ## Versioning, Changelog & Releases
 
 `appVersionName` in `app/build.gradle.kts` is the single version source; `versionCode` is derived from it. `-Pmcarplay.buildNumber`
