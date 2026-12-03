@@ -7,14 +7,23 @@ import java.util.EnumMap
  * and media stream channels.
  *
  * Strictly diagnostic/observational: records per-channel health (`2_017 ms` probe due,
- * `10_000 ms` stalled, `180_000 ms` failed watchdog) with explicit fault precedence
- * (`TCP_CONTROL` > `RTSP_FEEDBACK` > `MEDIA_STREAM` > `UDP_KEEPALIVE`), and ensures a
- * confirmed socket disconnect immediately produces [State.CONFIRMED_DISCONNECTED] without
- * ever being delayed or suppressed by the `180 s` watchdog.
+ * `10_000 ms` stalled, and repeat stall notifications every `180_000 ms` while stalled)
+ * with explicit fault precedence (`TCP_CONTROL` > `RTSP_FEEDBACK` > `MEDIA_STREAM` >
+ * `UDP_KEEPALIVE`). Real transport failures arrive through independent disconnect callbacks
+ * and immediately produce [State.CONFIRMED_DISCONNECTED] without waiting for any timeout.
+ *
+ * `UDP_KEEPALIVE` thresholds are calibrated against mcarplay's `5_000 ms` UDP send cadence
+ * (rather than `2_017 ms`) so normal heartbeat cycles do not flap into `PROBE_DUE`, while
+ * keeping UDP advisory-only.
  */
 class AirPlayLivenessMonitor(
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    udpKeepAliveIntervalMs: Long = DEFAULT_UDP_KEEPALIVE_INTERVAL_MS,
 ) {
+    private val udpIntervalMs: Long = udpKeepAliveIntervalMs.coerceAtLeast(1_000L)
+    val udpProbeThresholdMs: Long = udpIntervalMs + UDP_KEEPALIVE_PROBE_GRACE_MS
+    val udpStalledThresholdMs: Long = maxOf(STALLED_THRESHOLD_MS, udpIntervalMs * 2L, udpProbeThresholdMs + 1_000L)
+
     enum class Channel(
         val priority: Int,
     ) {
@@ -31,8 +40,7 @@ class AirPlayLivenessMonitor(
         HEALTHY(1),
         PROBE_DUE(2),
         STALLED(3),
-        FAILED_WATCHDOG(4),
-        CONFIRMED_DISCONNECTED(5),
+        CONFIRMED_DISCONNECTED(4),
     }
 
     data class ChannelSnapshot(
@@ -40,6 +48,7 @@ class AirPlayLivenessMonitor(
         val state: State,
         val silentMs: Long,
         val errorCount: Int,
+        val stalledNotificationCount: Int = 0,
         val lastDetail: String? = null,
     )
 
@@ -50,6 +59,7 @@ class AirPlayLivenessMonitor(
         val confirmedDisconnectReason: String?,
         val channels: Map<Channel, ChannelSnapshot>,
         val stopping: Boolean = false,
+        val stalledNotificationCount: Int = 0,
     ) {
         fun describe(): String {
             val dominant = dominantChannel?.name ?: "NONE"
@@ -59,12 +69,19 @@ class AirPlayLivenessMonitor(
                     if (snap == null || snap.state == State.IDLE) {
                         "${ch.name}=IDLE"
                     } else {
-                        "${ch.name}=${snap.state.name}(${snap.silentMs}ms,err=${snap.errorCount})"
+                        val noticePart = if (snap.stalledNotificationCount > 0) ",notice=${snap.stalledNotificationCount}" else ""
+                        "${ch.name}=${snap.state.name}(${snap.silentMs}ms,err=${snap.errorCount}$noticePart)"
                     }
+                }
+            val stallNoticePart =
+                if (overallState == State.STALLED && stalledNotificationCount > 0) {
+                    " stallNotice=$stalledNotificationCount"
+                } else {
+                    ""
                 }
             val reasonPart = confirmedDisconnectReason?.let { " reason=$it" }.orEmpty()
             val stoppingPart = if (stopping && !confirmedDisconnected) " stopping=true" else ""
-            return "overall=${overallState.name} dominant=$dominant$reasonPart$stoppingPart | $summary"
+            return "overall=${overallState.name} dominant=$dominant$stallNoticePart$reasonPart$stoppingPart | $summary"
         }
     }
 
@@ -261,7 +278,14 @@ class AirPlayLivenessMonitor(
                 when {
                     confirmed -> State.CONFIRMED_DISCONNECTED
                     dominant == null -> State.IDLE
+                    dominant.channel == Channel.UDP_KEEPALIVE && dominant.state.severity > State.HEALTHY.severity -> State.HEALTHY
                     else -> dominant.state
+                }
+            val stalledNotificationCount =
+                if (overallState == State.STALLED) {
+                    dominant?.stalledNotificationCount ?: 0
+                } else {
+                    0
                 }
             return Snapshot(
                 overallState = overallState,
@@ -270,6 +294,7 @@ class AirPlayLivenessMonitor(
                 confirmedDisconnectReason = confirmedChannel?.lastDetail,
                 channels = snapshots.toMap(),
                 stopping = stoppingIntent,
+                stalledNotificationCount = stalledNotificationCount,
             )
         }
     }
@@ -306,32 +331,42 @@ class AirPlayLivenessMonitor(
                 Channel.TCP_CONTROL -> State.HEALTHY
                 Channel.UDP_KEEPALIVE ->
                     when {
-                        silentMs >= STALLED_THRESHOLD_MS -> State.STALLED
-                        silentMs >= PROBE_THRESHOLD_MS -> State.PROBE_DUE
+                        silentMs >= udpStalledThresholdMs -> State.STALLED
+                        silentMs >= udpProbeThresholdMs -> State.PROBE_DUE
                         else -> State.HEALTHY
                     }
                 Channel.RTSP_FEEDBACK,
                 Channel.MEDIA_STREAM,
                 ->
                     when {
-                        silentMs >= FAILED_WATCHDOG_MS -> State.FAILED_WATCHDOG
                         silentMs >= STALLED_THRESHOLD_MS -> State.STALLED
                         silentMs >= PROBE_THRESHOLD_MS -> State.PROBE_DUE
                         else -> State.HEALTHY
                     }
+            }
+        val stalledNotificationCount =
+            if (state == State.STALLED && channel != Channel.UDP_KEEPALIVE) {
+                val repeats =
+                    ((silentMs - STALLED_THRESHOLD_MS) / STALLED_REPEAT_NOTIFY_INTERVAL_MS)
+                        .coerceAtMost(Int.MAX_VALUE - 1L)
+                        .toInt()
+                1 + repeats
+            } else {
+                0
             }
         return ChannelSnapshot(
             channel = channel,
             state = state,
             silentMs = silentMs,
             errorCount = tracker.errorCount,
+            stalledNotificationCount = stalledNotificationCount,
             lastDetail = tracker.lastDetail,
         )
     }
 
     /**
-     * UDP keep-alive is advisory: it cannot promote overall liveness into FAILED_WATCHDOG or
-     * CONFIRMED_DISCONNECTED, nor can UDP silence supersede an active HEALTHY TCP/RTSP channel.
+     * UDP keep-alive is advisory: it cannot promote overall liveness into PROBE_DUE, STALLED,
+     * or CONFIRMED_DISCONNECTED, nor can UDP silence supersede an active HEALTHY TCP/RTSP channel.
      */
     private fun effectiveSeverity(snap: ChannelSnapshot): Int =
         if (snap.channel == Channel.UDP_KEEPALIVE) {
@@ -343,6 +378,10 @@ class AirPlayLivenessMonitor(
     companion object {
         const val PROBE_THRESHOLD_MS = 2_017L
         const val STALLED_THRESHOLD_MS = 10_000L
-        const val FAILED_WATCHDOG_MS = 180_000L
+        const val STALLED_REPEAT_NOTIFY_INTERVAL_MS = 180_000L
+        const val DEFAULT_UDP_KEEPALIVE_INTERVAL_MS = 5_000L
+        const val UDP_KEEPALIVE_PROBE_GRACE_MS = 2_000L
+        const val UDP_KEEPALIVE_PROBE_THRESHOLD_MS = DEFAULT_UDP_KEEPALIVE_INTERVAL_MS + UDP_KEEPALIVE_PROBE_GRACE_MS
+        const val UDP_KEEPALIVE_STALLED_THRESHOLD_MS = STALLED_THRESHOLD_MS
     }
 }

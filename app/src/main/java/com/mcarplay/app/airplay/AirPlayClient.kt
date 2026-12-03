@@ -227,25 +227,46 @@ class AirPlayClient(
     /** 控制通道是否已加密（pair-verify 完成）。false = 明文会话（老车机 / 未配对）。 */
     val controlEncrypted: Boolean get() = cipher != null
 
+    private data class LivenessLogKey(
+        val overallState: AirPlayLivenessMonitor.State = AirPlayLivenessMonitor.State.IDLE,
+        val dominantChannel: AirPlayLivenessMonitor.Channel? = null,
+        val stalledNotificationCount: Int = 0,
+        val confirmedDisconnectReason: String? = null,
+        val stopping: Boolean = false,
+    ) {
+        companion object {
+            fun from(snap: AirPlayLivenessMonitor.Snapshot): LivenessLogKey =
+                LivenessLogKey(
+                    overallState = snap.overallState,
+                    dominantChannel = snap.dominantChannel,
+                    stalledNotificationCount = snap.stalledNotificationCount,
+                    confirmedDisconnectReason = snap.confirmedDisconnectReason,
+                    stopping = snap.stopping && !snap.confirmedDisconnected,
+                )
+        }
+    }
+
     @Volatile
-    private var livenessMonitor = AirPlayLivenessMonitor()
+    private var livenessMonitor = AirPlayLivenessMonitor(udpKeepAliveIntervalMs = KEEPALIVE_INTERVAL_MS)
 
     @Volatile
     private var livenessSampleIntervalMs: Long = 1_000L
-    private val lastLoggedLivenessState =
-        java.util.concurrent.atomic
-            .AtomicReference(AirPlayLivenessMonitor.State.IDLE)
+    private val livenessLogLock = Any()
+    private var lastLoggedLivenessKey = LivenessLogKey()
 
     fun livenessSnapshot(): AirPlayLivenessMonitor.Snapshot = livenessMonitor.snapshot()
 
     internal fun configureLivenessForTest(
         nowMillis: () -> Long,
         sampleIntervalMs: Long = 1_000L,
+        udpKeepAliveIntervalMs: Long = KEEPALIVE_INTERVAL_MS,
     ) {
         synchronized(this) {
-            livenessMonitor = AirPlayLivenessMonitor(nowMillis)
+            livenessMonitor = AirPlayLivenessMonitor(nowMillis = nowMillis, udpKeepAliveIntervalMs = udpKeepAliveIntervalMs)
             livenessSampleIntervalMs = sampleIntervalMs.coerceAtLeast(1L)
-            lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
+            synchronized(livenessLogLock) {
+                lastLoggedLivenessKey = LivenessLogKey()
+            }
         }
     }
 
@@ -301,11 +322,18 @@ class AirPlayClient(
     }
 
     private fun logLivenessTransitionIfChanged() {
-        val snap = livenessMonitor.snapshot()
-        val previous = lastLoggedLivenessState.get()
-        if (snap.overallState != previous && lastLoggedLivenessState.compareAndSet(previous, snap.overallState)) {
-            log("AIRPLAY-LIVENESS: ${snap.describe()}")
-        }
+        val line =
+            synchronized(livenessLogLock) {
+                val snap = livenessMonitor.snapshot()
+                val key = LivenessLogKey.from(snap)
+                if (key == lastLoggedLivenessKey) {
+                    null
+                } else {
+                    lastLoggedLivenessKey = key
+                    "AIRPLAY-LIVENESS: ${snap.describe()}"
+                }
+            }
+        if (line != null) log(line)
     }
 
     private fun startLivenessSampler(epoch: Long) {
@@ -3373,7 +3401,9 @@ class AirPlayClient(
                                 sessionStopping = false
                                 livenessMonitor.resetForNewConnection()
                                 livenessMonitor.recordTcpConnected()
-                                lastLoggedLivenessState.set(AirPlayLivenessMonitor.State.IDLE)
+                                synchronized(livenessLogLock) {
+                                    lastLoggedLivenessKey = LivenessLogKey()
+                                }
                                 true
                             }
                         }
