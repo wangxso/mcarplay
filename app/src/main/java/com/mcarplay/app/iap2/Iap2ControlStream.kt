@@ -6,17 +6,17 @@ internal class Iap2ControlStream(
 ) {
     data class Message(
         val frame: Iap2Csm.Frame,
-        val firstAcknowledgement: Int,
-        val lastAcknowledgement: Int,
+        val firstAcknowledgement: Int?,
+        val lastAcknowledgement: Int?,
     )
 
     private var partialAcknowledgement: Int? = null
 
     fun offer(
         bytes: ByteArray,
-        acknowledgement: Int,
+        acknowledgement: Int?,
     ): List<Message> {
-        val firstAcknowledgement = partialAcknowledgement ?: acknowledgement
+        val firstAcknowledgement = if (parser.hasIncompleteFrame) partialAcknowledgement else acknowledgement
         val frames = parser.offer(bytes)
         partialAcknowledgement =
             when {

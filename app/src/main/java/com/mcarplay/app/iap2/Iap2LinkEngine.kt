@@ -92,7 +92,8 @@ class Iap2LinkEngine(
     sealed class Event {
         class Control(
             val bytes: ByteArray,
-            val acknowledgement: Int,
+            /** 仅保留在接收本帧时已成立的对端 ACK，供上层关联请求。 */
+            val acknowledgement: Int?,
         ) : Event()
 
         class Dead(
@@ -116,6 +117,7 @@ class Iap2LinkEngine(
         private set
 
     private var sentSequence = INITIAL_SEQUENCE
+    private var lastSequenceHandedToWire: Int? = null
     private var lastSentAcknowledged: Int? = null
 
     // 零重传路径可以推进本地发送水位，只有收到对端 ACK 才更新这里。
@@ -321,6 +323,7 @@ class Iap2LinkEngine(
 
     fun takeOutput(): ByteArray {
         val bytes = output.toByteArray()
+        if (bytes.isNotEmpty()) lastSequenceHandedToWire = sentSequence
         output.reset()
         return bytes
     }
@@ -566,9 +569,14 @@ class Iap2LinkEngine(
         ) {
             return
         }
-        if (control and CONTROL_ACKNOWLEDGEMENT != 0) {
-            handleAcknowledgement(ack, nowMillis)
-        }
+        val acknowledgedSequence =
+            if (control and CONTROL_ACKNOWLEDGEMENT != 0 && handleAcknowledgement(ack, nowMillis)) {
+                // 同一次 feed 中可能因 ACK 产生新出站包，此时对端还没有收到这些包。
+                ack.takeIf { lastSequenceHandedToWire?.let { sent -> sequenceDistance(sent, ack) < 0x80 } == true }
+            } else {
+                null
+            }
+        if (acknowledgedSequence != null) lastPeerAcknowledgement = acknowledgedSequence
         val isDataFrame =
             payload != null &&
                 (control and CONTROL_ACKNOWLEDGEMENT) != 0 &&
@@ -579,7 +587,7 @@ class Iap2LinkEngine(
             if (sessionId == SESSION_CONTROL || sessionId == adoptedPeerControlSessionId) {
                 // 收到对端的数据即代表对端认为链路可用；ACK 帧若丢失/被跳过，这里兜底进入 NORMAL
                 completeNegotiationIfPending(nowMillis)
-                handleData(sequence, ack, payload!!)
+                handleData(sequence, acknowledgedSequence, payload!!)
             } else if (sessionId == SESSION_EA && onEaData != null) {
                 // EA 会话数据（含触摸 HID）：对端序号账法与控制会话独立，直接上抛
                 onEaData?.invoke(payload!!)
@@ -680,13 +688,10 @@ class Iap2LinkEngine(
     private fun handleAcknowledgement(
         acknowledgement: Int,
         nowMillis: Long,
-    ) {
+    ): Boolean {
         completeNegotiationIfPending(nowMillis)
         val prevAck = lastSentAcknowledged
-        if (prevAck != null && acknowledgement == prevAck) {
-            lastPeerAcknowledgement = acknowledgement
-            return
-        }
+        if (prevAck != null && acknowledgement == prevAck) return true
         val validAdvance =
             prevAck == null ||
                 acknowledgement == sentSequence ||
@@ -696,8 +701,7 @@ class Iap2LinkEngine(
                     val advance = sequenceDistance(acknowledgement, prevAck)
                     sentSpan in 1..ACK_RETENTION_LIMIT && advance in 1..sentSpan
                 }
-        if (!validAdvance) return
-        lastPeerAcknowledgement = acknowledgement
+        if (!validAdvance) return false
         lastSentAcknowledged = acknowledgement
         // ACK 是累计水位；序号采用模 256 半区间比较，保留量必须小于 128。
         // 超过半区间会让旧 ACK 包重新落入“前方”窗口，永远无法清除并最终重传致死。
@@ -708,11 +712,12 @@ class Iap2LinkEngine(
         packetsInFlight = unacknowledged.size
         retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
         drainSendWindow(nowMillis)
+        return true
     }
 
     private fun handleData(
         sequence: Int,
-        acknowledgement: Int,
+        acknowledgement: Int?,
         payload: ByteArray,
     ) {
         val distance = sequenceDistance(sequence, lastReceivedInOrder)

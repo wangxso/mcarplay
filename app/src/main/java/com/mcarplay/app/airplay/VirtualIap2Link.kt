@@ -658,11 +658,13 @@ class VirtualIap2Link(
 
     private fun isCsmProbeReplyLocked(message: Iap2ControlStream.Message): Boolean {
         val tailSequence = csmProbeLastSequence ?: return false
+        val firstAcknowledgement = message.firstAcknowledgement ?: return false
+        val lastAcknowledgement = message.lastAcknowledgement ?: return false
         if (!peerAcknowledgedCsmProbeLocked()) return false
         // 两端分片都要确认挑战末片，避免把早到的应答前缀或同批次的旧应答当成探测结果。
-        return ((message.firstAcknowledgement - tailSequence) and 0xFF) < 0x80 &&
-            ((message.lastAcknowledgement - tailSequence) and 0xFF) < 0x80 &&
-            engine.hasPeerAcknowledgedControl(message.lastAcknowledgement)
+        return ((firstAcknowledgement - tailSequence) and 0xFF) < 0x80 &&
+            ((lastAcknowledgement - tailSequence) and 0xFF) < 0x80 &&
+            engine.hasPeerAcknowledgedControl(lastAcknowledgement)
     }
 
     /** 锁内排完同一 CSM 的所有链路载荷；每段的序号、ACK 与重传仍由链路引擎管理。 */
@@ -1069,7 +1071,7 @@ class VirtualIap2Link(
 
     private fun handleFrameLocked(
         bytes: ByteArray,
-        acknowledgement: Int,
+        acknowledgement: Int?,
     ) {
         frameCount++
         val frames = parser.offer(bytes, acknowledgement)

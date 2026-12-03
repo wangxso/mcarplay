@@ -244,6 +244,25 @@ class VirtualCsmReassemblyTest {
     }
 
     @Test
+    fun prefixAckCannotConfirmATailBufferedDuringTheSameRead() {
+        val peer = Peer(29, enableProbe = true)
+        val head = peer.identifyAndSendCertificate().single()
+        val response = Iap2Csm.encode(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.u8(0, 1))
+        val tailSequence = (head.sequence + 1) and 0xFF
+        val tail = peer.send(response.copyOfRange(0, 3), ackSequence = tailSequence, acknowledgeBefore = head.sequence).single()
+        assertEquals(tailSequence, tail.sequence)
+        assertTrue(peer.send(response.copyOfRange(3, response.size)).isEmpty())
+        val fallback =
+            peer
+                .advance(6_001)
+                .single()
+                .decodeCsm()
+                .single()
+        assertEquals(Iap2MessageIds.MFI_REQUEST_CHALLENGE, fallback.messageId)
+        assertFalse(peer.logs.any { "已确认出向 CSM 重组" in it })
+    }
+
+    @Test
     fun singlePacketFallbackDoesNotReportCompletionWhenRequiredBurstCannotFit() {
         val peer = Peer(29, enableProbe = true)
         peer.drainReplies(peer.identifyAndSendCertificate())
@@ -378,10 +397,13 @@ class VirtualCsmReassemblyTest {
             payload: ByteArray,
             ackSequence: Int = frames.last { it.isData }.sequence,
             acknowledgeAfter: Int? = null,
+            acknowledgeBefore: Int? = null,
         ): List<Iap2WireFrame> {
             sequence = (sequence + 1) and 0xFF
             val data = Iap2WireCodec.encodeData(sequence, ackSequence, 1, payload)
-            return exchange(if (acknowledgeAfter == null) data else data + Iap2WireCodec.encodeAck(acknowledgeAfter, sequence))
+            val before = acknowledgeBefore?.let { Iap2WireCodec.encodeAck(it, sequence) } ?: byteArrayOf()
+            val after = acknowledgeAfter?.let { Iap2WireCodec.encodeAck(it, sequence) } ?: byteArrayOf()
+            return exchange(before + data + after)
         }
 
         fun ack(ackSequence: Int = frames.last { it.isData }.sequence): List<Iap2WireFrame> =
