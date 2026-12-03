@@ -133,6 +133,14 @@ class VirtualCsmReassemblyTest {
     }
 
     @Test
+    fun asynchronousControlPostCannotProbeOversizedCsm() {
+        val peer = Peer(29, enableProbe = true, synchronousControlIapOutput = false)
+        assertTrue(peer.identifyAndSendCertificate().isEmpty())
+        assertTrue(peer.logs.any { "30B 超过单帧载荷 29B" in it })
+        assertFalse(peer.logs.any { "试探出向 CSM 重组" in it })
+    }
+
+    @Test
     fun ackOnlyReceiverFallsBackToACompleteSinglePacketChallenge() {
         val peer = Peer(29, enableProbe = true)
         assertEquals(
@@ -384,6 +392,7 @@ class VirtualCsmReassemblyTest {
     private class Peer(
         limit: Int,
         enableProbe: Boolean = false,
+        synchronousControlIapOutput: Boolean = true,
         maxOutgoing: Int = 1,
         maxRetransmissions: Int = 4,
     ) {
@@ -407,6 +416,7 @@ class VirtualCsmReassemblyTest {
                 tunnelWriter = { null },
                 alive = { false },
                 nowMillis = { clock },
+                controlIapOutputIsSynchronous = synchronousControlIapOutput,
             )
 
         init {

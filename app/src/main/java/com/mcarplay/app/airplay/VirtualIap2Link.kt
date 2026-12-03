@@ -48,6 +48,8 @@ class VirtualIap2Link(
     private val mfiContext: Context? = null,
     /** 时钟（单测可注入）。 */
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    /** true 表示控制 iAP 写回调在返回前已同步交给传输层；异步 POST 路径必须保持 false。 */
+    private val controlIapOutputIsSynchronous: Boolean = false,
 ) {
     private val lock = Any()
     private val engine = Iap2LinkEngine()
@@ -696,6 +698,7 @@ class VirtualIap2Link(
             val canProbe =
                 challenge &&
                     probeOversizedCsm &&
+                    controlIapOutputIsSynchronous &&
                     csmReassembly == CsmReassembly.UNKNOWN &&
                     mib3Identified &&
                     mib3AuthStage in 1..2 &&
