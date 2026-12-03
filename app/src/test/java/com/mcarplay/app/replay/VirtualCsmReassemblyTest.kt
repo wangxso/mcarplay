@@ -125,18 +125,78 @@ class VirtualCsmReassemblyTest {
     }
 
     @Test
-    fun defaultDoesNotProbeAnOversizedChallenge() {
+    fun defaultDoesNotProbeAndUsesBoundedSingleFrameChallenge() {
         val peer = Peer(29)
-        assertTrue(peer.identifyAndSendCertificate().isEmpty())
-        assertTrue(peer.logs.any { "30B 超过单帧载荷 29B" in it })
+        val challenge =
+            peer
+                .identifyAndSendCertificate()
+                .single()
+                .decodeCsm()
+                .single()
+        assertEquals(Iap2MessageIds.MFI_REQUEST_CHALLENGE, challenge.messageId)
+        assertEquals(
+            16,
+            Iap2Csm
+                .parseParams(challenge.body)
+                .single()
+                .value.size,
+        )
+        assertTrue(peer.logs.any { "改用单帧挑战" in it })
         assertFalse(peer.logs.any { "试探出向 CSM 重组" in it })
     }
 
     @Test
-    fun asynchronousControlPostCannotProbeOversizedCsm() {
+    fun asynchronousControlPostUsesSingleFrameChallengeWithoutProbing() {
         val peer = Peer(29, enableProbe = true, synchronousControlIapOutput = false)
-        assertTrue(peer.identifyAndSendCertificate().isEmpty())
-        assertTrue(peer.logs.any { "30B 超过单帧载荷 29B" in it })
+        val challenge =
+            peer
+                .identifyAndSendCertificate()
+                .single()
+                .decodeCsm()
+                .single()
+        assertEquals(Iap2MessageIds.MFI_REQUEST_CHALLENGE, challenge.messageId)
+        assertEquals(
+            16,
+            Iap2Csm
+                .parseParams(challenge.body)
+                .single()
+                .value.size,
+        )
+        assertTrue(peer.logs.any { "改用单帧挑战" in it })
+        assertFalse(peer.logs.any { "试探出向 CSM 重组" in it })
+    }
+
+    @Test
+    fun asynchronousControlPostSkipsLaterChallengeThatCannotFitOnePacket() {
+        val peer = Peer(35, enableProbe = true, synchronousControlIapOutput = false)
+        val first =
+            peer
+                .identifyAndSendCertificate()
+                .single()
+                .decodeCsm()
+                .single()
+        assertEquals(
+            20,
+            Iap2Csm
+                .parseParams(first.body)
+                .single()
+                .value.size,
+        )
+
+        assertTrue(peer.ack().isEmpty())
+        val fallbackFrames =
+            peer
+                .advance(6_001)
+        assertTrue(peer.logs.joinToString("\n"), fallbackFrames.isNotEmpty())
+        val fallback = fallbackFrames.single().decodeCsm().single()
+        assertEquals(Iap2MessageIds.MFI_REQUEST_CHALLENGE, fallback.messageId)
+        assertEquals(
+            16,
+            Iap2Csm
+                .parseParams(fallback.body)
+                .single()
+                .value.size,
+        )
         assertFalse(peer.logs.any { "试探出向 CSM 重组" in it })
     }
 

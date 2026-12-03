@@ -544,9 +544,24 @@ class VirtualIap2Link(
                 )
             }
         }
+        val limit = controlPayloadLimit()
+        if (
+            mfiPosition == -1 &&
+            pinnedMfiLength == null &&
+            csmReassembly == CsmReassembly.UNKNOWN &&
+            (!controlIapOutputIsSynchronous || !probeOversizedCsm) &&
+            mib3Armed &&
+            mib3Identified &&
+            tunnelWriter() == null &&
+            mfiOrder.any { it + CHALLENGE_OVERHEAD > limit } &&
+            mfiOrder.any { it + CHALLENGE_OVERHEAD <= limit }
+        ) {
+            mfiOrder = mfiOrder.filter { it + CHALLENGE_OVERHEAD <= limit }
+            csmReassembly = CsmReassembly.SINGLE_PACKET
+            log("IAPLINK: 未启用可确认的 CSM 分段探测，跳过超限 MFi 档位，改用单帧挑战")
+        }
         mfiPosition += 1
         if (csmReassembly == CsmReassembly.SINGLE_PACKET) {
-            val limit = controlPayloadLimit()
             while (mfiPosition < mfiOrder.size && mfiOrder[mfiPosition] + CHALLENGE_OVERHEAD > limit) mfiPosition++
             if (mfiPosition >= mfiOrder.size) {
                 log("IAPLINK: 分片探测的单帧后备挑战已耗尽，结束虚拟链路")
