@@ -345,6 +345,66 @@
             android:textColor="@color/ui_text_secondary"
             android:textSize="12sp" />
 
+        <LinearLayout
+            android:id="@+id/experimentalWiredUsbSection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:text="@string/lay_wired_usb"
+                android:textColor="@color/ui_text"
+                android:textSize="14sp" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_segment"
+                android:orientation="horizontal"
+                android:padding="3dp">
+
+                <TextView
+                    android:id="@+id/btnWiredUsbOn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:paddingLeft="18dp"
+                    android:paddingTop="6dp"
+                    android:paddingRight="18dp"
+                    android:paddingBottom="6dp"
+                    android:text="@string/lay_on"
+                    android:textColor="@color/ui_text_secondary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnWiredUsbOff"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="2dp"
+                    android:background="@drawable/bg_segment_sel"
+                    android:paddingLeft="18dp"
+                    android:paddingTop="6dp"
+                    android:paddingRight="18dp"
+                    android:paddingBottom="6dp"
+                    android:text="@string/lay_off_short"
+                    android:textColor="@color/ui_on_accent"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="@string/lay_wired_usb_desc"
+                android:textColor="@color/ui_text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

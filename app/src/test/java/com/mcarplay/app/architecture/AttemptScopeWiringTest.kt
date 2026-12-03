@@ -160,6 +160,7 @@ class AttemptScopeWiringTest {
     fun entryOwnershipIsCheckedBeforeHandoffStateChanges() {
         requireOrder(
             endpointBody,
+            "if (usb == null)",
             "if (!ReceiverDetectionRuntime.isCurrent(endpoint.observation))",
             "rejectPreAcquired()",
             "handoffOwnership.beginOrRetain(",
@@ -238,8 +239,8 @@ class AttemptScopeWiringTest {
         assertEquals(
             "scope 构造前入口直查必须保留且只有一处",
             1,
-            Regex("""if \(!ReceiverDetectionRuntime\.isCurrent\(endpoint\.observation\)\)""")
-                .findAll(endpointBody)
+            Regex("""if \(usb == null\) \{ if \(!ReceiverDetectionRuntime\.isCurrent\(endpoint\.observation\)\)""")
+                .findAll(normalizeWhitespace(endpointBody))
                 .count(),
         )
         assertFalse("旧局部 ownsConnection() 不得残留生产调用", controllerCode.contains("ownsConnection("))
@@ -271,7 +272,7 @@ class AttemptScopeWiringTest {
         requireOrder(setup, "if (!scope.isActive) {", "if (setup != null && client.controlChannelClosed)")
         requireOrder(
             endpointBody,
-            "if (scope.isActive && recordAutoReconnectOutcome(",
+            "if (usb == null && scope.isActive && recordAutoReconnectOutcome(",
             "if (scope.isCurrent && currentClient === client)",
             "if (scope.isActive &&",
             "if (scope.isCurrent && videoSender?.isRunning != true)",
@@ -339,7 +340,8 @@ class AttemptScopeWiringTest {
             "!scope.isActive,",
             "if (!facts.airPlayConnected.get() && scope.isActive)",
             "val abandonCode = ConnectionDiagnostics.timeline.snapshot()?.code",
-            "recovered = recoverHandoff(abandonCode, retry = !facts.airPlayConnected.get())",
+            "recovered = if (usb == null)",
+            "recoverHandoff(abandonCode, retry = !facts.airPlayConnected.get())",
             "BtSessionGate.sessionActive = false",
             "pendingEndpointUpdate.takeIfAndRelease(",
             "scope.isActive &&",

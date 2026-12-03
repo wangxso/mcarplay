@@ -103,7 +103,10 @@ class Phase3cSourceContractTest {
         requireOrder(
             endpointBody,
             "val realScope = RealAttemptScope(",
-            "isObservationCurrent = { ReceiverDetectionRuntime.isCurrent(endpoint.observation) },",
+            "isObservationCurrent = {",
+            "if (usb == null)",
+            "ReceiverDetectionRuntime.isCurrent(endpoint.observation)",
+            "usbMediaEndpoint === usb",
             "val attempt = connectionSession.activateAttempt(",
             "realScope,",
             "val scope: AttemptScope = realScope",
