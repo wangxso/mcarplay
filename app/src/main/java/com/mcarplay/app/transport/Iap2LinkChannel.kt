@@ -26,7 +26,7 @@ class Iap2LinkChannel(
 
     private val engine = Iap2LinkEngine(maxOutgoing = initialMaxOutgoing, waitForPeerMarker = waitForPeerMarker)
     private val lock = Object()
-    private val controls = LinkedBlockingQueue<ByteArray?>()
+    private val controls = LinkedBlockingQueue<Iap2LinkEngine.Event.Control>()
     private val readyLatch = CountDownLatch(1)
     private val terminatedLatch = CountDownLatch(1)
 
@@ -121,17 +121,20 @@ class Iap2LinkChannel(
         bytes: ByteArray,
         awaitAck: Boolean = true,
         holdStopAndWaitSlot: Boolean = false,
+        onSent: ((Int) -> Unit)? = null,
     ): Boolean {
         synchronized(lock) {
             if (terminated) return false
-            val accepted = engine.sendControl(bytes, nowMillis(), awaitAck, holdStopAndWaitSlot)
+            val accepted = engine.sendControl(bytes, nowMillis(), awaitAck, holdStopAndWaitSlot, onSent)
             drainOutputLocked()
             return accepted
         }
     }
 
     /** 取下一个控制载荷；超时或链路结束返回 null。 */
-    fun recvControl(timeoutMillis: Long): ByteArray? {
+    fun recvControl(timeoutMillis: Long): ByteArray? = recvControlPacket(timeoutMillis)?.bytes
+
+    internal fun recvControlPacket(timeoutMillis: Long): Iap2LinkEngine.Event.Control? {
         if (timeoutMillis == 0L && terminated && controls.isEmpty()) return null
         val polled =
             try {
@@ -230,7 +233,7 @@ class Iap2LinkChannel(
         while (true) {
             when (val event = engine.pollEvent() ?: return) {
                 is Iap2LinkEngine.Event.Control -> {
-                    if (!controls.offer(event.bytes)) {
+                    if (!controls.offer(event)) {
                         engine.feedEof()
                         return
                     }
@@ -308,6 +311,6 @@ class Iap2LinkChannel(
         const val FRAME_LOG_LIMIT = 40
 
         /** 链路终结哨兵；真实控制载荷至少包含一段 CSM 帧，不会为空。 */
-        val POISON = ByteArray(0)
+        val POISON = Iap2LinkEngine.Event.Control(ByteArray(0), 0)
     }
 }

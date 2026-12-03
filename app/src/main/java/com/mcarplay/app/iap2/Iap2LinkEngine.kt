@@ -92,6 +92,7 @@ class Iap2LinkEngine(
     sealed class Event {
         class Control(
             val bytes: ByteArray,
+            val acknowledgement: Int,
         ) : Event()
 
         class Dead(
@@ -106,6 +107,7 @@ class Iap2LinkEngine(
         var deadlineMillis: Long = 0,
         val awaitAck: Boolean = true,
         val holdStopAndWaitSlot: Boolean = false,
+        val onSent: ((Int) -> Unit)? = null,
     )
 
     var state: State = State.IDLE
@@ -356,12 +358,14 @@ class Iap2LinkEngine(
      * （0x4E0E 传输标识）。[holdStopAndWaitSlot]=true 是例外：停等链路上仍保留
      * 一个不重传的未确认槽，避免它和下一条可靠帧合并成同一个 RFCOMM burst；
      * 超时后释放该槽，但**不会因它未被 ACK 杀掉链路**。
+     * [onSent] 只在首次输出时记录序号，重传沿用原序号。
      */
     fun sendControl(
         bytes: ByteArray,
         nowMillis: Long,
         awaitAck: Boolean = true,
         holdStopAndWaitSlot: Boolean = false,
+        onSent: ((Int) -> Unit)? = null,
     ): Boolean {
         if (state == State.DEAD) return false
         val limit = (peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
@@ -375,6 +379,7 @@ class Iap2LinkEngine(
                 bytes.copyOf(),
                 awaitAck = awaitAck,
                 holdStopAndWaitSlot = holdStopAndWaitSlot,
+                onSent = onSent,
             )
         drainSendWindow(nowMillis)
         return true
@@ -568,7 +573,7 @@ class Iap2LinkEngine(
             if (sessionId == SESSION_CONTROL || sessionId == adoptedPeerControlSessionId) {
                 // 收到对端的数据即代表对端认为链路可用；ACK 帧若丢失/被跳过，这里兜底进入 NORMAL
                 completeNegotiationIfPending(nowMillis)
-                handleData(sequence, payload!!)
+                handleData(sequence, ack, payload!!)
             } else if (sessionId == SESSION_EA && onEaData != null) {
                 // EA 会话数据（含触摸 HID）：对端序号账法与控制会话独立，直接上抛
                 onEaData?.invoke(payload!!)
@@ -697,6 +702,7 @@ class Iap2LinkEngine(
 
     private fun handleData(
         sequence: Int,
+        acknowledgement: Int,
         payload: ByteArray,
     ) {
         val distance = sequenceDistance(sequence, lastReceivedInOrder)
@@ -713,7 +719,7 @@ class Iap2LinkEngine(
             die("event queue overflow")
             return
         }
-        pendingEvents += Event.Control(payload)
+        pendingEvents += Event.Control(payload, acknowledgement)
         sendAcknowledgement()
     }
 
@@ -753,6 +759,7 @@ class Iap2LinkEngine(
                     nowMillis + retransmissionTimeoutMillis
                 }
             writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
+            packet.onSent?.invoke(packet.sequence)
             if (!packet.awaitAck && !packet.holdStopAndWaitSlot) {
                 continue // 发后不管：不追踪、不重传（见 sendControl 注释）
             }

@@ -132,6 +132,7 @@ class VirtualIap2Receiver(
         val mfiAcceptedLengths: Set<Int> = setOf(20, 32, 16),
         val mfiRejectedLengths: Set<Int> = emptySet(),
         val mfiSilentLengths: Set<Int> = emptySet(),
+        val answerMfiCertificate: Boolean = true,
         val wifiSsid: String = "VirtualCar-5G",
         val wifiPassphrase: String = "VirtualPass123",
         val wifiChannel: Int = 149,
@@ -144,6 +145,9 @@ class VirtualIap2Receiver(
         val deviceIdentifier: String = "AA:BB:CC:DD:EE:FF",
         val publicKey: String = "0123456789abcdef0123456789abcdef",
         val dropLinkAfterCsmId: Int? = null,
+        /** 每次收到 0x1D00 后依次发送的帧；空项表示静默，脚本用尽后恢复常规身份应答。 */
+        val identificationReplies: List<List<Iap2Csm.Frame>> = emptyList(),
+        val sendHidAfterAuthentication: Boolean = false,
     )
 
     private val lock = Any()
@@ -155,6 +159,7 @@ class VirtualIap2Receiver(
     private var lastReceivedPhoneSeq = 0
     private var handshakeStarted = false
     private var extraSynIndex = 0
+    private var identificationRequests = 0
     private var controlSessionId =
         config.syncPayload.sessions
             .firstOrNull { it.kind == 0 }
@@ -361,19 +366,27 @@ class VirtualIap2Receiver(
         }
         when (frame.messageId) {
             Iap2MessageIds.START_IDENTIFICATION -> {
-                if (config.sendIdentificationRejected) {
-                    sendCsmLocked(Iap2MessageIds.IDENTIFICATION_REJECTED)
-                    if (config.closeOnIdentificationRejected) {
+                val replies =
+                    config.identificationReplies.getOrNull(identificationRequests++)
+                        ?: if (config.sendIdentificationRejected) {
+                            listOf(Iap2Csm.Frame(Iap2MessageIds.IDENTIFICATION_REJECTED, ByteArray(0)))
+                        } else {
+                            listOf(Iap2Csm.Frame(Iap2MessageIds.IDENTIFICATION_INFORMATION, buildIdentInfoBody()))
+                        }
+                for (reply in replies) {
+                    sendCsmLocked(reply.messageId, reply.body)
+                    if (reply.messageId == Iap2MessageIds.IDENTIFICATION_REJECTED && config.closeOnIdentificationRejected) {
                         closed = true
                         stream.feedEof()
+                        return
                     }
-                } else {
-                    sendCsmLocked(Iap2MessageIds.IDENTIFICATION_INFORMATION, buildIdentInfoBody())
                 }
             }
 
             Iap2MessageIds.MFI_REQUEST_CERTIFICATE -> {
-                sendCsmLocked(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
+                if (config.answerMfiCertificate) {
+                    sendCsmLocked(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
+                }
             }
 
             Iap2MessageIds.MFI_REQUEST_CHALLENGE -> {
@@ -391,6 +404,10 @@ class VirtualIap2Receiver(
                     else ->
                         sendCsmLocked(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.param(0, ByteArray(64) { (it * 3).toByte() }))
                 }
+            }
+
+            Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED -> {
+                if (config.sendHidAfterAuthentication) sendCsmLocked(Iap2MessageIds.START_HID, Iap2Csm.u16(0, 0))
             }
 
             Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION -> {
@@ -465,6 +482,7 @@ class VirtualIap2Receiver(
         out.write(Iap2Csm.string(2, config.manufacturer))
         out.write(Iap2Csm.string(3, config.serialNumber))
         out.write(Iap2Csm.string(4, config.firmwareVersion))
+        out.write(Iap2Csm.string(5, "1.0"))
         if (config.sendIds.isNotEmpty()) {
             out.write(Iap2Csm.u16List(6, config.sendIds))
         }
