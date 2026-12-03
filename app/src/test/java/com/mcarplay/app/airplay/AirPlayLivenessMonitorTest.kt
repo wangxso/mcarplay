@@ -173,11 +173,8 @@ class AirPlayLivenessMonitorTest {
                 val req = peer.next()!!
                 req.connection.socket.close()
 
-                val deadline = System.nanoTime() + 2_000_000_000L
-                while (System.nanoTime() < deadline &&
-                    client.livenessSnapshot().overallState != AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED
-                ) {
-                    Thread.sleep(10)
+                awaitCondition(2_000L) {
+                    logs.any { it.startsWith("AIRPLAY-LIVENESS:") && it.contains("reason=peer_closed") }
                 }
                 val peerSnap = client.livenessSnapshot()
                 assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, peerSnap.overallState)
@@ -187,7 +184,6 @@ class AirPlayLivenessMonitorTest {
                 client.close()
                 val afterCloseSnap = client.livenessSnapshot()
                 assertEquals("peer_closed", afterCloseSnap.confirmedDisconnectReason)
-                assertTrue(logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("reason=peer_closed") })
             } finally {
                 client.close()
             }
@@ -244,11 +240,13 @@ class AirPlayLivenessMonitorTest {
                     }
                 }
                 client.startFeedbackLoop()
-                assertEquals("/feedback", peer.next()!!.path)
-                awaitCondition(2_000L) {
-                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state ==
-                        AirPlayLivenessMonitor.State.HEALTHY
-                }
+                assertEquals("/feedback", peer.next()?.path)
+                // The next request is sent only after the first reply updates the liveness clock.
+                assertEquals("Second feedback request", "/feedback", peer.next(timeoutMillis = 3_000L)?.path)
+                assertEquals(
+                    AirPlayLivenessMonitor.State.HEALTHY,
+                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state,
+                )
 
                 // Advance virtual clock without waiting 180s in real time; sampler must emit STALLED & FAILED_WATCHDOG
                 clock.set(1_000L + 12_000L)
