@@ -192,6 +192,24 @@ class VirtualCsmReassemblyTest {
     }
 
     @Test
+    fun unrelatedCsmWaitsUntilProbeTailIsAcknowledged() {
+        val peer = Peer(29, enableProbe = true, maxOutgoing = 4)
+        val probe = peer.identifyAndSendCertificate()
+        assertEquals(listOf(29, 1), probe.map { it.payload!!.size })
+
+        // The receiver leaves the tail unacknowledged and sends an unrelated CSM while the head is partial.
+        val acknowledgementsBefore = peer.linkAcknowledgements
+        val subscription = Iap2Csm.encode(VirtualIap2Link.START_CALL_STATE_UPDATES)
+        assertTrue(peer.send(subscription, ackSequence = probe.first().sequence).isEmpty())
+        assertEquals(acknowledgementsBefore + 1, peer.linkAcknowledgements)
+
+        assertTrue(peer.advance(6_001).isEmpty())
+        assertTrue(peer.logs.any { "链路未确认末片" in it })
+        assertEquals(0, peer.authenticated)
+        assertEquals(0, peer.controlSessionCompleted)
+    }
+
+    @Test
     fun zeroRetryBurstDoesNotTreatTheLocalWatermarkAsAPeerAck() {
         val peer = Peer(29, enableProbe = true, maxOutgoing = 4, maxRetransmissions = 0)
         val probe = peer.identifyAndSendCertificate()
