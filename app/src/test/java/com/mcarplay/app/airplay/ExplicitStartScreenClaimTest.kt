@@ -39,19 +39,37 @@ class ExplicitStartScreenClaimTest {
     )
 
     @Test
-    fun gs3PresetAndDetectedAudiProfileEnableThePolicy() {
-        assertTrue(policy(VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW).claimScreenOnExplicitStart)
-        VehiclePreset.entries
-            .filter { it != VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW }
-            .forEach { preset ->
-                assertFalse("${preset.name} must not claim the screen on start", policy(preset).claimScreenOnExplicitStart)
-            }
-        val audiPolicy = ReceiverCompatibility.resolve(audiMib3Signals())
-        assertTrue(audiPolicy.claimScreenOnExplicitStart)
-        assertTrue("audi.classic-mib3.explicit-start-screen-claim" in audiPolicy.rules)
-        assertFalse(
-            ReceiverCompatibility.resolve(audiMib3Signals(), preset = VehiclePreset.GENERIC).claimScreenOnExplicitStart,
-        )
+    fun sharedPolicyAppliesAcrossReceiverIdentitiesWithGenericOptOut() {
+        receiverIdentities().forEach { (name, signals) ->
+            val receiverPolicy = ReceiverCompatibility.resolve(signals)
+            assertTrue("$name should use the behavior-driven policy", receiverPolicy.claimScreenOnExplicitStart)
+            assertTrue("$name should expose the shared rule", "behavior.explicit-start-screen-claim" in receiverPolicy.rules)
+            assertTrue(
+                "$name should claim when the user explicitly starts and the phone does not own the screen",
+                needsExplicitStartScreenClaim(explicitStart = true, policy = receiverPolicy, phoneOwnsScreen = false),
+            )
+            assertFalse(
+                "$name must not claim during automatic start",
+                needsExplicitStartScreenClaim(explicitStart = false, policy = receiverPolicy, phoneOwnsScreen = false),
+            )
+            assertFalse(
+                "$name must not retake a screen already owned by the phone",
+                needsExplicitStartScreenClaim(explicitStart = true, policy = receiverPolicy, phoneOwnsScreen = true),
+            )
+
+            val genericPolicy = ReceiverCompatibility.resolve(signals, preset = VehiclePreset.GENERIC)
+            assertFalse("$name manual generic preset is an explicit opt-out", genericPolicy.claimScreenOnExplicitStart)
+            assertFalse("behavior.explicit-start-screen-claim" in genericPolicy.rules)
+            assertFalse(
+                "$name explicit start must honor the manual generic opt-out",
+                needsExplicitStartScreenClaim(explicitStart = true, policy = genericPolicy, phoneOwnsScreen = false),
+            )
+        }
+
+        val gs3Policy = policy(VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW)
+        assertTrue(gs3Policy.claimScreenOnExplicitStart)
+        assertTrue("behavior.explicit-start-screen-claim" in gs3Policy.rules)
+        assertFalse("manual.trumpchi-gs3.explicit-start-screen-claim" in gs3Policy.rules)
     }
 
     @Test
@@ -100,42 +118,50 @@ class ExplicitStartScreenClaimTest {
 
     @Test
     fun constraintsAboveUserInitiatedRemainWithTheHeadUnit() {
-        listOf(501L, 1_000L).forEach { constraint ->
-            val intent = ExplicitStartScreenClaim()
-            intent.manualStart()
-            val lease = requireNotNull(intent.lease())
-            val arbiter = ModeArbiter()
-            arbiter.applyInitial(initialModes(constraint))
+        receiverIdentities().forEach { (name, signals) ->
+            listOf(501L, 1_000L).forEach { constraint ->
+                val intent = ExplicitStartScreenClaim()
+                intent.manualStart()
+                val lease = requireNotNull(intent.lease())
+                val arbiter = ModeArbiter()
+                arbiter.applyInitial(initialModes(constraint))
 
-            val explicitStart = lease.consume()
-            val mustClaim =
-                needsExplicitStartScreenClaim(
-                    explicitStart,
-                    policy(VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW),
-                    arbiter.phoneOwnsScreen,
-                )
-            val claim = if (mustClaim) arbiter.onUserRequestedUi(takeAudio = false) else null
+                val explicitStart = lease.consume()
+                val receiverPolicy = ReceiverCompatibility.resolve(signals)
+                val mustClaim =
+                    needsExplicitStartScreenClaim(
+                        explicitStart,
+                        receiverPolicy,
+                        arbiter.phoneOwnsScreen,
+                    )
+                val claim = if (mustClaim) arbiter.onUserRequestedUi(takeAudio = false) else null
 
-            assertTrue("The explicit-start intent must reach the gauntlet", mustClaim)
-            assertFalse("Constraint $constraint must remain with the head unit", claim?.allowed == true)
-            assertFalse(arbiter.phoneOwnsScreen)
+                assertTrue("$name explicit-start intent should reach the protocol arbiter", mustClaim)
+                assertFalse("$name constraint $constraint must remain with the head unit", claim?.allowed == true)
+                assertFalse(arbiter.phoneOwnsScreen)
+            }
         }
     }
 
-    @Test
-    fun automaticStartDoesNotClaimForGs3OrAudi() {
-        val intent = ExplicitStartScreenClaim()
-        assertFalse(intent.lease()?.consume() == true)
+    fun receiverIdentities() =
+        listOf(
+            "unknown" to ReceiverProfile.Signals(),
+            "BMW" to ReceiverProfile.Signals(manufacturer = "BMW", model = "iDrive"),
+            "ORA" to ReceiverProfile.Signals(manufacturer = "GWM", model = "ORA ES11", firmwareVersion = "N220346.2", srcvers = "365.10.2"),
+            "Audi MIB3" to audiMib3Signals(),
+        )
 
-        intent.manualStart()
-        val genericExplicitStart = requireNotNull(intent.lease()).consume()
+    @Test
+    fun automaticStartDoesNotClaimAcrossReceiverIdentities() {
         val autoIntent = ExplicitStartScreenClaim()
         val autoExplicitStart = autoIntent.lease()?.consume() == true
-        val audiPolicy = ReceiverCompatibility.resolve(audiMib3Signals())
-        assertFalse(needsExplicitStartScreenClaim(genericExplicitStart, policy(VehiclePreset.GENERIC), phoneOwnsScreen = false))
-        assertFalse(
-            needsExplicitStartScreenClaim(autoExplicitStart, audiPolicy, phoneOwnsScreen = false),
-        )
+        receiverIdentities().forEach { (name, signals) ->
+            val receiverPolicy = ReceiverCompatibility.resolve(signals)
+            assertFalse(
+                "$name automatic start must not claim",
+                needsExplicitStartScreenClaim(autoExplicitStart, receiverPolicy, phoneOwnsScreen = false),
+            )
+        }
     }
 
     private fun audiMib3Signals() =
@@ -148,13 +174,16 @@ class ExplicitStartScreenClaimTest {
 
     @Test
     fun alreadyPhoneOwnedScreenDoesNotTriggerAReleaseRetake() {
-        assertFalse(
-            needsExplicitStartScreenClaim(
-                explicitStart = true,
-                policy = policy(VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW),
-                phoneOwnsScreen = true,
-            ),
-        )
+        receiverIdentities().forEach { (name, signals) ->
+            assertFalse(
+                "$name already-owned screen must not trigger a retake",
+                needsExplicitStartScreenClaim(
+                    explicitStart = true,
+                    policy = ReceiverCompatibility.resolve(signals),
+                    phoneOwnsScreen = true,
+                ),
+            )
+        }
     }
 
     @Test
