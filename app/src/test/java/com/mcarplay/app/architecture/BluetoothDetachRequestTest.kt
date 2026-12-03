@@ -13,25 +13,29 @@ class BluetoothDetachRequestTest {
 
     private val controller: String by lazy { KotlinSource.scan(controllerRaw).code }
 
+    private val runner: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val requests: String by lazy {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/BluetoothDetachRequests.kt").readText()).code
     }
 
     @Test
     fun pairingFallbackUsesOnlyTheNamedRequestBeforeRebuild() {
-        val endpoint = functionBody(controller, "private fun onCarPlayEndpoint(")
-        val fallback = lambdaAfter(endpoint, "if (fallbackAfterFirstRound.useBtRetireHack)")
+        val fallback = functionBody(runner, "private fun pair(")
         requireOrder(
             fallback,
-            "bluetoothDetachRequests.retireBluetoothForPairingRetry()",
-            "client = newClient()",
+            "if (fallbackAfterFirstRound.useBtRetireHack) {",
+            "session.retireBluetoothForPairingRetry()",
+            "client = clients.create(attempt, discovered.endpoint, onMilestone)",
             "!scope.isActive",
-            "client.close()",
-            "currentClient = client",
-            "drainPendingEndpoint(client)",
-            "keys = client.runPairing()",
+            "clients.close(client)",
+            "session.publishClient(attempt, client)",
+            "network.drainPending(client)",
+            "keys = clients.runPairing(client)",
         )
-        assertFalse("配对线程不得绕过具名请求直接拆 BT", endpoint.contains("detachActiveBtSessions(eaStopReason = null)"))
+        assertFalse("配对线程不得绕过具名请求直接拆 BT", fallback.contains("detachActiveBtSessions(eaStopReason = null)"))
         assertFalse("配对退役不得发 EA", fallback.contains("eaStopReason = \""))
         assertFalse("配对退役不得停 server", fallback.contains("bluetoothServer?.stop()"))
         assertFalse("配对退役不得停 client", fallback.contains("bluetoothClient?.stop()"))
@@ -54,9 +58,14 @@ class BluetoothDetachRequestTest {
             ),
         )
         assertEquals(
-            "配对专用请求只能有一个生产调用点",
-            1,
+            "控制器不得绕过 ConnectionSession 直接调用适配器实例",
+            0,
             Regex("""bluetoothDetachRequests\.retireBluetoothForPairingRetry\(\)""").findAll(controller).count(),
+        )
+        assertEquals(
+            "配对专用请求只能有一个 AttemptRunner 调用点",
+            1,
+            Regex("""session\.retireBluetoothForPairingRetry\(\)""").findAll(runner).count(),
         )
         assertTrue(requests.contains("internal interface BluetoothDetachRequests"))
         assertTrue(requests.contains("fun retireBluetoothForPairingRetry()"))

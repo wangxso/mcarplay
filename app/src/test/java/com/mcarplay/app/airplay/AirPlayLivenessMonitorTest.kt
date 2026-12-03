@@ -262,11 +262,8 @@ class AirPlayLivenessMonitorTest {
                 val req = peer.next()!!
                 req.connection.socket.close()
 
-                val deadline = System.nanoTime() + 2_000_000_000L
-                while (System.nanoTime() < deadline &&
-                    client.livenessSnapshot().overallState != AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED
-                ) {
-                    Thread.sleep(10)
+                awaitCondition(2_000L) {
+                    logs.any { it.startsWith("AIRPLAY-LIVENESS:") && it.contains("reason=peer_closed") }
                 }
                 val peerSnap = client.livenessSnapshot()
                 assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, peerSnap.overallState)
@@ -276,7 +273,6 @@ class AirPlayLivenessMonitorTest {
                 client.close()
                 val afterCloseSnap = client.livenessSnapshot()
                 assertEquals("peer_closed", afterCloseSnap.confirmedDisconnectReason)
-                assertTrue(logs.any { it.contains("AIRPLAY-LIVENESS:") && it.contains("reason=peer_closed") })
             } finally {
                 client.close()
             }
@@ -333,9 +329,10 @@ class AirPlayLivenessMonitorTest {
                     }
                 }
                 client.startFeedbackLoop()
-                assertEquals("/feedback", peer.next()!!.path)
+                assertEquals("/feedback", peer.next()?.path)
                 awaitCondition(2_000L) {
-                    client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.lastDetail == "ok"
+                    val feedback = client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]
+                    feedback?.lastDetail == "ok" && feedback.state == AirPlayLivenessMonitor.State.HEALTHY
                 }
 
                 // Enter STALLED at +12s (notice #1)

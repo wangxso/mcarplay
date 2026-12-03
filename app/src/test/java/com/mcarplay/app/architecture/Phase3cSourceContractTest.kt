@@ -29,6 +29,10 @@ class Phase3cSourceContractTest {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/RealAttemptScope.kt").readText()).code
     }
 
+    private val runnerCode: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val endpointBody: String by lazy { functionBody(controllerCode, "private fun onCarPlayEndpoint(") }
 
     private fun functionBody(
@@ -100,7 +104,8 @@ class Phase3cSourceContractTest {
             endpointBody,
             "val realScope = RealAttemptScope(",
             "isObservationCurrent = { ReceiverDetectionRuntime.isCurrent(endpoint.observation) },",
-            "attemptRegistry.activate(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
+            "realScope,",
             "val scope: AttemptScope = realScope",
         )
         assertEquals("控制器只能构造一个 RealAttemptScope", 1, Regex("""RealAttemptScope\(""").findAll(controllerCode).count())
@@ -120,7 +125,7 @@ class Phase3cSourceContractTest {
                 .containsMatchIn(endpointBody),
         )
 
-        val setup = functionBody(controllerCode, "private fun runInitialSetup(")
+        val setup = functionBody(runnerCode, "private fun runInitialSetup(")
         assertFalse("runInitialSetup 不得再读 connectCancelled", setup.contains("connectCancelled"))
         assertTrue("runInitialSetup 必须改读 scope.isActive", setup.contains("scope.isActive"))
     }
@@ -175,10 +180,12 @@ class Phase3cSourceContractTest {
 
     @Test
     fun clientIdentityChecksRemainForPhase4() {
-        val dashboardGuard = "handoffCancelled() || currentClient !== client || videoSender !== sessionVideoSender"
+        val code = controllerCode.replace(Regex("""\s+"""), " ")
+        val dashboardGuard =
+            "connectionSession.handoffCancelled(attempt) || currentClient !== client || videoSender !== sessionVideoSender"
         val identityPattern = Regex("""currentClient (===|!==) client""")
-        val identityChecks = identityPattern.findAll(controllerCode.replace(dashboardGuard, "")).count()
+        val identityChecks = identityPattern.findAll(code.replace(dashboardGuard, "")).count()
         assertEquals("保留上游的 10 处 client 身份检查", 10, identityChecks)
-        assertEquals("仪表盘在发布前和编码器启动后都必须检查会话归属", 2, Regex(Regex.escape(dashboardGuard)).findAll(controllerCode).count())
+        assertEquals("仪表盘在发布前和编码器启动后都必须检查会话归属", 2, Regex(Regex.escape(dashboardGuard)).findAll(code).count())
     }
 }

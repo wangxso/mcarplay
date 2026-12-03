@@ -1,0 +1,52 @@
+package com.mcarplay.app.session
+
+import com.mcarplay.app.SessionHandoffOwnership
+import com.mcarplay.app.airplay.AirPlayClient
+
+/** 控制器现有 `currentClient` 槽的活读/活写端口；不缓存第二份身份。 */
+internal interface CurrentClientSlot {
+    var current: AirPlayClient?
+}
+
+/**
+ * 控制器的同寿命兼容协调器：只代理现有 registry、handoff、client 槽与具名 BT 请求。
+ *
+ * 本类不建立 active attempt、资源槽、阶段或关闭闩锁；同一对象跨同一用户连接的端点重试复用。
+ */
+internal class ConnectionSession(
+    private val registry: AttemptRegistry,
+    private val handoff: SessionHandoffOwnership,
+    private val clientSlot: CurrentClientSlot,
+    private val bluetooth: BluetoothDetachRequests,
+) {
+    fun activateAttempt(
+        input: AttemptInput,
+        scope: RealAttemptScope,
+    ): Attempt {
+        registry.activate(scope)
+        return Attempt(input, scope)
+    }
+
+    fun detachEmptyEndpointAttempt(attempt: Attempt) {
+        registry.detachIfActive(attempt.realScope)
+    }
+
+    fun handoffCancelled(attempt: Attempt): Boolean =
+        attemptHandoffCancelled(attempt.scope) {
+            handoff.owns(attempt.input.endpoint.observation)
+        }
+
+    fun publishClient(
+        attempt: Attempt,
+        client: AirPlayClient,
+    ) {
+        clientSlot.current = client
+        registry.bindClient(client, attempt.realScope)
+    }
+
+    fun isCurrentClient(client: AirPlayClient): Boolean = clientSlot.current === client
+
+    fun retireBluetoothForPairingRetry() = bluetooth.retireBluetoothForPairingRetry()
+
+    fun dropBluetoothAfterEndpointTimeout() = bluetooth.dropBluetoothAfterEndpointTimeout()
+}
