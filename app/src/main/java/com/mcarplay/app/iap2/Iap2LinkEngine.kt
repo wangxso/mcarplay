@@ -112,6 +112,11 @@ class Iap2LinkEngine(
         val onSent: ((Int) -> Unit)? = null,
     )
 
+    private data class OutputHandoff(
+        val handedToWireSequence: Int? = null,
+        val inProgressSequence: Int? = null,
+    )
+
     var state: State = State.IDLE
         private set
     var peerSynchronization: SynchronizationPayload? = null
@@ -120,7 +125,7 @@ class Iap2LinkEngine(
     private var sentSequence = INITIAL_SEQUENCE
 
     @Volatile
-    private var lastSequenceHandedToWire: Int? = null
+    private var outputHandoff = OutputHandoff()
     private var lastSentAcknowledged: Int? = null
 
     // 零重传路径可以推进本地发送水位，只有收到对端 ACK 才更新这里。
@@ -201,7 +206,7 @@ class Iap2LinkEngine(
     val isDead: Boolean get() = state == State.DEAD
 
     /** 无锁快照供读线程在等待引擎锁前记录输入到达时已发出的序号。 */
-    internal fun sentSequenceAtWireSnapshot(): Int? = lastSequenceHandedToWire
+    internal fun sentSequenceAtWireSnapshot(): Int? = outputHandoff.inProgressSequence ?: outputHandoff.handedToWireSequence
 
     internal fun hasPeerAcknowledgedControl(sequence: Int): Boolean =
         lastPeerAcknowledgement?.let { sequenceDistance(it, sequence) < 0x80 } == true
@@ -297,7 +302,7 @@ class Iap2LinkEngine(
     fun feed(
         bytes: ByteArray,
         nowMillis: Long,
-        sentSequenceAtArrival: Int? = lastSequenceHandedToWire,
+        sentSequenceAtArrival: Int? = outputHandoff.handedToWireSequence,
     ) {
         if (state == State.DEAD) return
         var offset = 0
@@ -330,14 +335,26 @@ class Iap2LinkEngine(
 
     fun takeOutput(markAsHandedToWire: Boolean = true): ByteArray {
         val bytes = output.toByteArray()
-        if (markAsHandedToWire && bytes.isNotEmpty()) lastSequenceHandedToWire = sentSequence
+        if (markAsHandedToWire && bytes.isNotEmpty()) {
+            outputHandoff = OutputHandoff(handedToWireSequence = sentSequence)
+        }
         output.reset()
         return bytes
     }
 
+    /** 标记刚取出的输出正在同步写入；此时读线程可把到达的应答绑定到该发送边界。 */
+    internal fun beginOutputHandoff() {
+        outputHandoff = outputHandoff.copy(inProgressSequence = sentSequence)
+    }
+
     /** 将刚取出的输出标记为已交给同步传输层。 */
     internal fun markOutputHandedToWire() {
-        lastSequenceHandedToWire = sentSequence
+        val sequence = outputHandoff.inProgressSequence ?: sentSequence
+        outputHandoff = OutputHandoff(handedToWireSequence = sequence)
+    }
+
+    internal fun abortOutputHandoff() {
+        outputHandoff = outputHandoff.copy(inProgressSequence = null)
     }
 
     fun pollEvent(): Event? = if (pendingEvents.isEmpty()) null else pendingEvents.removeFirst()
@@ -590,7 +607,9 @@ class Iap2LinkEngine(
                 handleAcknowledgement(ack, nowMillis, sentSequenceAtArrival)
             ) {
                 // 同一次 feed 中可能因 ACK 产生新出站包，此时对端还没有收到这些包。
-                ack.takeIf { lastSequenceHandedToWire?.let { sent -> sequenceDistance(sent, ack) < 0x80 } == true }
+                ack.takeIf {
+                    outputHandoff.handedToWireSequence?.let { sent -> sequenceDistance(sent, ack) < 0x80 } == true
+                }
             } else {
                 null
             }

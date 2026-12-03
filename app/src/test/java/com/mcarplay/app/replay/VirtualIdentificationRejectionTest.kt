@@ -5,6 +5,7 @@ import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.asString
+import com.mcarplay.app.transport.DuplexStream
 import com.mcarplay.app.transport.Iap2LinkChannel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,6 +16,7 @@ import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class VirtualIdentificationRejectionTest {
@@ -248,6 +250,92 @@ class VirtualIdentificationRejectionTest {
             assertFalse(completed.get())
             assertTrue(failure.get() is IOException)
             assertFalse(0xAA05 in peer.receivedCsmIds)
+        }
+    }
+
+    @Test
+    fun responseReadBeforeBlockingWriteReturnsKeepsInProgressHandoff() {
+        VirtualIap2Receiver(receiver).use { peer ->
+            val releaseWrite = CountDownLatch(1)
+            val releaseFeed = CountDownLatch(1)
+            val responseSnapshotted = CountDownLatch(1)
+            val identificationWrites = AtomicInteger()
+            val secondIdentificationInWrite = AtomicBoolean(false)
+            val outboundCsm = Iap2Csm.Parser()
+            val inboundCsm = Iap2Csm.Parser()
+            val stream =
+                object : DuplexStream {
+                    override fun read(buffer: ByteArray): Int {
+                        val first = peer.stream.read(buffer)
+                        if (!secondIdentificationInWrite.get() || first < 0 || first >= buffer.size) return first
+                        val extra = ByteArray(buffer.size - first)
+                        val second = peer.stream.read(extra)
+                        if (second > 0) {
+                            extra.copyInto(buffer, first, 0, second)
+                            return first + second
+                        }
+                        return first
+                    }
+
+                    override fun write(bytes: ByteArray) {
+                        val identificationCount =
+                            outboundCsm.offer(bytes).count { it.messageId == Iap2MessageIds.START_IDENTIFICATION }
+                        val block =
+                            identificationCount > 0 &&
+                                identificationWrites.addAndGet(identificationCount) >= 2
+                        if (block) secondIdentificationInWrite.set(true)
+                        peer.stream.write(bytes)
+                        if (block) {
+                            releaseWrite.await(5, TimeUnit.SECONDS)
+                            secondIdentificationInWrite.set(false)
+                        }
+                    }
+
+                    override fun close() = peer.stream.close()
+                }
+            Iap2LinkChannel(stream, name = "virtual-identification-write-race").use { channel ->
+                channel.beforeInboundFeed = { bytes ->
+                    val informationReceived =
+                        secondIdentificationInWrite.get() &&
+                            inboundCsm.offer(bytes).any {
+                                it.messageId == Iap2MessageIds.IDENTIFICATION_INFORMATION
+                            }
+                    if (informationReceived) {
+                        responseSnapshotted.countDown()
+                        releaseFeed.await(5, TimeUnit.SECONDS)
+                    }
+                }
+                val completed = AtomicBoolean(false)
+                val failure = AtomicReference<Throwable?>()
+                val sessionThread =
+                    Thread {
+                        try {
+                            Iap2SenderSession(channel, log = {}).run(5_000L, allowIdentificationDowngrade = true)
+                            completed.set(true)
+                        } catch (error: Throwable) {
+                            failure.set(error)
+                        }
+                    }.apply { start() }
+
+                try {
+                    val snapshotted = responseSnapshotted.await(5, TimeUnit.SECONDS)
+                    assertTrue(
+                        "identificationWrites=${identificationWrites.get()} " +
+                            "secondInWrite=${secondIdentificationInWrite.get()} received=${peer.receivedCsmIds} " +
+                            "synSent=${peer.synSentCount} channelAlive=${channel.isAlive} " +
+                            "termination=${channel.terminationReason}",
+                        snapshotted,
+                    )
+                } finally {
+                    releaseWrite.countDown()
+                    releaseFeed.countDown()
+                }
+
+                sessionThread.join(7_000L)
+                assertFalse(sessionThread.isAlive)
+                assertTrue(failure.get()?.stackTraceToString() ?: "session failed", completed.get())
+                assertEquals(2, peer.receivedCsmIds.count { it == Iap2MessageIds.START_IDENTIFICATION })
+            }
         }
     }
 

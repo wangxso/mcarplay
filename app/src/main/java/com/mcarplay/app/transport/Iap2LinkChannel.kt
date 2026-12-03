@@ -269,9 +269,11 @@ class Iap2LinkChannel(
         dumpOutbound(bytes)
         beforeOutputHandoff?.invoke(bytes)
         try {
+            engine.beginOutputHandoff()
             stream.write(bytes)
             engine.markOutputHandedToWire()
         } catch (error: IOException) {
+            engine.abortOutputHandoff()
             finishLocked(error)
         }
         signalReadyLocked()
