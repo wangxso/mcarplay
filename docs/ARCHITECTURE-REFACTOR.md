@@ -1,10 +1,9 @@
 # 会话编排与通用兼容架构
 
-基线：`origin/dev` @ `d7fc19d`（2026-12-01），当前正式版 `v0.1.7`。
+架构分析基线：`origin/dev` @ `d7fc19d`（2026-12-01），当前正式版 `v0.1.7`。
 
-状态：**Active**。Phase 0–3c 已完成并合入；Phase 4a-1a 为 PR #162，OPEN / MERGEABLE，
-待 T1 台架证据后合并；Phase 4a-1b / 4a-2a / 4a-2b、4b、4c 未开始。C0/C1 是下一批
-兼容性前置审计，C2–C4 尚未开始。
+状态：**Active**。Phase 0–3c 与 4a-1a 已合入 `dev`，其中 4a-1a（PR #162）已通过 DiPlay T1 台架验收。
+Phase 4a-1b、4a-2a 已在 PR #167 实现，待 T1 台架验收和合入。Phase 4a-2b、4b、4c 未开始。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
@@ -16,7 +15,7 @@
 
 | 项 | 当前值 |
 | --- | --- |
-| R 轨道 | Phase 0–3c 已完成；4a-1a PR #162 待 T1 与合并；随后进入 4a-1b |
+| R 轨道 | Phase 0–3c 与 4a-1a 已合入 `dev`。PR #167 已实现 4a-1b、4a-2a，待 T1 台架验收和合入 |
 | Phase 4b/4c | shadow 状态机、UI 快照均未开始 |
 | C 轨道 | C0 zero-retry 审计与 C1-1 SYN 真值表为 P0；C2–C4 待拆 |
 | 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
@@ -584,9 +583,9 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 
 | 切片 | 内容 | 状态 | 规模 | 测试 |
 | --- | --- | --- | --- | --- |
-| 4a-1a | 两个具名非终态蓝牙 detach 请求；只替换配对回退和空端点超时两处；不改 join/discover/pair/setup/stream 算法 | PR #162 OPEN；JVM/Remote/Python 通过，T1 待补 | S | B-12 与 timeout 调用条件、原有 server-before-client 顺序 |
-| 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 身份测试与四个生命周期委托；`Attempt` 只封装一轮输入和原始 `RealAttemptScope` | 未开始 | M | 同 scope A→B client、同 client 旧 generation、空端点 detach；附录 B-6 |
-| 4a-2a | `AttemptRunner` 迁移 join/discover/pair/setup；控制器保留入口接纳、拒绝、暂存和跨轮恢复 | 未开始 | M | 阶段顺序；附录 B-16 |
+| 4a-1a | 两个具名非终态蓝牙 detach 请求；只替换配对回退和空端点超时两处；不改 join/discover/pair/setup/stream 算法 | DiPlay 0.2.22 T1 通过，PR #162 已合入 `dev`（`e4e3e11`） | S | B-12 与 timeout 调用条件、原有 server-before-client 顺序 |
+| 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 身份测试与四个生命周期委托；`Attempt` 只封装一轮输入和原始 `RealAttemptScope` | PR #167 已实现，待 T1 台架验收和合入 `dev` | M | 同 scope A→B client、同 client 旧 generation、空端点 detach；附录 B-6 |
+| 4a-2a | `AttemptRunner` 迁移 join/discover/pair/setup；控制器保留入口接纳、拒绝、暂存和跨轮恢复 | PR #167 已实现，待 T1 台架验收和合入 `dev` | M | 阶段顺序；附录 B-16 |
 | 4a-2b | 媒体启动、事件接线与屏幕计划工厂；删除 4a-2a 临时媒体委托，但仍只保留一条执行路径 | 未开始 | M | RECORD→SETUP→dataPort→隧道/恢复→视频→音频顺序；初始音频不补第二次 RECORD |
 | 4b | `SessionPhase` + `transition` + `SessionStateHolder`，先 shadow 对比状态和预期决策，不得同时执行两套副作用 | 未开始 | M | 8 类事件矩阵；附录 B 中 transition 事故逐条成为具名测试 |
 | 4c | UI 改读 `SessionSnapshot`；删除 `sessionStarting`、`videoSender` 等对外可变字段；调整直接改写单例字段的测试 | 未开始 | M | 快照在门面方法返回前已更新；高频帧计数不逐帧回调 UI |
@@ -671,8 +670,8 @@ python3 tools/compare_diagnostics.py 基准报告.txt 候选报告.txt
 
 ## 7. 与发布的关系
 
-- 当前发布基线是 `v0.1.7`；架构基线是 `dev` @ `d7fc19d`。Phase 0–3c 已合入，
-  Phase 4a-1a 以 PR #162 等待 T1 和合并。
+- 当前发布基线是 `v0.1.7`，架构分析基线是 `dev` @ `d7fc19d`。Phase 0–3c 与 4a-1a 已合入 `dev`。
+  PR #167 已同步 `dev` @ `36ee246`，4a-1b 与 4a-2a 已实现，待 T1 台架验收和合入 `dev`。
 - R 轨道每个行为保持 PR 至少过 T1；每个 Phase 结束跑 T2 并更新本文和
   `IMPLEMENTATION_PLAN.md`。不能仅凭 JVM/Remote/Python 通过视为完成。
 - C 轨道每个行为变更 PR 独立开子 issue，以最新 `dev` 为基准，写明可观察行为、回滚和

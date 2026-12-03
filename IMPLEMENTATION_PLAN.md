@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-02。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-03。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -12,15 +12,15 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 | 轨道 | 边界 | 当前状态 |
 | --- | --- | --- |
-| **R：会话编排重构** | 行为保持；不顺手修协议或车型缺陷；日志、时间线和门面语义不变 | Phase 0–3c 已完成；4a-1a 待 T1 与合并；4a-1b/2a/2b、4b、4c 未完成 |
+| **R：会话编排重构** | 行为保持；不顺手修协议或车型缺陷；日志、时间线和门面语义不变 | Phase 0–3c 与 4a-1a 已合入 `dev`。4a-1b、4a-2a 已在 PR #167 实现，待 T1 台架验收和合入。4a-2b、4b、4c 未开始 |
 | **C：通用兼容性** | 每个 PR 只改变一个可观察行为；独立验证、可回滚；不与 R 混用 | C0/C1 前置审计下一次；C2–C4 待拆子 issue |
 
 | R 阶段 | 核心交付 | 状态 |
 | --- | --- | --- |
 | Phase 0–3c | 组件拆分、架构护栏、可取消等待、统一轮次归属 | 已完成并合入 |
-| Phase 4a-1a | 两个具名非终态蓝牙 detach 请求 | PR #162 OPEN；JVM/Remote/Python 已过，T1 待补 |
-| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | 未开始 |
-| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | 未开始 |
+| Phase 4a-1a | 两个具名非终态蓝牙 detach 请求 | PR #162 已合入 `dev`（`e4e3e11`），[DiPlay 0.2.22 T1 台架验收通过](https://github.com/wangxso/mcarplay/pull/162#issuecomment-7352119099) |
+| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | PR #167 已实现，待 T1 台架验收和合入 `dev` |
+| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | PR #167 已实现，待 T1 台架验收和合入 `dev` |
 | Phase 4a-2b | 媒体启动、事件接线与屏幕计划工厂 | 未开始 |
 | Phase 4b | shadow `SessionPhase` 与事件矩阵，确认后切换权威 | 未开始 |
 | Phase 4c | `SessionSnapshot` 与 UI 只读状态 | 未开始 |
