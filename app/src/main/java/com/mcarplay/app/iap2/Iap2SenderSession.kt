@@ -149,18 +149,14 @@ class Iap2SenderSession(
             }
     }
 
-    private val parser = Iap2Csm.Parser()
-
-    private data class ReceivedControl(
-        val frame: Iap2Csm.Frame,
-        val acknowledgement: Int,
-    )
+    private val parser = Iap2ControlStream()
 
     private class SentRequest {
         @Volatile
         var sequence: Int? = null
 
-        fun matches(received: ReceivedControl): Boolean = sequence == received.acknowledgement
+        fun matches(received: Iap2ControlStream.Message): Boolean =
+            sequence == received.firstAcknowledgement && sequence == received.lastAcknowledgement
     }
 
     /** 链路终止原因（由 Iap2LinkChannel 填充），用于在上层记录有界重建的触发点。 */
@@ -168,7 +164,7 @@ class Iap2SenderSession(
         get() = channel.terminationReason
 
     /** 刚解析、尚未分类的帧（到达顺序）。 */
-    private val receivedFrames = ArrayDeque<ReceivedControl>()
+    private val receivedFrames = ArrayDeque<Iap2ControlStream.Message>()
 
     /**
      * [expectOrNull] 等待期间取到的「非预期」帧暂存区；[recvFrame] 优先从这里取。
@@ -178,7 +174,7 @@ class Iap2SenderSession(
      * （2026-10-18 实测：车机 bring-up 期间发 0x5000 StartNowPlayingUpdates，
      * 日志以 ~1000 行/秒刷屏直到等待超时）。
      */
-    private val pendingFrames = ArrayDeque<ReceivedControl>()
+    private val pendingFrames = ArrayDeque<Iap2ControlStream.Message>()
 
     /** 暂存区上限：车机订阅类消息可能在长等待期间持续到达，无上限会吃内存。 */
     private val maxPendingFrames = 256
@@ -1332,7 +1328,7 @@ class Iap2SenderSession(
         messageId: Int,
         deadline: Long,
         alternativeId: Int? = null,
-        accept: ((ReceivedControl) -> Boolean)? = null,
+        accept: ((Iap2ControlStream.Message) -> Boolean)? = null,
     ): Iap2Csm.Frame =
         expectOrNull(messageId, deadline, alternativeId, accept)
             ?: throw IOException("等待 0x${messageId.toString(16)} 超时")
@@ -1348,9 +1344,10 @@ class Iap2SenderSession(
         messageId: Int,
         deadlineNanos: Long,
         alternativeId: Int? = null,
-        accept: ((ReceivedControl) -> Boolean)? = null,
+        accept: ((Iap2ControlStream.Message) -> Boolean)? = null,
     ): Iap2Csm.Frame? {
-        fun isExpected(control: ReceivedControl): Boolean = control.frame.messageId == messageId || control.frame.messageId == alternativeId
+        fun isExpected(control: Iap2ControlStream.Message): Boolean =
+            control.frame.messageId == messageId || control.frame.messageId == alternativeId
         pendingFrames.firstOrNull { isExpected(it) && accept?.invoke(it) != false }?.let {
             pendingFrames.remove(it)
             return it.frame
@@ -1418,7 +1415,7 @@ class Iap2SenderSession(
      * 通用取帧（MFi 挑战 / HID 等待 / 保活泵）：优先消费暂存的非预期帧
      * （保持到达顺序：暂存 > 新解析），再读新帧。
      */
-    private fun recvFrame(timeoutMillis: Long): ReceivedControl? {
+    private fun recvFrame(timeoutMillis: Long): Iap2ControlStream.Message? {
         pendingFrames.firstOrNull()?.let {
             pendingFrames.removeFirst()
             return it
@@ -1427,15 +1424,14 @@ class Iap2SenderSession(
     }
 
     /** 只取新帧（先已解析队列、再读 socket）；绝不返回暂存区的帧。 */
-    private fun recvNewFrame(timeoutMillis: Long): ReceivedControl? {
+    private fun recvNewFrame(timeoutMillis: Long): Iap2ControlStream.Message? {
         receivedFrames.firstOrNull()?.let {
             receivedFrames.removeFirst()
             return it
         }
         if (timeoutMillis <= 0) return null
         val packet = channel.recvControlPacket(timeoutMillis) ?: return null
-        val frames = parser.offer(packet.bytes)
-        frames.forEach { receivedFrames += ReceivedControl(it, packet.acknowledgement) }
+        receivedFrames.addAll(parser.offer(packet.bytes, packet.acknowledgement))
         return receivedFrames.removeFirstOrNull()
     }
 

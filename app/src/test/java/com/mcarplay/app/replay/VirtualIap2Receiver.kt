@@ -89,6 +89,8 @@ class InMemoryDuplexStream(
 class VirtualIap2Receiver(
     val config: Config = Config(),
 ) : Closeable {
+    enum class MfiResponseTiming { WHOLE, FRAGMENTED, EARLY_PREFIX }
+
     enum class AckMode {
         ALL,
         NONE,
@@ -133,6 +135,7 @@ class VirtualIap2Receiver(
         val mfiRejectedLengths: Set<Int> = emptySet(),
         val mfiSilentLengths: Set<Int> = emptySet(),
         val answerMfiCertificate: Boolean = true,
+        val mfiResponseTiming: MfiResponseTiming = MfiResponseTiming.WHOLE,
         val wifiSsid: String = "VirtualCar-5G",
         val wifiPassphrase: String = "VirtualPass123",
         val wifiChannel: Int = 149,
@@ -154,6 +157,7 @@ class VirtualIap2Receiver(
     private val rxStream = ByteArrayOutputStream()
     private val csmParser = Iap2Csm.Parser()
     private val startedAtMs = System.nanoTime() / 1_000_000L
+    private val mfiResponse = Iap2Csm.encode(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.param(0, ByteArray(64) { (it * 3).toByte() }))
 
     private var peerSeq = config.initialPeerSequence
     private var lastReceivedPhoneSeq = 0
@@ -387,6 +391,9 @@ class VirtualIap2Receiver(
                 if (config.answerMfiCertificate) {
                     sendCsmLocked(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
                 }
+                if (config.mfiResponseTiming == MfiResponseTiming.EARLY_PREFIX) {
+                    sendControlPayloadLocked(mfiResponse.copyOfRange(0, 3))
+                }
             }
 
             Iap2MessageIds.MFI_REQUEST_CHALLENGE -> {
@@ -401,8 +408,7 @@ class VirtualIap2Receiver(
                     challengeLen in config.mfiSilentLengths -> Unit
                     challengeLen in config.mfiRejectedLengths || challengeLen !in config.mfiAcceptedLengths ->
                         sendCsmLocked(Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
-                    else ->
-                        sendCsmLocked(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.param(0, ByteArray(64) { (it * 3).toByte() }))
+                    else -> sendMfiResponseLocked()
                 }
             }
 
@@ -465,9 +471,21 @@ class VirtualIap2Receiver(
     private fun sendCsmLocked(
         messageId: Int,
         body: ByteArray = ByteArray(0),
-    ) {
+    ) = sendControlPayloadLocked(Iap2Csm.encode(messageId, body))
+
+    private fun sendMfiResponseLocked() {
+        when (config.mfiResponseTiming) {
+            MfiResponseTiming.WHOLE -> sendControlPayloadLocked(mfiResponse)
+            MfiResponseTiming.FRAGMENTED -> {
+                sendControlPayloadLocked(mfiResponse.copyOfRange(0, 3))
+                sendControlPayloadLocked(mfiResponse.copyOfRange(3, mfiResponse.size))
+            }
+            MfiResponseTiming.EARLY_PREFIX -> sendControlPayloadLocked(mfiResponse.copyOfRange(3, mfiResponse.size))
+        }
+    }
+
+    private fun sendControlPayloadLocked(payload: ByteArray) {
         peerSeq = (peerSeq + 1) and 0xFF
-        val payload = Iap2Csm.encode(messageId, body)
         val raw = Iap2WireCodec.encodeData(peerSeq, lastReceivedPhoneSeq, controlSessionId, payload)
         Iap2WireCodec.parseWireStream(raw).second.forEach {
             recordWireFrameLocked(ProtocolTranscript.Direction.TX, it)

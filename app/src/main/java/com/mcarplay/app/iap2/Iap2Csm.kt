@@ -43,6 +43,8 @@ object Iap2Csm {
     class Parser {
         private var buffer = ByteArray(0)
 
+        internal val hasIncompleteFrame: Boolean get() = buffer.firstOrNull() == 0x40.toByte()
+
         fun offer(chunk: ByteArray): List<Frame> {
             buffer += chunk
             val frames = ArrayList<Frame>()

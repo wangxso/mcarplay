@@ -153,6 +153,25 @@ class VirtualIdentificationRejectionTest {
     }
 
     @Test
+    fun mfiReplyHeaderSplitAcrossTheRequestBoundaryIsRejected() {
+        withPeer(receiver.copy(mfiResponseTiming = VirtualIap2Receiver.MfiResponseTiming.EARLY_PREFIX)) { peer, channel ->
+            val session = Iap2SenderSession(channel, log = {})
+            assertThrows(IOException::class.java) { session.run(1_200L, allowIdentificationDowngrade = true) }
+            assertTrue(0xAA02 in peer.receivedCsmIds)
+            assertFalse(0xAA05 in peer.receivedCsmIds)
+        }
+    }
+
+    @Test
+    fun fragmentedMfiReplyCanAdvanceWhenBothPacketsConfirmTheChallenge() {
+        withPeer(receiver.copy(mfiResponseTiming = VirtualIap2Receiver.MfiResponseTiming.FRAGMENTED)) { peer, channel ->
+            val endpoint = Iap2SenderSession(channel, log = {}).run(5_000L, allowIdentificationDowngrade = true)
+            assertEquals(7000, endpoint.airPlayPort)
+            assertTrue(0xAA05 in peer.receivedCsmIds)
+        }
+    }
+
+    @Test
     fun openSilentPeerAndMalformedIdentityCannotAdvancePastRetry() {
         val badIdentity = Iap2Csm.Frame(0x1D01, "0005000048".hexToBytes())
         for (second in listOf(emptyList(), listOf(badIdentity), listOf(rejection))) {
