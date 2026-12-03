@@ -150,16 +150,11 @@ object ReceiverCompatibility {
          */
         val keepNetworkSessionDuringSetupHandoffOnBluetoothLoss: Boolean = false,
         /**
-         * 用户明确发起连接时，是否允许在初始 `/info` 车机持有主屏且约束不高于 userInitiated 时
-         * 由手机接管主屏。
-         *
-         * 2023 款传祺 GS3 影速偶发白屏（2026-11-26 报告 `36a2e771`）：CarWith 持续出帧、音频始终
-         * 正常，但 `/info modes` 以 500/500 把主屏交给车机，[com.mcarplay.app.video.ScreenOutputGate]
-         * 因主屏不归手机连续跳过 3016 / 2796 帧。车机之后发 `requestUI` 时现有请求路径能正常恢复，
-         * 故此开关只在用户点击连接后的首轮协商补一次同语义的主屏接管，且始终不接管主音频。
-         * 自动重连、CarWith 主动返回车机和 501/1000 约束保持原行为。
+         * G2 行为策略：用户明确在手机上启动本轮连接后，如果初始模式仍由车机持有主屏，
+         * 复用 ModeArbiter 的用户请求路径尝试接管。该策略不依赖接收端身份；仲裁器仍拒绝
+         * 高于 userInitiated 的约束，且只处理主屏。手动「通用」预设可显式关闭。
          */
-        val claimScreenOnExplicitStart: Boolean = false,
+        val claimScreenOnExplicitStart: Boolean = true,
         /**
          * 会话建立后主动请求车机切到 CarPlay UI。
          *
@@ -269,7 +264,8 @@ object ReceiverCompatibility {
                     screenReturn = ScreenReturnStrategy.OFF,
                     rules =
                         policy.rules.filterNot {
-                            it == "compat.transcode-on-geometry-mismatch" ||
+                            it == "behavior.explicit-start-screen-claim" ||
+                                it == "compat.transcode-on-geometry-mismatch" ||
                                 it == "saic.roewe.490.0.transcode-from-start" ||
                                 it == "saic.roewe.490.0.no-screen-rebuild"
                         } + "manual.generic",
@@ -321,12 +317,10 @@ object ReceiverCompatibility {
                     iap2InitialMaxOutgoing = Iap2LinkEngine.MAX_OUTGOING_LIMIT,
                     waitForIap2PeerMarker = true,
                     keepNetworkSessionDuringSetupHandoffOnBluetoothLoss = true,
-                    claimScreenOnExplicitStart = true,
                     rules =
                         policy.rules +
                             listOf(
                                 "manual.trumpchi-gs3.iap2-marker-first",
-                                "manual.trumpchi-gs3.explicit-start-screen-claim",
                             ),
                 )
             // 奔驰 MB_E-P / 2025 GLC（issue #62）：按同车机成功记录约束视频能力、资源声明和隧道时序。
@@ -501,9 +495,12 @@ object ReceiverCompatibility {
         val rules =
             buildList {
                 add("protocol.${pairing.name.lowercase()}")
+                add("behavior.explicit-start-screen-claim")
                 if (winPlayHandoff) add("winplay.$winPlayFirmware.network-handoff")
                 if (diPlayWire010) add("diplay.wire-0.1.0.bt-retire-retry")
-                if (family == Family.CLASSIC_MIB3) add("iap2.classic-mib3")
+                if (family == Family.CLASSIC_MIB3) {
+                    add("iap2.classic-mib3")
+                }
                 if (winPlay && !winPlayHandoff) add("winplay.unverified-firmware")
                 if (diPlay && !diPlayWire010) add("diplay.unverified-firmware")
                 if (cheryReleasesBluetooth) add("chery.disable-bluetooth")
@@ -536,6 +533,7 @@ object ReceiverCompatibility {
             pinnedMfiChallengeLength = if (chery) 32 else null,
             arrizo8ConnectWindowHint = arrizo8ConnectWindowHint,
             reconnectOnStreamingInvite = vwStreamingInvite,
+            claimScreenOnExplicitStart = true,
             // issue #127：出画协商不再限定 WinPlay/奔驰例外。任何接收端都可能出现主屏几何
             // 超出默认 1920 长边上限（2560x1200 等），统一打开策略；实际是否声明由流程按
             // 本轮 /info displays[0] 的合法几何门控（CarWithVideoNegotiation）。

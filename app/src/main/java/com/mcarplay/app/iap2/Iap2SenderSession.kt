@@ -95,6 +95,7 @@ class Iap2SenderSession(
     private val onMilestone: (ConnectionMilestone) -> Unit = {},
     /** 有新邀请但尚无法安全关联当前链路时，保活交由主控请求用户确认。 */
     private val unverifiedInvitePending: () -> Boolean = { false },
+    private val notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
 ) {
     /** 从 0x5703 + 0x4301 解析出的接收端信息。 */
     data class CarPlayEndpoint(
@@ -149,14 +150,25 @@ class Iap2SenderSession(
             }
     }
 
-    private val parser = Iap2Csm.Parser()
+    private val parser = Iap2ControlStream()
+    private val notifications = Iap2Notifications(notificationIdempotence)
+
+    private class SentRequest {
+        @Volatile
+        var sequence: Int? = null
+
+        fun matches(received: Iap2ControlStream.Message): Boolean {
+            val sent = sequence ?: return false
+            return sent == received.firstAcknowledgement && sent == received.lastAcknowledgement
+        }
+    }
 
     /** 链路终止原因（由 Iap2LinkChannel 填充），用于在上层记录有界重建的触发点。 */
     val linkTerminationReason: String?
         get() = channel.terminationReason
 
     /** 刚解析、尚未分类的帧（到达顺序）。 */
-    private val receivedFrames = ArrayDeque<Iap2Csm.Frame>()
+    private val receivedFrames = ArrayDeque<Iap2ControlStream.Message>()
 
     /**
      * [expectOrNull] 等待期间取到的「非预期」帧暂存区；[recvFrame] 优先从这里取。
@@ -166,7 +178,7 @@ class Iap2SenderSession(
      * （2026-10-18 实测：车机 bring-up 期间发 0x5000 StartNowPlayingUpdates，
      * 日志以 ~1000 行/秒刷屏直到等待超时）。
      */
-    private val pendingFrames = ArrayDeque<Iap2Csm.Frame>()
+    private val pendingFrames = ArrayDeque<Iap2ControlStream.Message>()
 
     /** 暂存区上限：车机订阅类消息可能在长等待期间持续到达，无上限会吃内存。 */
     private val maxPendingFrames = 256
@@ -183,6 +195,9 @@ class Iap2SenderSession(
 
     /** 0x4301 原始体是否已记录（每轮会话一次，避免周期补发刷屏）。 */
     private var startSessionRawLogged = false
+
+    /** 首条晚到的 0x4301 和同一报文的重发可以触发一次传输标识补发。 */
+    private var lastStartSessionForNotification: Iap2Csm.Frame? = null
 
     /** 0x4300 本轮是否已发（车机可收时会在凭据窗口内提前发，Phase 1 末尾幂等）。 */
     private var carPlayAvailabilitySent = false
@@ -202,6 +217,9 @@ class Iap2SenderSession(
 
     /** 识别帧是否真的带了接收清单（空清单与「未提供」必须区分）。 */
     private var receiveListDeclared = false
+
+    /** 0x4E0E 区分参数 7 缺席与空清单。Wi-Fi/EA 分派继续沿用原解码规则。 */
+    private var transportIdentifierDeclared: Boolean? = null
 
     private var receiverSignals = ReceiverProfile.Signals()
 
@@ -309,7 +327,11 @@ class Iap2SenderSession(
         runCatching { onMilestone(milestone) }
     }
 
-    fun run(timeoutMillis: Long = 60_000L): CarPlayEndpoint {
+    /** [allowIdentificationDowngrade] 只允许本次识别在明确的可选项拒绝后补问一次。 */
+    fun run(
+        timeoutMillis: Long = 60_000L,
+        allowIdentificationDowngrade: Boolean = false,
+    ): CarPlayEndpoint {
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
         if (!channel.awaitReady(remainingMillis(deadline))) {
             throw IOException("iAP2 链路协商超时")
@@ -318,8 +340,26 @@ class Iap2SenderSession(
         reached(ConnectionMilestone.BT_LINK)
 
         // ---- 识别 ----
-        send(Iap2MessageIds.START_IDENTIFICATION)
-        val identification = expect(Iap2MessageIds.IDENTIFICATION_INFORMATION, deadline)
+        val rejectionId = if (allowIdentificationDowngrade) Iap2MessageIds.IDENTIFICATION_REJECTED else null
+        val (identification, rejected) =
+            readAccessoryIdentification(
+                deadline,
+                request = { expires, retry ->
+                    if (allowIdentificationDowngrade && remainingMillis(expires) == 0L) throw IOException("等待 0x1d01 超时")
+                    val request = if (allowIdentificationDowngrade) SentRequest() else null
+                    send(Iap2MessageIds.START_IDENTIFICATION, request = request)
+                    expect(
+                        Iap2MessageIds.IDENTIFICATION_INFORMATION,
+                        expires,
+                        rejectionId,
+                        accept =
+                            request?.let { sent ->
+                                { received -> (!retry && received.frame.messageId != rejectionId) || sent.matches(received) }
+                            },
+                    )
+                },
+                log = log,
+            )
         logIdentification(identification)
         send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
         log("iap2 tx=0x1d02 identification-accepted")
@@ -328,7 +368,8 @@ class Iap2SenderSession(
         // EA 协议解析（启动时机见下方 MFi 完成后——2026-10-11 DiPlay 实测：
         // 认证前发 0xEA00 会让测试台状态机停摆，不再回 0xAA01；奥迪对此不敏感）
         val eaProtocols = parseEaProtocols(identification)
-        receiverSignals = receiverSignals.copy(externalAccessoryProtocols = eaProtocols.map { it.second }.toSet())
+        // 画像和 MFi 固定档位依据车机原始声明；本轮不启用某项 EA 不应改写身份或记忆键。
+        receiverSignals = receiverSignals.copy(externalAccessoryProtocols = eaProtocols.values.map { it.second }.toSet())
 
         // ---- MFi（跳过校验：0xAA05 自报成功）----
         val identityText = identityText(identification)
@@ -336,8 +377,10 @@ class Iap2SenderSession(
         if (legacyCar) {
             log("iap2 识别为真车系（$identityText）——MFi 首选 20B（真 iPhone 实录长度；32B 对真车处置不稳定）")
         }
-        send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
-        val certificate = expect(Iap2MessageIds.MFI_CERTIFICATE, deadline)
+        val certificateRequest = if (rejected != null) SentRequest() else null
+        send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE, request = certificateRequest)
+        val certificate = expect(Iap2MessageIds.MFI_CERTIFICATE, deadline, accept = certificateRequest?.let { it::matches })
+        if (rejected != null && !hasMfiPayload(certificate)) throw IOException("iAP2 识别降级后未收到有效的 0xaa01 证书载荷")
         log("iap2 rx=0xaa01 certificate bytes=${certificate.body.size}（跳过校验）")
         // 挑战长度按接收端身份选择（2026-10-11 奥迪字节级实测修正）：
         //  - 真车系（Audi/Delphi MIB 等）：**20B 首试**。真 iPhone 实录（carplay-wifi-extractor
@@ -345,7 +388,7 @@ class Iap2SenderSession(
         //    ACK 挑战帧后**整段静默**（不回 ACK、不回应答，会话变僵尸）——本日多轮实测，
         //    32B→20B 的会话全部卡死，20B→（记忆命中）的会话全部秒通。
         //  - 测试台 DiPlay（Carlinkit AuthV3 EC 身份）：**只接受精确 32B**，长度不符直接断链。
-        // 全部无应答也不中止——我们不校验签名（0xAA05 自报），由 0x5702 是否应答判定放行。
+        // 常规轮全部无应答时由 0x5702 判定放行；识别降级轮必须等到车机的挑战应答。
         val pinnedLength = ReceiverCompatibility.resolve(receiverSignals).pinnedMfiChallengeLength
         runMfiChallenge(
             deadline,
@@ -360,6 +403,7 @@ class Iap2SenderSession(
                     null
                 },
             pinnedLength = pinnedLength,
+            requireResponse = rejected != null,
         )
         send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
         log("iap2 tx=0xaa05 authentication-succeeded（自报）")
@@ -372,17 +416,28 @@ class Iap2SenderSession(
         // 奥迪 0x1D01 声明 de.audi.mmicconnectdatatransfer / com.audi.cpp.eadata0/1
         // 三个 EA 协议；触摸 HID 相关数据经 EA 会话。认证前发送会噎死 DiPlay（见上）。
         val startedEa = ArrayList<Pair<Int, String>>(eaProtocols.size)
-        for ((protocolId, name) in eaProtocols) {
+        val rejectedReceives = rejected?.accessoryReceives.orEmpty()
+        val rejectedSends = rejected?.accessorySends.orEmpty()
+        val declaresStop =
+            if (Iap2MessageIds.EA_CLOSE_SESSION in rejectedReceives) {
+                false
+            } else {
+                accessoryDeclaresReceive(Iap2MessageIds.EA_CLOSE_SESSION)
+            }
+        for ((fieldId, protocol) in eaProtocols) {
+            if (Iap2MessageIds.EA_OPEN_SESSION in rejectedReceives || (fieldId == 10 && rejected?.eaProtocolField == true)) continue
+            val (protocolId, name) = protocol
             sendFireAndForget(
                 Iap2MessageIds.EA_OPEN_SESSION,
                 eaSessionParams(protocolId, name),
             )
             startedEa += protocolId to name
-            eaStart = EaStart(startedEa.toList(), accessoryDeclaresReceive(Iap2MessageIds.EA_CLOSE_SESSION))
+            eaStart = EaStart(startedEa.toList(), declaresStop)
             log("iap2 tx=0xea00 startEASession protocol=$protocolId name=$name")
         }
         // EA 会话状态（0xEA03）：短窗口确认，避免挤占后续 0x5703 的等待时间。
-        if (eaProtocols.isNotEmpty() &&
+        if (startedEa.isNotEmpty() &&
+            Iap2MessageIds.EA_SESSION_STATUS !in rejectedSends &&
             accessoryDeclaresSend(Iap2MessageIds.EA_SESSION_STATUS) != false
         ) {
             val status =
@@ -401,7 +456,7 @@ class Iap2SenderSession(
         // ---- 订阅与 HID：0x6800 是可选步骤 ----
         // xcertplay 在订阅后发 StartHID；DiPlay 删掉了这一步（订阅完直接等 0x5702）。
         // 因此这里只短暂等待：收到 0x6800 就应答 0x6801，2 秒内没等到就直接继续。
-        awaitOptionalHid(deadline)
+        if (Iap2MessageIds.START_HID !in rejectedSends) awaitOptionalHid(deadline)
 
         // ---- WiFi 配置交换（两代协议）----
         // 旧协议（0x5702 → 0x5703）：手机请求，车机回 AP 明文。
@@ -474,11 +529,7 @@ class Iap2SenderSession(
                 eaProtocols.isEmpty() &&
                 !declaresAnyEaMessage()
         if (earlyTransportIdentifier) {
-            sendFireAndForget(
-                Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
-                Iap2Csm.string(0, bluetoothMac),
-                holdStopAndWaitSlot = true,
-            )
+            sendTransportIdentifier(holdStopAndWaitSlot = true)
             log("iap2 tx=0x4e0e 设备传输标识（纯旧协议车机声明可收，提前于 0x5702 发送）")
         }
         if (!legacyWifiExchange) {
@@ -525,6 +576,7 @@ class Iap2SenderSession(
                 }
                 var startSessionWhileWaiting = startSessionPending()
                 if (wifiConfiguration == null && channel.isAlive && !startSessionWhileWaiting) {
+                    if (earlyTransportIdentifier) sendTransportIdentifier(holdStopAndWaitSlot = true, retry = true)
                     send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                     log("iap2 0x5702 重发一次（首次仅链路 ACK）")
                     // 分片等待并检查 ctrl 邀请：帕萨特 2025（2026-10-31 23:50）入网后 26 秒即发邀请，
@@ -737,6 +789,7 @@ class Iap2SenderSession(
         }
         if (startSession != null) {
             logStartSessionRaw(startSession)
+            if (notificationIdempotence) lastStartSessionForNotification = startSession
             log(
                 "iap2 rx=0x4301 airPlayPort=${endpoint.airPlayPort} " +
                     "device=${endpoint.deviceIdentifier} publicKey=${endpoint.publicKey?.take(16)}… " +
@@ -749,10 +802,7 @@ class Iap2SenderSession(
         // 否则重传看门狗在 +20s 把整条蓝牙链路杀掉（EA 会话/触摸载体随之丢失）。
         if (!earlyTransportIdentifier) {
             sendBeforeHandoff(endpoint.hasCompleteWifiCredentials) {
-                sendFireAndForget(
-                    Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
-                    Iap2Csm.string(0, bluetoothMac),
-                )
+                sendTransportIdentifier()
             }
         }
         log("iap2 0x4e0d/0x4e0e/0x4300 —— Phase 1 完成：拿到热点凭据与（可能的）AirPlay 端点")
@@ -795,7 +845,7 @@ class Iap2SenderSession(
         var lastLoggedId = -1
         var repeatCount = 0
         while (true) {
-            val frame = recvFrame(30_000L)
+            val frame = recvFrame(30_000L)?.frame
             if (frame == null) {
                 if (!channel.isAlive) break
                 if (Thread.currentThread().isInterrupted) {
@@ -919,6 +969,16 @@ class Iap2SenderSession(
                     "——交给主控热更新端点/重试配对",
             )
         }
+        val firstLateOrRepeated = lastStartSessionForNotification == null || frame == lastStartSessionForNotification
+        if (notificationIdempotence) lastStartSessionForNotification = frame
+        if (notificationIdempotence && firstLateOrRepeated) {
+            try {
+                sendTransportIdentifier(retry = true)
+            } catch (error: IOException) {
+                // 可选补发失败仍把已收到的 Wi-Fi 端点交给主控。
+                log("iap2 0x4e0e 补发未入队：${error.message}")
+            }
+        }
         onEndpointUpdate?.invoke(endpoint)
     }
 
@@ -946,8 +1006,8 @@ class Iap2SenderSession(
      * 顺序**以按车机持久化的记忆为准**（[MfiLengthMemory]，基线只作冷启动与兜底）：
      * 2026-10-19 奥迪 MMI 3315 实测 20B 静默 6 秒、32B 0.64 秒应答——只靠基线
      * 「真车都 20B 优先」每次连接都白等 6 秒。优先上次成功的长度，连续断链后轮流探测其他长度。
-     * 全部无应答时不抛异常直接返回——我们跳过签名校验，由后续 0x5702 是否获得应答
-     * 判定对端是否放行（真车实测无应答后 0xaa05 仍可推进）。
+     * 常规轮全部无应答时由后续 0x5702 判定是否放行（真车实测无应答后 0xaa05 仍可推进）。
+     * 识别降级轮设置 [requireResponse]，证书和挑战应答都到达后才可发 0xAA05。
      */
     private fun runMfiChallenge(
         deadline: Long,
@@ -955,6 +1015,7 @@ class Iap2SenderSession(
         receiverKey: String?,
         /** 接收端策略固定的挑战长度：只发这一档，等 [MfiLengthMemory.KNOWN_GOOD_WINDOW_MS]。 */
         pinnedLength: Int? = null,
+        requireResponse: Boolean,
     ) {
         val baselineLengths =
             if (prefer20First) {
@@ -975,6 +1036,7 @@ class Iap2SenderSession(
             )
         }
         for ((position, size) in order.withIndex()) {
+            if (requireResponse && remainingMillis(deadline) == 0L) throw IOException("iAP2 识别降级后等待 MFi 应答超时")
             // 成功过的档位等足（车机芯片可能卡住数十秒），静默过的档位缩短窗口
             val baseWindow = windowOf[size] ?: MFI_ATTEMPTS.last().second
             val windowMillis =
@@ -984,7 +1046,8 @@ class Iap2SenderSession(
                     MfiLengthMemory.challengeWindow(size, memory, baseWindow, MFI_SILENT_RETRY_WINDOW_MS)
                 }
             val challenge = ByteArray(size).also(random::nextBytes)
-            send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
+            val request = if (requireResponse) SentRequest() else null
+            send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge), request = request)
             log("iap2 tx=0xaa02 challenge=${size}B（第 ${position + 1} 次，窗口 ${windowMillis}ms）")
             val window = minOf(System.nanoTime() + windowMillis * 1_000_000L, deadline)
             var gotResponse = false
@@ -992,8 +1055,8 @@ class Iap2SenderSession(
             while (true) {
                 val remaining = (window - System.nanoTime()) / 1_000_000L
                 if (remaining <= 0) break
-                val frame = recvFrame(remaining)
-                if (frame == null) {
+                val control = recvFrame(remaining)
+                if (control == null) {
                     if (!channel.isAlive) {
                         receiverKey?.let { MfiLengthMemory.recordLinkDrop(context, it, size) }
                         val reason = channel.terminationReason?.let { "：$it" }.orEmpty()
@@ -1001,13 +1064,17 @@ class Iap2SenderSession(
                     }
                     continue
                 }
+                val frame = control.frame
                 when (frame.messageId) {
                     Iap2MessageIds.MFI_RESPONSE -> {
+                        if (request != null && !request.matches(control)) continue
+                        if (requireResponse && !hasMfiPayload(frame)) throw IOException("iAP2 识别降级后未收到有效的 0xaa03 应答载荷")
                         log("iap2 rx=0xaa03 signature bytes=${frame.body.size}（跳过校验）")
                         gotResponse = true
                     }
 
                     Iap2MessageIds.MFI_AUTHENTICATION_FAILED -> {
+                        if (request != null && !request.matches(control)) continue
                         log("iap2 rx=0xaa04 挑战 ${size}B 被拒")
                         gotFailure = true
                     }
@@ -1032,10 +1099,11 @@ class Iap2SenderSession(
             }
             if (position < order.size - 1) {
                 log("iap2 MFi ${size}B 无应答，改用 ${order[position + 1]}B 重试")
-            } else {
+            } else if (!requireResponse) {
                 log("iap2 MFi 挑战全部无应答——跳过校验直接发 0xaa05（由 0x5702 判定车机是否放行）")
             }
         }
+        if (requireResponse) throw IOException("iAP2 识别降级后 MFi 挑战未获应答")
     }
 
     /** 设备状态问候只发一次；[force] = true 时再发一轮（0x5703 等待期间的补救）。 */
@@ -1048,7 +1116,11 @@ class Iap2SenderSession(
     private fun sendDeviceStateGreetings(force: Boolean = false) {
         if (greetingsSent && !force) return
         greetingsSent = true
-        send(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, Iap2Csm.u8(0, 1))
+        val wirelessUpdate =
+            notifications.sendWirelessAvailability(available = true) { body ->
+                send(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, body)
+                true
+            }
         send(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE, Iap2Csm.string(0, "zh-CN"))
         send(Iap2MessageIds.DEVICE_INFORMATION_UPDATE, Iap2Csm.string(0, deviceName))
         val epochSeconds = System.currentTimeMillis() / 1000L
@@ -1067,9 +1139,23 @@ class Iap2SenderSession(
             Iap2Csm.string(0, deviceUuid()),
         )
         log(
-            "iap2 tx=0x4e0d/0x4e0a/0x4e09/0x4e0b/0x4e0c 设备状态问候" +
+            "iap2 tx=${if (wirelessUpdate) "0x4e0d/" else ""}0x4e0a/0x4e09/0x4e0b/0x4e0c 设备状态问候" +
                 "（name=$deviceName mac=$bluetoothMac）",
         )
+    }
+
+    private fun sendTransportIdentifier(
+        holdStopAndWaitSlot: Boolean = false,
+        retry: Boolean = false,
+    ) {
+        val id = Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER
+        val declared = transportIdentifierDeclared
+        val queued =
+            notifications.sendTransportIdentifier(declared, retry) {
+                sendFireAndForget(id, Iap2Csm.string(0, bluetoothMac), holdStopAndWaitSlot)
+            }
+        if (queued && retry) log("iap2 tx=0x4e0e 本轮一次补发已入队")
+        if (!queued && !retry && declared == false) log("iap2 0x4e0e 已跳过（车机接收清单未列出）")
     }
 
     /**
@@ -1099,7 +1185,7 @@ class Iap2SenderSession(
     }
 
     /** 0x4301 是否已在等待旧协议凭据期间先行到达（暂存区里等后续消费）。 */
-    private fun startSessionPending(): Boolean = pendingFrames.any { it.messageId == Iap2MessageIds.CARPLAY_START_SESSION }
+    private fun startSessionPending(): Boolean = pendingFrames.any { it.frame.messageId == Iap2MessageIds.CARPLAY_START_SESSION }
 
     /**
      * 等 0x5703，但可被先行到达的 0x4301 提前结束（[stopOnStartSession]）。
@@ -1154,6 +1240,7 @@ class Iap2SenderSession(
     private fun send(
         messageId: Int,
         vararg body: ByteArray,
+        request: SentRequest? = null,
     ) {
         val joined =
             when (body.size) {
@@ -1166,7 +1253,11 @@ class Iap2SenderSession(
         var offset = 0
         while (offset < frame.size) {
             val end = minOf(offset + limit, frame.size)
-            if (!channel.sendControl(frame.copyOfRange(offset, end))) {
+            val onSent =
+                request?.takeIf { end == frame.size }?.let { sent ->
+                    { sequence: Int -> sent.sequence = sequence }
+                }
+            if (!channel.sendControl(frame.copyOfRange(offset, end), onSent = onSent)) {
                 throw IOException(sendFailureText(messageId))
             }
             offset = end
@@ -1269,8 +1360,10 @@ class Iap2SenderSession(
     private fun expect(
         messageId: Int,
         deadline: Long,
+        alternativeId: Int? = null,
+        accept: ((Iap2ControlStream.Message) -> Boolean)? = null,
     ): Iap2Csm.Frame =
-        expectOrNull(messageId, deadline)
+        expectOrNull(messageId, deadline, alternativeId, accept)
             ?: throw IOException("等待 0x${messageId.toString(16)} 超时")
 
     /**
@@ -1283,25 +1376,34 @@ class Iap2SenderSession(
     private fun expectOrNull(
         messageId: Int,
         deadlineNanos: Long,
+        alternativeId: Int? = null,
+        accept: ((Iap2ControlStream.Message) -> Boolean)? = null,
     ): Iap2Csm.Frame? {
-        pendingFrames.firstOrNull { it.messageId == messageId }?.let {
+        fun isExpected(control: Iap2ControlStream.Message): Boolean =
+            control.frame.messageId == messageId || control.frame.messageId == alternativeId
+        pendingFrames.firstOrNull { isExpected(it) && accept?.invoke(it) != false }?.let {
             pendingFrames.remove(it)
-            return it
+            return it.frame
         }
         while (true) {
             val remaining = (deadlineNanos - System.nanoTime()) / 1_000_000L
             if (remaining <= 0) return null
-            val frame = recvNewFrame(remaining)
-            if (frame == null) {
+            val control = recvNewFrame(remaining)
+            if (control == null) {
                 if (!channel.isAlive) return null
                 continue
             }
-            if (frame.messageId == messageId) return frame
+            val frame = control.frame
+            if (isExpected(control)) {
+                if (accept?.invoke(control) != false) return frame
+                log("iap2 rx=0x${frame.messageId.toString(16)} 识别降级轮应答未确认对应请求，丢弃")
+                continue
+            }
             log(
                 "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
                     "(${Iap2MessageIds.nameOf(frame.messageId)})，非预期，暂存待后续消费",
             )
-            pendingFrames += frame
+            pendingFrames += control
             if (pendingFrames.size > maxPendingFrames) {
                 pendingFrames.removeFirst()
                 if (!pendingOverflowLogged) {
@@ -1346,7 +1448,7 @@ class Iap2SenderSession(
      * 通用取帧（MFi 挑战 / HID 等待 / 保活泵）：优先消费暂存的非预期帧
      * （保持到达顺序：暂存 > 新解析），再读新帧。
      */
-    private fun recvFrame(timeoutMillis: Long): Iap2Csm.Frame? {
+    private fun recvFrame(timeoutMillis: Long): Iap2ControlStream.Message? {
         pendingFrames.firstOrNull()?.let {
             pendingFrames.removeFirst()
             return it
@@ -1355,17 +1457,15 @@ class Iap2SenderSession(
     }
 
     /** 只取新帧（先已解析队列、再读 socket）；绝不返回暂存区的帧。 */
-    private fun recvNewFrame(timeoutMillis: Long): Iap2Csm.Frame? {
+    private fun recvNewFrame(timeoutMillis: Long): Iap2ControlStream.Message? {
         receivedFrames.firstOrNull()?.let {
             receivedFrames.removeFirst()
             return it
         }
         if (timeoutMillis <= 0) return null
-        val bytes = channel.recvControl(timeoutMillis) ?: return null
-        val frames = parser.offer(bytes)
-        if (frames.isEmpty()) return null
-        frames.forEachIndexed { index, frame -> if (index > 0) receivedFrames += frame }
-        return frames.first()
+        val packet = channel.recvControlPacket(timeoutMillis) ?: return null
+        receivedFrames.addAll(parser.offer(packet.bytes, packet.acknowledgement))
+        return receivedFrames.removeFirstOrNull()
     }
 
     // ---- 解析 ----
@@ -1532,8 +1632,8 @@ class Iap2SenderSession(
      * 从 0x1D01 的 ExternalAccessoryProtocol 组件（参数组 10/11/12）解析 EA 协议：
      * 子参数 0 = 协议号（u8）、1 = 协议名。对照 DiPlay 同款构造（u8(0,index)+string(1,name)+u8(2,0)）。
      */
-    private fun parseEaProtocols(frame: Iap2Csm.Frame): List<Pair<Int, String>> {
-        val out = ArrayList<Pair<Int, String>>()
+    private fun parseEaProtocols(frame: Iap2Csm.Frame): Map<Int, Pair<Int, String>> {
+        val out = linkedMapOf<Int, Pair<Int, String>>()
         val params = Iap2Csm.parseParams(frame.body).associateBy { it.id }
         for (groupId in intArrayOf(10, 11, 12)) {
             val value = params[groupId]?.value ?: continue
@@ -1545,7 +1645,7 @@ class Iap2SenderSession(
                     ?.toInt()
                     ?.and(0xFF) ?: continue
             val name = sub[1]?.value?.asStringOrEmpty() ?: "?"
-            out += protocolId to name
+            out[groupId] = protocolId to name
             log("iap2 0x1d01 EA 组件[$groupId] protocol=$protocolId name=$name")
         }
         return out
@@ -1561,6 +1661,7 @@ class Iap2SenderSession(
         // 参 7（它可接收）直接告诉我们它是否认可 0x4300 —— 真车排查的关键证据。
         val sends = params[6]?.value?.asU16List()
         val receives = params[7]?.value?.asU16List()
+        transportIdentifierDeclared = params[7]?.let { Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER in receives.orEmpty() }
         receiverSignals =
             ReceiverProfile.Signals(
                 name = name,
@@ -1619,7 +1720,7 @@ class Iap2SenderSession(
                         .handshake(
                             receiverBinding,
                             receiverSignals.copy(
-                                externalAccessoryProtocols = parseEaProtocols(frame).map { it.second }.toSet(),
+                                externalAccessoryProtocols = parseEaProtocols(frame).values.map { it.second }.toSet(),
                             ),
                         )?.let(MfiLengthMemory::receiverKey)
                 } else {

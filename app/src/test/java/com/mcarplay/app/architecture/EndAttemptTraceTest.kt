@@ -47,6 +47,14 @@ class EndAttemptTraceTest {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/StreamPipeline.kt").readText()).code
     }
 
+    private val planFactory: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptScreenPlanFactory.kt").readText()).code
+    }
+
+    private val mediaStartup: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptMediaStartup.kt").readText()).code
+    }
+
     private val runner: String by lazy {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
     }
@@ -675,17 +683,38 @@ class EndAttemptTraceTest {
         requireOrder(pipeline, "fun newScreenSender(", "plan.hooks.onEnded(created)", "回调挂在 newScreenSender")
         requireContains(pipeline, "internal interface ScreenSenderHooks", "发送端回调必须经窄端口注入")
         requireContains(controller, "VideoEndedHandling(", "onEnded 收尾 helper 已接入")
-        val callback = normalize(function(controller, "onEnded"))
-        requireContains(callback, "videoEndedHandling.handle(", "onEnded 直接委托 helper")
+        val callback = normalize(function(planFactory, "onEnded"))
+        requireContains(callback, "port.handleVideoEnded(", "onEnded 直接委托 port")
         requireContains(callback, "override val senderIdentity: () -> VideoSender = { sender }", "延迟读取真实 sender 身份")
-        requireContains(callback, "override val carLifeBinding: () -> CarLifeSession? = { carLife }", "延迟读取真实 CarLife 绑定")
+        requireContains(callback, "override val carLifeBinding: () -> CarLifeSession? = { port.carLife() }", "延迟读取真实 CarLife 绑定")
         requireContains(
             callback,
             "override val mediaObservation: () -> Any? = { client.currentEndpoint.observation }",
             "延迟读取当前端点观测",
         )
-        requireContains(callback, "override val attempt: String = diagnosticAttempt", "透传诊断 attempt")
-        requireContains(callback, "override val peerAddress: String? = peerAddress", "透传对端地址")
+        requireContains(callback, "override val attempt: String = attempt.diagnosticAttempt", "透传诊断 attempt")
+        requireContains(callback, "override val peerAddress: String? = attempt.input.peerAddress", "透传对端地址")
+        val normalizedController = normalize(controller)
+        requireContains(
+            normalizedController,
+            "override fun carLife(): CarLifeSession? = carLife()",
+            "Controller 端口活读本轮 CarLife 绑定",
+        )
+        requireContains(
+            normalizedController,
+            "override fun handleVideoEnded(capture: VideoEndCapture<VideoSender, CarLifeSession>) {",
+            "Controller 端口包含视频结束收尾",
+        )
+        requireContains(
+            normalizedController,
+            "videoEndedHandling.handle(capture)",
+            "Controller 端口把 VideoEndCapture 转发给 helper",
+        )
+        requireContains(
+            normalizedController,
+            "finishUsbMediaBench(usb, DiagnosticCode.VIDEO_CLOSED)",
+            "USB 会话在视频结束后释放 root 资源",
+        )
         val adapter = constructorCall(controller, "VideoEndedHandling")
         requireContains(
             adapter,
@@ -950,8 +979,9 @@ class EndAttemptTraceTest {
         )
         requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-cancel 默认参数")
         requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-hack 默认参数")
-        val recordScope = lambdaAfter(endpointBody, "if (!client.record())")
-        requireContains(recordScope, "failMediaStartup(DiagnosticCode.SETUP_FAILED)", "record 失败委托 failMediaStartup")
+        val recordScope = lambdaAfter(mediaStartup, "if (!client.record())")
+        requireContains(recordScope, "port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)", "record 失败委托 port.failMediaStartup")
+        requireContains(normalize(controller), "failMediaStartup(code, detail)", "Controller 端口转发 failMediaStartup")
     }
 
     @Test

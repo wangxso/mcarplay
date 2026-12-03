@@ -89,6 +89,8 @@ class InMemoryDuplexStream(
 class VirtualIap2Receiver(
     val config: Config = Config(),
 ) : Closeable {
+    enum class MfiResponseTiming { WHOLE, FRAGMENTED, EARLY_PREFIX, EARLY_PREFIX_WITH_FUTURE_ACK, RACE_EARLY_PREFIX_FUTURE_ACK }
+
     enum class AckMode {
         ALL,
         NONE,
@@ -109,6 +111,7 @@ class VirtualIap2Receiver(
         val initialPeerSequence: Int = 50,
         val extraSynSequences: List<Int> = emptyList(),
         val ackMode: AckMode = AckMode.ALL,
+        val dropFirstTransportIdentifier: Boolean = false,
         val name: String = "VirtualHU",
         val model: String = "TestModel",
         val manufacturer: String = "TestOEM",
@@ -119,7 +122,8 @@ class VirtualIap2Receiver(
                 Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION,
                 Iap2MessageIds.CARPLAY_START_SESSION,
             ),
-        val receiveIds: IntArray =
+        /** null omits identification parameter 7; an empty array declares an empty list. */
+        val receiveIds: IntArray? =
             intArrayOf(
                 Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION,
                 Iap2MessageIds.CARPLAY_AVAILABILITY,
@@ -132,11 +136,14 @@ class VirtualIap2Receiver(
         val mfiAcceptedLengths: Set<Int> = setOf(20, 32, 16),
         val mfiRejectedLengths: Set<Int> = emptySet(),
         val mfiSilentLengths: Set<Int> = emptySet(),
+        val answerMfiCertificate: Boolean = true,
+        val mfiResponseTiming: MfiResponseTiming = MfiResponseTiming.WHOLE,
         val wifiSsid: String = "VirtualCar-5G",
         val wifiPassphrase: String = "VirtualPass123",
         val wifiChannel: Int = 149,
         val wifiSecurity: Int = 2,
         val answerWifi5702: Boolean = true,
+        val wifiRequiresTransportIdentifier: Boolean = false,
         val sendStartSession4301: Boolean = true,
         val airPlayPort: Int = 7000,
         val airPlayIp: String = "192.168.50.1",
@@ -144,22 +151,28 @@ class VirtualIap2Receiver(
         val deviceIdentifier: String = "AA:BB:CC:DD:EE:FF",
         val publicKey: String = "0123456789abcdef0123456789abcdef",
         val dropLinkAfterCsmId: Int? = null,
+        /** 每次收到 0x1D00 后依次发送的帧；空项表示静默，脚本用尽后恢复常规身份应答。 */
+        val identificationReplies: List<List<Iap2Csm.Frame>> = emptyList(),
+        val sendHidAfterAuthentication: Boolean = false,
     )
 
     private val lock = Any()
     private val rxStream = ByteArrayOutputStream()
     private val csmParser = Iap2Csm.Parser()
     private val startedAtMs = System.nanoTime() / 1_000_000L
+    private val mfiResponse = Iap2Csm.encode(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.param(0, ByteArray(64) { (it * 3).toByte() }))
 
     private var peerSeq = config.initialPeerSequence
     private var lastReceivedPhoneSeq = 0
     private var handshakeStarted = false
     private var extraSynIndex = 0
+    private var identificationRequests = 0
     private var controlSessionId =
         config.syncPayload.sessions
             .firstOrNull { it.kind == 0 }
             ?.id ?: Iap2LinkEngine.SESSION_CONTROL
     private var closed = false
+    private var transportIdentifierDropped = false
 
     private val _receivedCsmIds = ArrayList<Int>()
     private val _mfiChallengeLengths = ArrayList<Int>()
@@ -192,10 +205,10 @@ class VirtualIap2Receiver(
     }
 
     /** Injects a late 0x4301 CarPlayStartSession frame while the link is active (e.g. during keep-alive). */
-    fun pushLateStartSession() {
+    fun pushLateStartSession(airPlayPort: Int = config.airPlayPort) {
         synchronized(lock) {
             if (closed) return
-            sendCsmLocked(Iap2MessageIds.CARPLAY_START_SESSION, buildStartSession4301Body())
+            sendCsmLocked(Iap2MessageIds.CARPLAY_START_SESSION, buildStartSession4301Body(airPlayPort))
             startSessionSentCount++
         }
     }
@@ -333,9 +346,13 @@ class VirtualIap2Receiver(
             return
         }
         if (frame.isData) {
-            lastReceivedPhoneSeq = frame.sequence
             val frames = csmParser.offer(frame.payload!!)
             val contains4E0E = frames.any { it.messageId == Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER }
+            if (contains4E0E && config.dropFirstTransportIdentifier && !transportIdentifierDropped) {
+                transportIdentifierDropped = true
+                return // On the wire, but neither acknowledged nor delivered to the accessory.
+            }
+            lastReceivedPhoneSeq = frame.sequence
             val shouldAck =
                 when (config.ackMode) {
                     AckMode.ALL -> true
@@ -361,19 +378,25 @@ class VirtualIap2Receiver(
         }
         when (frame.messageId) {
             Iap2MessageIds.START_IDENTIFICATION -> {
-                if (config.sendIdentificationRejected) {
-                    sendCsmLocked(Iap2MessageIds.IDENTIFICATION_REJECTED)
-                    if (config.closeOnIdentificationRejected) {
+                val replies =
+                    config.identificationReplies.getOrNull(identificationRequests++)
+                        ?: if (config.sendIdentificationRejected) {
+                            listOf(Iap2Csm.Frame(Iap2MessageIds.IDENTIFICATION_REJECTED, ByteArray(0)))
+                        } else {
+                            listOf(Iap2Csm.Frame(Iap2MessageIds.IDENTIFICATION_INFORMATION, buildIdentInfoBody()))
+                        }
+                for (reply in replies) {
+                    sendCsmLocked(reply.messageId, reply.body)
+                    if (reply.messageId == Iap2MessageIds.IDENTIFICATION_REJECTED && config.closeOnIdentificationRejected) {
                         closed = true
                         stream.feedEof()
+                        return
                     }
-                } else {
-                    sendCsmLocked(Iap2MessageIds.IDENTIFICATION_INFORMATION, buildIdentInfoBody())
                 }
             }
 
             Iap2MessageIds.MFI_REQUEST_CERTIFICATE -> {
-                sendCsmLocked(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
+                if (config.answerMfiCertificate) sendMfiCertificateLocked()
             }
 
             Iap2MessageIds.MFI_REQUEST_CHALLENGE -> {
@@ -388,13 +411,16 @@ class VirtualIap2Receiver(
                     challengeLen in config.mfiSilentLengths -> Unit
                     challengeLen in config.mfiRejectedLengths || challengeLen !in config.mfiAcceptedLengths ->
                         sendCsmLocked(Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
-                    else ->
-                        sendCsmLocked(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.param(0, ByteArray(64) { (it * 3).toByte() }))
+                    else -> sendMfiResponseLocked()
                 }
             }
 
+            Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED -> {
+                if (config.sendHidAfterAuthentication) sendCsmLocked(Iap2MessageIds.START_HID, Iap2Csm.u16(0, 0))
+            }
+
             Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION -> {
-                if (config.answerWifi5702) {
+                if (config.answerWifi5702 && (!config.wifiRequiresTransportIdentifier || transportIdentifierCount > 0)) {
                     sendCsmLocked(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION, buildWifiConfig5703Body())
                 }
             }
@@ -448,14 +474,61 @@ class VirtualIap2Receiver(
     private fun sendCsmLocked(
         messageId: Int,
         body: ByteArray = ByteArray(0),
-    ) {
+    ) = sendControlPayloadLocked(Iap2Csm.encode(messageId, body))
+
+    private fun sendMfiCertificateLocked() {
+        val certificate = Iap2Csm.encode(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
+        val prefixAck =
+            when (config.mfiResponseTiming) {
+                MfiResponseTiming.EARLY_PREFIX -> lastReceivedPhoneSeq
+                MfiResponseTiming.EARLY_PREFIX_WITH_FUTURE_ACK -> (lastReceivedPhoneSeq + 1) and 0xFF
+                MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK -> (lastReceivedPhoneSeq + 1) and 0xFF
+                else -> null
+            }
+        val wire = encodeControlPayloadLocked(certificate, lastReceivedPhoneSeq)
+        if (prefixAck == null) {
+            stream.feed(wire)
+            return
+        }
+        val prefixLength = if (config.mfiResponseTiming == MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK) 5 else 3
+        val prefix = encodeControlPayloadLocked(mfiResponse.copyOfRange(0, prefixLength), prefixAck)
+        if (config.mfiResponseTiming == MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK) {
+            // 第 7 个原始字节包含 ACK；测试可在读到它后暂停、让 challenge 先发出，再继续解析。
+            stream.feed(wire)
+            stream.feed(prefix.copyOfRange(0, 7))
+            stream.feed(prefix.copyOfRange(7, prefix.size))
+        } else {
+            // 保证证书和提前的前缀一起读入，测试前缀出现时挑战仍未发送。
+            stream.feed(wire + prefix)
+        }
+    }
+
+    private fun sendMfiResponseLocked() {
+        when (config.mfiResponseTiming) {
+            MfiResponseTiming.WHOLE -> sendControlPayloadLocked(mfiResponse)
+            MfiResponseTiming.FRAGMENTED -> {
+                sendControlPayloadLocked(mfiResponse.copyOfRange(0, 3))
+                sendControlPayloadLocked(mfiResponse.copyOfRange(3, mfiResponse.size))
+            }
+            MfiResponseTiming.EARLY_PREFIX, MfiResponseTiming.EARLY_PREFIX_WITH_FUTURE_ACK ->
+                sendControlPayloadLocked(mfiResponse.copyOfRange(3, mfiResponse.size))
+            MfiResponseTiming.RACE_EARLY_PREFIX_FUTURE_ACK ->
+                sendControlPayloadLocked(mfiResponse.copyOfRange(5, mfiResponse.size))
+        }
+    }
+
+    private fun sendControlPayloadLocked(payload: ByteArray) = stream.feed(encodeControlPayloadLocked(payload, lastReceivedPhoneSeq))
+
+    private fun encodeControlPayloadLocked(
+        payload: ByteArray,
+        acknowledgement: Int,
+    ): ByteArray {
         peerSeq = (peerSeq + 1) and 0xFF
-        val payload = Iap2Csm.encode(messageId, body)
-        val raw = Iap2WireCodec.encodeData(peerSeq, lastReceivedPhoneSeq, controlSessionId, payload)
+        val raw = Iap2WireCodec.encodeData(peerSeq, acknowledgement, controlSessionId, payload)
         Iap2WireCodec.parseWireStream(raw).second.forEach {
             recordWireFrameLocked(ProtocolTranscript.Direction.TX, it)
         }
-        stream.feed(raw)
+        return raw
     }
 
     private fun buildIdentInfoBody(): ByteArray {
@@ -465,12 +538,11 @@ class VirtualIap2Receiver(
         out.write(Iap2Csm.string(2, config.manufacturer))
         out.write(Iap2Csm.string(3, config.serialNumber))
         out.write(Iap2Csm.string(4, config.firmwareVersion))
+        out.write(Iap2Csm.string(5, "1.0"))
         if (config.sendIds.isNotEmpty()) {
             out.write(Iap2Csm.u16List(6, config.sendIds))
         }
-        if (config.receiveIds.isNotEmpty()) {
-            out.write(Iap2Csm.u16List(7, config.receiveIds))
-        }
+        config.receiveIds?.let { out.write(Iap2Csm.u16List(7, it)) }
         config.eaProtocols.forEachIndexed { index, (id, protocolName) ->
             out.write(Iap2Csm.group(10 + index, Iap2Csm.u8(0, id), Iap2Csm.string(1, protocolName)))
         }
@@ -483,7 +555,7 @@ class VirtualIap2Receiver(
             Iap2Csm.u8(3, config.wifiSecurity) +
             Iap2Csm.u8(4, config.wifiChannel)
 
-    private fun buildStartSession4301Body(): ByteArray =
+    private fun buildStartSession4301Body(airPlayPort: Int = config.airPlayPort): ByteArray =
         Iap2Csm.group(
             1,
             Iap2Csm.string(0, config.wifiSsid),
@@ -492,7 +564,7 @@ class VirtualIap2Receiver(
             Iap2Csm.string(3, config.airPlayIp),
             Iap2Csm.u8(4, config.wifiSecurity),
         ) +
-            Iap2Csm.u32(2, config.airPlayPort.toLong()) +
+            Iap2Csm.u32(2, airPlayPort.toLong()) +
             Iap2Csm.string(3, config.deviceIdentifier) +
             Iap2Csm.string(4, config.publicKey) +
             Iap2Csm.string(5, config.sourceVersion)

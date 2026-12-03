@@ -1,9 +1,12 @@
 package com.mcarplay.app.airplay
 
 import android.content.Context
+import com.mcarplay.app.iap2.Iap2ControlStream
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
+import com.mcarplay.app.iap2.Iap2LinkPacket
 import com.mcarplay.app.iap2.Iap2MessageIds
+import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.MfiLengthMemory
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.input.ConsumerKeys
@@ -46,13 +49,46 @@ class VirtualIap2Link(
     private val mfiContext: Context? = null,
     /** 时钟（单测可注入）。 */
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    /** true 表示控制 iAP 写回调在返回前已同步交给传输层；异步 POST 路径必须保持 false。 */
+    private val controlIapOutputIsSynchronous: Boolean = false,
+    notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
 ) {
+    private val notifications = Iap2Notifications(notificationIdempotence)
     private val lock = Any()
     private val engine = Iap2LinkEngine()
-    private val parser = Iap2Csm.Parser()
+    private var invalidCsmLengthLogged = false
+    private val parser =
+        Iap2ControlStream(
+            Iap2Csm.Parser { length ->
+                if (!invalidCsmLengthLogged) {
+                    invalidCsmLengthLogged = true
+                    log("IAPLINK: 丢弃非法 CSM 长度 $length（含头应为 ${Iap2Csm.HEADER_BYTES}..${Iap2Csm.MAX_FRAME_BYTES}）")
+                }
+            },
+        )
     private var frameCount = 0
     private var eaCount = 0
     private var started = false
+
+    /** 受控台架启用：只在原本要发的首条挑战超限、且有单帧后备档位时试探一次。 */
+    @Volatile
+    internal var probeOversizedCsm: Boolean = CSM_REASSEMBLY_PROBE_ENABLED
+
+    @Volatile
+    internal var beforeInboundFeed: ((ByteArray) -> Unit)? = null
+
+    private enum class CsmReassembly { UNKNOWN, PROBING, CONFIRMED, SINGLE_PACKET }
+
+    private var csmReassembly = CsmReassembly.UNKNOWN
+    private var csmProbeLastSequence: Int? = null
+    private var csmProbeTailFlushed = false
+
+    private data class DeferredCsm(
+        val frame: ByteArray,
+        val optional: Boolean,
+    )
+
+    private val deferredCsms = ArrayDeque<DeferredCsm>()
 
     // ---- DiPlay 隧道路径状态 ----
     private var tunnelCsmStarted = false
@@ -284,6 +320,8 @@ class VirtualIap2Link(
 
     /** 车机链路字节入口（事件通道 iAPSendMessage 的 data）。 */
     fun onCarBytes(bytes: ByteArray) {
+        val sentSequenceAtArrival = engine.sentSequenceAtWireSnapshot()
+        beforeInboundFeed?.invoke(bytes)
         synchronized(lock) {
             // 隧道存在时切换「回显先行」协商语义（DiPlay 对端引擎硬性期望）
             engine.echoFirst = tunnelWriter() != null
@@ -355,7 +393,7 @@ class VirtualIap2Link(
                     return
                 }
             }
-            engine.feed(bytes, System.nanoTime() / 1_000_000L)
+            engine.feed(bytes, System.nanoTime() / 1_000_000L, sentSequenceAtArrival)
             drainLocked()
         }
     }
@@ -422,6 +460,9 @@ class VirtualIap2Link(
                 pendingEchoFlush = false
             }
         }
+        if (csmReassembly == CsmReassembly.PROBING && tunnel == null && csmProbeLastSequence != null) {
+            csmProbeTailFlushed = true
+        }
     }
 
     private fun drainLocked() {
@@ -429,11 +470,12 @@ class VirtualIap2Link(
             when (val event = engine.pollEvent()) {
                 null -> break
                 is Iap2LinkEngine.Event.Control ->
-                    handleFrameLocked(event.bytes)
+                    handleFrameLocked(event.bytes, event.acknowledgement)
 
                 is Iap2LinkEngine.Event.Dead -> {
+                    deferredCsms.clear()
                     val pendingLength = mfiCurrentLength
-                    if (!mfiFinished && pendingLength > 0 && pinnedMfiLength == null) {
+                    if (!mfiFinished && pendingLength > 0 && pinnedMfiLength == null && csmReassembly != CsmReassembly.PROBING) {
                         mfiIdentity?.let {
                             MfiLengthMemory.recordHardRejected(mfiContext, it, pendingLength)
                         }
@@ -453,6 +495,12 @@ class VirtualIap2Link(
         flushOutputLocked()
         maybeStartControlCsmLocked()
         checkMfiTimeoutLocked()
+        if (csmReassembly != CsmReassembly.PROBING) {
+            while (!engine.isDead && deferredCsms.isNotEmpty()) {
+                val next = deferredCsms.removeFirst()
+                enqueueCsmLocked(next.frame, next.optional)
+            }
+        }
         flushOutputLocked()
     }
 
@@ -471,6 +519,7 @@ class VirtualIap2Link(
         if (nowMillis() - mfiChallengeSentAtMs < mfiWindowMillis) return
         val failed = mfiCurrentLength
         // 固定长度或不可识别车机身份不做学习：既不让一次挂起污染顺序，也不制造 "unknown" 跨设备碰撞
+        if (fallBackFromCsmProbeLocked("等待控制会话应答超时")) return
         if (pinnedMfiLength == null) {
             mfiIdentity?.let { MfiLengthMemory.recordSilent(mfiContext, it, failed) }
         }
@@ -498,7 +547,31 @@ class VirtualIap2Link(
                 )
             }
         }
+        val limit = controlPayloadLimit()
+        if (
+            mfiPosition == -1 &&
+            pinnedMfiLength == null &&
+            csmReassembly == CsmReassembly.UNKNOWN &&
+            (!controlIapOutputIsSynchronous || !probeOversizedCsm) &&
+            mib3Armed &&
+            mib3Identified &&
+            tunnelWriter() == null &&
+            mfiOrder.any { it + CHALLENGE_OVERHEAD > limit } &&
+            mfiOrder.any { it + CHALLENGE_OVERHEAD <= limit }
+        ) {
+            mfiOrder = mfiOrder.filter { it + CHALLENGE_OVERHEAD <= limit }
+            csmReassembly = CsmReassembly.SINGLE_PACKET
+            log("IAPLINK: 未启用可确认的 CSM 分段探测，跳过超限 MFi 档位，改用单帧挑战")
+        }
         mfiPosition += 1
+        if (csmReassembly == CsmReassembly.SINGLE_PACKET) {
+            while (mfiPosition < mfiOrder.size && mfiOrder[mfiPosition] + CHALLENGE_OVERHEAD > limit) mfiPosition++
+            if (mfiPosition >= mfiOrder.size) {
+                log("IAPLINK: 分片探测的单帧后备挑战已耗尽，结束虚拟链路")
+                engine.feedEof()
+                return
+            }
+        }
         if (mfiPosition >= mfiOrder.size) {
             log("IAPLINK: 隧道 MFi 挑战全部无应答——跳过校验直接 0xaa05（由车机后续行为判定）")
             mfiFinished = true
@@ -552,7 +625,10 @@ class VirtualIap2Link(
         synchronized(lock) {
             val controlSessionUp = tunnelCsmStarted || eventCsmStarted || mib3CsmStarted
             if (engine.state != Iap2LinkEngine.State.NORMAL || !controlSessionUp) return@synchronized false
-            sendCsmLocked(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, Iap2Csm.u8(0, 0))
+            notifications.sendWirelessAvailability(available = false) { body ->
+                sendCsmLocked(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, body)
+                !engine.isDead
+            }
             flushOutputLocked()
             true
         }
@@ -561,19 +637,21 @@ class VirtualIap2Link(
     private fun sendCsmLocked(
         messageId: Int,
         body: ByteArray = ByteArray(0),
-    ) {
+        optional: Boolean = false,
+    ): Boolean {
         val frame = Iap2Csm.encode(messageId, body)
-        val ok = engine.sendControl(frame, System.nanoTime() / 1_000_000L)
+        val ok = enqueueCsmLocked(frame, optional, challenge = messageId == Iap2MessageIds.MFI_REQUEST_CHALLENGE)
         log(
             "IAPLINK: 隧道 tx 0x${messageId.toString(16)} " +
                 "(${Iap2MessageIds.nameOf(messageId)}) ${frame.size}B ok=$ok",
         )
+        return ok
     }
 
     /** 直接投递完整 CSM 帧（Frida 抓的逐字节常量，勿重新编码）。 */
-    private fun sendRawCsmLocked(frame: ByteArray) {
-        val ok = engine.sendControl(frame, System.nanoTime() / 1_000_000L)
-        // CSM 帧布局：FF 5A [len:2] [msgId:2] …——消息号在 [4..5]，[2..3] 是载荷长度。
+    private fun sendRawCsmLocked(frame: ByteArray): Boolean {
+        val ok = enqueueCsmLocked(frame, optional = true)
+        // CSM 帧布局：40 40 [len:2] [msgId:2] …——消息号在 [4..5]，[2..3] 是含头总长。
         // 曾误取 [2..3]，日志把 0xFFFA 打成 0x32、0xFFF0 打成 0x0E、0x4158 打成 0x64
         // （长度值），排查时极易被带偏（2026-10-23 实际误导过一轮）。
         val messageId = ((frame[4].toInt() and 0xFF) shl 8) or (frame[5].toInt() and 0xFF)
@@ -581,6 +659,94 @@ class VirtualIap2Link(
             "IAPLINK: 隧道 tx 0x${messageId.toString(16)} " +
                 "(${Iap2MessageIds.nameOf(messageId)}) ${frame.size}B raw ok=$ok",
         )
+        return ok
+    }
+
+    private fun controlPayloadLimit(): Int =
+        (engine.peerSynchronization?.maxLength ?: Iap2Csm.MAX_FRAME_BYTES) - Iap2LinkPacket.HEADER_BYTES - Iap2LinkPacket.CHECKSUM_BYTES
+
+    /** 只在该链路已有能单帧发送的后备挑战时才开始探测。失败原因不写入车机长度记忆。 */
+    private fun fallBackFromCsmProbeLocked(reason: String): Boolean {
+        if (csmReassembly != CsmReassembly.PROBING) return false
+        csmReassembly = CsmReassembly.SINGLE_PACKET
+        mfiCurrentLength = 0
+        if (peerAcknowledgedCsmProbeLocked()) {
+            log("IAPLINK: 分片挑战$reason，改用单帧挑战")
+            startNextMfiChallengeLocked()
+        } else {
+            // 末片未确认时，后备 CSM 的字节可能被接在半条挑战里。
+            log("IAPLINK: 分片挑战$reason，链路未确认末片，结束虚拟链路")
+            engine.feedEof()
+        }
+        return true
+    }
+
+    private fun peerAcknowledgedCsmProbeLocked(): Boolean =
+        csmProbeTailFlushed && csmProbeLastSequence?.let(engine::hasPeerAcknowledgedControl) == true
+
+    private fun isCsmProbeReplyLocked(message: Iap2ControlStream.Message): Boolean {
+        val tailSequence = csmProbeLastSequence ?: return false
+        val firstAcknowledgement = message.firstAcknowledgement ?: return false
+        val lastAcknowledgement = message.lastAcknowledgement ?: return false
+        if (!peerAcknowledgedCsmProbeLocked()) return false
+        // 两端分片都要确认挑战末片，避免把早到的应答前缀或同批次的旧应答当成探测结果。
+        return ((firstAcknowledgement - tailSequence) and 0xFF) < 0x80 &&
+            ((lastAcknowledgement - tailSequence) and 0xFF) < 0x80 &&
+            engine.hasPeerAcknowledgedControl(lastAcknowledgement)
+    }
+
+    /** 锁内排完同一 CSM 的所有链路载荷；每段的序号、ACK 与重传仍由链路引擎管理。 */
+    private fun enqueueCsmLocked(
+        frame: ByteArray,
+        optional: Boolean,
+        challenge: Boolean = false,
+    ): Boolean {
+        if (csmReassembly == CsmReassembly.PROBING) {
+            // 链路 ACK 仍由引擎正常发送。探测结束前，新 CSM 的字节不能进入未确认的挑战流。
+            if (deferredCsms.size == MAX_DEFERRED_CSMS) {
+                log("IAPLINK: 分片探测期间暂缓的 CSM 已达上限，结束虚拟链路")
+                engine.feedEof()
+                return false
+            }
+            deferredCsms += DeferredCsm(frame, optional)
+            return true
+        }
+        val now = System.nanoTime() / 1_000_000L
+        val limit = controlPayloadLimit()
+        if (frame.size <= limit || limit < MIN_FRAGMENT_PAYLOAD) return engine.sendControl(frame, now)
+        var probing = false
+        if (csmReassembly != CsmReassembly.CONFIRMED || tunnelWriter() != null) {
+            val canProbe =
+                challenge &&
+                    probeOversizedCsm &&
+                    controlIapOutputIsSynchronous &&
+                    csmReassembly == CsmReassembly.UNKNOWN &&
+                    mib3Identified &&
+                    mib3AuthStage in 1..2 &&
+                    mfiPosition == 0 &&
+                    tunnelWriter() == null &&
+                    mfiOrder.drop(1).any { it + CHALLENGE_OVERHEAD <= limit }
+            if (!canProbe) {
+                log("IAPLINK: 对端出向 CSM 重组未确认，消息 ${frame.size}B 超过单帧载荷 ${limit}B")
+                return !optional && engine.sendControl(frame, now)
+            }
+            csmReassembly = CsmReassembly.PROBING
+            probing = true
+            log("IAPLINK: 首条挑战超限，试探出向 CSM 重组（${frame.size}B，单帧 ${limit}B）")
+        }
+        var offset = 0
+        while (offset < frame.size) {
+            val end = minOf(offset + limit, frame.size)
+            val onSent: ((Int) -> Unit)? =
+                if (probing && end == frame.size) {
+                    { sequence -> csmProbeLastSequence = sequence }
+                } else {
+                    null
+                }
+            if (!engine.sendControl(frame.copyOfRange(offset, end), now, onSent = onSent)) return false
+            offset = end
+        }
+        return true
     }
 
     /**
@@ -591,7 +757,8 @@ class VirtualIap2Link(
      * 0xEA02（requestAppLaunch）/0xA101（VehicleStatus）/0xFFFB（PASCD 定位样本 ~1Hz）
      * 只链路 ACK（引擎自动）——**0xFFFB 漏 ACK 车机同样 ~10s 后关控制通道**（Frida 结论）。
      */
-    private fun maybeRespondControlCsmLocked(frame: Iap2Csm.Frame) {
+    private fun maybeRespondControlCsmLocked(message: Iap2ControlStream.Message) {
+        val frame = message.frame
         val onTunnel = tunnelWriter() != null
         // 车机发起方形态复用 MIB3 那套识别/MFi 骨架（出站同样走控制通道）
         val mib3 = (mib3Armed || eventLinkArmed) && !onTunnel
@@ -656,6 +823,10 @@ class VirtualIap2Link(
 
             ids.MFI_AUTHENTICATION_FAILED -> {
                 if (!mib3 || mfiFinished) return
+                if (csmReassembly == CsmReassembly.PROBING) {
+                    if (isCsmProbeReplyLocked(message)) fallBackFromCsmProbeLocked("收到 0xaa04")
+                    return
+                }
                 mfiIdentity?.let { MfiLengthMemory.recordRejected(mfiContext, it, mfiCurrentLength) }
                 log("IAPLINK: 隧道 MFi ${mfiCurrentLength}B 被拒（0xaa04）——记入记忆，换下一档")
                 mfiCurrentLength = 0
@@ -663,6 +834,7 @@ class VirtualIap2Link(
             }
 
             ids.MFI_CERTIFICATE -> {
+                if (csmReassembly == CsmReassembly.PROBING) return
                 if (mib3) {
                     // 长度按车机记忆（冷启动 20B 优先，Frida 真机值；详见 startNextMfiChallengeLocked）
                     startNextMfiChallengeLocked()
@@ -679,6 +851,23 @@ class VirtualIap2Link(
                 val challenged = mib3AuthStage == 3
                 if (mib3) {
                     if (mfiFinished) return
+                    if (csmReassembly == CsmReassembly.PROBING) {
+                        if (nowMillis() - mfiChallengeSentAtMs >= mfiWindowMillis) {
+                            checkMfiTimeoutLocked()
+                            return
+                        }
+                        if (!isCsmProbeReplyLocked(message)) return
+                        val signature = Iap2Csm.parseParams(frame.body).singleOrNull() ?: return
+                        if (signature.id != 0 || signature.value.isEmpty() || signature.value.size + 4 != frame.body.size) return
+                        csmReassembly = CsmReassembly.CONFIRMED
+                        log("IAPLINK: 首条分片挑战收到完整 0xaa03，本链路已确认出向 CSM 重组")
+                    }
+                    if (csmReassembly == CsmReassembly.SINGLE_PACKET && controlPayloadLimit() < MIB3_SESSION_ID_CSM_BYTES) {
+                        log("IAPLINK: 单帧后备收到 0xaa03，必要的 0x4e0c 仍超过载荷上限，结束虚拟链路")
+                        mfiCurrentLength = 0
+                        engine.feedEof()
+                        return
+                    }
                     val succeededLength = mfiCurrentLength
                     val remembered = succeededLength > 0 && mfiPosition == 0
                     if (remembered) {
@@ -706,37 +895,32 @@ class VirtualIap2Link(
 
             START_COMMUNICATIONS_UPDATES -> {
                 if (!mib3) return
-                sendRawCsmLocked(MIB3_COMMUNICATIONS_UPDATE_IDLE)
-                log("IAPLINK: MIB3 0x4157 → 0x4158（空态）")
+                if (sendRawCsmLocked(MIB3_COMMUNICATIONS_UPDATE_IDLE)) log("IAPLINK: MIB3 0x4157 → 0x4158（空态）")
             }
 
             START_CALL_STATE_UPDATES -> {
                 if (!mib3) return
-                sendCsmLocked(
-                    CALL_STATE_UPDATE,
-                    Iap2Csm.param(0x0002, byteArrayOf(0)),
-                )
-                log("IAPLINK: MIB3 0x4154 → 0x4155（无通话）")
+                if (sendCsmLocked(CALL_STATE_UPDATE, Iap2Csm.u8(0x0002, 0), optional = true)) {
+                    log("IAPLINK: MIB3 0x4154 → 0x4155（无通话）")
+                }
             }
 
             START_LIST_UPDATES -> {
                 if (!mib3) return
-                sendCsmLocked(
-                    LIST_UPDATE,
+                val body =
                     Iap2Csm.param(0x0000, byteArrayOf(0)) +
                         Iap2Csm.param(0x0002, byteArrayOf(0, 0)) +
                         Iap2Csm.param(0x0005, byteArrayOf(0)) +
-                        Iap2Csm.param(0x0007, byteArrayOf(0, 0)),
-                )
-                log("IAPLINK: MIB3 0x4170 → 0x4171（空列表）")
+                        Iap2Csm.param(0x0007, byteArrayOf(0, 0))
+                if (sendCsmLocked(LIST_UPDATE, body, optional = true)) log("IAPLINK: MIB3 0x4170 → 0x4171（空列表）")
             }
 
             Iap2MessageIds.START_NOW_PLAYING_UPDATES -> {
                 if (!mib3) return
-                sendRawCsmLocked(MIB3_NOW_PLAYING_UPDATE_IDLE)
+                val queued = sendRawCsmLocked(MIB3_NOW_PLAYING_UPDATE_IDLE)
                 // 仪表盘歌词/媒体卡的数据通路（0x5001 + file-transfer 封面）后续接
                 // MediaSessionsState——空态应答是 MIB3 存活的前置，先落这版。
-                log("IAPLINK: MIB3 0x5000 → 0x5001（空态）——仪表盘媒体数据待接")
+                if (queued) log("IAPLINK: MIB3 0x5000 → 0x5001（空态）——仪表盘媒体数据待接")
             }
 
             ids.START_HID -> {
@@ -805,7 +989,8 @@ class VirtualIap2Link(
                     log(
                         "IAPLINK: 未处理的 CSM 0x${frame.messageId.toString(16)} " +
                             "(${Iap2MessageIds.nameOf(frame.messageId)}) ${frame.body.size}B hex=" +
-                            frame.body.joinToString(" ") { "%02x".format(it) },
+                            frame.body.take(256).joinToString(" ") { "%02x".format(it) } +
+                            (if (frame.body.size > 256) "…" else ""),
                     )
                 }
             }
@@ -913,21 +1098,25 @@ class VirtualIap2Link(
             ?.trimEnd('\u0000')
             ?.takeIf { it.isNotBlank() }
 
-    private fun handleFrameLocked(bytes: ByteArray) {
+    private fun handleFrameLocked(
+        bytes: ByteArray,
+        acknowledgement: Int?,
+    ) {
         frameCount++
-        val frames = parser.offer(bytes)
-        for (frame in frames) {
-            val hex = frame.body.joinToString(" ") { "%02x".format(it) }
+        val frames = parser.offer(bytes, acknowledgement)
+        for (message in frames) {
+            val frame = message.frame
             if (frameCount <= 30 || frameCount % 100 == 0) {
+                val hex = frame.body.take(54).joinToString(" ") { "%02x".format(it) }
                 log(
                     "IAPLINK: rx 0x${frame.messageId.toString(16)} " +
                         "(${Iap2MessageIds.nameOf(frame.messageId)}) ${frame.body.size}B hex=${hex.take(160)}",
                 )
             }
-            maybeRespondControlCsmLocked(frame)
+            maybeRespondControlCsmLocked(message)
         }
         if (frames.isEmpty() && frameCount <= 10) {
-            log("IAPLINK: rx ${bytes.size}B（非 CSM）hex=" + bytes.joinToString(" ") { "%02x".format(it) }.take(160))
+            log("IAPLINK: rx ${bytes.size}B（尚无完整 CSM）hex=" + bytes.take(54).joinToString(" ") { "%02x".format(it) }.take(160))
         }
     }
 
@@ -958,6 +1147,14 @@ class VirtualIap2Link(
     }
 
     companion object {
+        private const val CSM_REASSEMBLY_PROBE_ENABLED = false
+        private const val MAX_DEFERRED_CSMS = 16
+
+        /** C1-1 真值表中合法 SYN maxLength 的下限。无效协商沿用引擎原路径。 */
+        private const val MIN_FRAGMENT_PAYLOAD = 24 - Iap2LinkPacket.HEADER_BYTES - Iap2LinkPacket.CHECKSUM_BYTES
+        private const val CHALLENGE_OVERHEAD = Iap2Csm.HEADER_BYTES + 4 // 参数 0 的 TLV 头
+        private const val MIB3_SESSION_ID_CSM_BYTES = Iap2Csm.HEADER_BYTES + 4 + 36 // 参数 0 的 UUID 文本
+
         /** 隧道 MFi 冷启动基线（Frida 真机 20B 优先；顺序会被按车机记忆重排）。 */
         val TUNNEL_MFI_BASELINE = listOf(20, 32, 16)
         val TUNNEL_MFI_WINDOWS = mapOf(20 to 6_000L, 32 to 3_000L, 16 to 3_000L)
