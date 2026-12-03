@@ -16,6 +16,22 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** The app pane needs enough logical space without increasing the encoded dashboard resolution. */
+internal fun dashboardAppDisplayDpi(
+    appWidth: Int,
+    appHeight: Int,
+    dashboardDpi: Int,
+): Int {
+    if (appWidth <= 0 || appHeight <= 0) return dashboardDpi
+    val targetDpi =
+        if (appWidth < appHeight) {
+            minOf(appWidth * 160 / 360, appHeight * 160 / 580)
+        } else {
+            minOf(appWidth * 160 / 700, appHeight * 160 / 560)
+        }
+    return targetDpi.coerceIn(minOf(120, dashboardDpi), dashboardDpi)
+}
+
 /** A car UI display feeding the encoder and an app display feeding the UI's TextureView. */
 internal class DashboardProjection(
     private val context: Context,
@@ -70,6 +86,7 @@ internal class DashboardProjection(
         val surface: Surface,
         val width: Int,
         val height: Int,
+        val dpi: Int,
     ) {
         fun release() {
             runCatching { controller.releaseDisplay(id) }
@@ -289,19 +306,23 @@ internal class DashboardProjection(
         synchronized(displayLock) {
             check(!closed.get()) { "Dashboard already closed" }
             val previous = appDisplay
+            val appDpi = dashboardAppDisplayDpi(width, height, dpi)
             texture.setDefaultBufferSize(width, height)
-            if (previous?.texture === texture && previous.width == width && previous.height == height) return previous
-            if (previous?.texture === texture && previous.controller.resizeDisplay(previous.id, width, height, dpi)) {
-                return previous.copy(width = width, height = height).also { appDisplay = it }
+            if (previous?.texture === texture && previous.width == width && previous.height == height && previous.dpi == appDpi) {
+                return previous
+            }
+            if (previous?.texture === texture && previous.controller.resizeDisplay(previous.id, width, height, appDpi)) {
+                return previous.copy(width = width, height = height, dpi = appDpi).also { appDisplay = it }
             }
             appDisplay = null
             previous?.release()
             val controller = checkNotNull(input)
             val surface = Surface(texture)
             try {
-                val id = controller.createOwnedDisplay("CarPlayDashboardApp", width, height, dpi, surface, true, false, displayOwner)
+                val id = controller.createOwnedDisplay("CarPlayDashboardApp", width, height, appDpi, surface, true, false, displayOwner)
                 check(id > 0) { "Could not create the app display" }
-                return AppDisplay(controller, id, texture, surface, width, height).also { appDisplay = it }
+                log("DASHBOARD: 应用屏就绪 ${width}x$height @$appDpi dpi (主屏=$dpi dpi), display=$id")
+                return AppDisplay(controller, id, texture, surface, width, height, appDpi).also { appDisplay = it }
             } catch (error: Exception) {
                 surface.release()
                 throw error
