@@ -56,6 +56,16 @@ still-redacted recent runtime history.
   certificates/signatures and still proceeds to SETUP after auth-setup errors.
   Bluetooth milestones belong to the attempt that was current when
   they arrived, so an attempt that a receiver restart began at Wi-Fi may lack them.
+- `AUTO_CONNECT` events cover the interval before a connection attempt exists.
+  `ACL_TRIGGER` records accepted or duplicate Bluetooth wakeups, `FOREGROUND_SERVICE`
+  records the background start request/result, `SESSION_START` links the request to
+  the connection attempt, and `CANCEL` records fixed cancellation reasons such as a
+  disabled switch, manual disconnect, superseded request, cooldown or breaker.
+  `requestId` is process-local; once the session starts, `attempt` is the same ID used
+  by the connection milestones. `timeMs` is wall time and `elapsedRealtimeMs` is the
+  boot-relative monotonic clock; neither is an attempt-relative offset. These records
+  omit Bluetooth addresses, SSIDs, credentials and raw exception text. They locate
+  the sequence; they do not prove that the vehicle displayed the picture or played sound.
 - After `EXPORT_SNAPSHOT` the report adds `STAGE_DURATIONS` (accumulated milliseconds
   per stage, `*` on the current one), `MILESTONES` (offset from the attempt start, or
   `none`) and, while waiting or after a failure, `BLOCKED_AT <STAGE>:<STEP>` naming the
@@ -136,6 +146,11 @@ still-redacted recent runtime history.
   observations, not a diagnosis. Private consent preferences and actual other-app
   activity/process execution cannot be verified by these fields. `entry=REQUESTED`
   means the local `startActivity()` returned, not that CarWith received it.
+- `videoSource` and `permission.READ_PHONE_STATE` record the selected display
+  source and permission grant at export, not SIM or subscriber data. The
+  `VIDEO_SOURCE` timeline note identifies the source used for the session.
+  A dashboard display startup failure closes the attempt as `SETUP_FAILED`
+  with a local display-start detail.
 - `POWER` notes record screen-off, screen-on, unlock and Doze transitions while
   streaming: interactive, keyguard locked/secure, Doze and battery-optimization
   exemption flags only. `STREAM_END_SCREEN_OFF afterScreenOffMs=…` marks a stream
@@ -165,6 +180,8 @@ still-redacted recent runtime history.
   - `TIMING:` drift of the receiver's clock against the phone's monotonic clock, and the timesync request interval;
   - `EVENT: 首次收到车机命令` (the structure of each new command type, never its values), `EVENT: 本轮车机命令统计`,
     non-200 event replies, the `modesChanged` reply shape and the full `/info modes`;
+  - `EVENT: 触摸坐标范围 minX..maxX × minY..maxY` on the first mapped touch, showing whether the HID descriptor's
+    logical range or the `/info displays[0]` fallback is in use; followed by the existing throttled raw touch lines;
   - `SESSION: 本轮车机交互统计` (forceKeyFrame / requestUI / touch counts) and `CARLIFE: 入流门控` rejoin lines;
   - `AUTO:` manual-disconnect cooldown skips, including already queued service and controller starts. The 30 s cooldown is
     scoped to the selected receiver; a manual connection overrides it. A new connection waits for the previous teardown;
@@ -245,28 +262,34 @@ out of the zip (one nested zip level) without copying, storing or uploading it.
 
 Each analyzed file appends `BTSNOOP:` lines to the debug log, so later exports include them:
 
-- local class of device, local name length, every Write EIR (byte use, 16/128-bit UUID
-  counts and completeness, CarPlay `2d8d2466` and iAP2 `…cafe` presence) and the
-  discoverable windows with whether the EIR in effect carried CarPlay;
+- local class of device, local name length, counts of Write EIR commands containing
+  CarPlay `2d8d2466` or LE CarPlay UUID `0xFC94`, the last command's UUIDs and list
+  completeness, and CarPlay UUID presence in the EIR commands around Inquiry Scan enable and disable commands;
 - per peer, numbered by first appearance: class of device, ACL connections by initiator,
   Simple Pairing results and L2CAP connections by PSM;
 - each SDP query in both directions: PDU, search pattern, byte limit, responses,
   continuation requests, status (`完成`, `请求方中止续传`, error, unanswered, open at end),
   attribute bytes and records by service class, with index, byte offset and RFCOMM
-  channel for CarPlay and iAP2 records;
-- factual conclusions, such as whether the peer received a CarPlay record or stopped
-  continuing before it.
+  channel for CarPlay, iAP2 and WiAP records. PnP replies can include `VendorIDSource` and `VendorID`
+  when the reply identifies its service class or the query targets PnP, including a handle returned
+  by a PnP search on the same SDP channel. The report keeps decodable records from earlier fragments
+  when a continuation ends in an error.
 
-Addresses, device names, service names, link keys and packet bytes never reach the output.
-A capture shows only what was on the air during that run; it is not vehicle-compatibility evidence.
+The summary reports host-side HCI commands and SDP traffic. Correlate them with the receiver's
+recognition result and RFCOMM callback. `0xFC94` in a Classic EIR command describes that command's
+UUID list. Addresses, device names, service names, custom capture names, link keys and raw packets are omitted.
 
 ## Maintainer workflow
 
 ```bash
 python3 tools/analyze_diagnostics.py /path/to/mcarplay-log-...-diagnostics.txt
+python3 tools/analyze_diagnostics.py --align-end report-1.txt report-2.txt report-3.txt
 ```
 
-The offline tool summarizes the last five retained attempts. `python3 tools/compare_diagnostics.py baseline.txt candidate.txt`
+The offline tool summarizes the last five retained attempts per report. Passing `--align-end` (or multiple report files)
+additionally computes `T_end - T_anchor` across all non-benign ended `carplay` attempts and ranks milestones and stages by
+lowest variance (`stddevMs`, `spreadMs`), helping locate candidate hidden receiver watchdogs; pass `--include-benign` to
+include `USER_STOP`/`SUPERSEDED`/`NONE`/`ENDPOINT_PENDING`. `python3 tools/compare_diagnostics.py baseline.txt candidate.txt`
 compares two reports of the same scenario (timeline order and normalised log lines per tag) and exits non-zero on a difference;
 see `docs/ARCHITECTURE-REFACTOR.md` section 6. The QQ bot in
 [`tools/logbot/`](../tools/logbot/README.md) builds a user-facing diagnosis on top of it;
@@ -338,6 +361,15 @@ A missing END may mean an active session, abrupt termination or truncated record
 No exit records does not prove no previous exit. Do not attribute an old low-memory
 record to a later reset without matching timestamps and receiver-side evidence.
 Local car Wi-Fi without Internet validation is not by itself a connection failure.
+At the first transmitted video frame, `NETWORK: default-route transport=… validated=… preference=… matches=…`
+samples Android's default Internet route independently of the projection binding.
+It contains no SSID, BSSID, IP or device ID. `matches=unknown` means the default
+route cannot be confidently identified (for example redacted Wi-Fi identity or a VPN).
+Validation may change after this snapshot; the connected homepage refreshes advisory notices
+while visible. In phone mode, `NETWORK: phone-private-join-failed systemOnCar=true`
+means the private join failed and the system was observed on the car hotspot; it
+does not establish that the system connection caused the failure. The application
+does not forget saved Wi-Fi or adopt that system connection from this failure prompt.
 Bluetooth may close normally after the network iAP session takes over (WinPlay
 1.2.4 does this). An ACL disconnect must not stop a running Wi-Fi video sender.
 The auto-stop path before video starts records `BT_LINK_CLOSED`; an explicit user
@@ -402,8 +434,9 @@ standard 和所有 release 保持脱敏；服务器只读日志 API 仍按原规
 蓝牙抓包分析：普通应用不能开启或读取 HCI 日志，所以主界面「蓝牙抓包分析」改为分析系统错误报告。
 开发者选项里把「蓝牙 HCI 信息收集日志」设为「已启用」（Android 13 的「已过滤」等于关闭），关开一次蓝牙后复现，
 再「提交错误报告」并分享给 mcarplay，或在页面里选择 zip / `btsnoop_hci.log`。文件只在本机流式解析，不复制、不保存、不上传；
-结果以 `BTSNOOP:` 写入诊断日志，只含时间、计数、CoD、服务 UUID 和结论（EIR 是否含 CarPlay、车机 SDP 是否收到 CarPlay 记录或中途停止续传），
-不含地址、设备名、服务名和链路密钥。错误报告原件含大量个人信息，不要转发。
+结果以 `BTSNOOP:` 写入诊断日志，包含时间、计数、CoD、EIR 命令中的 CarPlay/WiAP UUID、SDP 查询与续传，以及 PnP 记录里的
+`VendorIDSource` / `VendorID`。定向查 PnP 时，即使回复只含所请求的厂商字段，也会显示这些字段。续传报错时仍保留已解出的记录。
+摘要使用固定的抓包名称。手机侧日志记录发出的命令和 SDP 回复，车机入口和 RFCOMM 回连需结合车机侧结果。请分享分析摘要，保留错误报告原件。
 
 
 ### CarWith system-log export (remote flavor only, 2026-11-04)

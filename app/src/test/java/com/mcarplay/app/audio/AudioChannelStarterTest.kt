@@ -46,6 +46,7 @@ class AudioChannelStarterTest {
         var claimHook: () -> Unit = {}
         var setupHook: (AudioProfile) -> AudioSetup? = { AudioSetup(123, 40000, 40001, byteArrayOf(9), 44_100) }
         var recordHook: () -> Boolean = { true }
+        val mediaActiveGenerations = mutableListOf<Long>()
     }
 
     private class FakeSender {
@@ -259,6 +260,14 @@ class AudioChannelStarterTest {
                     ) = (client.current && client.generation == generation).also { trace += "current:$generation" }
 
                     override fun isStopping(client: FakeClient) = client.stopping.also { trace += "stopping" }
+
+                    override fun onMediaActive(
+                        client: FakeClient,
+                        generation: Long,
+                    ) {
+                        trace += "mediaActive:$generation"
+                        client.mediaActiveGenerations += generation
+                    }
 
                     override fun receiverIdentity(client: FakeClient) = client.identity.also { trace += "identity" }
 
@@ -721,7 +730,7 @@ class AudioChannelStarterTest {
         r.client.recordHook = { true }
         assertTrue(r.record())
         val dynamic = Rig()
-        dynamic.starter.maybeStartAudioNow(dynamic.session.contextValue!!)
+        assertTrue(dynamic.starter.maybeStartAudioNow(dynamic.session.contextValue!!))
         assertEquals(1, dynamic.recordCount)
         val retry = Rig()
         retry.starter.retryAudioAfterClaimReturned(retry.client)
@@ -731,23 +740,23 @@ class AudioChannelStarterTest {
     @Test fun j16DynamicBranchesReadLiveStateWithoutEnablingAudio() {
         val absent = Rig()
         absent.session.clientValue = null
-        absent.starter.maybeStartAudioNow(Any())
+        assertFalse(absent.starter.maybeStartAudioNow(Any()))
         assertEquals(listOf("MODE: 已启用声音（当前无会话，下次连接时接入）"), absent.logs)
         val stopping = Rig()
         stopping.client.stopping = true
-        stopping.starter.maybeStartAudioNow(Any())
+        assertFalse(stopping.starter.maybeStartAudioNow(Any()))
         assertEquals(listOf("AUDIO: 会话正在结束——跳过动态开启声音"), stopping.logs)
         val secret = Rig()
         secret.session.secretValue = null
-        secret.starter.maybeStartAudioNow(Any())
+        assertFalse(secret.starter.maybeStartAudioNow(Any()))
         assertEquals(listOf("MODE: 明文会话（未配对）无共享密钥——不补启音频"), secret.logs)
         val running = Rig()
         running.session.sender = FakeSender().apply { this.running = true }
-        running.starter.maybeStartAudioNow(Any())
+        assertFalse(running.starter.maybeStartAudioNow(Any()))
         assertTrue(running.logs.isEmpty())
         val disabled = Rig()
         disabled.session.enabledValue = false
-        disabled.starter.maybeStartAudioNow(Any())
+        assertFalse(disabled.starter.maybeStartAudioNow(Any()))
         assertFalse(disabled.session.enabledValue)
         assertEquals(0, disabled.setupCount)
     }
@@ -1346,5 +1355,14 @@ class AudioChannelStarterTest {
                 pool.shutdownNow()
             }
         }
+    }
+
+    @Test
+    fun packetCallbackReportsMediaActivityWithConnectionGeneration() {
+        val r = Rig()
+        assertTrue(r.start())
+        r.source.packet.invoke()
+        assertEquals(listOf(r.client.generation), r.client.mediaActiveGenerations)
+        assertTrue(r.trace.contains("mediaActive:${r.client.generation}"))
     }
 }

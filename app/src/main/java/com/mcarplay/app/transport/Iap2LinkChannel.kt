@@ -120,10 +120,11 @@ class Iap2LinkChannel(
     fun sendControl(
         bytes: ByteArray,
         awaitAck: Boolean = true,
+        holdStopAndWaitSlot: Boolean = false,
     ): Boolean {
         synchronized(lock) {
             if (terminated) return false
-            val accepted = engine.sendControl(bytes, nowMillis(), awaitAck)
+            val accepted = engine.sendControl(bytes, nowMillis(), awaitAck, holdStopAndWaitSlot)
             drainOutputLocked()
             return accepted
         }

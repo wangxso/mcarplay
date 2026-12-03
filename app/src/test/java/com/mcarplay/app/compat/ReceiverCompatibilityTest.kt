@@ -618,4 +618,45 @@ class ReceiverCompatibilityTest {
         assertFalse(generic.transcodeFromStart)
         assertEquals(ScreenReturnStrategy.OFF, generic.screenReturn)
     }
+
+    @Test
+    fun transcodeOnGeometryMismatchIsOptInAndClearedByGenericPreset() {
+        val defaultPolicy = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        assertFalse(defaultPolicy.transcodeOnGeometryMismatch)
+        assertFalse("compat.transcode-on-geometry-mismatch" in defaultPolicy.rules)
+
+        val enabled = ReceiverCompatibility.resolve(ReceiverProfile.Signals(), transcodeOnGeometryMismatch = true)
+        assertTrue(enabled.transcodeOnGeometryMismatch)
+        assertTrue("compat.transcode-on-geometry-mismatch" in enabled.rules)
+
+        val generic =
+            ReceiverCompatibility.resolve(
+                ReceiverProfile.Signals(),
+                preset = VehiclePreset.GENERIC,
+                transcodeOnGeometryMismatch = true,
+            )
+        assertFalse(generic.transcodeOnGeometryMismatch)
+        assertFalse("compat.transcode-on-geometry-mismatch" in generic.rules)
+        assertTrue("manual.generic" in generic.rules)
+    }
+
+    @Test
+    fun automaticAspectTranscodeIsPolicyControlledAndExcludesSoftwareReceivers() {
+        val hardware = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        assertTrue(hardware.transcodeOnAspectMismatch)
+        assertFalse(ReceiverCompatibility.resolve(winPlay).transcodeOnAspectMismatch)
+        assertFalse(ReceiverCompatibility.resolve(diPlay).transcodeOnAspectMismatch)
+        assertEquals(
+            false,
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.WINPLAY).transcodeOnAspectMismatch,
+        )
+        assertEquals(
+            false,
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.DIPLAY).transcodeOnAspectMismatch,
+        )
+        assertEquals(
+            false,
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.GENERIC).transcodeOnAspectMismatch,
+        )
+    }
 }

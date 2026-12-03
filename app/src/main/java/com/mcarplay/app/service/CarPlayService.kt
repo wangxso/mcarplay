@@ -14,6 +14,7 @@ import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.audio.SilentProjectionActivity
 import com.mcarplay.app.bt.AutoConnectPrefs
+import com.mcarplay.app.bt.AutoConnectRequests
 import com.mcarplay.app.bt.AutoReconnectGuard
 import com.mcarplay.app.bt.TargetDevicePrefs
 import com.mcarplay.app.carlife.CarLifeDiagnostics
@@ -22,8 +23,14 @@ import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.compat.ReceiverCompatibility
+import com.mcarplay.app.diagnostics.AutoConnectTraceResult
+import com.mcarplay.app.diagnostics.AutoConnectTraceStage
+import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.i18n.AppLanguage
+import com.mcarplay.app.settings.VideoSource
+import com.mcarplay.app.settings.VideoSourcePrefs
+import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
 
@@ -62,14 +69,20 @@ class CarPlayService : Service() {
         flags: Int,
         startId: Int,
     ): Int {
+        val action = intent?.action
         // ACL 断开不一定是下车：WinPlay 在网络 iAP 接入后会释放蓝牙。
         // 已启动的 Wi-Fi 视频由媒体通道结束/网络失效负责收尾，不能被蓝牙交接误停。
-        if (intent?.action == ACTION_AUTO_STOP_SESSION) {
+        if (action == ACTION_AUTO_STOP_SESSION) {
             // 只处理本轮车机的 ACL 断开；另一台已配对车机的蓝牙动作不能收掉当前会话，
             // 也不能把 BT_LINK_CLOSED 记到当前接收端的熔断计数上。
             val stopPeer = intent?.getStringExtra(EXTRA_PEER_ADDRESS)?.takeIf { it.isNotBlank() }
-            if (SessionController.isSessionRunning() && !SessionController.matchesActivePeer(stopPeer)) {
+            val sessionRunning = SessionController.isSessionRunning()
+            if (sessionRunning && !SessionController.matchesKnownActivePeer(stopPeer)) {
                 fileLog("AUTO: 蓝牙断开的是非本轮车机（$stopPeer）——保留当前会话")
+                return START_STICKY
+            }
+            if (shouldKeepSelfCheckOnAclDisconnect(sessionRunning, CarLifeDiagnostics.isRunning())) {
+                fileLog("AUTO: CarWith 自检运行中，忽略蓝牙 ACL 断开")
                 return START_STICKY
             }
             if (SessionController.bluetoothDisconnectAction() == ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION) {
@@ -94,16 +107,16 @@ class CarPlayService : Service() {
                 return START_STICKY
             }
             fileLog("SVC: 收到「下车自动结束」——收起会话")
-            if (SessionController.isSessionRunning()) {
+            AutoConnectRequests.cancelIfCurrent(stopPeer)
+            if (sessionRunning) {
                 SessionController.disconnect(applicationContext, DiagnosticCode.BT_LINK_CLOSED)
             } else {
-                CarLifeDiagnostics.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_STOP_DIAGNOSTIC) {
+        if (action == ACTION_STOP_DIAGNOSTIC) {
             fileLog("SVC: 收到「停止 CarWith 自检」")
             CarLifeDiagnostics.stop()
             if (!SessionController.isSessionRunning()) {
@@ -112,27 +125,43 @@ class CarPlayService : Service() {
             }
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_AUTO_START_SESSION && AutoConnectPrefs.isManualStopCoolingDown(applicationContext)) {
-            fileLog("AUTO: 手动断开后的冷却期——忽略服务队列中的自动启动")
-            if ((SessionController.isDisconnecting() || !SessionController.isSessionRunning()) && !CarLifeDiagnostics.isRunning()) {
-                stopSelfResult(startId)
-            }
-            return START_NOT_STICKY
-        }
-        if (intent?.action == ACTION_AUTO_START_SESSION) {
-            val autoPeer =
+        val autoStart = action == ACTION_AUTO_START_SESSION
+        val autoRequestId = if (autoStart) intent?.getLongExtra(EXTRA_AUTO_REQUEST_ID, 0L) ?: 0L else 0L
+        val autoPeer =
+            if (autoStart) {
                 intent?.getStringExtra(EXTRA_PEER_ADDRESS)?.takeIf { it.isNotBlank() }
                     ?: TargetDevicePrefs.get(applicationContext)?.address
+            } else {
+                null
+            }
+        var foregroundDeclared = false
+        if (autoStart) {
+            // startForegroundService 要求 5 秒内进入前台，而且**任何**提前返回前都必须
+            // 先声明；否则冷启动时遇到开关关闭/请求作废/冷却会变成
+            // "did not then call Service.startForeground" 的系统崩溃。
+            if (!declareForeground(autoRequestId)) return START_NOT_STICKY
+            foregroundDeclared = true
+            ConnectionDiagnostics.autoConnect(
+                stage = AutoConnectTraceStage.FOREGROUND_SERVICE,
+                result = AutoConnectTraceResult.STARTED,
+                requestId = autoRequestId,
+            )
+            if (!AutoConnectPrefs.enabled(applicationContext)) {
+                return rejectAutoStart(startId, autoRequestId, "auto_connect_disabled")
+            }
+            if (!AutoConnectRequests.isCurrent(autoRequestId, autoPeer)) {
+                return rejectAutoStart(startId, autoRequestId, "request_cancelled")
+            }
+            if (AutoConnectPrefs.isManualStopCoolingDown(applicationContext)) {
+                return rejectAutoStart(startId, autoRequestId, "manual_stop_cooldown")
+            }
             val block = AutoReconnectGuard.block(applicationContext, autoPeer)
             if (block != null) {
                 fileLog(
                     "AUTO: 连续 ${block.failures} 次会话在出画前被车机断开——暂停自动重连 ${block.remainingSeconds} 秒" +
                         "（可在 App 内手动连接）",
                 )
-                if ((SessionController.isDisconnecting() || !SessionController.isSessionRunning()) && !CarLifeDiagnostics.isRunning()) {
-                    stopSelfResult(startId)
-                }
-                return START_NOT_STICKY
+                return rejectAutoStart(startId, autoRequestId, "reconnect_circuit_open")
             }
         }
         // 必须显式指定类型为 connectedDevice：
@@ -141,19 +170,7 @@ class CarPlayService : Service() {
         // 重启/授权过期后直接 SecurityException 崩溃（2026-10-09 实测踩坑）。
         // 但**已有投影时**必须继续带上 mediaProjection 类型：否则这次 startForeground
         // 会把类型摘掉，Android 14 会连带停掉投影（自动连接刚拿到的令牌就废了）。
-        val fgsTypes =
-            if (mediaProjection != null) {
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else {
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            }
-        androidx.core.app.ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(),
-            fgsTypes,
-        )
+        if (!foregroundDeclared && !declareForeground()) return START_NOT_STICKY
         acquireLocks()
         // 授权结果在（用户刚确认投屏）时：升级前台类型再创建投影（try/catch 兜底不崩）
         if (pendingProjectionResult != null) {
@@ -165,12 +182,46 @@ class CarPlayService : Service() {
         // 上车自动连接：进程可能是被 ACL 广播冷启动的，先建会话对象（BT client/server、
         // WiFi 连接器、mDNS 广播器都在 ensureSessionObjects 里），再走与首页按钮相同的流程。
         // 放后台线程：冷启动时 ensure 要读偏好/绑定 UserService，别压在服务主线程上。
-        if (intent?.action == ACTION_AUTO_START_SESSION) {
+        if (autoStart) {
             fileLog("SVC: 收到「上车自动启动」——拉起会话")
             val app = applicationContext
             Bg.run("auto-session-start") {
-                if (AutoConnectPrefs.isManualStopCoolingDown(app)) return@run
+                fun stillAllowed(): Boolean =
+                    AutoConnectPrefs.enabled(app) &&
+                        AutoConnectRequests.isCurrent(autoRequestId, autoPeer)
+
+                fun cancelBeforeSession(reason: String) {
+                    ConnectionDiagnostics.autoConnect(
+                        stage = AutoConnectTraceStage.CANCEL,
+                        result = AutoConnectTraceResult.CANCELLED,
+                        requestId = autoRequestId,
+                        detail = reason,
+                    )
+                    fileLog("AUTO: 自动启动已取消（$reason）")
+                    if ((SessionController.isDisconnecting() || !SessionController.isSessionRunning()) && !CarLifeDiagnostics.isRunning()) {
+                        stopIdleForeground(startId)
+                    }
+                }
+
+                if (!stillAllowed()) {
+                    cancelBeforeSession("before_session_init")
+                    return@run
+                }
+                if (AutoConnectPrefs.isManualStopCoolingDown(app)) {
+                    cancelBeforeSession("manual_stop_cooldown")
+                    return@run
+                }
+                if (VideoSourcePrefs.get(app) == VideoSource.DASHBOARD &&
+                    ShizukuGate.state(app) != ShizukuGate.State.READY
+                ) {
+                    cancelBeforeSession("dashboard_shizuku_unavailable")
+                    return@run
+                }
                 SessionController.ensure(app)
+                if (!stillAllowed()) {
+                    cancelBeforeSession("during_session_init")
+                    return@run
+                }
                 // 自动连接默认带声音：CarWith 原生音频无需投屏授权；否则先静默领取投屏令牌，
                 // 失败退回只推视频。（旧写法 `!isAvailable && …` 在 CarWith 可用时恒为 false，
                 // 会覆盖用户刚选的「开启声音」——2026-10-27 WinPlay 实测第二次会话无声。）
@@ -178,15 +229,44 @@ class CarPlayService : Service() {
                 // 触发的自动连接曾把 audioEnabledForSession 重新置 true，下一次车机发起的
                 // AirPlay 会话又带音频（issue #55）。
                 automaticAudioDefault(SessionController.isSessionRunning()) {
-                    CarLifeLauncher.isAvailable(app) || acquireProjectionSilently()
+                    stillAllowed() &&
+                        if (VideoSourcePrefs.get(app) == VideoSource.DASHBOARD) {
+                            mediaProjection != null
+                        } else {
+                            CarLifeLauncher.isAvailable(app) || acquireProjectionSilently()
+                        }
                 }?.let { SessionController.audioEnabledForSession = it }
-                SessionController.startConnection(
-                    app,
-                    automatic = true,
-                    automaticPeerAddress = intent?.getStringExtra(EXTRA_PEER_ADDRESS)?.takeIf { it.isNotBlank() },
+                if (!stillAllowed()) {
+                    cancelBeforeSession("after_audio_setup")
+                    return@run
+                }
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.SESSION_START,
+                    result = AutoConnectTraceResult.REQUESTED,
+                    requestId = autoRequestId,
                 )
+                val stopIfDeferredStartWasAbandoned = {
+                    if (!SessionController.isSessionRunning() && !CarLifeDiagnostics.isRunning()) {
+                        fileLog("AUTO: 延迟自动启动未建立会话——停止空闲前台服务")
+                        stopIdleForeground(startId)
+                    }
+                }
+                val started =
+                    SessionController.startConnection(
+                        app,
+                        automatic = true,
+                        automaticPeerAddress = autoPeer,
+                        onDeferredStartAbandoned = stopIfDeferredStartWasAbandoned,
+                    )
+                // 返回 false 表示入口在创建任何会话前就拒绝了；deferred 返回 true，
+                // 由上面的回调在重试被取消/超时时收尾，不能在这里立即停止服务，
+                // 否则会销毁本轮刚领到的 MediaProjection。
+                if (!started && !SessionController.isSessionRunning() && !CarLifeDiagnostics.isRunning()) {
+                    fileLog("AUTO: 自动启动未建立会话——停止空闲前台服务")
+                    stopIdleForeground(startId)
+                }
             }
-        } else if (intent?.action == ACTION_START_DIAGNOSTIC) {
+        } else if (action == ACTION_START_DIAGNOSTIC) {
             fileLog("SVC: 收到「启动 CarWith 自检」")
             if (!CarLifeDiagnostics.start(applicationContext, carLifeDiagnosticsHost) && !SessionController.isSessionRunning()) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -194,6 +274,67 @@ class CarPlayService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    /**
+     * 在判断 cooldown/熔断前进入前台，且吞掉服务类型/权限异常。
+     * 失败时 service 不应继续运行，否则系统会在 5 秒后抛
+     * `ForegroundServiceDidNotStartInTimeException`。
+     */
+    private fun declareForeground(autoRequestId: Long? = null): Boolean {
+        val fgsTypes =
+            if (mediaProjection != null) {
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            }
+        return try {
+            androidx.core.app.ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(),
+                fgsTypes,
+            )
+            true
+        } catch (error: Exception) {
+            fileLog("SVC: 进入前台失败（${error.javaClass.simpleName}: ${error.message}）——停止服务")
+            ConnectionDiagnostics.autoConnect(
+                stage = AutoConnectTraceStage.FOREGROUND_SERVICE,
+                result = AutoConnectTraceResult.FAILED,
+                requestId = autoRequestId,
+                detail = error.javaClass.simpleName,
+            )
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            false
+        }
+    }
+
+    private fun rejectAutoStart(
+        startId: Int,
+        requestId: Long,
+        reason: String,
+    ): Int {
+        ConnectionDiagnostics.autoConnect(
+            stage = AutoConnectTraceStage.CANCEL,
+            result = AutoConnectTraceResult.REJECTED,
+            requestId = requestId,
+            detail = reason,
+        )
+        fileLog("AUTO: 忽略服务队列中的自动启动（$reason）")
+        if ((SessionController.isDisconnecting() || !SessionController.isSessionRunning()) && !CarLifeDiagnostics.isRunning()) {
+            stopIdleForeground(startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    /**
+     * 只有 [startId] 仍是服务最后一次启动时才移除前台通知。旧 Bg 任务晚到时，
+     * [stopSelfResult] 会返回 false；此时不能把更新请求刚建立的前台通知一起摘掉。
+     */
+    private fun stopIdleForeground(startId: Int) {
+        if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     /**
@@ -302,6 +443,9 @@ class CarPlayService : Service() {
         /** 触发自动连接的那台车机的 ACL 地址（熔断按它隔离，默认自动模式也有效）。 */
         const val EXTRA_PEER_ADDRESS = "com.mcarplay.app.extra.AUTO_PEER_ADDRESS"
 
+        /** 自动连接请求号；用户关闭开关或手动操作后，旧的排队 intent 据此作废。 */
+        const val EXTRA_AUTO_REQUEST_ID = "com.mcarplay.app.extra.AUTO_REQUEST_ID"
+
         /** 目标蓝牙 ACL 断开时检查是否自动收摊；Wi-Fi 视频已启动时保留会话。 */
         const val ACTION_AUTO_STOP_SESSION = "com.mcarplay.app.action.AUTO_STOP"
 
@@ -390,6 +534,12 @@ class CarPlayService : Service() {
             .build()
     }
 }
+
+/** ACL 自动收摊只结束 CarPlay 会话；独立运行的 CarWith 自检不能被蓝牙广播收掉。 */
+internal fun shouldKeepSelfCheckOnAclDisconnect(
+    sessionRunning: Boolean,
+    selfCheckRunning: Boolean,
+): Boolean = !sessionRunning && selfCheckRunning
 
 /**
  * 自动连接（车机蓝牙 ACL 回连）的音频选择。

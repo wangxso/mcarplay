@@ -13,6 +13,7 @@ import org.junit.Test
 private object SourceUiPortInventory {
     const val CONTROLLER = "SessionController.kt"
     const val JOINER = "net/CarWifiJoiner.kt"
+    const val RUNNER = "session/AttemptRunner.kt"
 
     data class UiWriteSite(
         val path: String,
@@ -42,9 +43,13 @@ private object SourceUiPortInventory {
             UiWriteSite(JOINER, "waitForWifiEnabled", "ui.phase(t(R.string.sc_waiting_wifi))"),
             UiWriteSite(JOINER, "waitForWifiEnabled", "ui.phase(t(R.string.sc_cancelled))"),
             UiWriteSite(JOINER, "waitForWifiEnabled", "ui.phase(t(R.string.sc_wifi_off))"),
-            UiWriteSite(JOINER, "promptSpecifierFailed", "ui.phase(t(R.string.sc_join_failed_manual))"),
+            UiWriteSite(JOINER, "promptSpecifierFailed", "ui.phase(t(R.string.sc_phone_join_failed_retry))"),
+            UiWriteSite(
+                JOINER,
+                "promptSpecifierFailed",
+                "ui.phase(t(if (phoneMode) R.string.sc_phone_join_failed_retry else R.string.sc_join_failed_manual))",
+            ),
             UiWriteSite(JOINER, "promptSpecifierFailed", "ui.phase(t(R.string.sc_join_failed_retry))"),
-            UiWriteSite(JOINER, "ensurePhoneModeSystemWifiSafe", "ui.phase(t(R.string.sc_phone_mode_wifi_blocked, wifi.ssid))"),
             UiWriteSite(JOINER, "manualJoinCarWifi", "ui.phase(t(R.string.sc_bound_current))"),
             UiWriteSite(JOINER, "manualJoinCarWifi", "ui.phase(t(R.string.sc_connect_in_settings, wifi.ssid))"),
             UiWriteSite(JOINER, "manualJoinCarWifi", "ui.phase(t(R.string.sc_join_aborted, wifi.ssid))"),
@@ -60,12 +65,14 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_waiting_4301))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_resolving_hotspot))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))"),
-            UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_pairing))"),
-            UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_plain_session))"),
+            UiWriteSite(RUNNER, "pair", "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_pairing))"),
+            UiWriteSite(RUNNER, "pair", "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_plain_session))"),
             UiWriteSite(
-                CONTROLLER,
-                "onCarPlayEndpoint",
-                "ui.phase(if (pairedKeys != null) t(R.string.sc_paired_setup) else t(R.string.sc_plain_session))",
+                RUNNER,
+                "setup",
+                "output.ui.phase( if (pairedKeys != null) { " +
+                    "output.text(com.mcarplay.app.R.string.sc_paired_setup) } else { " +
+                    "output.text(com.mcarplay.app.R.string.sc_plain_session) }, )",
             ),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_record_unconfirmed))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_setup_rejected))"),
@@ -76,6 +83,7 @@ private object SourceUiPortInventory {
 
     val HINT_WRITES =
         listOf(
+            UiWriteSite(CONTROLLER, "startConnection", "ui.hint { t(R.string.car_dashboard_unavailable) }"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_tap_phone_on_receiver_hint, name) }"),
             UiWriteSite(JOINER, "waitForWifiEnabled", "ui.hint { t(R.string.sc_turn_on_wifi) }"),
@@ -88,9 +96,9 @@ private object SourceUiPortInventory {
                     "else { t(R.string.sc_audio_profile_rejected) } }",
             ),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.sc_record_unconfirmed) }"),
+            UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.car_dashboard_unavailable) }"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.sc_setup_rejected_hint) }"),
             UiWriteSite(JOINER, "waitForManualWifiThenContinue", "ui.hint { t(R.string.sc_not_joined_hint, wifi.ssid) }"),
-            UiWriteSite(JOINER, "ensurePhoneModeSystemWifiSafe", "ui.hint { t(R.string.sc_phone_mode_wifi_blocked_hint, wifi.ssid) }"),
         )
 
     val SSID_WRITES =
@@ -325,12 +333,6 @@ class SessionUiPortInventoryTest {
         )
         requireOrder(
             SourceUiPortInventory.JOINER,
-            "ensurePhoneModeSystemWifiSafe",
-            "ui.phase(t(R.string.sc_phone_mode_wifi_blocked, wifi.ssid))",
-            "ui.hint { t(R.string.sc_phone_mode_wifi_blocked_hint, wifi.ssid) }",
-        )
-        requireOrder(
-            SourceUiPortInventory.JOINER,
             "legacyJoinCarWifi",
             "ui.phase(t(R.string.sc_not_staying, wifi.ssid))",
             "ui.hint { t(R.string.sc_not_staying_hint, wifi.ssid) }",
@@ -415,6 +417,13 @@ class SessionUiPortInventoryTest {
         val controllerBridgePhase = SourceUiPortInventory.BRIDGE_PHASE_WRITES.size
         val controllerProductionPhase = controllerPhaseTotal - controllerBridgePhase
         val joinerProductionPhase = Regex("""\bui\.phase\(""").findAll(normalizedJoiner).count()
+        val normalizedRunner = normalizeWhitespace(strippedSource(SourceUiPortInventory.RUNNER))
+        val runnerProductionPhase = Regex("""\bui\.phase\(""").findAll(normalizedRunner).count()
+        assertEquals(3, runnerProductionPhase)
+        assertEquals(0, Regex("""\bui\.hint\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\bui\.ssidChanged\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\bui\.ask\b""").findAll(normalizedRunner).count())
+        assertEquals(0, Regex("""\bui\.dismiss\b""").findAll(normalizedRunner).count())
 
         val controllerProductionHint = Regex("""\bui\.hint\s*\{""").findAll(normalizedController).count()
         val controllerBridgeHint = Regex("""\bui\.hint\(""").findAll(normalizedController).count()
@@ -428,18 +437,19 @@ class SessionUiPortInventoryTest {
         val controllerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedController).count()
         val joinerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedJoiner).count()
 
-        assertEquals(19, controllerProductionPhase)
+        assertEquals(16, controllerProductionPhase)
         assertEquals(27, joinerProductionPhase)
+        assertEquals(3, runnerProductionPhase)
         assertEquals(1, controllerBridgePhase)
         assertEquals(46, SourceUiPortInventory.PHASE_WRITES.size)
-        assertEquals(46, controllerProductionPhase + joinerProductionPhase)
+        assertEquals(46, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
 
-        assertEquals(6, controllerProductionHint)
-        assertEquals(4, joinerProductionHint)
+        assertEquals(8, controllerProductionHint)
+        assertEquals(3, joinerProductionHint)
         assertEquals(1, controllerBridgeHint)
         assertEquals(0, joinerParenHint)
-        assertEquals(10, SourceUiPortInventory.HINT_WRITES.size)
-        assertEquals(10, controllerProductionHint + joinerProductionHint)
+        assertEquals(11, SourceUiPortInventory.HINT_WRITES.size)
+        assertEquals(11, controllerProductionHint + joinerProductionHint)
 
         assertEquals(2, controllerSsidCount)
         assertEquals(0, joinerSsidCount)
@@ -449,7 +459,7 @@ class SessionUiPortInventoryTest {
         assertEquals(0, joinerDismissCount)
 
         // 全树扫描：其它主源码文件不得出现任何未登记的 ui.<channel> 调用
-        val registeredFiles = setOf(SourceUiPortInventory.CONTROLLER, SourceUiPortInventory.JOINER)
+        val registeredFiles = setOf(SourceUiPortInventory.CONTROLLER, SourceUiPortInventory.JOINER, SourceUiPortInventory.RUNNER)
         SourceTree.mainKotlinFiles.keys
             .filterNot { it in registeredFiles }
             .forEach { path ->

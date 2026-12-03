@@ -27,7 +27,7 @@ class EventCommandRouterSourceContractTest {
         check(start >= 0) { "找不到每通道 EventCommandRouter 构造" }
         val channel = controller.indexOf("client.connectEventChannel(sessionKey, setup)", start)
         check(channel > start) { "找不到 EventCommandRouter 注册" }
-        val end = controller.indexOf("\n                            // 像 iPhone", channel)
+        val end = controller.indexOf("// 像 iPhone", channel)
         check(end > channel) { "找不到事件注册后的 Controller 边界" }
         controller.substring(start, end)
     }
@@ -35,8 +35,17 @@ class EventCommandRouterSourceContractTest {
     @Test
     fun routerHasExactlyTheKnownCommandBranches() {
         assertEquals(
-            "事件路由只允许六个已知 opcode 与最外层 else",
-            listOf("hidSendReport", "requestSiri", "iAPSendMessage", "forceKeyFrame", "changeModes", "requestUI", "else"),
+            "事件路由只允许七个已知 opcode 与最外层 else",
+            listOf(
+                "hidSendReport",
+                "requestSiri",
+                "iAPSendMessage",
+                "setNightMode",
+                "forceKeyFrame",
+                "changeModes",
+                "requestUI",
+                "else",
+            ),
             routerStructure.labels,
         )
         assertEquals("最外层 else 必须只有一个且最后出现", 1, routerStructure.labels.count { it == "else" })
@@ -92,6 +101,18 @@ class EventCommandRouterSourceContractTest {
         assertTrue("有 data 必须喂链路引擎", code.contains("client.onIapEventBytes(data)"))
         requireOrder(code, "counters.iapEventMessageCount++", "client.onIapEventBytes(data)", "先计数再喂链路引擎")
         assertTrue("Controller 仍把本轮 client 接到 iAP 端口", registration.contains("client.onIapEventBytes(data)"))
+    }
+
+    @Test
+    fun setNightModeAcceptsReceiverShapesAndUsesTheNarrowPort() {
+        val code = routerStructure.branchCode("setNightMode")
+        val raw = routerStructure.branch("setNightMode")
+        assertTrue("必须接受顶层 nightMode", raw.contains("command[\"nightMode\"]"))
+        assertTrue("必须接受 params.nightMode", raw.contains("command[\"params\"]") && raw.contains("get(\"nightMode\")"))
+        assertTrue("无法解析时必须记录诊断", raw.contains("EVENT: setNightMode 未解析出 nightMode 字段"))
+        assertTrue("有效值必须走专用窄端口", code.contains("output.onNightModeChanged(night)"))
+        assertTrue("Controller 必须把模式接到当前 CarLife 会话", registration.contains("carLife.setNightMode(nightMode)"))
+        assertTrue("Controller 必须保留未建会话时的等待诊断", registration.contains("等待 CarWith 会话"))
     }
 
     @Test
@@ -219,6 +240,7 @@ class EventCommandRouterSourceContractTest {
                 "hidSendReport",
                 "requestSiri",
                 "iAPSendMessage",
+                "setNightMode",
                 "forceKeyFrame",
                 "changeModes",
                 "requestUI",

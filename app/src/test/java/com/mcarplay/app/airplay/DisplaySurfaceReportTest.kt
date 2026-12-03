@@ -1,5 +1,6 @@
 package com.mcarplay.app.airplay
 
+import com.mcarplay.app.diagnostics.DiagnosticRedactor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -323,5 +324,107 @@ class DisplaySurfaceReportTest {
     fun intPixelsFromTestsAreAcceptedLikeLongsFromBplist() {
         val asInts = mapOf("widthPixels" to 2288, "heightPixels" to 1728)
         assertEquals("2288x1728", DisplaySurfaceReport.videoSurfaceGeometry(listOf(asInts)).single().text)
+    }
+
+    @Test
+    fun c40CapabilitySummaryCapturesFieldsWithoutLeakingRawReceiverUuid() {
+        val infoRoot =
+            mapOf(
+                "ppid" to "123456-0001",
+                "sourceVersion" to "480.7.4",
+                "manufacturer" to "Mercedes-Benz",
+                "model" to "MB_E-P-4",
+                "firmwareRevision" to "E316",
+                "displays" to
+                    listOf(
+                        display +
+                            mapOf(
+                                "widthPhysical" to 295L,
+                                "heightPhysical" to 165L,
+                                "viewAreas" to
+                                    listOf(
+                                        mapOf(
+                                            "originXPixels" to 0L,
+                                            "originYPixels" to 0L,
+                                            "widthPixels" to 2288L,
+                                            "heightPixels" to 1278L,
+                                        ),
+                                    ),
+                            ),
+                    ),
+                "displayPanels" to listOf(panel),
+            )
+
+        val summary = DisplaySurfaceReport.describeCapabilities(infoRoot, canvasWidth = 1920, canvasHeight = 1072)
+        assertTrue(summary, summary.contains("ppid=123456-0001"))
+        assertTrue(summary, summary.contains("sourceVersion=480.7.4"))
+        assertTrue(summary, summary.contains("manufacturer=Mercedes-Benz"))
+        assertTrue(summary, summary.contains("model=MB_E-P-4"))
+        assertTrue(summary, summary.contains("firmware=E316"))
+        assertTrue(summary, summary.contains("physicalMm=295x165mm"))
+        assertTrue(summary, summary.contains("viewAreas=1[2288x1278@(0,0)]"))
+        assertTrue(summary, summary.contains("canvas=1920x1072"))
+        assertTrue(summary, summary.contains("displays[0]=2288x1278"))
+        assertFalse("Raw display UUID must not appear: $summary", summary.contains(displayUuid))
+        assertEquals(summary, DiagnosticRedactor().redact(summary))
+    }
+
+    @Test
+    fun c42ShadowDiffReportsNoneNonSquarePanelMismatchAndFallbacksCleanly() {
+        val squareRoot =
+            mapOf(
+                "displays" to
+                    listOf(
+                        mapOf(
+                            "uuid" to displayUuid,
+                            "widthPixels" to 1920L,
+                            "heightPixels" to 1080L,
+                            "widthPhysical" to 320L,
+                            "heightPhysical" to 180L,
+                        ),
+                    ),
+            )
+        val squareLine = DisplaySurfaceReport.describeShadowDiff(squareRoot)
+        assertTrue(squareLine, squareLine.contains("legacy=1920x1080 shadow=1920x1080"))
+        assertTrue(squareLine, squareLine.contains("scale=3x"))
+        assertTrue(squareLine, squareLine.contains("diff=none"))
+
+        val nonSquareConflictRoot =
+            mapOf(
+                "displays" to
+                    listOf(
+                        mapOf(
+                            "uuid" to displayUuid,
+                            "widthPixels" to 1280L,
+                            "heightPixels" to 720L,
+                            "widthPhysical" to 290L,
+                            "heightPhysical" to 110L,
+                        ),
+                    ),
+                "displayPanels" to listOf(panel),
+            )
+        val conflictLine = DisplaySurfaceReport.describeShadowDiff(nonSquareConflictRoot)
+        assertTrue(conflictLine, conflictLine.contains("non_square_pixels"))
+        assertTrue(conflictLine, conflictLine.contains("legacy_size_diff"))
+        assertTrue(conflictLine, conflictLine.contains("panel_mismatch"))
+        assertFalse("Raw display UUID must not leak: $conflictLine", conflictLine.contains(displayUuid))
+        assertEquals(conflictLine, DiagnosticRedactor().redact(conflictLine))
+
+        val missingPhysRoot =
+            mapOf(
+                "displays" to
+                    listOf(
+                        mapOf(
+                            "widthPixels" to 1280L,
+                            "heightPixels" to 720L,
+                        ),
+                    ),
+            )
+        val fallbackLine = DisplaySurfaceReport.describeShadowDiff(missingPhysRoot)
+        assertTrue(fallbackLine, fallbackLine.contains("fallback=[missing_or_out_of_range_physical_size]"))
+        assertTrue(fallbackLine, fallbackLine.contains("diff=none"))
+
+        val nullLine = DisplaySurfaceReport.describeShadowDiff(null, legacyWidth = 1280, legacyHeight = 720)
+        assertEquals("legacy=1280x720 shadow=缺 diff=missing_display", nullLine)
     }
 }

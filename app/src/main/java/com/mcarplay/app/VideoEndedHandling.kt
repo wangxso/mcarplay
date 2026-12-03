@@ -40,6 +40,9 @@ internal interface VideoEndCapture<S : Any, L : Any> {
     val attempt: String
 
     val peerAddress: String?
+
+    // 默认端口可能只有 CarWith；拥有自绘投屏的生产端口负责真正释放。
+    fun closeDashboard() {}
 }
 
 internal interface VideoEndActions<S : Any, L : Any, T : Any, B : Any, K : Any> {
@@ -100,6 +103,7 @@ internal class VideoEndedHandling<S : Any, L : Any, T : Any, B : Any, K : Any>(
             actions.releaseCarLife(carLife)
         }
         if (slots.outputSender === capture.senderIdentity()) slots.clearCarLifeOutput()
+        capture.closeDashboard()
         actions.releaseWifiLock()
         slots.context?.let(actions::stopScreenMonitor)
         slots.nativeBridge?.let(actions::stopNativeBridge)

@@ -105,6 +105,7 @@ class Iap2LinkEngine(
         var retransmissions: Int = 0,
         var deadlineMillis: Long = 0,
         val awaitAck: Boolean = true,
+        val holdStopAndWaitSlot: Boolean = false,
     )
 
     var state: State = State.IDLE
@@ -170,6 +171,7 @@ class Iap2LinkEngine(
     private var unknownSessionDropped = 0
 
     private val unacknowledged = ArrayList<Packet>()
+    private var packetsInFlight = 0
     private val sendBacklog = ArrayDeque<Packet>()
     private val pendingEvents = ArrayDeque<Event>()
     private val output = ByteArrayOutputStream()
@@ -192,12 +194,14 @@ class Iap2LinkEngine(
     private var originatedSyn = false
     private var bluetoothResponder = false
 
+    private val configuredMaxOutgoing = maxOutgoing.coerceIn(1, MAX_OUTGOING_LIMIT)
+
     /**
      * **本方声明的发送窗口**（LSP maxOutgoing 语义 = 声明方自己的未确认包上限）：
      * 发送窗口按此计，而非对端声明值——回显时我们会声明 0x7F（ownSyncOf），
      * 按对端值计窗会把突发消息卡死在对端的小窗口里（MIB3 突发 8 条 × 对端 4）。
      */
-    private var declaredMaxOutgoing = maxOutgoing
+    private var declaredMaxOutgoing = configuredMaxOutgoing
 
     /** 进入协商。默认连续发送 marker 与 SYN，实验模式等对端 marker 后才发起 SYN。 */
     fun start(nowMillis: Long) {
@@ -348,14 +352,16 @@ class Iap2LinkEngine(
      * 排入一个完整的控制会话载荷。窗口满时进入积压队列，由 ACK 或 pump 驱动重试。
      * 返回 false 仅代表链路已死。
      *
-     * [awaitAck]=false：发后不管——不计入未确认清单、不重传，**链路不会因它未被 ACK
-     * 而死亡**。用于 Audi 实测中「接受但从不 ACK」的消息（0x4E0E 传输标识：车机对
-     * 其他包毫秒级 ACK、唯独不认它，重传看门狗曾据此在 +20s 杀掉整条蓝牙链路）。
+     * [awaitAck]=false：默认发后不管，用于 Audi 实测中「接受但从不 ACK」的消息
+     * （0x4E0E 传输标识）。[holdStopAndWaitSlot]=true 是例外：停等链路上仍保留
+     * 一个不重传的未确认槽，避免它和下一条可靠帧合并成同一个 RFCOMM burst；
+     * 超时后释放该槽，但**不会因它未被 ACK 杀掉链路**。
      */
     fun sendControl(
         bytes: ByteArray,
         nowMillis: Long,
         awaitAck: Boolean = true,
+        holdStopAndWaitSlot: Boolean = false,
     ): Boolean {
         if (state == State.DEAD) return false
         val limit = (peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
@@ -363,7 +369,13 @@ class Iap2LinkEngine(
             die("control payload ${bytes.size} exceeds negotiated limit $limit")
             return false
         }
-        sendBacklog += Packet(0, bytes.copyOf(), awaitAck = awaitAck)
+        sendBacklog +=
+            Packet(
+                0,
+                bytes.copyOf(),
+                awaitAck = awaitAck,
+                holdStopAndWaitSlot = holdStopAndWaitSlot,
+            )
         drainSendWindow(nowMillis)
         return true
     }
@@ -408,12 +420,13 @@ class Iap2LinkEngine(
             return true
         }
         if (receive.size < length) return false
-        val frame = receive.take(length)
+        val frame = receive.peek(length)
         val payloadWithChecksum = frame.copyOfRange(HEADER_BYTES, length)
         if (payloadWithChecksum.isNotEmpty() && !checksumValid(payloadWithChecksum)) {
             receive.discard(1)
             return true
         }
+        receive.discard(length)
         val payload =
             if (payloadWithChecksum.isEmpty()) {
                 null
@@ -600,13 +613,26 @@ class Iap2LinkEngine(
 
     /**
      * 回显用的「我方参数」：会话表/超时沿用对端声明（手机端无特殊要求），
-     * 但 **maxOutgoing 提到 0x7F**——原样回显会把我们自己的发送窗口限死在对端的
-     * 小窗口（MIB3 突发 8 条在 maxOutgoing=4 下积压；真机 iPhone/AADisplay 均声明
-     * 0x7F）。maxLength 保持对端值（=我们的收包上限，勿放大）。
+     * 但当对端允许并发（maxOutgoing != 1）时将 **maxOutgoing 提到 0x7F**——原样回显会把
+     * 我们自己的发送窗口限死在对端的小窗口（MIB3 突发 8 条在 maxOutgoing=4 下积压；
+     * 真机 iPhone/AADisplay 均声明 0x7F）。
+     *
+     * 例外：当对端明确声明 **maxOutgoing == 1**（停等接收端；用户报告称长城 B06 属该形态）
+     * 时必须尊重 1——背靠背连发 2 条以上会被车机直接丢弃并引发 4 秒重传雪崩。
+     * maxLength 保持对端值（=我们的收包上限，勿放大）。
      */
-    private fun ownSyncOf(peer: SynchronizationPayload): SynchronizationPayload =
-        peer.copy(maxOutgoing = PHONE_DECLARED_MAX_OUTGOING).also {
-            declaredMaxOutgoing = PHONE_DECLARED_MAX_OUTGOING
+    private fun ownSyncOf(peer: SynchronizationPayload): SynchronizationPayload {
+        val advertised = if (peer.maxOutgoing == 1) 1 else PHONE_DECLARED_MAX_OUTGOING
+        declaredMaxOutgoing = advertised
+        return peer.copy(maxOutgoing = advertised)
+    }
+
+    /** 有效发送窗口：对端声明停等（maxOutgoing == 1）时强制单包在途，否则按本方声明窗口。 */
+    private fun effectiveSendWindow(): Int =
+        if (peerSynchronization?.maxOutgoing == 1) {
+            1
+        } else {
+            declaredMaxOutgoing
         }
 
     private fun sendSynchronizationEcho(
@@ -645,9 +671,26 @@ class Iap2LinkEngine(
         nowMillis: Long,
     ) {
         completeNegotiationIfPending(nowMillis)
+        val prevAck = lastSentAcknowledged
+        if (prevAck != null && acknowledgement == prevAck) return
+        val validAdvance =
+            prevAck == null ||
+                acknowledgement == sentSequence ||
+                unacknowledged.any { it.sequence == acknowledgement } ||
+                run {
+                    val sentSpan = sequenceDistance(sentSequence, prevAck)
+                    val advance = sequenceDistance(acknowledgement, prevAck)
+                    sentSpan in 1..ACK_RETENTION_LIMIT && advance in 1..sentSpan
+                }
+        if (!validAdvance) return
         lastSentAcknowledged = acknowledgement
-        val window = (peerSynchronization?.maxOutgoing ?: maxOutgoing) + ACK_SLACK
+        // ACK 是累计水位；序号采用模 256 半区间比较，保留量必须小于 128。
+        // 超过半区间会让旧 ACK 包重新落入“前方”窗口，永远无法清除并最终重传致死。
+        val window =
+            (maxOf(effectiveSendWindow(), peerSynchronization?.maxOutgoing ?: configuredMaxOutgoing) + ACK_SLACK)
+                .coerceAtMost(ACK_RETENTION_LIMIT)
         unacknowledged.removeAll { sequenceDistance(it.sequence, acknowledgement) !in 1..window }
+        packetsInFlight = unacknowledged.size
         retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
         drainSendWindow(nowMillis)
     }
@@ -657,8 +700,9 @@ class Iap2LinkEngine(
         payload: ByteArray,
     ) {
         val distance = sequenceDistance(sequence, lastReceivedInOrder)
-        val peerWindow = peerSynchronization?.maxOutgoing ?: maxOutgoing
-        if (distance == 0 || distance > peerWindow + ACK_SLACK) {
+        val peerWindow = (peerSynchronization?.maxOutgoing ?: configuredMaxOutgoing).coerceAtLeast(1)
+        val acceptWindow = (peerWindow + ACK_SLACK).coerceAtMost(ACK_RETENTION_LIMIT)
+        if (distance == 0 || distance > acceptWindow) {
             sendAcknowledgement() // 重复或过期：重新确认当前序号
             return
         }
@@ -680,21 +724,42 @@ class Iap2LinkEngine(
         while (sendBacklog.isNotEmpty()) {
             val packet = sendBacklog.first()
             val peer = peerSynchronization
-            val window = declaredMaxOutgoing
-            if (lastSentAcknowledged != null &&
-                sequenceDistance(sentSequence, lastSentAcknowledged!!) >= window
-            ) {
+            val limit = (peer?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
+            if (limit <= 0 || packet.payload.size > limit) {
+                die("control payload ${packet.payload.size} exceeds negotiated limit $limit")
+                return
+            }
+            val window = effectiveSendWindow()
+            val windowFull =
+                if (window == 1) {
+                    packetsInFlight >= 1
+                } else {
+                    packetsInFlight >= window ||
+                        (
+                            lastSentAcknowledged != null &&
+                                sequenceDistance(sentSequence, lastSentAcknowledged!!) >= window
+                        )
+                }
+            if (windowFull) {
                 return
             }
             sendBacklog.removeFirst()
             sentSequence = nextSequence(sentSequence)
             packet.sequence = sentSequence
-            packet.deadlineMillis = nowMillis + retransmissionTimeoutMillis
+            packet.deadlineMillis =
+                if (packet.holdStopAndWaitSlot) {
+                    nowMillis + STOP_AND_WAIT_HOLD_MILLIS
+                } else {
+                    nowMillis + retransmissionTimeoutMillis
+                }
             writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
-            if (!packet.awaitAck) continue // 发后不管：不追踪、不重传（见 sendControl 注释）
-            if (peer == null || peer.maxRetransmissions > 0) {
+            if (!packet.awaitAck && !packet.holdStopAndWaitSlot) {
+                continue // 发后不管：不追踪、不重传（见 sendControl 注释）
+            }
+            if (peer == null || window == 1 || peer.maxRetransmissions > 0 || packet.holdStopAndWaitSlot) {
                 unacknowledged += packet
-                retransmitDeadline = packet.deadlineMillis
+                packetsInFlight += 1
+                retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
             } else {
                 lastSentAcknowledged = sentSequence
             }
@@ -708,7 +773,25 @@ class Iap2LinkEngine(
         val next = unacknowledged.minByOrNull { it.deadlineMillis } ?: return
         next.deadlineMillis = nowMillis + retransmissionTimeoutMillis
         next.retransmissions += 1
-        if (next.retransmissions > maxRetransmissions) {
+        if (next.holdStopAndWaitSlot) {
+            // Fire-and-forget 0x4E0E 只借用一个停等槽位保证 burst 顺序；宽限期
+            // 必须短于上层 1.5s WiFi 响应窗口，到点放行 backlog 且不重传、不杀链。
+            unacknowledged.remove(next)
+            packetsInFlight = unacknowledged.size
+            retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
+            drainSendWindow(nowMillis)
+            return
+        }
+        val maxRetries =
+            peerSynchronization?.maxRetransmissions ?: maxRetransmissions
+        if (maxRetries == 0) {
+            unacknowledged.remove(next)
+            packetsInFlight = unacknowledged.size
+            retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
+            drainSendWindow(nowMillis)
+            return
+        }
+        if (next.retransmissions > maxRetries) {
             die("packet ${next.sequence} not acknowledged")
             return
         }
@@ -719,7 +802,7 @@ class Iap2LinkEngine(
     private fun sendSynchronization() {
         val payload =
             SynchronizationPayload(
-                maxOutgoing = maxOutgoing,
+                maxOutgoing = configuredMaxOutgoing,
                 maxLength = 0xFFFF,
                 retransmissionTimeoutMillis = retransmissionTimeoutMillis.toInt().coerceIn(0, 0xFFFF),
                 acknowledgementTimeoutMillis = 500,
@@ -812,7 +895,8 @@ class Iap2LinkEngine(
         }
 
         fun discard(count: Int) {
-            head += count
+            val clamped = count.coerceIn(0, size)
+            head += clamped
             if (head == tail) {
                 head = 0
                 tail = 0
@@ -857,6 +941,8 @@ class Iap2LinkEngine(
         private const val MARKER_RESEND_MILLIS = 1_000L
         private const val SYNC_RESEND_MILLIS = 500L
         private const val ACK_SLACK = 10
+        private const val ACK_RETENTION_LIMIT = 0x7F
+        private const val STOP_AND_WAIT_HOLD_MILLIS = 500L
 
         private fun sequenceDistance(
             sequence: Int,

@@ -16,36 +16,134 @@
 
 QQ feedback group: **1128172672**
 
-Bridge Xiaomi CarWith to a wireless CarPlay receiver using an Android APK.
-mcarplay receives native CarWith video and audio on the phone, sends them to the
-receiver, and routes receiver touch events back to CarWith. The displayed
-interface is CarWith, rather than the iOS CarPlay application interface.
+mcarplay is an experimental Android app that turns a phone into a wireless CarPlay
+sender. Xiaomi CarWith is the primary content source today: mcarplay receives CarWith's
+native video and audio over local CarLife channels, sends them to a wireless CarPlay
+receiver, and routes receiver touch events and night-mode changes back to CarWith while
+handling receiver media keys. The head unit displays the CarWith interface, not the
+native iOS CarPlay launcher.
+
+The long-term objective is broader: build a **highly compatible, adaptive and sustainable
+universal wireless CarPlay sender for Android**, not merely a CarWith-to-CarPlay adapter.
+CarWith remains the current content source, but the sender protocol, session lifecycle,
+compatibility and display-geometry layers are intended to outlive that source.
+
+## Vision and architecture
+
+The project is guided by three principles: **Stability**, **Universality** and
+**Adaptability**. The long-term work is organized around five outcomes:
+
+1. Move sender protocol behavior closer to a real iPhone without shipping Apple's private assets.
+2. Replace default per-vehicle adaptation with receiver capabilities, bounded probing, fallback and local memory.
+3. Make the connection lifecycle explicit: one user session, isolated attempts and deterministic cancellation and cleanup.
+4. Use one display and HID geometry model for video size, canvas, aspect ratio and touch coordinates.
+5. Combine agent-assisted implementation, protocol replay, architecture tests, independent review and separate device evidence.
+
+```mermaid
+flowchart TB
+    subgraph SOURCES["Content sources"]
+        CW["CarWith (current)"]
+        CL["CarLife (future)"]
+        OT["Other sources (future)"]
+    end
+    subgraph SENDER["Universal CarPlay Sender"]
+        MI["Unified media-source interface"]
+        CS["ConnectionSession<br/>state machine · AttemptRunner · lifecycle"]
+        CE["Adaptive compatibility engine<br/>ReceiverProfile · Resolver · Memory"]
+        PROTO["iAP2 | AirPlay | Network | Media"]
+        GEO["DisplayGeometry / HID mapping"]
+        DIAG["Diagnostics · regression · protocol replay"]
+    end
+    subgraph RECEIVERS["Wireless CarPlay receivers"]
+        OEM["Factory head units"]
+        AFTER["Aftermarket head units"]
+        SOFT["Software receivers"]
+    end
+    CW --> MI
+    CL -.-> MI
+    OT -.-> MI
+    MI --> CS
+    CS --> CE
+    CE --> PROTO
+    PROTO --> GEO
+    GEO --> OEM
+    GEO --> AFTER
+    GEO --> SOFT
+    DIAG -. cross-cutting .-> CS
+
+    classDef future stroke-dasharray: 6 4,stroke:#8a8a8a,color:#666666;
+    class CL,OT future;
+```
+
+The solid CarWith path is the current scope. Dashed content sources are architectural
+extension points, not committed deliverables. The sender, compatibility and geometry
+layers are the long-term core. The dashed `CarLife` node means a future direct CarLife
+content source; the local CarLife channels used by CarWith remain part of the current
+path.
+
+Work is split into two tracks:
+
+| Track | Purpose | Current status |
+| --- | --- | --- |
+| **R: architecture modernization** | Turn working orchestration code into explicit, testable lifecycle ownership without changing receiver-visible behavior. | Phase 0-3c merged. Phase 4a-1a is PR [#162](https://github.com/wangxso/mcarplay/pull/162), open and awaiting T1 bench evidence. |
+| **C: universal compatibility** | Move from receiver-specific patches toward capability negotiation, bounded probing, fallback and evidence-backed memory. | C0/C1 iAP2 audits are the next compatibility gates; C2-C4 remain planned. |
+
+The canonical roadmap and acceptance criteria live in the
+[master issue #164](https://github.com/wangxso/mcarplay/issues/164). Architecture
+contracts live in [docs/ARCHITECTURE-REFACTOR.md](docs/ARCHITECTURE-REFACTOR.md), and
+implemented evidence is recorded in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 
 ## Status
 
-Experimental. Source-side CarWith streaming has been tested across HyperOS OS1-OS4 in
-ARM64 AVDs as of November 4, 2026. Xiaomi-to-DiPlay and Xiaomi-to-WinPlay 1.2.5 test
-setups and one validated manual Xiaomi-to-Chery wireless path also have device or bench
-evidence as of October 31, 2026.
-The current formal release is `v0.1.6`. The test preview `v0.1.7-test.3` is a targeted
-issue #62 trial on top of `v0.1.7-test.2`: WinPlay and the **experimental, unverified
-Mercedes MB_E-P / GLC preset** ask CarWith to encode at the vehicle display size with
-`DISABLE_RESOLUTION_OPTION=1`, and that preset keeps `displays[0]` (1624 x 1278) instead
-of the 1728-high panel. It has not been tried on a vehicle, so it does not change the
-validated vehicle scope, which remains the manual Chery path.
+Experimental. The latest formal release is **`v0.1.7`** (2026-11-30). The current
+architecture baseline is `dev` at `d7fc19d` (2026-12-01); Phase 3c is merged and
+PR #162 has not yet completed T1 acceptance. The immediate gate is T1 evidence and
+merge for #162; the next implementation slice is Phase 4a-1b (`ConnectionSession`
+and `Attempt`), followed by 4a-2a/2b (`AttemptRunner`).
 
-| Capability | Validation |
-| --- | --- |
-| Native video | CarWith encodes at the receiver's aspect ratio (long side up to 1920); observed 1920 x 1080 and 1280 x 720 at 30 fps. Earlier DiPlay runs measured about 20 fps delivered |
-| WinPlay 1.2.5 | Default settings: picture, touch and music reached the receiver; one session ran about 25 minutes after WinPlay released Bluetooth; reconnect worked after a manual disconnect and after manual network loss |
-| WinPlay 1.2.4 | Short runs with picture and sound |
-| Receiver touch | Taps and page changes verified on DiPlay and WinPlay 1.2.5; the user separately confirmed touch on the manual Chery path |
-| Receiver media keys | Next/previous are forwarded to CarWith; play/pause/stop go to the phone's active media session. A held key fires once, then repeats every 1.5 seconds; not yet verified on device |
-| Native music | 44.1 kHz PCM converted to 48 kHz AAC-LC; audible playback confirmed |
-| Combined playback | About 25 minutes with music on WinPlay 1.2.5; about 6 minutes 36 seconds on DiPlay without audio drops, underruns or write errors |
-| Real vehicle compatibility | One manual wireless path was validated on a 2022 Chery Arrizo 8 with firmware `M1E_IC2172/82_03_21.387_250619_R`: picture, sound and touch reached the head unit; two media sessions totaled about 107 minutes, with the longest about 99 minutes. This is not broad vehicle support |
-| Navigation announcements | WinPlay 1.2.5 bench (2026-10-30): music is lowered to -15 dB during prompts and comes back afterwards; the level is adjustable under car settings → Display. Other receivers not verified |
-| Phone locking | Manual locking can still end the session. Direct reconnection worked after the recorded Chery exit |
+Source-side CarWith streaming has AVD evidence across HyperOS OS1-OS4 as of November 4,
+2026. DiPlay, WinPlay 1.2.5 and one manual Chery Arrizo 8 wireless path have bench or
+vehicle evidence as of October 31, 2026. Auto-connect and day/night relay code landed
+on `dev` in December 2026. Auto-connect still lacks complete lock-screen and vehicle
+acceptance; day/night relay lacks vehicle acceptance.
+
+"Implemented" below means the code path exists; only the cited bench or vehicle evidence
+supports a compatibility claim. No row is a blanket model or vehicle support statement.
+
+### Current capability status
+
+| Capability | Status | Evidence boundary |
+| --- | --- | --- |
+| Bluetooth iAP2 | Implemented | Link bring-up, identification, MFi challenge exchange, EA and media-key paths exist; tested on the documented receivers, not all phones or head units |
+| Wireless Wi-Fi handoff | Implemented | Bench and manual Chery paths reached picture, sound and touch; automatic hotspot and cold-start flows still lack broad acceptance |
+| mDNS and endpoint discovery | Implemented | Combined with Bluetooth identity and late endpoint handling; unknown receivers can still expose different network behavior |
+| MFi challenge/auth flow | Implemented, sender side | Challenge length, tunnel auth and auth-setup paths exist; mcarplay is **not** an MFi-certified product |
+| AirPlay pairing, crypto and RTSP | Implemented | Pairing, pair-verify, session SETUP, RECORD and teardown paths have protocol tests and receiver evidence |
+| H.264 video and transcode fallback | Implemented | Pass-through and on-phone transcode fallback exist; Chery display/touch fixes await vehicle retest |
+| Audio | Implemented | PCM to AAC-LC, PCM fallback, navigation ducking and per-receiver audio memory; call uplink and microphone are not in scope |
+| HID touch and keys | Implemented | Touch mapping follows the HID descriptor; full steering-wheel, focus and call-key matrices remain unverified |
+| Screen resource arbitration | Implemented | `ModeArbiter` and screen ownership paths exist; vehicle-specific return/re-entry sequences still need evidence |
+| Receiver identification and policy | Partial | `ReceiverProfile`, capability probes and `ReceiverCompatibility.Policy` are foundations, not yet one adaptive engine |
+| Automatic connection | Implemented code path | ACL trigger, deduplication, cancellation, cooldown and diagnostics exist; full lock-screen ignition to picture/sound/touch is unverified |
+| Day/night relay | Implemented code path | CarWith theme change is driven from receiver night mode on supported CarWith versions; no vehicle acceptance yet |
+| Adaptive compatibility engine | Not complete | Existing `VehiclePreset` and policy rules are migration inputs and fallbacks, not the final design |
+| Unified display geometry engine | Not complete | Geometry negotiation, HID mapping and mismatch transcode exist in separate paths; one shared model is not complete |
+
+### Receiver evidence
+
+This is an evidence summary, not a support list.
+
+| Receiver / family | Current status | Boundary |
+| --- | --- | --- |
+| **DiPlay 0.2.21/0.2.22** | 0.2.21: multiple bench scenarios with picture, audio and touch; one combined run of about 6 minutes 36 seconds without audio drops. 0.2.22: only a `/feedback` compatibility fix is recorded | Current-build long-run and reconnect are not fully verified |
+| **WinPlay 1.2.4/1.2.5** | 1.2.5: picture, touch and music; about 25 minutes after Bluetooth release; reconnected after manual disconnect and network loss. 1.2.4: shorter picture and sound runs | Software-receiver results are not vehicle claims |
+| **Chery Arrizo 8** | Manual wireless path validated with picture, sound and touch; S1-S6 regression and two sessions totaling about 107 minutes, longest about 99 minutes | The 1280/1920 display and HID-touch fixes from issue reports still need vehicle retest |
+| **MacPlay** | Partially exercised | Regression matrix is incomplete |
+| **Volkswagen Cinemo / MIB3** | Targeted reconnect, resource and mode handling exists | Targeted policy is not broad vehicle support |
+| **Audi MMI** | Targeted protocol handling exists | Current CarWith bridge evidence is incomplete |
+| **BMW** | iAP2 negotiation adaptations exist | Limited validation; no general support claim |
+| **Mercedes MBUX / MB_E** | Manual experimental presets and multiple protocol trials exist | Black-screen issue #62 remains open; the preset is not proof of compatibility |
+| **Unknown receiver** | Generic connection path exists | No compatibility guarantee; behavior must be diagnosed from evidence |
 
 Test phone: Xiaomi 17 Pro Max (`2509FPN0BC`), HyperOS `OS4.0.4.0.XPBCNXM`,
 Android 17, CarWith `4.0.20-20260923`, Xiaomi CarLife `8.8.5` (`8.8.4` for the earlier DiPlay runs).
@@ -104,19 +202,28 @@ Select an image to open the full-size version.
 | **WinPlay 1.2.4**<br>Windows x64 | <a href="docs/screenshots/winplay-1.2.4-video-output.png"><img src="docs/screenshots/winplay-1.2.4-video-output.png" width="420" alt="WinPlay 1.2.4 displaying CarWith video delivered by mcarplay"></a><br>2026-10-27 bench capture | WinPlay 1.2.4 displayed CarWith video delivered by mcarplay | This capture establishes video output only; it does not prove touch, a 10-minute run, reconnect or vehicle compatibility |
 | **DiPlay 0.2.21**<br>PA2353 Android 14 tablet | <a href="docs/screenshots/diplay-carwith-photo.jpg"><img src="docs/screenshots/diplay-carwith-photo.jpg" width="420" alt="DiPlay on a PA2353 Android tablet showing the CarWith NetEase Cloud Music screen"></a><br>2026-10-27 22:08, `v0.1.3-test.2` code | DiPlay showed the CarWith NetEase Cloud Music UI with CarWith encoding 1920 x 1080 at 30 fps. Music was paused in the photo and became audible after playback started | The photo establishes picture output for this session; current-build long-run and reconnect behavior remain unverified |
 
-## Known limitations and roadmap
+## Roadmap and known limitations
 
-| Area | Known status | Next step | Priority |
-| --- | --- | --- | --- |
-| Vehicle coverage | The manual wireless path is validated on one recorded Chery head-unit firmware. Other vehicles and firmware remain unverified. | Record more vehicle/receiver combinations, including ignition and cold-start behavior. | High |
-| Phone brands and system versions | A 2026-11-04 AVD matrix covers Xiaomi HyperOS OS1-OS4 with CarWith 2.x-4.x and Xiaomi CarLife 8.6.8/260; physical-device evidence remains limited to one Xiaomi 17 Pro Max configuration. Other Android brands are unverified and may not expose compatible services. | Reproduce representative matrix cases on physical Xiaomi devices, then explore other brands where a compatible CarWith service is available. | High |
-| Session stability | On the recorded Chery firmware, two sessions totaled about 107 minutes and the longest ran about 99 minutes. Manual locking can still end the session. | Keep the session alive across automatic screen-off and manual locking, then validate recovery across network, Bluetooth and media lifecycle changes. | High |
-| Automatic connection | The validated vehicle path starts in mcarplay and then selects the phone in the head-unit Bluetooth list. | Validate trigger deduplication, cancellation, cold start and failure recovery across more Bluetooth states. | High |
-| Steering-wheel controls | Receiver next/previous media keys are forwarded, but the full steering-wheel and focus matrix is not verified. | Complete media-key, pause/resume, navigation, call interruption and focus-state validation. | High |
-| Receiver compatibility | WinPlay 1.2.5 has bench evidence for picture, touch, sound, a 25-minute run and reconnect; DiPlay has evidence for picture, audio and touch, but long runs and reconnect on the current build are unverified. | Verify DiPlay long runs and reconnect on the current build, confirm the WinPlay 1.2.5 network-handoff rule on device, then test additional receivers. | High |
+| Workstream | Deliverable | Status |
+| --- | --- | --- |
+| R Phase 0-3c | Guardrails, component extraction, cancellable waits and unified attempt ownership | Complete and merged |
+| R Phase 4a | `ConnectionSession`, `Attempt`, `AttemptRunner` and explicit per-attempt ownership | `4a-1a` is PR #162, open; T1 bench evidence is pending. `4a-1b`, `4a-2a` and `4a-2b` follow. |
+| R Phase 4b | Event-driven session state machine with shadow comparison before authority switch | Not started |
+| R Phase 4c | Read-only UI session snapshots and removal of mutable public facade state | Not started |
+| C0/C1 | iAP2 zero-retry audit, SYN parameter truth table, ACK/window/reassembly tolerance | Next compatibility gates; no protocol guesswork before the audit |
+| C2 | Per-channel liveness, KeepAlive boundaries, dual-stack discovery and Wi-Fi identity | Planned |
+| C3 | `ReceiverProfile` + resolver + bounded memory for capability-based adaptation | Planned after the R-track boundaries are stable |
+| C4 | Shared display geometry and HID mapping, introduced through observation and shadow modes first | Planned; can start with evidence collection and pure functions in parallel |
 
-These are planned validation steps, not compatibility guarantees. Results may vary
-with the phone, CarWith version, receiver and vehicle.
+Known constraints:
+
+- Only one documented manual vehicle path (Chery Arrizo 8) has end-to-end picture, sound and touch evidence; no other vehicle family has complete end-to-end evidence.
+- A 2026-11-04 AVD matrix covers Xiaomi HyperOS OS1-OS4 with CarWith 2.x-4.x; physical evidence is limited to one Xiaomi 17 Pro Max configuration.
+- Full lock-screen ignition, day/night switching, long-run reconnect and the complete steering-wheel/focus matrix still need device acceptance.
+- Mercedes MBUX black-screen behavior and several display/touch issues remain open; experimental presets are diagnostic tools, not support declarations.
+- The target is that a new receiver should not require a new `VehiclePreset` by default. Only evidence-backed protocol defects should need a dedicated rule.
+
+These are planned validation steps, not compatibility guarantees.
 
 ## Install and connect
 
@@ -125,9 +232,12 @@ with the phone, CarWith version, receiver and vehicle.
 2. Install it on a Xiaomi phone with CarWith and the Xiaomi CarLife component.
 3. Pair the phone with the wireless CarPlay receiver and follow its Wi-Fi/hotspot
    flow. Select the intended receiver in mcarplay and start the connection.
-   The "Prefer car network" switch controls whether the car hotspot may become the
-   system's Internet network on the next connection; when off, the car Wi-Fi is
-   projection-only and other apps keep using mobile data.
+   The "Prefer car network" switch applies on the next connection. When off,
+   mcarplay requests the car hotspot for projection only; Android independently
+   chooses the default Internet route for other apps. A saved hotspot or missing
+   Internet does not block projection. If the local Wi-Fi join itself fails while
+   Android is already on the car hotspot, check system Wi-Fi, forget that hotspot
+   manually if needed, or turn on "Prefer car network" and reconnect.
 4. Choose whether to enable sound. Native CarWith audio requires no separate
    screen-recording grant in mcarplay.
 5. For bench testing, use a second Android device running [DiPlay](https://github.com/shihabal3amri/DiPlay),
@@ -147,6 +257,16 @@ Receiver capabilities, Bluetooth handoff, pairing fallback and audio memory foll
 the [receiver compatibility design](docs/RECEIVER-COMPATIBILITY.md). Its policy matrix
 describes implementation and evidence boundaries, not a device support list.
 If pairing stalls after reinstalling, restart the test receiver to clear its previous session.
+
+### Custom dashboard (experimental)
+
+On the phone, choose **Display source → Custom dashboard** before connecting. Start Shizuku and grant mcarplay access. On wide screens, the dashboard opens the preferred map beside a music card. The left dock shows the phone's time, network and battery status, with shortcuts for navigation, apps and settings. The apps page opens installed copies of Google Maps, Waze, Amap, and Baidu Maps, along with music players. Amap uses its car-mode entry when available. The music card shows track information and artwork when the player exposes them and mcarplay has notification access.
+
+The dashboard optionally requests the Phone permission (`READ_PHONE_STATE`) to show signal strength and the 4G/5G
+label for each active SIM. The permission is not needed for CarWith; if denied, per-SIM indicators are hidden.
+mcarplay does not record SIM identifiers or phone numbers.
+
+Choose **Enable audio** at connection time and grant recording and screen capture permission. Android's playback capture rules and each app's capture policy determine which audio reaches the car. Both display sources default to an app-only car hotspot connection, preserving the phone's internet route. **Prefer car network** overrides that default for the next connection. Disconnect before selecting a different display source.
 
 ## Interface
 
@@ -226,24 +346,48 @@ turn one on only for the symptom below, then reconnect. Open **Settings → 车�
 | **兼容兜底：配对失败后尝试明文** | Pairing fails every time on an older receiver that you know accepts only unencrypted sessions | After an ordinary pairing failure on a reachable receiver, retries once with an unencrypted (`et=NONE`) session. A 403 reply never falls back. | Uses the receiver's reconnect window; the session may be rejected |
 | **兼容兜底：音频格式未声明时仍尝试** | Video works but the app always streams video only, while the receiver can play sound | When the receiver lists no usable media audio format, still tries PCM 48 kHz (and non-media audio types) | No sound, or the receiver may disconnect shortly after audio starts |
 | **Chery: ask head unit to turn off Bluetooth** (`奇瑞：连接后请车机关蓝牙`, off by default) | Troubleshooting Bluetooth interference or audio-routing conflicts on a Chery head unit | Sends `disableBluetooth` after session setup on Chery head units (matching iPhone behavior) | Turning off the ignition without disconnecting first can leave the head unit's Bluetooth turned off on the next start |
+| **Experimental: transcode immediately on size mismatch** (`实验：源画面尺寸不符时直接转码`, off by default) | The head unit stays black or stretched without sending key-frame storms when CarWith emits an H.264 SPS size different from the head-unit stream size | When valid `/info displays[0]` geometry is active and CarWith's first SPS dimensions still differ from the stream dimensions, starts on-phone H.264 transcoding immediately without waiting for `forceKeyFrame` requests | Increases phone heat, CPU/GPU load, and battery drain; applies on the next connection |
 | **Experimental: Passat return to CarPlay** (pick one, off by default; requires Vehicle profile = Volkswagen on the home page) | Passat 2025 (VW4211) only sometimes re-enters CarPlay after returning to the native UI | Rebuild on fail: rebuild the screen stream once if the car shows no touch and asks for no key frame within 3 s; Disconnect on fail: end the session after two such failures in a row; No rebuild: tapping the icon only re-asserts ownership and resends parameter sets | No vehicle evidence for any of them; try one at a time; Disconnect on fail may misfire if you do not touch the screen |
 
 Turn the switch off again if it does not help. When reporting a problem, mention which
 switches were on; the diagnostic log records a `COMPAT:` line or an audio fallback line.
+When a hardware head unit reports valid display geometry, a CarWith picture that is more than 10%
+wider than that geometry is transcoded automatically. The Generic vehicle preset disables this
+automatic path, and software receivers (WinPlay/DiPlay) are excluded because they scale the picture
+themselves. Touch coordinates follow the HID descriptor's logical range, which can be wider than
+`displays[0]`. The first touch log line `EVENT: 触摸坐标范围 ...` records the range actually used.
 
 ## Architecture
 
 ```text
-Xiaomi CarWith / CarLife
+Current runtime path:
+
+Xiaomi CarWith (current content source)
     -> authenticated local CarLife channels
     -> H.264 + native PCM + touch translation
     -> Bluetooth iAP2 + Wi-Fi / AirPlay
     -> wireless CarPlay receiver
 ```
 
-CarWith creates the source display and encoder; mcarplay consumes its media and
-handles the receiver transport. No CarWith, CarLife, OcarPlay or receiver APK is
-included in the source distribution.
+The target layered architecture is shown [above](#vision-and-architecture). In the
+current implementation, CarWith creates the source display and encoder; mcarplay
+consumes its media and handles receiver discovery, iAP2, AirPlay, media transport,
+display/touch mapping and diagnostics.
+
+The refactor separates the current working path without changing receiver-visible
+behavior:
+
+- `ConnectionSession` owns one logical user connection.
+- `Attempt` and `AttemptScope` own one endpoint attempt, its resources and cancellation.
+- `AttemptRunner` executes join Wi-Fi, discovery, pairing, setup and streaming.
+- `ReceiverProfile` and `ReceiverCompatibility.Policy` are the current compatibility
+  inputs; the target adds a bounded resolver and memory layer.
+- `DisplaySurfaceReport`, geometry negotiation and HID descriptor parsing are the
+  current foundations for the future unified geometry engine.
+
+See [docs/ARCHITECTURE-REFACTOR.md](docs/ARCHITECTURE-REFACTOR.md) for invariants,
+failure history and phase-level acceptance criteria. No CarWith, CarLife, OcarPlay
+or receiver APK is included in the source distribution.
 
 ## Build locally
 
@@ -314,8 +458,12 @@ fill in your own values, and run:
 - `app/src/main/java/com/mcarplay/app/`: CarLife bridge, CarPlay transport, media and UI.
 - `app/src/test/java/`: JUnit protocol, crypto, audio and lifecycle tests.
 - `tools/`: diagnostic probe, Python tests and clean upload preparation.
-- `docs/`: device findings, GitHub setup and license texts.
-- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md): milestones and acceptance criteria.
+- `docs/`: device findings, receiver compatibility, auto-connect, architecture and release setup.
+- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md): current baseline, implemented evidence and historical milestones.
+- [docs/ARCHITECTURE-REFACTOR.md](docs/ARCHITECTURE-REFACTOR.md): R/C architecture contracts, invariants and phase gates.
+- [docs/RECEIVER-COMPATIBILITY.md](docs/RECEIVER-COMPATIBILITY.md): current receiver policy matrix and evidence boundaries.
+- [docs/VEHICLE-COVERAGE.md](docs/VEHICLE-COVERAGE.md): vehicle/receiver evidence tracking by protocol fingerprint.
+- [docs/AUTO-CONNECT.md](docs/AUTO-CONNECT.md): lock-screen auto-connect behavior and acceptance.
 - [AGENTS.md](AGENTS.md): contributor commands and conventions.
 
 Run `python3 tools/prepare_upload.py` for a source-only upload folder and ZIP

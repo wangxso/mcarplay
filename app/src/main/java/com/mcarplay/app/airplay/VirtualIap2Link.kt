@@ -84,6 +84,7 @@ class VirtualIap2Link(
     private var mib3SynAckQueued = false
     private var mib3CsmStarted = false
     private var mib3Identified = false
+    private var mib3WifiConfigurationSupported = false
     private var mib3AuthStage = 0
     private var mib3MarkerIgnores = 0
     private var mib3DeferredLogs = 0
@@ -466,12 +467,13 @@ class VirtualIap2Link(
     /** MFi 挑战静默超时：记入该车机的记忆并换下一档重试（节拍线程每 200ms 驱动一次）。 */
     private fun checkMfiTimeoutLocked() {
         if (engine.isDead) return
-        val identity = mfiIdentity ?: return
         if (mfiFinished || mfiCurrentLength == 0) return
         if (nowMillis() - mfiChallengeSentAtMs < mfiWindowMillis) return
         val failed = mfiCurrentLength
-        // 固定长度不做学习：不让一次挂起污染按车机记忆的轮换顺序
-        if (pinnedMfiLength == null) MfiLengthMemory.recordSilent(mfiContext, identity, failed)
+        // 固定长度或不可识别车机身份不做学习：既不让一次挂起污染顺序，也不制造 "unknown" 跨设备碰撞
+        if (pinnedMfiLength == null) {
+            mfiIdentity?.let { MfiLengthMemory.recordSilent(mfiContext, it, failed) }
+        }
         log("IAPLINK: 隧道 MFi ${failed}B 静默 ${mfiWindowMillis}ms——记入记忆，换下一档重试")
         mfiCurrentLength = 0
         startNextMfiChallengeLocked()
@@ -482,9 +484,9 @@ class VirtualIap2Link(
      * 全部档位无应答时与蓝牙路径同语义：跳过校验直接 0xAA05，由车机后续行为判定。
      */
     private fun startNextMfiChallengeLocked() {
-        val identity = mfiIdentity ?: return
+        val identity = mfiIdentity
         if (mfiOrder.isEmpty()) {
-            mfiMemory = MfiLengthMemory.load(mfiContext, identity)
+            mfiMemory = identity?.let { MfiLengthMemory.load(mfiContext, it) } ?: MfiLengthMemory.Entry()
             val pinned = pinnedMfiLength
             mfiOrder = if (pinned != null) listOf(pinned) else MfiLengthMemory.orderAttempts(TUNNEL_MFI_BASELINE, mfiMemory)
             if (pinned != null) {
@@ -616,8 +618,9 @@ class VirtualIap2Link(
                 // 参 6/7 = 车机声明「它会发 / 它可收」的消息清单。媒体键排查就靠这两行：
                 // 若 0x6800/0x6802 不在发送清单里，说明这台车机根本不用 iAP2 HID 送按键，
                 // 不必再在这条通路上耗（改查蓝牙/AVRCP 侧）。
-                params[6]?.value?.let { raw ->
-                    val sends = u16List(raw)
+                val sends = params[6]?.value?.let(::u16List)
+                val receives = params[7]?.value?.let(::u16List)
+                if (sends != null) {
                     log(
                         "IAPLINK: 车机发送清单(${sends.size})=" +
                             sends.joinToString(" ") { "0x%04x".format(it) } +
@@ -625,16 +628,19 @@ class VirtualIap2Link(
                             " 含0x6802=${sends.contains(Iap2MessageIds.ACCESSORY_HID_REPORT)}",
                     )
                 }
-                params[7]?.value?.let { raw ->
-                    val receives = u16List(raw)
+                if (receives != null) {
                     log(
                         "IAPLINK: 车机可收清单(${receives.size})=" +
                             receives.joinToString(" ") { "0x%04x".format(it) },
                     )
                 }
                 if (mib3) {
-                    // 记忆键 = 车机身份 + " tunnel"：与蓝牙链路的记忆互不污染
-                    mfiIdentity = mfiIdentityOf(params) + " tunnel"
+                    mib3WifiConfigurationSupported =
+                        receives?.contains(ids.REQUEST_ACCESSORY_WIFI_CONFIGURATION) == true &&
+                        sends?.contains(ids.ACCESSORY_WIFI_CONFIGURATION) == true
+                    // 通过 ReceiverProfile.stableIdentityKeyOf + MfiLengthMemory.tunnelIdentityText 统一生成隔离记忆键；
+                    // 未知身份返回 null，跳过记忆读写避免 "unknown"/"tunnel" 跨设备碰撞。
+                    mfiIdentity = mfiIdentityOf(params)
                 }
                 sendCsmLocked(ids.IDENTIFICATION_ACCEPTED)
                 sendCsmLocked(ids.MFI_REQUEST_CERTIFICATE)
@@ -835,11 +841,10 @@ class VirtualIap2Link(
             DEVICE_UUID_OR_SESSION,
             Iap2Csm.param(0, sessionId.toByteArray(Charsets.UTF_8)),
         )
-        // 认证后的 AirPlay 端点会再请求一次配件 Wi-Fi 配置。HyperCar 0.1.0.588 在
-        // 同一台 MB_E-P-4（480.7.4）上固定发这条空 0x5702，随后收到 0x4301、0x5000
-        // 与 StartHID；我们此前跳过它，车机在突发后 43s 内没有任何订阅。0x5703 只作
-        // 链路 ACK，不触发重新入网。仅 MIB3/事件链路走这里，不影响蓝牙或 DiPlay。
-        sendCsmLocked(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
+        // Wi-Fi 配置交换按当前 iAP2 端点的能力清单启用；0x5703 由链路确认。
+        if (mib3WifiConfigurationSupported) {
+            sendCsmLocked(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
+        }
         sendCsmLocked(AUX_STATUS_NOTIFICATION, Iap2Csm.param(0x0006, ByteArray(0)))
         sendCsmLocked(
             DEVICE_LANGUAGE,
@@ -884,16 +889,29 @@ class VirtualIap2Link(
             ((bytes[it * 2].toInt() and 0xFF) shl 8) or (bytes[it * 2 + 1].toInt() and 0xFF)
         }
 
-    /** 0x1D01 身份参数（name/model/manufacturer）→ 记忆键素材（NUL 去净、空档跳过）。 */
-    private fun mfiIdentityOf(params: Map<Int, Iap2Csm.Param>): String =
-        listOf(0, 1, 2)
-            .mapNotNull { id ->
-                params[id]
-                    ?.value
-                    ?.decodeToString()
-                    ?.trimEnd('\u0000')
-                    ?.takeIf { it.isNotBlank() }
-            }.joinToString(" ")
+    /** 0x1D01 身份参数（经 [ReceiverProfile.Signals] 与 [MfiLengthMemory.tunnelIdentityText] 统一生成可持久化键）。 */
+    private fun mfiIdentityOf(params: Map<Int, Iap2Csm.Param>): String? {
+        val signals =
+            ReceiverProfile.Signals(
+                name = paramText(params, 0),
+                model = paramText(params, 1),
+                manufacturer = paramText(params, 2),
+                firmwareVersion = paramText(params, 4),
+                sendIds = params[6]?.value?.let(::u16List)?.toSet(),
+                receiveIds = params[7]?.value?.let(::u16List)?.toSet(),
+            )
+        return MfiLengthMemory.tunnelIdentityText(ReceiverProfile.stableIdentityKeyOf(signals))
+    }
+
+    private fun paramText(
+        params: Map<Int, Iap2Csm.Param>,
+        id: Int,
+    ): String? =
+        params[id]
+            ?.value
+            ?.decodeToString()
+            ?.trimEnd('\u0000')
+            ?.takeIf { it.isNotBlank() }
 
     private fun handleFrameLocked(bytes: ByteArray) {
         frameCount++

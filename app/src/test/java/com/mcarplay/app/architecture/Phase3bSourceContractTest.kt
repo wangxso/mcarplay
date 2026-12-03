@@ -20,6 +20,10 @@ class Phase3bSourceContractTest {
 
     private val controllerCode: String by lazy { KotlinSource.scan(controllerRaw).code }
 
+    private val runnerCode: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val sessionSignalRaw: String by lazy {
         SourceTree.mainKotlinFiles.getValue("session/SessionCancelSignal.kt").readText()
     }
@@ -115,7 +119,6 @@ class Phase3bSourceContractTest {
         val controllerCode = controllerScan.code
         val aFunctions =
             listOf(
-                "private fun runInitialSetup(",
                 "private fun armAutoPlayBehavior(",
                 "private fun awaitMediaPcm(",
                 "private fun awaitVideoRunning(",
@@ -126,6 +129,8 @@ class Phase3bSourceContractTest {
             val body = functionBody(controllerCode, signature)
             assertFalse("$signature 仍有裸 Thread.sleep(", body.contains("Thread.sleep("))
         }
+        val runnerInitialSetup = functionBody(runnerCode, "private fun runInitialSetup(")
+        assertFalse("AttemptRunner.runInitialSetup 仍有裸 Thread.sleep(", runnerInitialSetup.contains("Thread.sleep("))
     }
 
     @Test

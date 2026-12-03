@@ -29,6 +29,41 @@ import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverCompatibilityIntegrationTest {
     @Test
+    fun setupReadsInitialNightModeFromInfo() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            peer.reply = { request ->
+                when (request.path) {
+                    "/setup" -> request.respond(200, BinaryPlist.encode(mapOf("eventPort" to 0L, "timingPort" to 0L)))
+                    "/info" ->
+                        request.respond(
+                            200,
+                            BinaryPlist.encode(
+                                mapOf(
+                                    "displays" to listOf(mapOf("uuid" to "display-test")),
+                                    "nightMode" to true,
+                                ),
+                            ),
+                        )
+
+                    else -> request.respond(200)
+                }
+            }
+            val client =
+                AirPlayClient(
+                    endpoint().copy(airPlayPort = peer.port, receiverSignals = ReceiverProfile.Signals()),
+                    log = {},
+                )
+            try {
+                assertTrue(client.reconnect())
+                val setup = client.runSetup()
+                assertEquals(true, setup?.nightMode)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
     fun gs3ExplicitStartClaimsA500ScreenAndAnnouncesItWithoutTakingAudio() {
         AirPlayRecordLifecycleTest.Peer().use { peer ->
             val previousPreset = VehiclePresetRuntime.current

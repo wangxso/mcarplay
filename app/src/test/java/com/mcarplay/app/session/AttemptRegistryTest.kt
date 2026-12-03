@@ -184,4 +184,79 @@ class AttemptRegistryTest {
         assertTrue(closeRan.get())
         assertNull("锁外执行 supersede() 时映射必须已清空", observedClientScope.get())
     }
+
+    @Test
+    fun b5ObservationGuardStaleScopeCannotBeReboundAndNextRoundWins() {
+        val registry = AttemptRegistry()
+        var currentA = true
+        val scopeA =
+            RealAttemptScope("attempt-guard-a", obsA) {
+                currentA
+            }
+        val clientA = Any()
+        registry.activate(scopeA)
+        registry.bindClient(clientA, scopeA)
+        assertSame(scopeA, registry.scopeForClient(clientA))
+
+        currentA = false
+        assertFalse("B-5：检测归属失效后旧 scope 立即不 current", scopeA.isCurrent)
+        assertFalse("B-5：检测归属失效后旧 scope 立即不 active", scopeA.isActive)
+
+        registry.bindClient(clientA, scopeA)
+        assertNull("B-5：检测已失效的 scope 不得重新绑定 client", registry.scopeForClient(clientA))
+
+        val scopeB = RealAttemptScope("attempt-guard-b", obsB)
+        registry.activate(scopeB)
+        assertFalse("B-5：新一轮接手后旧 scope 恒为失效", scopeA.isCurrent)
+        assertFalse(scopeA.isActive)
+        assertTrue(scopeB.isCurrent)
+        assertTrue(scopeB.isActive)
+    }
+
+    @Test
+    fun b7ObservationGuardStaleScopeBlocksLateReplayUntilCancelKeepsCurrent() {
+        val registry = AttemptRegistry()
+        var current = false
+        val scope =
+            RealAttemptScope("attempt-guard-b7", obsA) {
+                current
+            }
+        registry.activate(scope)
+
+        assertFalse("B-7：检测归属失效即不允许补投晚到端点", scope.isActive)
+        assertFalse(scope.isCurrent)
+
+        registry.cancelActive(DiagnosticCode.USER_STOP)
+        assertEquals(DiagnosticCode.USER_STOP, scope.cancelReason)
+        assertFalse(scope.isActive)
+        assertFalse("检测归属失效时取消仍不 current", scope.isCurrent)
+
+        current = true
+        assertTrue("取消后检测恢复仍保持 current，供 finally 释放交接", scope.isCurrent)
+        assertFalse("已取消轮次永远不 active", scope.isActive)
+
+        registry.supersedeAll()
+        assertFalse(scope.isCurrent)
+        assertFalse(scope.isActive)
+    }
+
+    @Test
+    fun activatingNewScopeClearsGuardStaleClientBindings() {
+        val registry = AttemptRegistry()
+        var currentA = true
+        val scopeA =
+            RealAttemptScope("attempt-guard-cleanup-a", obsA) {
+                currentA
+            }
+        val clientA = Any()
+        registry.activate(scopeA)
+        registry.bindClient(clientA, scopeA)
+        currentA = false
+
+        val scopeB = RealAttemptScope("attempt-guard-cleanup-b", obsB)
+        registry.activate(scopeB)
+        assertNull("新一轮激活必须清理检测已失效的 client 映射", registry.scopeForClient(clientA))
+        assertFalse(scopeA.isCurrent)
+        assertTrue(scopeB.isActive)
+    }
 }

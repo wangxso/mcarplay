@@ -82,7 +82,13 @@ internal object BtSnoopImporter {
     ): BtSnoopFileAnalysis {
         val analyzer = BtSnoopAnalyzer()
         val stats = BtSnoopFile.read(input, cancelled) { analyzer.accept(it) }
-        return BtSnoopFileAnalysis(name, stats, analyzer.finish())
+        val canonicalName = name.lowercase()
+        val label =
+            when (canonicalName) {
+                "btsnoop_hci.log", "btsnoop_hci.log.last", "btsnoop_hci.log.filtered", "btsnoop_hci.log.filtered.last" -> canonicalName
+                else -> "btsnoop"
+            }
+        return BtSnoopFileAnalysis(label, stats, analyzer.finish())
     }
 
     private fun peek(

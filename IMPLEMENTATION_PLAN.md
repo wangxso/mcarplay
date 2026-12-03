@@ -1,10 +1,133 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-11-27。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-03。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
-## 当前基线与结论
+实线 CarWith 是当前范围；虚线内容源是未来扩展点，不属于 #164 当前承诺。即使以后更换内容源，
+CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线中的 `CarLife` 指未来直接接入的
+内容源；CarWith 当前使用的本机 CarLife 通道仍属于现有路径。
+
+### R/C 双轨
+
+| 轨道 | 边界 | 当前状态 |
+| --- | --- | --- |
+| **R：会话编排重构** | 行为保持；不顺手修协议或车型缺陷；日志、时间线和门面语义不变 | Phase 0–3c 与 4a-1a 已合入 `dev`。4a-1b、4a-2a 已在 PR #167 实现，待 T1 台架验收和合入。4a-2b、4b、4c 未开始 |
+| **C：通用兼容性** | 每个 PR 只改变一个可观察行为；独立验证、可回滚；不与 R 混用 | C0/C1 前置审计下一次；C2–C4 待拆子 issue |
+
+| R 阶段 | 核心交付 | 状态 |
+| --- | --- | --- |
+| Phase 0–3c | 组件拆分、架构护栏、可取消等待、统一轮次归属 | 已完成并合入 |
+| Phase 4a-1a | 两个具名非终态蓝牙 detach 请求 | PR #162 已合入 `dev`（`e4e3e11`），[DiPlay 0.2.22 T1 台架验收通过](https://github.com/wangxso/mcarplay/pull/162#issuecomment-7352119099) |
+| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | PR #167 已实现，待 T1 台架验收和合入 `dev` |
+| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | PR #167 已实现，待 T1 台架验收和合入 `dev` |
+| Phase 4a-2b | 媒体启动、事件接线与屏幕计划工厂 | 未开始 |
+| Phase 4b | shadow `SessionPhase` 与事件矩阵，确认后切换权威 | 未开始 |
+| Phase 4c | `SessionSnapshot` 与 UI 只读状态 | 未开始 |
+| Phase 5/6 | `AirPlayClient`、`MainActivity` 后续治理 | 可选/低优先级 |
+
+| C 阶段 | 核心交付 | 状态/门槛 |
+| --- | --- | --- |
+| C0 | iAP2 zero-retry 回归审计 | P0；已有实现若覆盖，记录证据后关闭 |
+| C1 | SYN 参数、ACK/回绕、CSM 分段、识别拒绝与幂等 | C1-1 真值表先行，未确认前不改发送窗口算法 |
+| C2 | 分通道存活、KeepAlive、IPv4/IPv6、候选竞速与 Wi-Fi 身份 | 先做只观察 Liveness Monitor |
+| C3 | 能力声明、MFi、隧道、主屏接管与有界自适应 | 保留现有策略，统一 `receiverKey`，限制探测和记忆 |
+| C4 | 显示能力采集、纯函数几何、shadow、HID 映射和回滚 | 先观察和 shadow，不得直接默认开启 |
+
+## 当前能力状态
+
+| 模块 | 状态 | 证据边界 |
+| --- | --- | --- |
+| 蓝牙 iAP2 | 已实现 | 身份、窗口、链路协商、MFi、EA 和媒体键路径存在；仅在已记录接收端上验证 |
+| 无线 Wi-Fi 交接 | 已实现 | 台架和奇瑞手动路径已到达音画触控；自动热点/冷启动未广泛验收 |
+| mDNS 与端点发现 | 已实现 | 与蓝牙身份、晚到 `0x4301` 和 ctrl 邀请共同工作；未知接收端仍有差异 |
+| MFi 认证流程 | 已实现，发送端侧 | 挑战长度、auth-setup 和隧道认证；mcarplay 不是 MFi 认证产品 |
+| AirPlay 配对与加密 | 已实现 | pair-setup、pair-verify、流加密与信任恢复均有协议测试与设备证据 |
+| AirPlay RTSP 会话 | 已实现 | SETUP、RECORD、TEARDOWN、事件通道和 pending response 清理 |
+| H.264 视频推流与转码 | 已实现 | 透传、尺寸不符转码和 Baseline 回退；部分显示/触控修复待复测 |
+| 音频传输 | 已实现 | PCM→AAC-LC、PCM 回退、导航压低和按接收端记忆；通话/麦克风上行除外 |
+| HID 触控回传 | 已实现 | 按 HID 描述符逻辑范围映射；完整方向盘/焦点矩阵未验证 |
+| 车机屏幕资源仲裁 | 已实现 | `ModeArbiter`、主屏让出/拿回和显式启动接管；部分车机时序仍需证据 |
+| 接收端能力识别 | 部分实现 | `ReceiverProfile`、mDNS/`/info` 能力和探测计划是统一画像的基础 |
+| 车型/接收端兼容策略 | 已实现 | `ReceiverCompatibility.Policy` 与 `VehiclePreset` 是迁移起点和兜底 |
+| 上车自动连接 | 已实现代码路径 | ACL 去重、取消、冷却、前台服务和诊断；完整锁屏点火验收待实车 |
+| 日夜模式联动 | 已实现代码路径 | 接收端 night mode → CarLife `0x18078` → CarWith 主题；未实车验收 |
+| 统一自适应兼容引擎 | 尚未完成 | 目标为 `ReceiverProfile` + Resolver + 有界 Memory + 冻结 `ResolvedPolicy` |
+| 通用显示几何引擎 | 尚未完成 | 现有尺寸协商、HID 映射、转码是基础，尚未形成统一计算与回滚模型 |
+
+## 当前兼容情况
+
+| 接收端 | 当前情况 | 边界 |
+| --- | --- | --- |
+| DiPlay 0.2.21/0.2.22 | 0.2.21 多场景台架画面、音频和触控；约 6 分 36 秒组合播放无音频丢包。0.2.22 仅记录 `/feedback` 兼容修复 | 当前版本长时运行和重连待验证 |
+| WinPlay 1.2.4/1.2.5 | 1.2.5 台架画面、触控、声音，约 25 分钟并可重连；1.2.4 短时画面与声音 | 软件接收端结果不代表实车 |
+| 奇瑞艾瑞泽 8 | S1–S6 实车回归，部分后续修复待复测；两轮约 107 分钟，最长约 99 分钟 | 1280/1920 显示与 HID 触控修复待同车复测 |
+| MacPlay | 部分验证，回归矩阵不完整 | 不作稳定支持声明 |
+| 大众 Cinemo / MIB3 | 已有针对性重连、资源和模式策略 | 专项策略不等于车型适配完成 |
+| 奥迪 MMI | 已有针对性协议处理 | 当前 CarWith 桥接证据有限 |
+| 宝马 | 已有 iAP2 协商适配 | 验证有限 |
+| 奔驰 MBUX / MB_E | 黑屏等问题仍存在；手动实验预设有多次协议试验 | #62 仍开放，不能声明兼容 |
+| 未知接收端 | 通用连接路径存在 | 无法保证兼容，必须依据日志和证据分析 |
+
+## 文档职责
+
+| 文档 | 职责 |
+| --- | --- |
+| Issue #164 | 唯一总路线图、任务依赖、状态和验收 |
+| `README.md` / `README.zh-CN.md` | 对外产品定位、当前能力边界和长期架构 |
+| `docs/ARCHITECTURE-REFACTOR.md` | R 轨架构契约、C 轨目标边界、不变量与阶段设计 |
+| `IMPLEMENTATION_PLAN.md` | 已实施事实、当前基线、验证结果和历史记录 |
+
+阶段状态变化时先更新 #164，再同步本文件与架构文档；不得各自维护一套矛盾的 Phase 状态。
+
+## 实施记录（倒序）
+
+- **12 月 2 日奇瑞蓝牙首次识别排查（固件静态核对，待同车抓包）：** iOS 26.0 的 CarPlay Gateway 分支追加 `2d8d2466…`，
+  手机侧现有 SDP 已注册该能力 UUID 和 `…cafe`。抓包摘要现在标识 WiAP 角色、Classic EIR 中的 `0xFC94` 和 SDP PnP 厂商字段，
+  方便将手机的命令及回复与车机的识别结果对照。艾瑞泽 8 雅仍缺车机对手机的 SDP 查询及该轮车机识别结果。
+  standard JVM 单测 2,097 项、remote bridge 单测 25 项、`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。
+  [固件核对与对照步骤](docs/ARRIZO8-PROTOCOL-REGRESSION.md#蓝牙首次识别2026-12-02)
+
+- **12 月 1 日 CarWith 日夜模式联动（#139，静态取证，未实车验证）：**
+  从 AirPlay `/info nightMode` 与接收端 `/command setNightMode` 取得日/夜信号，经 CarLife
+  `0x18078`（`CarlifeThemeChange.themeModes`，0=日、1=夜）触发 CarWith 的
+  `carlife_change_theme`。CarLife 8.6.8 反编译确认 `0x18078` 与广播链路；CarWith 3.5.0
+  起包含接收端，2.0–3.4.1 的核对样本没有该入口，故明确旧版不发送、只记诊断并保持原状。
+  模式按 CarLife 会话去重，视频就绪前暂存，重连新会话补发；发送日志不把“已写出命令”
+  写成“CarWith 已切换”。CarWith 用户手动选择日/夜/自动时，其 `day_night_mode` 仍优先，
+  mcarplay 不覆盖该偏好。尚未连接真实车机做日间→夜间→日间、断流/音频/触控与重连验收，
+  也未实现手机系统主题回退或 mcarplay 侧手动覆盖。
+- **12 月 1 日上车自动连接代码侧收敛（issue #107，待实车验收）：** 静态蓝牙接收器为每次
+  ACL 拉起点生成 2 秒去重请求号，并用 `goAsync()` 在后台完成悬浮窗 appop 补授和
+  `startForegroundService`；请求号传入服务与控制器，开关关闭、手动连接、手动断开都可
+  作废尚未进入会话的排队启动。服务在任何自动启动拒绝前先声明前台类型，修复冷启动遇到
+  冷却/开关关闭时未调用 `startForeground` 的系统崩溃风险；旧 Bg 任务只在自己仍是最新
+  `startId` 时移除前台通知。新增 `AUTO_CONNECT` JSONL 事件关联蓝牙触发、服务启动、
+  会话 attempt 和取消原因，补授/超时/冷却均使用固定 token，不记录地址或 SSID。
+  `docs/AUTO-CONNECT.md` 记录首次授权、无弹窗入网边界、进程回收/强行停止/重启未解锁/
+  Shizuku 未运行行为及实车验收表。本地完整门禁通过：standard JVM 单测 2,088 项、
+  remote bridge 单测 25 项、Python 工具测试 97 项，均通过；`spotlessCheck`、
+  `lintStandardDebug`、`assembleStandardDebug` 通过。**本轮没有新增手机或实车样本，
+  不把代码测试当作锁屏点火、车机实际出画/出声/触控已完成验收。**
+
+- **12 月 1 日奔驰 MB_E（#62 车主新报告，离线修复待实车复测）：** 视频稳定，动态开启声音后
+  AirPlay `AAC-LC 48 kHz` SETUP 成功，但 CarWith 9240 全程未产生 PCM（`nativeAudioChunks=0`、
+  `audioPacketsSent=0`）；确认连接时仅视频会让自动起播永久跳过。现已让会话中动态启动音频成功后补做
+  CarWith 媒体开始键，仍受「上车自动播放音乐」开关控制。车机 06:35:48 收回主屏后约 27 秒没有新
+  `requestUI`，因此本次“回不去”缺少车机侧回屏事件，不能归因于视频门控或主屏流重建。详见
+  `docs/CARWITH-ENTRY-FINDINGS.md`。
+
+- **11 月 28 日 v0.1.7-test.8 奇瑞 1280/1920 显示与触摸报告（离线修复，待实车复测）：**
+  两份脱敏报告显示接收端固定声明 `displays[0]=1280×720@30`；CarWith 默认 1280×720 时画面完整但触摸偏移，
+  手动调到 1920×720 后透传 `1920×720`、画面右侧显示不全，且整轮无 `forceKeyFrame` 风暴。
+  根因按两层处理：① 触摸改用 HID 描述符的 Logical Minimum/Maximum 映射到 CarWith，描述符缺失时才回退
+  `displays[0]`（旧实现把视频表面尺寸当成 HID 范围，1280/1920 两轮都可能横向偏移）；
+  ② 取得合法 `/info` 几何且源画面比车机流宽超过 10% 时，首个源帧自动启动手机端转码
+  （`1920×720 → 1280×720` 命中；`1920×1140 → 1280×720` 约 5%，保持原策略）。该自动路径由
+  `ReceiverCompatibility.Policy` 门控：手动「通用」关闭，WinPlay/DiPlay 软件接收端排除。
+  默认关闭的「尺寸不符即转码」开关继续覆盖宽高比相同但需精确画布的严格接收端。离线通过 standard JVM
+  2,005 项、remote bridge 25 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 0 失败；
+  未实车复测，不能据此声明该车型已适配。
 
 - **11 月 28 日奔驰 MB_E（#117，待实车复测）：** 恢复手动预设的 H.264 专用协商、回原车主页后重建主屏和返回键映射，
   沿用会话单次 RECORD。test.8 报告中 CarWith 回报 1624×1278，实际 SPS 为 1728×1920，车主未见画面。
@@ -13,6 +136,29 @@
 - **11 月 27 日蓝牙拨号与回连等待（待实车复测）：** 入站或出站成功保存的 iAP2 配对记录均可启用 11 秒拨号超时，自动模式与指定目标一致。
   配对记录不豁免快速失败后的回连等待；等待期间每 60 秒放行一次探测。自动候选在原 SDP 筛选后优先 ACL 在线设备，
   均未在线时保持原顺序；没有应用内配对完成记录的候选仍使用系统拨号超时。单通道门闸与迟到结果隔离保持不变。
+
+- **11 月 28 日 HyperCar 增量洁净室复盘与蓝牙/转码适配落地（无新增设备或实车验证）：**
+  对 `fw867/hypercar`（GPL-3.0，严格洁净室对照，不克隆仓库、不复制任何代码/注释/文档原文）完成增量复盘并归档于
+  `docs/HYPERCAR-REVIEW-2026-11-28.md`，同步落地三项工程改进：
+  ① 修复 `bt/CarBluetoothReceiver` 在关闭「上车自动连接」时提前短路 `ACTION_ACL_DISCONNECTED` 的缺陷（抽出纯函数 `decideAclBroadcastAction` 与
+  `CarBluetoothReceiverPolicyTest`），确保手动发起的会话在车机熄火断蓝牙时仍向 `CarPlayService` 投递 `ACTION_AUTO_STOP_SESSION`；
+  ② 优化蓝牙出入站仲裁与秒断退避：`BtSessionGate` 允许真实入站抢占仍在 `connect()` 阻塞中的在途出站拨号（已连通出站仍受保护），`InboundWaitPolicy`
+  将 `connected` 重置移至端点真正交付时，并对「RFCOMM 连通后 5 s 内无端点快速关闭」连续 2 次的出站尝试（含 `boundedDial=true`）退避 30 s 以让出无竞争回连窗口，
+  避免 8 s 内连败 3 轮误触 180 s 熔断关停入站监听（保持 60 s/90 s 慢协商超时的原有 3 轮熔断不变）；
+  ③ 新增默认关闭的兼容实验开关「实验：源画面尺寸不符时直接转码」（`CompatibilityPrefs.transcodeOnGeometryMismatch` →
+  `ReceiverCompatibility.Policy.transcodeOnGeometryMismatch` → `ScreenSenderPlan` → `VideoSender`，手动「通用」预设关闭），在拿到合法 `/info displays[0]`
+  几何但 CarWith 首个源帧 SPS 尺寸仍不符时不等 `forceKeyFrame` 风暴直接启动手机端转码，避免写出错误尺寸的透传 `VideoConfig`；同步更新中英文 `README` 与
+  `docs/RECEIVER-COMPATIBILITY.md`。网络隧道非 MIB3 脉冲等缺乏自有实车证据的改动暂不合入。
+  本地门禁通过：standard JVM 单测 1,977 项、remote bridge 单测 25 项、Python 工具 90 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug`
+  全部 0 失败 / 0 错误 / 0 跳过；离线测试不构成任何车型兼容性结论。
+
+- **11 月 28 日 OrangeCar（有线 CarPlay 发射端）洁净室调研与离线诊断增强（未改 APK 生产代码，无新增设备或实车验证）：**
+  对 `sbuysse/orangecar`（GPL-3.0，只做公开协议现象与机制对照，不克隆仓库、不复制代码/注释/文档原文）完成逐层评估并归档于
+  `docs/ORANGECAR-RESEARCH-2026-11-28.md`：明确有线 USB OTG 角色翻转与内核 `cdc_ncm`/LPM 补丁不适用于免 root 安卓手机；梳理本仓库已覆盖的共享层机制（`0xAA05` 免芯片自报、`et=1` + AES-128-CTR 零密钥连续流、已存信任优先 `pair-verify` 与 `MAX_PEERS` 熔断、RTSP 按 `CSeq` 异步派发、`TimingServer` 早于 `SETUP` 启动、`ModeArbiter` 资源仲裁、HID 描述符动态解析及大端 PCM）以及不可照搬到无线场景的 4 条单车/有线结论（仅走 `fe80::`、`_carplay-ctrl` `srcvers=566.25.21` 与不等邀请、`0x0007` 硬门控、固定 32B MFi 挑战）。
+  离线改进评估与落地：① `Iap2LinkEngine` 在可靠流（RFCOMM / TCP）且与慢 MFi/慢 RTSP `SETUP` 共用写锁的架构下不能照搬对端 SYN 的 `500 ms` 短重传预算，保持 `4_000 ms × 4` 不变，并在 `Iap2LinkEngineTest` 新增 3 项回归单测锁死边界；② `tools/analyze_diagnostics.py` 新增 `--align-end` 多报告断链反向对齐与最小方差分析（默认剔除 `USER_STOP`/`SUPERSEDED`/`NONE`/`ENDPOINT_PENDING`，单报告无参数输出结构不变），同步更新 `tools/test_analyze_diagnostics.py`（+3 项）与 `docs/DIAGNOSTICS.md`；③ 多地址 Happy Eyeballs 竞速与非 MIB3 额外订阅应答留待自有支持报告确认同款现象后再评估。
+  本地门禁通过：standard JVM 单测 1,968 项、remote bridge 单测 25 项、Python 工具 90 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 全部 0 失败 / 0 错误 / 0 跳过；外部项目实车观察不作为本项目兼容性证据。
+
+- **11 月 27 日自绘车机 UI（实验，移植至含 #140 的 `dev`）：** 复用媒体进度和混音，接入触控、返回车机及会话收尾；补上双虚拟屏释放、启动失败诊断和独立导航静音回退。1920×1080 分屏保留此前分支验证的调整；本次移植仍待实车复测。两种画面来源沿用 `dev` 的手机流量默认值。
 
 - **11 月 26–27 日会话编排层重构 Phase 3b（`dev` @ `9ac1b4c` / #135，对照 `main` @ `df4c81d` 完成 T2 实车与台架验收）：**
   本地完整门禁通过：standard JVM 单测 1,859 项、remote bridge 单测 25 项、Python 工具 87 项、Node debug-bridge 20 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 全部 0 失败 / 0 错误 / 0 跳过。
@@ -316,9 +462,9 @@
 - 19:22 重新核对哈希匹配的 APK/JADX 结果：`SdpBluetoothUtil`、UUID `9f03b326-5d75-46f1-9a39-b71f144d1d97`、`_EasyConn._tcp.local.` 和 10930 属于亿连路径；其客户端主动连接 HU。百度 CarLife 的 `BluetoothClient.ListenThread` 则监听 SPP/SPP_PLUS，且启动受 `isCarLifeApp()` 等条件约束。两条路径必须分别验证；原先将 EasyConn 发现链视作 CarLife 前置的判断撤回。
 - 首页现已接入“副机 HU 模拟”前台服务：真实 SDP 监听、Wi-Fi Direct group owner、P2P 身份、JmDNS 发布和 10930 应答共用一条状态链。纯协议、身份/组就绪和 EasyConn 帧已有 JVM 单测。该入口要求另一台设备扮演 HU；同一部手机的蓝牙适配器不能作为自己的 RFCOMM 对端，因此它不是单机 CarWith 直连方案，也不代表 CarLife 视频或 CarPlay 已出流。
 
-**当前状态（2026-10-31）：mcarplay 已能独立取得 CarWith 视频/音频，并在 WinPlay/DiPlay 及本轮艾瑞泽 8 实车显示。实车环境、两张用户实拍、长时媒体和锁屏后直接重连均已记录；`v0.1.3` 正式版按这一手动连接范围发布，2026-11-04 的 `v0.1.4` 正式版沿用同一已验证实车范围。锁屏保持连接、异常断开清理、完整冷启动与更完整的方向盘控制转入后续版本。**
+**历史状态（2026-10-31）：mcarplay 已能独立取得 CarWith 视频/音频，并在 WinPlay/DiPlay 及本轮艾瑞泽 8 实车显示。实车环境、两张用户实拍、长时媒体和锁屏后直接重连均已记录；`v0.1.3` 正式版按这一手动连接范围发布，2026-11-04 的 `v0.1.4` 正式版沿用同一已验证实车范围。锁屏保持连接、异常断开清理、完整冷启动与更完整的方向盘控制转入后续版本。**
 
-## 架构与安全边界
+## 运行路径与安全边界
 
 ```text
 mcarplay 界面 / 受支持的用户入口
@@ -329,7 +475,15 @@ mcarplay 界面 / 受支持的用户入口
   → 无线 CarPlay 车机
 ```
 
+当前实现仍是“CarWith 内容源 → CarPlay 发送端”的单一路径；目标分层架构、R/C 双轨和
+未来内容源扩展见[上文](#长期目标与架构)及
+[docs/ARCHITECTURE-REFACTOR.md](docs/ARCHITECTURE-REFACTOR.md)。发送端协议、
+生命周期和兼容层不依赖 CarWith 的内部实现。
+
 不得通过启动未导出 Activity、伪造 UID/包名、绕过锁屏、注入系统授权、跳过协议校验或伪造握手成功来推进验收。当前原厂 2.0 证明使用绑定设备字段及本次随机 nonce 的 MD5 摘要，并非 RSA 身份签名；旧版 RSA 校验保留为独立兼容路径，不因 2.0 校验失败而降级。RSA/AES 媒体交换每次生成新密钥，AES-ECB/PKCS#5 仅用于本次会话。
+
+> 以下阶段 0A–4 是项目早期形成的验收记录，保留用于回归与证据追溯；未完成项以上文
+> 当前基线、R/C 双轨表及 Issue #164 为准。
 
 ## 阶段 0A：建立受支持的 CarWith 投屏生命周期
 

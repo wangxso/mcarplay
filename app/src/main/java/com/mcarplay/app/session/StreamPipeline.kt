@@ -1,6 +1,7 @@
 package com.mcarplay.app.session
 
 import android.app.Application
+import android.view.Surface
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.audio.CarLifeAudioBridge
 import com.mcarplay.app.carlife.CarLifeAudioEvent
@@ -129,6 +130,7 @@ internal class StreamPipeline(
         screenInfo: AirPlayClient.ScreenStreamInfo,
     ): VideoSender {
         lateinit var created: VideoSender
+        val hooksVideoObserver = plan.hooks.newVideoFrameObserver()
         created =
             VideoSender(
                 host = plan.host,
@@ -141,13 +143,30 @@ internal class StreamPipeline(
                 log = { line -> ports.log(line) },
                 keepAliveWithStats = plan.keepAliveWithStats,
                 externalVideoSource = plan.externalVideoSource,
-                onVideoFrameSent = plan.hooks.newVideoFrameObserver(),
+                onVideoFrameSent = { bytes ->
+                    if (sender === created) {
+                        ports.currentClient()?.recordMediaStreamActive()
+                    }
+                    hooksVideoObserver(bytes)
+                },
                 receiverMaxFps = plan.receiverMaxFps,
                 transcodeFromStart = plan.transcodeFromStart,
                 // 车机拿走主屏（原车界面、倒车影像等）时暂停屏幕视频，归还后从新的 IDR 恢复
                 phoneOwnsScreen = plan.phoneOwnsScreen,
-                onScreenOutputSuspended = { suspended -> plan.hooks.onScreenOutputSuspended(suspended) },
-                onEnded = { plan.hooks.onEnded(created) },
+                onScreenOutputSuspended = { suspended ->
+                    if (sender === created) {
+                        ports.currentClient()?.recordMediaStreamSuspended(suspended)
+                    }
+                    plan.hooks.onScreenOutputSuspended(suspended)
+                },
+                transcodeOnGeometryMismatch = plan.transcodeOnGeometryMismatch,
+                transcodeOnAspectMismatch = plan.transcodeOnAspectMismatch,
+                onEnded = {
+                    if (sender === created) {
+                        ports.currentClient()?.recordMediaStreamDisconnected("video_ended")
+                    }
+                    plan.hooks.onEnded(created)
+                },
             )
         // 实验（issue #62，PR #78 评审 P2）：只在 VideoConfig 真正写出后判定，且尺寸变化时重新判定。
         // 观察器按 sender 各取一份，保留「最近上报尺寸」的逐 sender 语义。
@@ -171,9 +190,17 @@ internal class StreamPipeline(
         diagnosticAttempt: String,
         port: ScreenRecoveryPort,
         rebuildOnResourceReturn: Boolean = false,
+        dashboard: DashboardScreenRecovery? = null,
     ) {
         recovery =
             recover@{
+                fun sourceIsCurrent(): Boolean =
+                    if (dashboard != null) {
+                        dashboard.isCurrent()
+                    } else {
+                        carLife()?.let { currentFormalSession() === it } == true
+                    }
+
                 fun canRestore(): Boolean =
                     port.isScopeActive() &&
                         !port.isClientCancelled(client) &&
@@ -181,7 +208,7 @@ internal class StreamPipeline(
                         port.phoneOwnsScreen(client)
 
                 fun failure(): ScreenRecoveryResult =
-                    if (!canRestore()) {
+                    if (!canRestore() || !sourceIsCurrent()) {
                         ScreenRecoveryResult.ABORTED
                     } else {
                         ScreenRecoveryResult.FAILED
@@ -189,12 +216,10 @@ internal class StreamPipeline(
                 var previousSender: VideoSender? = null
                 val detached =
                     ports.withControllerLock {
-                        val session = carLife()
                         val previous = sender
                         if (!canRestore() ||
-                            session == null ||
-                            currentFormalSession() !== session ||
-                            output?.sender !== previous ||
+                            !sourceIsCurrent() ||
+                            (dashboard == null && output?.sender !== previous) ||
                             (previous == null && !rebuildOnResourceReturn)
                         ) {
                             return@withControllerLock false
@@ -206,12 +231,13 @@ internal class StreamPipeline(
                     }
                 if (!detached) return@recover ScreenRecoveryResult.ABORTED
                 ports.log(
-                    if (rebuildOnResourceReturn) {
-                        "SCREEN: 回原车界面后拿回主屏——仅重建主屏流，保留 CarWith 与音频"
-                    } else {
-                        "SCREEN: 回原车界面后的 requestUI——仅重建主屏流，保留 CarWith 与音频"
+                    when {
+                        dashboard != null -> "SCREEN: 回原车界面后仅重建主屏流，保留自绘 UI 与音频"
+                        rebuildOnResourceReturn -> "SCREEN: 回原车界面后拿回主屏——仅重建主屏流，保留 CarWith 与音频"
+                        else -> "SCREEN: 回原车界面后的 requestUI——仅重建主屏流，保留 CarWith 与音频"
                     },
                 )
+                dashboard?.detachEncoder()
                 previousSender?.stop()
                 if (!canRestore() || !port.teardownScreenStream(client)) return@recover failure()
                 if (!canRestore()) return@recover ScreenRecoveryResult.ABORTED
@@ -222,7 +248,7 @@ internal class StreamPipeline(
                 try {
                     val published =
                         ports.withControllerLock {
-                            if (!canRestore()) {
+                            if (!canRestore() || !sourceIsCurrent()) {
                                 false
                             } else {
                                 sender = replacement
@@ -234,17 +260,17 @@ internal class StreamPipeline(
                         !canRestore() ||
                         !port.record(client) ||
                         !canRestore() ||
-                        !replacement.start {} ||
+                        !replacement.start { surface -> dashboard?.attach(surface) } ||
                         !canRestore()
                     ) {
                         return@recover failure()
                     }
                     val confirmed =
                         ports.withControllerLock {
-                            if (!canRestore() || currentFormalSession() !== carLife() || sender !== replacement) {
+                            if (!canRestore() || !sourceIsCurrent() || sender !== replacement) {
                                 false
                             } else {
-                                publishOutput(diagnosticAttempt, replacement)
+                                if (dashboard == null) publishOutput(diagnosticAttempt, replacement)
                                 true
                             }
                         }
@@ -384,9 +410,11 @@ internal class ScreenSenderPlan(
     val keepAliveWithStats: Boolean,
     val receiverMaxFps: Int,
     val transcodeFromStart: Boolean = false,
-    val externalVideoSource: ExternalVideoSource,
+    val externalVideoSource: ExternalVideoSource?,
     val phoneOwnsScreen: () -> Boolean,
     val hooks: ScreenSenderHooks,
+    val transcodeOnGeometryMismatch: Boolean = false,
+    val transcodeOnAspectMismatch: Boolean = false,
 )
 
 /**
@@ -414,6 +442,14 @@ internal interface ScreenSenderHooks {
  * 全部由控制器按本轮 attempt 装配：`scope.isActive`、`currentClient === client`、`client.cancelled`、
  * `client.modes.phoneOwnsScreen`，以及 teardown/run/record/restored 四个屏幕流叶子。
  */
+internal interface DashboardScreenRecovery {
+    fun isCurrent(): Boolean
+
+    fun detachEncoder()
+
+    fun attach(surface: Surface)
+}
+
 internal interface ScreenRecoveryPort {
     fun isScopeActive(): Boolean
 

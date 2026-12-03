@@ -84,6 +84,7 @@ internal class BtSnoopAnalyzer {
         val keys: List<Long>,
     ) {
         var current: SdpQuery? = null
+        var deviceIdHandles: Set<Long> = emptySet()
     }
 
     private class Reassembly(
@@ -421,7 +422,8 @@ internal class BtSnoopAnalyzer {
         when (pduId) {
             SDP_ERROR_RESPONSE -> {
                 query.errorCode = if (params + 2 <= end) SdpElements.u16be(data, params) else null
-                query.status = QueryStatus.ERROR
+                query.continuationPending = false
+                complete(channel, query, QueryStatus.ERROR)
                 channel.current = null
             }
             SDP_SERVICE_SEARCH_RESPONSE -> {
@@ -454,7 +456,7 @@ internal class BtSnoopAnalyzer {
         val continuation = if (continuationAt < end) data[continuationAt].toInt() and 0xff else 0
         if (continuation == 0) {
             query.continuationPending = false
-            complete(query, QueryStatus.COMPLETE)
+            complete(channel, query, QueryStatus.COMPLETE)
             channel.current = null
         } else {
             query.continuationPending = true
@@ -469,6 +471,7 @@ internal class BtSnoopAnalyzer {
         val query = channel.current ?: return
         channel.current = null
         complete(
+            channel,
             query,
             when {
                 atEnd -> QueryStatus.OPEN
@@ -479,18 +482,25 @@ internal class BtSnoopAnalyzer {
     }
 
     private fun complete(
+        channel: Channel,
         query: SdpQuery,
         status: QueryStatus,
     ) {
         query.status = status
+        val deviceIdSearch = query.pattern.singleOrNull() == BtUuids.PNP_INFORMATION
+        if (status == QueryStatus.COMPLETE && query.pduId == SDP_SERVICE_SEARCH_REQUEST && deviceIdSearch) {
+            channel.deviceIdHandles = query.handles.toSet()
+        }
         val bytes = query.buffer.toByteArray()
         query.records =
             when (query.pduId) {
-                SDP_SERVICE_SEARCH_ATTRIBUTE_REQUEST -> SdpRecords.summarizeLists(bytes, bytes.size)
-                SDP_SERVICE_ATTRIBUTE_REQUEST ->
+                SDP_SERVICE_SEARCH_ATTRIBUTE_REQUEST -> SdpRecords.summarizeLists(bytes, bytes.size, deviceIdSearch)
+                SDP_SERVICE_ATTRIBUTE_REQUEST -> {
+                    val deviceIdHandle = query.requestedHandle in channel.deviceIdHandles
                     (SdpElements.parse(bytes, 0, bytes.size, lenient = true) as? SdpSequence)
-                        ?.let { listOf(SdpRecords.summarize(it)) }
+                        ?.let { listOf(SdpRecords.summarize(it, deviceIdHandle)) }
                         .orEmpty()
+                }
                 else -> emptyList()
             }
         query.buffer = java.io.ByteArrayOutputStream(0)

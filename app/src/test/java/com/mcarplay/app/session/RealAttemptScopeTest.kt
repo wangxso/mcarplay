@@ -297,4 +297,135 @@ class RealAttemptScopeTest {
         assertTrue("外部直接 interrupt 必须保留线程中断位", interruptedAfter.get())
         worker.join(2_000L)
     }
+
+    @Test
+    fun observationGuardIsReadLiveForCurrentAndActive() {
+        var current = true
+        val guardCalls = AtomicInteger(0)
+        val scope =
+            RealAttemptScope(
+                id = "attempt-guard-live",
+                observation = obs,
+                isObservationCurrent = {
+                    guardCalls.incrementAndGet()
+                    current
+                },
+            )
+
+        assertTrue(scope.isCurrent)
+        assertTrue(scope.isActive)
+        assertEquals("isCurrent + isActive 各活读一次守卫", 2, guardCalls.get())
+
+        current = false
+        assertFalse("检测 epoch/session 失效后立即不 current", scope.isCurrent)
+        assertFalse("检测归属失效后立即不 active", scope.isActive)
+        assertNull("检测归属失效不是取消，不得写 cancelReason", scope.cancelReason)
+
+        current = true
+        assertTrue("守卫恢复（仅测试用）时 current 也应恢复", scope.isCurrent)
+        assertTrue(scope.isActive)
+    }
+
+    @Test
+    fun cancelledScopeShortCircuitsBeforeObservationGuardButKeepsCurrent() {
+        val guardCalls = AtomicInteger(0)
+        val scope =
+            RealAttemptScope(
+                id = "attempt-guard-cancel-short-circuit",
+                observation = obs,
+                isObservationCurrent = {
+                    guardCalls.incrementAndGet()
+                    true
+                },
+            )
+        scope.cancel(DiagnosticCode.USER_STOP)
+
+        assertFalse("取消后 isActive 必须先短路，不再读检测守卫", scope.isActive)
+        assertEquals("取消短路时守卫调用次数", 0, guardCalls.get())
+        assertTrue("取消后仍 current，供 finally 释放交接", scope.isCurrent)
+        assertEquals("读取 current 才访问一次守卫", 1, guardCalls.get())
+        assertEquals(DiagnosticCode.USER_STOP, scope.cancelReason)
+    }
+
+    @Test
+    fun supersededScopeDoesNotReadObservationGuard() {
+        val guardCalls = AtomicInteger(0)
+        val scope =
+            RealAttemptScope(
+                id = "attempt-guard-superseded-short-circuit",
+                observation = obs,
+                isObservationCurrent = {
+                    guardCalls.incrementAndGet()
+                    true
+                },
+            )
+        scope.supersede()
+
+        assertFalse(scope.isCurrent)
+        assertFalse(scope.isActive)
+        assertEquals("supersede 后 current 必须先短路，不再读检测守卫", 0, guardCalls.get())
+    }
+
+    @Test
+    fun guardFalseThenCancelNeverRevivesAndObservationGuardStaysAuthoritative() {
+        var current = false
+        val scope =
+            RealAttemptScope(
+                id = "attempt-guard-b5",
+                observation = obs,
+                isObservationCurrent = { current },
+            )
+        assertFalse(scope.isActive)
+        assertFalse(scope.isCurrent)
+
+        scope.cancel(DiagnosticCode.BT_LINK_CLOSED)
+        assertFalse(scope.isActive)
+        assertFalse("B-5：取消时检测已失效，isCurrent 仍应为 false", scope.isCurrent)
+        assertEquals(DiagnosticCode.BT_LINK_CLOSED, scope.cancelReason)
+
+        current = true
+        assertTrue("检测恢复只能恢复 current，不能复活已取消轮次", scope.isCurrent)
+        assertFalse("已取消轮次永远不再 active", scope.isActive)
+    }
+
+    @Test
+    fun guardFalseOwnClosesImmediatelyExactlyOnce() {
+        var current = false
+        val closes = AtomicInteger(0)
+        val scope =
+            RealAttemptScope(
+                id = "attempt-guard-own",
+                observation = obs,
+                isObservationCurrent = { current },
+            )
+
+        val resource = AutoCloseable { closes.incrementAndGet() }
+        assertSame(resource, scope.own(resource))
+        assertEquals("检测守卫失效时登记资源必须立即关闭", 1, closes.get())
+
+        current = true
+        scope.cancel(DiagnosticCode.USER_STOP)
+        scope.supersede()
+        assertEquals("后续 cancel/supersede 不得二次关闭", 1, closes.get())
+    }
+
+    @Test
+    fun guardFalseSleepAwaitAndCheckActiveFollowScopeState() {
+        val scope =
+            RealAttemptScope(
+                id = "attempt-guard-waits",
+                observation = obs,
+                isObservationCurrent = { false },
+            )
+
+        assertFalse(scope.sleep(0L))
+        assertFalse(scope.sleep(5_000L))
+        assertFalse(scope.await(CountDownLatch(0), 10L))
+        try {
+            scope.checkActive()
+            fail("检测归属失效时 checkActive 必须抛 AttemptCancelled")
+        } catch (ex: AttemptCancelled) {
+            assertNull("检测归属失效不是取消，reason 应为 null", ex.reason)
+        }
+    }
 }

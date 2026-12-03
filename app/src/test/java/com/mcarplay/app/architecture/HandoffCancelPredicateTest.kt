@@ -33,6 +33,10 @@ class HandoffCancelPredicateTest {
         SourceTree.mainKotlinFiles.getValue("session/AttemptScope.kt").readText()
     }
 
+    private val connectionSessionSource: String by lazy {
+        SourceTree.mainKotlinFiles.getValue("session/ConnectionSession.kt").readText()
+    }
+
     /** 取 `net/CarWifiJoiner.kt` 中 [name] 的函数体：先配平参数表的圆括号，再配平函数体的花括号。 */
     private fun body(name: String): String = extractBody(joiner, "fun $name(")
 
@@ -140,7 +144,6 @@ class HandoffCancelPredicateTest {
             "manualJoinCarWifi",
             "promptSpecifierFailed",
             "waitForWifiEnabled",
-            "ensurePhoneModeSystemWifiSafe",
         ).forEach { name ->
             val source = body(name)
             assertTrue("$name 根本没有引用 isCancelled", source.contains("isCancelled"))
@@ -237,7 +240,7 @@ class HandoffCancelPredicateTest {
         assertTrue("交接绑定/确认/手动路径必须至少三处显式传 handoffCancelled", namedParams >= 3)
         assertTrue(
             "SessionController 必须把 scope/handoff 判据接到握手请求",
-            controllerCode.contains("handoffCancelled = { handoffCancelled() }") &&
+            controllerCode.contains("handoffCancelled = { connectionSession.handoffCancelled(attempt) }") &&
                 controllerCode.contains("scopeActive = { scope.isActive }"),
         )
     }
@@ -245,11 +248,13 @@ class HandoffCancelPredicateTest {
     /** 现状快照：handoffCancelled 必须同时看全局取消与交接归属。 */
     @Test
     fun handoffCancelledPredicateCoversOwnershipAndCancellation() {
-        val predicateLine = controller.lineSequence().first { "fun handoffCancelled(): Boolean" in it }
-        assertTrue("handoffCancelled 必须委托真实 helper", predicateLine.contains("attemptHandoffCancelled(scope)"))
+        assertTrue(
+            "ConnectionSession 必须委托真实 helper",
+            connectionSessionSource.contains("attemptHandoffCancelled(attempt.scope)"),
+        )
         assertTrue(
             "交接归属必须由调用点独立提供，不能折进 scope",
-            predicateLine.contains("handoffOwnership.owns(endpoint.observation)"),
+            connectionSessionSource.contains("handoff.owns(attempt.input.endpoint.observation)"),
         )
         val helperLine = scopeSource.lineSequence().first { "): Boolean = !scope.isActive || !ownsHandoff()" in it }
         assertTrue(

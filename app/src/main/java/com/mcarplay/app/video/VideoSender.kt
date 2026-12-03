@@ -72,6 +72,10 @@ class VideoSender(
     private val phoneOwnsScreen: () -> Boolean = { true },
     /** 主屏归属导致的屏幕视频暂停/恢复；用于让诊断层区分“主动暂停”和“传输停滞”。 */
     private val onScreenOutputSuspended: (Boolean) -> Unit = {},
+    /** 实验开关：源帧 SPS 尺寸与车机流尺寸不符时，首个源帧即启动手机端转码（无需等要帧风暴）。 */
+    private val transcodeOnGeometryMismatch: Boolean = false,
+    /** 自动宽高比转码：源画面明显宽于车机流时，首个源帧即启动手机端转码（由 Policy 门控）。 */
+    private val transcodeOnAspectMismatch: Boolean = false,
     private val uptimeMs: () -> Long = { android.os.SystemClock.uptimeMillis() },
 ) {
     /**
@@ -1172,28 +1176,39 @@ class VideoSender(
      * 失败则保持透传。
      */
     @Synchronized
-    private fun startTranscoding(storm: KeyFrameStorm.Level?) {
-        if (!running.get() || quiescing.get()) return
+    private fun startTranscoding(
+        storm: KeyFrameStorm.Level?,
+        initialFrame: ExternalVideoFrame? = null,
+        initialDiscontinuity: Boolean = false,
+        firstFrameReason: String? = null,
+    ): Boolean {
+        if (!running.get() || quiescing.get()) return false
         val fps = TranscodePolicy.cappedFps(targetFps, receiverMaxFps)
         val srcWidth = sourceWidth.takeIf { it > 0 } ?: streamWidth
         val srcHeight = sourceHeight.takeIf { it > 0 } ?: streamHeight
-        if (storm == null) {
-            log(
-                "VIDEO: 策略要求开局转码 ${srcWidth}x$srcHeight → ${streamWidth}x$streamHeight@$fps" +
-                    "（Baseline，限帧 maxFPS=$receiverMaxFps）",
-            )
-        } else {
-            val reason =
-                if (TranscodePolicy.needsTranscode(sourceWidth, sourceHeight, streamWidth, streamHeight)) {
-                    "CarWith ${sourceWidth}x$sourceHeight 与车机流 ${streamWidth}x$streamHeight 不符，"
-                } else {
-                    "CarWith ${sourceWidth}x$sourceHeight 与车机流尺寸一致，"
-                }
-            val cadence = if (storm == KeyFrameStorm.Level.SUSTAINED) "持续" else "密集"
-            log(
-                "VIDEO: $reason" + "且车机${cadence}要关键帧（透传解不出画）——切换为手机端转码 ${streamWidth}x$streamHeight@$fps" +
-                    "\n  ↳ 切换前透传统计：${streamStats.summary()}",
-            )
+        val mismatchReason =
+            if (TranscodePolicy.needsTranscode(sourceWidth, sourceHeight, streamWidth, streamHeight)) {
+                "CarWith ${sourceWidth}x$sourceHeight 与车机流 ${streamWidth}x$streamHeight 不符，"
+            } else {
+                "CarWith ${sourceWidth}x$sourceHeight 与车机流尺寸一致，"
+            }
+        when {
+            storm != null -> {
+                val cadence = if (storm == KeyFrameStorm.Level.SUSTAINED) "持续" else "密集"
+                log(
+                    "VIDEO: $mismatchReason" + "且车机${cadence}要关键帧（透传解不出画）——切换为手机端转码 ${streamWidth}x$streamHeight@$fps" +
+                        "\n  ↳ 切换前透传统计：${streamStats.summary()}",
+                )
+            }
+            firstFrameReason != null -> {
+                log("VIDEO: $mismatchReason$firstFrameReason——直接启动手机端转码 ${streamWidth}x$streamHeight@$fps")
+            }
+            else -> {
+                log(
+                    "VIDEO: 策略要求开局转码 ${srcWidth}x$srcHeight → ${streamWidth}x$streamHeight@$fps" +
+                        "（Baseline，限帧 maxFPS=$receiverMaxFps）",
+                )
+            }
         }
         var codec: MediaCodec? = null
         var surface: Surface? = null
@@ -1225,14 +1240,22 @@ class VideoSender(
                 }
             if (!published) {
                 log("VIDEO: 转码初始化期间会话已停止，释放转码资源")
-                return
+                return false
+            }
+            val started = pipeline ?: return false
+            if (initialFrame != null) {
+                val paused = screenFeedPaused()
+                if (initialDiscontinuity || paused) started.notifyDiscontinuity()
+                if (!paused) started.submit(initialFrame)
             }
             Thread({ drainEncoder() }, "video-transcode-drain").apply {
                 isDaemon = true
                 start()
             }
+            return true
         } catch (error: Exception) {
             log("VIDEO: 转码启动失败，保持透传 - ${error.message}")
+            return false
         } finally {
             if (!published) releaseVideoResources(pipeline, codec, surface)
         }
@@ -1270,17 +1293,43 @@ class VideoSender(
                     maybeSendKeepAlive(output)
                     continue
                 }
-                if (transcodeFromStart && transcodeClaimed.compareAndSet(false, true)) {
-                    startTranscoding(storm = null)
-                    val started = transcoder
-                    if (started != null) {
+                val frame = entry.frame
+                val sizeMismatch = TranscodePolicy.needsTranscode(sourceWidth, sourceHeight, streamWidth, streamHeight)
+                val sourceWiderThanStream =
+                    TranscodePolicy.sourceWiderThanStream(sourceWidth, sourceHeight, streamWidth, streamHeight)
+                val mismatchStartReason =
+                    if (!transcodeFromStart &&
+                        TranscodePolicy.shouldTranscodeOnFirstFrame(
+                            sizeMismatch = sizeMismatch,
+                            sourceWiderThanStream = sourceWiderThanStream,
+                            forceOnAnyMismatch = transcodeOnGeometryMismatch,
+                            autoOnAspectMismatch = transcodeOnAspectMismatch,
+                        )
+                    ) {
+                        if (sourceWiderThanStream && transcodeOnAspectMismatch) {
+                            "源画面明显宽于车机流"
+                        } else {
+                            "已启用尺寸不符即转码"
+                        }
+                    } else {
+                        null
+                    }
+                if ((transcodeFromStart || mismatchStartReason != null) &&
+                    transcodeClaimed.compareAndSet(false, true)
+                ) {
+                    val started =
+                        startTranscoding(
+                            storm = null,
+                            initialFrame = frame,
+                            initialDiscontinuity = entry.discontinuityBefore,
+                            firstFrameReason = mismatchStartReason,
+                        )
+                    if (started) {
                         markSourceInput()
-                        if (entry.discontinuityBefore) started.notifyDiscontinuity()
-                        if (!screenFeedPaused()) started.submit(entry.frame)
+                        maybeSendKeepAlive(output)
                         continue
                     }
                 }
-                val frame = entry.frame
                 var nalUnits = splitAnnexB(frame.data)
                 if (nalUnits.isEmpty()) continue
                 markSourceInput()

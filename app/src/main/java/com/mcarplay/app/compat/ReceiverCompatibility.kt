@@ -172,6 +172,18 @@ object ReceiverCompatibility {
          * `forceKeyFrame` 且停在白屏占位层。仅对该身份启用单变量验证，未实车复测前不影响其他车机。
          */
         val transcodeFromStart: Boolean = false,
+        /**
+         * 实验开关（默认关）：当本轮拿到车机合法主屏几何（`displayFromInfo=true`），但 CarWith 实际输出的
+         * SPS 尺寸与车机流尺寸不符时，不等待 `forceKeyFrame` 风暴，首个源帧即启动手机端转码。
+         * 用于排查严格车机（零要帧静默黑屏）或 CarWith 口头确认尺寸却静默回退 SPS 的场景；手动「通用」预设关闭。
+         */
+        val transcodeOnGeometryMismatch: Boolean = false,
+        /**
+         * 自动宽高比转码：本轮 `/info` 给出合法主屏几何，且 CarWith 源画面明显宽于车机流时，首个源帧
+         * 即启动手机端转码，避免固定画布裁掉右侧。只对硬件接收端默认开启；WinPlay/DiPlay 等软件接收端
+         * 可自行缩放，手动「通用」预设也会关闭。
+         */
+        val transcodeOnAspectMismatch: Boolean = true,
     )
 
     data class PairingFallback(
@@ -185,10 +197,17 @@ object ReceiverCompatibility {
         receiverInstance: String? = null,
         preset: VehiclePreset = VehiclePresetRuntime.current,
         cheryDisableBluetooth: Boolean = CompatibilityPrefs.cheryDisableBluetoothRuntime,
+        transcodeOnGeometryMismatch: Boolean = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
     ): Policy {
         val policy =
             applyPreset(
-                resolveDetected(signals, mediaCapabilities, receiverInstance, cheryDisableBluetooth),
+                resolveDetected(
+                    signals,
+                    mediaCapabilities,
+                    receiverInstance,
+                    cheryDisableBluetooth,
+                    transcodeOnGeometryMismatch,
+                ),
                 preset,
                 signals,
                 cheryDisableBluetooth,
@@ -240,8 +259,16 @@ object ReceiverCompatibility {
                     claimScreenOnExplicitStart = false,
                     autoRequestCarplayUi = false,
                     transcodeFromStart = false,
+                    transcodeOnGeometryMismatch = false,
+                    transcodeOnAspectMismatch = false,
                     screenReturn = ScreenReturnStrategy.OFF,
-                    rules = policy.rules.filterNot { it == "behavior.explicit-start-screen-claim" } + "manual.generic",
+                    rules =
+                        policy.rules.filterNot {
+                            it == "behavior.explicit-start-screen-claim" ||
+                                it == "compat.transcode-on-geometry-mismatch" ||
+                                it == "saic.roewe.490.0.transcode-from-start" ||
+                                it == "saic.roewe.490.0.no-screen-rebuild"
+                        } + "manual.generic",
                 )
             VehiclePreset.CHERY ->
                 policy.copy(
@@ -268,10 +295,16 @@ object ReceiverCompatibility {
                     bluetoothRole = BluetoothRole.NETWORK_HANDOFF,
                     requiresRealBluetoothIdentity = true,
                     preferVehicleResolution = true,
+                    transcodeOnAspectMismatch = false,
                     rules = policy.rules + "manual.winplay",
                 )
             VehiclePreset.DIPLAY ->
-                policy.copy(family = Family.DIPLAY, allowBluetoothRetireRetry = true, rules = policy.rules + "manual.diplay")
+                policy.copy(
+                    family = Family.DIPLAY,
+                    allowBluetoothRetireRetry = true,
+                    transcodeOnAspectMismatch = false,
+                    rules = policy.rules + "manual.diplay",
+                )
             VehiclePreset.CLASSIC_MIB3 ->
                 policy.copy(
                     family = Family.CLASSIC_MIB3,
@@ -411,6 +444,7 @@ object ReceiverCompatibility {
         mediaCapabilities: String,
         receiverInstance: String?,
         cheryDisableBluetooth: Boolean,
+        transcodeOnGeometryMismatch: Boolean = false,
     ): Policy {
         val profile = ReceiverProfile.classify(signals)
         val generation = ReceiverProfile.linkGenerationOf(signals)
@@ -480,6 +514,7 @@ object ReceiverCompatibility {
                 if (bicvGseEv3) add("bicv.gse-ev3.475.8.3.auto-request-ui")
                 if (roewe490) add("saic.roewe.490.0.transcode-from-start")
                 if (roewe490) add("saic.roewe.490.0.no-screen-rebuild")
+                if (transcodeOnGeometryMismatch) add("compat.transcode-on-geometry-mismatch")
             }
         return Policy(
             family = family,
@@ -506,6 +541,9 @@ object ReceiverCompatibility {
             autoRequestCarplayUi = bicvGseEv3,
             offerHevc = !roewe490,
             transcodeFromStart = roewe490,
+            transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
+            // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
+            transcodeOnAspectMismatch = !winPlay && !diPlay,
             screenReturn = if (roewe490) ScreenReturnStrategy.NO_REBUILD else ScreenReturnStrategy.OFF,
         )
     }

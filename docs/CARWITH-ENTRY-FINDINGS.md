@@ -7,7 +7,96 @@
 - **跨案例核对：** GS3 报告 36a2e771 记录了同样明确的初始屏幕归属和 500 约束，用户点图标后的 requestUI 恢复视频；因此没有保留 Audi、MIB3 或 GS3 身份门控。ORA #89 也记录车机持屏、requestUI 后恢复，但没有明确记录 500 约束，只作为相近行为证据。#127 是 CarWith 尺寸协商；#62 是视频持续发送但车机不显示并包含多条未定假设；#150 是交还主屏后重建流引发的循环；#51 未提供相同初始模式证据。不能只按“黑屏”合并这些根因。
 - **修复策略：** 所有自动识别或未知身份都使用同一行为策略：本轮有尚未消费的手机端手动启动意图、初始 modes 显示主屏不归手机时，复用 ModeArbiter 的用户请求接管路径。仲裁器继续拒绝高于 userInitiated 的 501/1000 约束；只接管主屏，不接管主音频。自动连接、已归手机的主屏不触发；手动「通用」预设是显式关闭入口。规则记录为 behavior.explicit-start-screen-claim，不附加车型或厂商条件。该策略尚无奥迪、GS3 之外接收端的实车证据。
 - **几何边界：** /info displays[0] 为 1412x654，CarWith 已声明 DISABLE_RESOLUTION_OPTION=1 并实际返回 1412x654@30。本报告没有发现 #127 类尺寸协商不匹配证据。
-- **回归与验证边界：** 协议测试覆盖 Audi、GS3、未知接收端及其他品牌身份，并检查自动启动、手动「通用」、已持有主屏和 501/1000 约束的负向行为。完整 Gradle 门禁通过：标准单测 1995 项 / 244 suites、remote 桥接单测 25 项 / 6 suites，Spotless、lint 和标准 APK 构建均通过。当前代码测试不能证明车机实际解码或显示；若取得主屏后仍黑屏，需另查接收端解码/渲染。该车尚待实车复测，不能声称奥迪兼容已验证。
+- **回归与验证边界：** 协议测试覆盖 Audi、GS3、未知接收端及其他品牌身份，并检查自动启动、手动「通用」、已持有主屏和 501/1000 约束的负向行为。合并 dev @ 19895fb 后的完整 Gradle 门禁通过：标准单测 2227 项 / 280 suites、remote 桥接单测 25 项 / 6 suites，Spotless、lint 和标准 APK 构建均通过。当前代码测试不能证明车机实际解码或显示；若取得主屏后仍黑屏，需另查接收端解码/渲染。该车尚待实车复测，不能声称奥迪兼容已验证。
+
+## 2026-12-01 奔驰 MB_E-P-4：视频稳定、会话中开声 0 PCM、回主屏后无 `requestUI`
+
+- **来源：** 车主报告 `mcarplay-log-20261201-063621-686c6d96-diagnostics.txt`（报告不入库）。应用
+  `0.1.7 (1070000)` standard/release，APK SHA-256 `b0dd9005…`；手机 Xiaomi 24031PN0DC / Android 17 /
+  SDK 37，CarWith `4.0.23-20261016 (104000023)`、CarLife `8.8.5 (274)`；接收端
+  `Mercedes-Benz / MB_E-P-4`、AirPlay `480.7.4`，手动选择奔驰 MB_E 预设。
+- **视频链路正常：** `VIDEO_INIT_DONE 1624x1278@30`，约 113 秒会话发送 2181 帧、19 个 IDR，队满丢帧 0、
+  输出健康看门狗无停滞。06:35:48 车机以 `changeModes` 收回主屏后门控按预期暂停视频，最终由用户手动
+  `USER_STOP`，不是连接或解码掉线。
+- **声音止于 CarWith 上游：** 06:34:40 会话中动态开启声音，AirPlay 音频以
+  `type=102 media AAC-LC 48 kHz` SETUP 返回 200，同步包与外部 PCM 发送端均已启动；但整轮没有
+  `CARWITH_AUDIO_FORMAT`，`nativeAudioChunks=0`、`audioPacketsSent=0`。也就是说 CarWith 的 9240
+  没有送来任何 PCM，问题不在 AirPlay 编码、RTP 发包或车机音量。车机音量查询返回 501、随后下发音量
+  `-25.0 dB` 得到 456，也不能解释 0 个源帧。
+- **确认的本地缺口：** 连接时选择仅视频，因此上车自动播放按原逻辑打印
+  `本次连接未开启车机侧声音，不主动起播` 后永久跳过；06:34:40 再开声音时只建立 AirPlay 音频流，
+  没有补做 CarWith 媒体开始键。现已让动态音频启动返回“是否真正起播”，成功时对当前正式 CarWith 会话
+  补做同一套自动起播（仍遵守「上车自动播放音乐」开关）。定向 `AudioChannelStarterTest` 与源码契约测试
+  通过；完整离线验证另有 standard JVM 2038 项、remote bridge 25 项（均 0 失败/跳过）、
+  `spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug`。仍需实车确认按媒体开始键后
+  CarWith 是否产生 PCM。
+- **返回车机不是丢事件：** 06:35:48 车机发 `changeModes` 收回主屏，应用在 06:35:48.570 记录
+  `screenSuspended=true` 并暂停视频；直到 06:36:15.205 手动断开的约 27 秒内，事件统计始终没有新的
+  `requestUI`（首轮唯一一次在 06:34:30）。因此本报告不能证明“车机图标已点击但应用未处理”，也不能
+  证明主屏流重建失败；要验证重进，必须在车机主页点 CarPlay 图标后立即导出报告，确认是否出现
+  `requestUI`。若仍未出现，问题在车机侧未发出回屏事件，而不是 `ScreenOwnership` 的重建路径。
+- **证据边界：** 本报告证明的是“AirPlay 音频流已建立但 CarWith 源无 PCM”和“车机未发 `requestUI`”，
+  不证明动态自动起播修复已在车上解决声音，也不证明奔驰 MB_E 的重进问题已修复。
+
+## 2026-11-27：自绘 UI 地图退出后的 Dock 恢复（#142）
+
+- 设备：小米 15（Android 17 / HyperOS 4.0.4.0），欧拉 03 原车无线 CarPlay；同本文实车记录中的 CarWith 4.0.23、CarLife 8.8.5，本轮使用自绘 UI。测试包为 `0.1.7.27`，不包含 #143 的网络试验。
+- 停车复测：先结束手机上的 Waze，再连接 CarPlay；当地图窗口退出时，点左侧 Dock 的 Waze 可恢复，不必从应用列表重选。USB 日志确认 Waze 进程退出后重新启动，新任务在地图虚拟屏可见；车主复测未发现问题。
+- 本轮只验证地图显示和 Dock 触控恢复，未专项回归导航音频，也未确认 Waze 初次退出的原因。
+
+## 2026-11-22 至 23：自绘车机 UI（此前分支的实车记录）
+
+- 小米 15，HyperOS 4.0.4.0 / Android 17、CarWith 4.0.23-20261016、小米 CarLife 8.8.5；接收端为欧拉 03（GWM ORA ES11，固件 N220346.2）。启动 Shizuku，选择自绘车机 UI，通过蓝牙及车机热点连接。
+- 此前版本观察到地图和音乐分屏、触控和 Google Maps 搜索；高德、Google Maps 和 Waze 均有导航播报，其中 Waze 需要在应用内调整声音输出。后续分支确认「返回车机」可用，并通过 1920×1080 分屏修复的测试。
+- 上述是原分支的验证，不代表将自绘 UI 移植到 `dev` 并补充资源收尾与音频回退后的版本已完成实车回归。
+## 2026-12-01：CarPlay 日夜模式 → CarWith 主题联动（#139，静态取证，未实车验证）
+
+- **目标与边界：** 接收端明确给出日/夜状态时，把它经 CarLife 主题通道转给 CarWith；不使用手机系统
+  `UI_MODE_NIGHT` 冒充车机信号，不在没有可靠信号时切换，也不以命令写出代替 CarWith 画面已切换。
+- **CarLife 协议证据：** 小米 CarLife `8.6.8`（versionCode 260，APK SHA-256
+  `ab7b001a7b3eba95819da6808b29e2038629b30f2bbe3a363256e34ff7cbd4ee`）的
+  `CarlifeConnectHsgHandler` 在 `MSG_CMD_CHANGE_MD_THEME=98424 (0x18078)` 中解析
+  `CarlifeThemeChange.themeModes`（protobuf 字段 1），调用
+  `SkinDisplayModeManager.changeDisplayMode()`（0=日间、1=夜间、2=自动），随后广播
+  `carlife_change_theme`，extra 键为 `mode`。同包的 `MSG_CMD_REQUEST_MD_THEME_STATE=98425`
+  只用于查询手机当前状态，反向应答类型为 `0x10080`。
+- **CarWith 接收证据：** CarWith `4.0.23-20261016`（104000023，APK SHA-256
+  `23bc945cdca484e8a5e52325ccfa33b91dcd09b540000ee994fc9799b4d1b54d`）的
+  `com.xiaomi.ucar.carlife.k` 接收 `carlife_change_theme`，0/1 映射为日/夜并写入
+  `DayNightHelper`。静态扫描 2.0.0、3.3.2、3.4.0、3.4.1 均无该广播字符串；CarWith
+  `3.5.0-20250407`（103005000，APK SHA-256
+  `bb543dc860719dc3b8cd5ba6f9448e7cafe09f706a749aa289648ca12c425100`）起存在，因此
+  mcarplay 对明确低于 3.5.0 的版本只记诊断并保持原状，未知版本才尝试发送。
+- **用户设置优先级：** CarWith 的 `day_night_mode` 若不是「跟随车机」（0），现有广播处理会
+  直接忽略 CarLife 主题信号。mcarplay 保留这一优先级，不修改 CarWith 私有偏好，也不在
+  日志里把「命令已发送」写成「主题已切换」。
+- **接收端信号：** AirPlay `/info nightMode` 作为连接初始值；会话中接收端 `/command`
+  `setNightMode` 的 `nightMode` Boolean/0/1 作为增量信号。后者与公开 CarPlay/AirPlay
+  协议资料及 HyperCar 对 BMW 接收端的观察一致；mcarplay 不把 `setNightMode` 再回发给
+  接收端，也不据此修改手机系统主题。
+- **实现：** 接收端模式先存入本轮会话；CarWith 的 CarLife 会话在 `VIDEO_RUNNING` 前只
+  暂存，视频就绪后发送一次 `0x18078`。同一 CarLife 会话内相同模式去重；发送失败只记
+  “外观保持原状”，日志明确标注“未等画面回执”；重连创建新 CarLife 会话时会用最近一次
+  接收端模式补发。尚未实现手机系统深色模式回退或手动覆盖。
+- **验证边界：** standard JVM 单测 2,073 项、remote bridge 单测 25 项均 0 失败 / 0 跳过；
+  `spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。**没有连接真实车机执行
+  日间 → 夜间 → 日间**，因此 issue #139 的验收项（实时切换不断流、重连一致、实车诊断）
+  仍未完成，不能据此声明任何车机或 CarWith 组合已支持。
+
+## 2026-11-28：欧拉 03 手机流量优先断开重连（#143）
+
+- 环境：小米 15 / Android 17 / HyperOS `OS4.0.4.0.XOCCNXM`，CarWith `4.0.23-20261016`、
+  小米 CarLife `8.8.5`，Shizuku 就绪。接收端为此前实车记录中的欧拉 03 原车无线 CarPlay。
+  使用基于 `dev` @ `f4af92b` 的本地测试包 `0.1.7.29`（CarWith，不含 #142）。
+- 手机流量优先：首次连接出画；断开后系统仍保留车机热点。保留该条目直接从手机重连，成功出画，
+  无须忘记热点。两次首帧路由摘要都是 `transport=CELLULAR validated=true preference=PHONE matches=true`。
+- 推流中临时关闭移动数据：系统无默认网络，手机首页提示外网未验证，CarWith 视频帧仍连续发送。
+  恢复数据后 Android 默认网络重新为已验证的蜂窝网络。未专项验证离线地图数据或导航播报。
+- 车机网络优先：出画正常。该车机热点无可用外网，系统实际选了蜂窝；首页正确提示「仍用手机流量」，
+  摘要为 `transport=CELLULAR validated=true preference=CAR matches=false`。
+- 断开车机网络模式后，确认系统仍连着车机热点；恢复手机流量优先并连接。首窗 5 秒无回调，
+  重发应用专属网络请求后正常出画，默认外网仍是已验证的蜂窝。这台设备未触发最终超时，
+  因而失败后的 WLAN 引导只在单元测试验证。未做全面音频与车机触控回归。
 
 ## 2026-11-28：上汽荣威（`SAIC / ROEWE / 490.0`）白屏排查与开局转码实车验证
 
@@ -18,6 +107,29 @@
   3. **实验 2（登记 `saic.roewe.490.0.transcode-from-start` 开局转码 + `EncoderFormatPolicy.avcLevelFor` 按宏块选 `AVCLevel5`，`0.1.7-debug`，报告 `218fc02e`，APK SHA-256 `d5015bb4…`）：** 手机端 `c2.mtk.avc.encoder` 在首帧即启动转码，输出 `profile=66 (Baseline) level=50 cabac=0 8x8=无 2560x1200@30`（实测 `fps=31–36`）。两轮会话（`7808b7f3` 69 s / `43cbe9db` 188 s，累计发送 `4014` 帧与 `8490` 音频包）**车机正常出画（全屏 2560×1200）、有声音、触控（点击与滑动 `hidSendReport`）正常**。
 - **遗留问题与对应修改（#150，未实车复测）：** 在 `43cbe9db` 会话 121 s 处（`15:42:43.081`）点 CarWith 内「返回车机」（`0x10021`）交还主屏后，荣威未退出 CarPlay 页面导致画面停在最后一帧；随后点 CarPlay 图标触发 `requestUI` 重建主屏流时，每次发送 `TEARDOWN（屏幕流）` 后 16–96 ms 内车机都会反手下发 `changeModes(主屏=车机, 约束 500)`（连续 8 次），使新流刚建好就被门控再次暂停（`screenSuspended=true`）。已对 `saic.roewe.490.0` 登记 `saic.roewe.490.0.no-screen-rebuild`（`ScreenReturnStrategy.NO_REBUILD`），`requestUI` 不再 `TEARDOWN` 重建主屏流，并在 `VideoSender` 转码路径补齐 `reprimeOnNextKeyFrame()` 重发 `VideoConfig` 与暂停跳帧时的断流通知；仍待实车复测确认。
 - **验证边界：** 仅覆盖上述单台荣威 `490.0` 车机与 Xiaomi `2602BRT18C` 组合；长时稳定性与 #150 的 `NO_REBUILD` 修复尚未实车复测，不代表荣威全系车型兼容。
+## 2026-11-28 奇瑞 `CHERY / Tiggo / 320.17.7`：1280×720 触摸偏移、CarWith 1920×720 显示不全（车主报告，离线修复待复测）
+
+- **来源：** 车主提供 `mcarplay-log-20261128-133727-1615e83a-diagnostics.txt` 与
+  `mcarplay-log-20261128-133959-04a8b2bb-diagnostics.txt`（均不入库）。应用 `0.1.7-debug (1070000)`，
+  APK SHA-256 `2b57844b…`；手机 Xiaomi 2210132C / Android 16，CarWith `4.0.21-20260929`，
+  小米 CarLife `8.8.5 (274)`。接收端 `/info` 自报 `CHERY / Tiggo / 320.17.7`，主屏
+  `displays[0]=1280×720@30`。车主未报告车型年款与车机固件，因此只按协议画像记录，不扩大车型结论。
+- **第一轮（默认 CarWith 1280×720）：** CarPlay 与 CarWith 均为 `1280x720`，`VIDEO: ✓ CarWith VideoConfig
+  已发送 ... 1280x720`，持续发帧；报告有 45 条 `EVENT: 触摸`。车主确认画面完整，但分辨率不对，且触摸位置错误。
+- **第二轮（CarWith 调到 1920×720）：** `/info` 仍是 `1280x720@30`，CarWith 实际返回并透传
+  `1920x720`；`VIDEO: ✓ CarWith VideoConfig 已发送 ... 1920x720`，42 秒发送 473 帧。车主确认画面右侧
+  显示不全，触摸仍错误。整轮没有 `forceKeyFrame` / 要帧风暴，已有的「尺寸不符 + 要帧风暴」转码策略不会触发；
+  另出现两次透传队满记录，但无 IDR 丢失证据。
+- **根因判断：** 车机把屏幕表面固定为 `1280×720`，1920×720 透传流无法完整落入该表面；同时旧触摸映射把
+  `displays[0]` 当成 HID 坐标范围。若触摸数字化仪按物理面板（本报告现象更符合 1920×720）上报，1280 与 1920
+  两轮都会出现同一方向的横向偏移。诊断报告把描述符十六进制脱敏为 `[wire payload omitted]`，本报告不能直接
+  读出逻辑范围；新构建会在首次触摸记录 `EVENT: 触摸坐标范围 minX..maxX × minY..maxY` 供下一轮确认。
+- **对应修改（未上车验证）：** ① 触摸优先使用 HID 描述符的 Logical Minimum/Maximum 映射到 CarWith；
+  描述符缺失或范围无效时才回退 `displays[0]`。② 取得合法 `/info` 几何且源画面比车机流宽超过 10% 时，
+  首个源帧直接启动手机端转码；1920×720 → 1280×720 命中，1920×1140 → 1280×720（约 5%）保持原透传策略。
+  默认关闭的「尺寸不符即转码」开关仍用于宽高比相同但需精确画布的严格接收端。
+- **验证：** standard JVM 单测 2,005 项、remote bridge 25 项，均 0 失败 / 0 跳过；`spotlessCheck`、
+  `lintStandardDebug`、`assembleStandardDebug` 通过。尚未在车上复测，不能据此声明车型兼容或问题已解决。
 
 ## 2026-11-26–27 Phase 3b（`dev` @ `9ac1b4c`）对照 `main`（`df4c81d`）T2 实车与台架验收
 
