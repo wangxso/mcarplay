@@ -6,27 +6,66 @@ body:
   - type: markdown
     attributes:
       value: |
-        Test only while parked. Export **导出脱敏诊断报告** right after the run.
-        See `docs/VEHICLE-COVERAGE.md` for the families and how results are promoted.
-        仅在停车状态测试；结束后立即导出脱敏诊断报告。未知信息请填「待查」，不要按品牌推断。
+        Test only while parked. This is a **voluntary Beta** report: you choose to participate, review your
+        redacted report here before submitting, and nothing is uploaded automatically. Export
+        **导出脱敏诊断报告** right after the run. See `docs/VEHICLE-COVERAGE.md` for the families, the
+        L1/L2/L3/L4 evidence levels and how results are promoted. Unknown facts stay 「待查」; never infer
+        from brand or from a bench/replay result that a vehicle passed.
+        仅在停车状态测试；本报告为**自愿 Beta**参与：由你自愿选择、提交前在此审阅脱敏内容，应用不会自动上传。
+        结束后立即导出脱敏诊断报告。分级、晋级规则见 `docs/VEHICLE-COVERAGE.md`。未知信息填「待查」，
+        不要按品牌推断，也不要把台架/合成回放当作实车通过。
+  - type: checkboxes
+    id: opt_in
+    attributes:
+      label: Voluntary participation / 自愿参与
+      description: This beta is optional; leaving a field blank stays blank and is never treated as a pass / 本 Beta 完全自愿；字段留空即如实留空，不视为通过。
+      options:
+        - label: I choose to take part voluntarily and may stop or withdraw at any time / 我自愿参与，可随时停止或撤回（撤回不影响已提交记录）
+          required: true
+        - label: I understand this is an experimental build and may fail or need a retry / 我理解这是实验构建，可能失败或需要重试
+          required: false
   - type: checkboxes
     id: privacy
     attributes:
-      label: Privacy / 隐私检查
+      label: Privacy and review / 隐私与提交前审阅
       options:
-        - label: Attachments contain no VIN, plate, precise location, credentials or pairing keys / 附件不含车架号、车牌、精确位置、凭据或配对密钥
+        - label: I reviewed the redacted report and attachments; no VIN, plate, precise location, credentials or pairing keys / 我已审阅脱敏报告与附件，不含车架号、车牌、精确位置、凭据或配对密钥
           required: true
+        - label: I left unknown fields as-is instead of guessing from brand or logs / 未知字段保持「待查」，未按品牌或日志臆测
+          required: false
   - type: input
     id: build
     attributes:
-      label: App build / 应用版本
-      description: Version, report ID, or APK SHA-256 / 版本、报告编号或 APK SHA-256。
+      label: App build identity / 应用构建标识
+      description: Commit SHA, version and flavor. Copy the values from the report header / 提交 SHA、版本与 flavor，按报告表头填写。
+      placeholder: "e.g. 21b29b6b / 0.1.7 (1070000) / standard-debug, APK SHA-256 b0dd9005…"
     validations:
       required: true
+  - type: dropdown
+    id: flavor
+    attributes:
+      label: Build flavor / 构建 flavor
+      description: Use the exact flavor; remote/debug exports are unredacted and must not be attached here / 填写实际 flavor；remote/debug 导出为未脱敏，不得在此附件提交。
+      options:
+        - standard-debug
+        - standard-release
+        - remote-debug (do not attach raw export here / 请勿附原始导出)
+        - Unknown / 未知
+    validations:
+      required: true
+  - type: input
+    id: report_id
+    attributes:
+      label: Redacted report ID / 脱敏报告编号
+      description: Report ID and export time; leave blank if none / 报告编号与导出时间；没有则留空。
+      placeholder: "e.g. 686c6d96, 2026-12-01 06:36Z"
+    validations:
+      required: false
   - type: input
     id: phone
     attributes:
       label: Phone and components / 手机与组件
+      description: Phone model, HyperOS, Android/SDK, CarWith and Xiaomi CarLife versions. Use the `ENV:` line when present / 手机型号、HyperOS、Android/SDK、CarWith 与小米 CarLife 版本；有 `ENV:` 行时照抄。
       placeholder: Xiaomi model, HyperOS, Android, CarWith, Xiaomi CarLife versions
     validations:
       required: true
@@ -69,6 +108,25 @@ body:
         Sources:
     validations:
       required: true
+  - type: input
+    id: receiver_firmware
+    attributes:
+      label: Receiver firmware and protocol identity / 接收端固件与协议画像
+      description: From iAP2 0x1d01, AirPlay /info srcvers/features and the settings page; cite the source for each. Leave blank if unknown / iAP2 0x1d01、AirPlay /info 的 srcvers/features 或设置页；逐项注明来源，未知留空。
+      placeholder: "e.g. firmwareRevision=E354.2_4221, srcvers=480.7.4, model=MB_E-P-4 (from /info)"
+    validations:
+      required: false
+  - type: textarea
+    id: switches
+    attributes:
+      label: Default and experimental switches / 默认与实验开关
+      description: List settings left at default and any experiment or manual VehiclePreset used, with whether it was default-on / 列出保持默认值的设置，以及使用的实验或手动预设，并注明是否默认开启。
+      placeholder: |
+        Defaults unchanged: auto-connect on, camera/audio defaults
+        Experiment: manual preset MB_E / saic.roewe.490.0.transcode-from-start (default off)
+        Unknown: 待查
+    validations:
+      required: true
   - type: dropdown
     id: connection
     attributes:
@@ -79,6 +137,17 @@ body:
         - Not sure / 不确定
     validations:
       required: true
+  - type: textarea
+    id: cold_start
+    attributes:
+      label: Cold start and first frame / 冷启动与首帧
+      description: Actual on-vehicle observation only. Time to first picture and first sound, with the report milestone/frame counts that support them. Leave blank if not observed / 仅填写实车观察。首帧与首声时间，以及支撑它们的里程碑/帧计数；未观察则留空。
+      placeholder: |
+        Cold start first frame: 待查 (report milestone: FIRST_VIDEO)
+        First sound: 待查
+        Source frames / packets sent: 待查 (sending alone is not proof of display)
+    validations:
+      required: false
   - type: dropdown
     id: stage_bt
     attributes:
@@ -135,6 +204,29 @@ body:
       options: [Not tested / 未测, Pass / 通过, Fail / 失败]
     validations:
       required: true
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Evidence level / 证据层级
+      description: L3 = bench/replay or a single on-vehicle run; L4 = repeated on-vehicle results incl. reconnect. A report alone does not grant a stable-coverage claim / L3 为台架/回放或单次实车；L4 为含重连的重复实车结果。单份报告不等于稳定版覆盖。
+      options:
+        - L3 experiment / L3 实验
+        - L3 pending verification / L3 待验
+        - L4 regression pass / L4 回归通过
+        - Not sure / 不确定（由维护者判定）
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Audio, picture, touch and reconnect evidence / 音画触控与重连证据
+      description: Per scenario, say what you actually saw/heard on the vehicle and cite the report ID/milestone. Mark untested items 未测; never upgrade a sent-frame count into a display claim / 逐场景写明车上实际看到/听到什么，并引用报告编号/里程碑。未测写「未测」；不要把发送计数写成画面/display 通过。
+      placeholder: |
+        Cold start picture/sound: 待查
+        Touch/steering keys: 待查
+        Disconnect then immediate reconnect: 待查
+    validations:
+      required: true
   - type: textarea
     id: notes
     attributes:
@@ -149,3 +241,12 @@ body:
       description: Drag the exported TXT here. It records the iAP2, mDNS and /info fingerprint used to group head units / 报告中的协议指纹用于判断车机是否共用中间件。
     validations:
       required: true
+  - type: markdown
+    attributes:
+      value: |
+        **How results are used / 结果用途：** maintainers mark each row as 实验 / 待验 / 回归通过 / 稳定版覆盖 in
+        `docs/VEHICLE-COVERAGE.md`. Experiment and pending stays non-claim; stable coverage needs repeated
+        on-vehicle evidence with a named phone, system, source versions and receiver firmware. A bench or
+        synthetic replay never becomes a vehicle result. Withdrawal keeps the submitted record unchanged.
+        维护者在 `docs/VEHICLE-COVERAGE.md` 把每行标为实验/待验/回归通过/稳定版覆盖；实验与待验不构成支持声明，
+        稳定覆盖需带手机、系统、源版本与接收端固件的重复实车证据。台架/合成回放不算实车结果；撤回不删除已提交记录。
