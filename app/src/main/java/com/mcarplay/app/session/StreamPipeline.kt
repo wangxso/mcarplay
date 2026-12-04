@@ -7,11 +7,16 @@ import com.mcarplay.app.audio.CarLifeAudioBridge
 import com.mcarplay.app.carlife.CarLifeAudioEvent
 import com.mcarplay.app.carlife.CarLifeChannel
 import com.mcarplay.app.carlife.CarLifeJoinGate
-import com.mcarplay.app.carlife.CarLifeLaunchStrategy
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.carlife.CarLifeVideoAccessUnit
+import com.mcarplay.app.carlife.CarWithProjectionSource
+import com.mcarplay.app.carlife.toCarLifeAudioEvent
+import com.mcarplay.app.carlife.toCarLifeChannel
 import com.mcarplay.app.diagnostics.DiagnosticCode
+import com.mcarplay.app.media.ProjectionOutput
+import com.mcarplay.app.media.SourceAudioEvent
+import com.mcarplay.app.video.ExternalVideoFrame
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 
@@ -292,25 +297,53 @@ internal class StreamPipeline(
             }
     }
 
-    /** 正式会话的 CarLife 源：输出按当前 [output] 路由，旧轮迟到回调被隔离。 */
+    /**
+     * 正式 CarLife 源：经 [CarWithProjectionSource] 接入统一 [ProjectionOutput] 契约。
+     *
+     * 输出仍按当前 [output] 路由，旧轮迟到回调由 [handleAccessUnit] / [handleEnded] 的会话身份
+     * 检查与租约释放隔离。会话类型保持不变，控制器无需感知适配层。
+     */
     fun newFormalSession(
         application: Application,
         requestedVideoSize: Pair<Int, Int>? = null,
         preferVehicleResolution: Boolean = false,
     ): CarLifeSession {
-        lateinit var session: CarLifeSession
-        session =
-            CarLifeSession(
+        val source =
+            CarWithProjectionSource(
                 application = application,
-                onAccessUnit = { unit -> handleAccessUnit(session, unit) },
-                onEnded = { reason -> handleEnded(session, reason) },
-                onAudioEvent = { channel, event -> handleAudioEvent(session, channel, event) },
-                log = { line -> ports.log(line) },
                 requestedVideoSize = requestedVideoSize,
                 preferVehicleResolution = preferVehicleResolution,
-                launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
-                onReturnToCar = { handleReturnToCar(session) },
+                log = { line -> ports.log(line) },
             )
+        val session = source.session
+        source.attach(
+            object : ProjectionOutput {
+                override fun onVideoFrame(frame: ExternalVideoFrame) {
+                    handleAccessUnit(
+                        session,
+                        CarLifeVideoAccessUnit(
+                            timestamp = frame.timestampUs / 1_000_000L,
+                            data = frame.data,
+                            keyFrame = frame.keyFrame,
+                            sps = frame.sps,
+                            pps = frame.pps,
+                        ),
+                    )
+                }
+
+                override fun onAudioEvent(event: SourceAudioEvent) {
+                    handleSourceAudioEvent(session, event)
+                }
+
+                override fun onEnded(reason: String) {
+                    handleEnded(session, reason)
+                }
+
+                override fun onReturnToCar() {
+                    handleReturnToCar(session)
+                }
+            },
+        )
         return session
     }
 
@@ -357,6 +390,18 @@ internal class StreamPipeline(
             ports.log("CARLIFE: 未接入推流的旧会话结束 - $reason")
         }
         release(session)
+    }
+
+    /** 统一源音频事件入口：映射回现有音频桥与时间线字段后复用 [handleAudioEvent]。 */
+    internal fun handleSourceAudioEvent(
+        session: CarLifeSession,
+        event: SourceAudioEvent,
+    ) {
+        handleAudioEvent(
+            session,
+            event.channel.toCarLifeChannel(),
+            event.toCarLifeAudioEvent(),
+        )
     }
 
     internal fun handleAudioEvent(

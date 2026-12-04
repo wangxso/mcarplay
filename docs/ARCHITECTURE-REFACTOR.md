@@ -593,6 +593,19 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 完成标准：`onCarPlayEndpoint` 的最深嵌套从 16 层降到 4 层以内，单个阶段方法不超过约 150 行；附录 B 的事故都有对应测试；
 `SessionController` 只剩门面；T2 回归通过且与基准一致。
 
+### Phase S1：统一投影源契约（Issue #205）
+
+S1 在现产品源上先验证内容接入与通用发送链解耦，不改发送策略、状态权威或协议字节：
+
+- `media/ProjectionSource` 定义源的生命周期绑定、要帧、触控/硬按键与日夜模式控制面；
+  `media/ProjectionOutput` 定义视频访问单元、类型明确的 `SourceAudioEvent`（格式/PCM/结束）与结束/返回车机事件。
+- `carlife/CarWithProjectionSource` 把现有 `CarLifeSession` 七口、握手、解析与反控适配到契约；
+  `session/StreamPipeline.newFormalSession` 只负责把契约事件接回原有 IDR 门控、时间线、有界队列与音频桥。
+- `SimulatedCarWithMediaSource` 同样实现契约，并接入既有虚拟接收端 E2E，证明模拟源与真实 CarWith
+  共用画面、音频、触控、IDR 要帧与断开清理路径。
+- 回滚：恢复 `StreamPipeline` 直接以 `CarLifeSession` 回调接线，保留模拟源供重跑；不涉及设备参数或接收端策略。
+- 状态：离线 E2E 与单元测试已完成；L3 首帧、音画同步、触控与恢复待同一候选 SHA 实车复核。
+
 ### Phase 5：拆 `AirPlayClient`（可选）
 
 `AirPlayClient` 保留为门面，内部拆出：`RtspConnection`（`ensureConnected`/`request`/`readLoop`/`dispatchResponse`/解析）、
@@ -770,6 +783,11 @@ CarWith：<版本>    小米 CarLife：<版本>
 `AUDIO_PROFILE_PROBE_MS` 20 秒（2026-10-19，拆链发生在起流后 6.5 秒）、`WIFI_BIND_WAIT_S` 15 秒。
 
 ## 修订记录
+
+**2026-12-04 第三次修订**（S1 / Issue #205）：
+
+- 增加 Phase S1：`ProjectionSource` / `ProjectionOutput` 轻量契约，模拟源与 CarWith 共用接入，
+  保留 IDR 门控、有界队列、音频混音、触控/要帧/日夜与源租约；生产策略、状态权威和协议字节未改。
 
 **2026-12-02 第二次修订**（基线对齐 `dev` @ `d7fc19d`）：
 
