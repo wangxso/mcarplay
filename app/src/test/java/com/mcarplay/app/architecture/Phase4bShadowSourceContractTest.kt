@@ -195,6 +195,7 @@ class Phase4bShadowSourceContractTest {
                 ),
                 observedPhase = SessionPhase.AWAITING_ENDPOINT,
                 observedActions = setOf(startWithActualPending),
+                round = 0L,
             )
         assertEquals(SessionShadowCoverage.DIVERGED, observation.coverage)
         assertEquals(setOf(SessionAction.IGNORE_UNOWNED_INVITE), observation.predictedActions)
@@ -234,7 +235,8 @@ class Phase4bShadowSourceContractTest {
             assertTrue("ACCEPT observation must carry refresh fact", refreshCursor in (acceptCursor + 1)..(acceptCursor + 400))
             acceptCursor = admit.indexOf("action = SessionAction.ACCEPT_ENDPOINT", acceptCursor + 1)
         }
-        assertTrue(controller.contains("shadowRound: Long = connectionSession.shadowRound()"))
+        assertTrue(controller.contains("shadowRound: Long,"))
+        assertFalse(controller.contains("shadowRound: Long = connectionSession.shadowRound()"))
         assertTrue(late.contains("val lateShadowRound = connectionSession.shadowRound()"))
         assertTrue(late.contains("val lateCredentialsRefreshed = rememberEndpointWifi(endpoint)"))
         assertTrue(late.contains("credentialsRefreshed = lateCredentialsRefreshed"))
@@ -306,6 +308,8 @@ class Phase4bShadowSourceContractTest {
         val cancel = disconnect.indexOf("connectCancelled = true")
         val terminal = disconnect.indexOf("explicitStartScreenClaim.terminalDisconnect()")
         val observe = disconnect.indexOf("SessionEvent.DisconnectRequested")
+        val completion = disconnect.indexOf("disconnectCompletion = completed")
+        assertTrue(block in 0 until completion)
         assertTrue(block in 0 until observe)
         assertTrue(cancel in 0 until observe)
         assertTrue(terminal in 0 until observe)
@@ -327,6 +331,121 @@ class Phase4bShadowSourceContractTest {
         assertTrue(attemptStart in 0 until bgStart)
         assertFalse(attemptEnd.substring(0, bgStart).contains("connectionSession.shadowRound()"))
         assertTrue(attemptEnd.contains("attemptClient?.connectionGeneration"))
+    }
+
+    @Test
+    fun disconnectHandoffBlockMakesInviteStartFutile() {
+        val ownership =
+            com.mcarplay.app.SessionHandoffOwnership(
+                java.util.concurrent.atomic
+                    .AtomicBoolean(false),
+            )
+        ownership.blockNewHandoffs()
+        assertFalse(ownership.begin(observation = null))
+        val invite = functionBody(controller, "private fun continueOnInvitedWifi(")
+        assertTrue(invite.contains("handoffOwnership.begin("))
+        assertTrue(invite.contains("if (isDisconnecting()"))
+    }
+
+    @Test
+    fun asyncInviteAndAttemptReplaysCarryTheirBirthRound() {
+        val watch = functionBody(controller, "private fun watchForPendingStartSession(")
+        assertTrue(watch.contains("connectionSession.shadowRound() != pending.shadowRound"))
+        assertTrue(watch.contains("continueOnInvitedWifi(pending, source, pending.shadowRound)"))
+        assertTrue(watch.contains("shadowRound = pending.shadowRound"))
+        assertTrue(watch.contains("isDisconnecting()"))
+
+        val continueBody = functionBody(controller, "private fun continueOnInvitedWifi(")
+        assertTrue(controller.contains("inviteRound: Long"))
+        assertTrue(continueBody.contains("connectionSession.shadowRound() != inviteRound"))
+        assertTrue(continueBody.contains("isDisconnecting()"))
+        assertTrue(continueBody.contains("shadowRound = late?.shadowRound ?: pending.shadowRound"))
+
+        val retry = functionBody(controller, "private fun scheduleInviteRetry(")
+        assertTrue(controller.contains("private fun scheduleInviteRetry(\n        attempt: Attempt,\n        shadowRound: Long,"))
+        assertTrue(retry.contains("connectionSession.shadowRound() == shadowRound"))
+        assertTrue(retry.contains("shadowRound = shadowRound"))
+
+        val ended = functionBody(controller, "private fun reconnectEndedSessionOnInvite(")
+        assertTrue(ended.contains("connectionSession.shadowRound() != inviteRound"))
+        assertTrue(ended.contains("shadowRound = inviteRound"))
+        assertTrue(ended.contains("isDisconnecting()"))
+
+        val streaming = functionBody(controller, "private fun reconnectOnStreamingInvite(")
+        assertTrue(streaming.contains("connectionSession.shadowRound() != inviteRound"))
+        assertTrue(streaming.contains("onCarPlayEndpoint(endpoint,"))
+        assertTrue(streaming.contains("isDisconnecting()"))
+        assertTrue(streaming.contains("shadowRound = inviteRound"))
+        assertTrue(
+            SourceTree.mainKotlinFiles
+                .getValue("SessionController.kt")
+                .readText()
+                .contains("onCarPlayEndpoint(endpoint, \"推流中邀请重连\")"),
+        )
+
+        val invite = functionBody(controller, "private fun onCtrlInvite(")
+        assertTrue(invite.contains("continueOnInvitedWifi(pendingNow,"))
+        assertTrue(invite.contains("inviteShadowRound)"))
+        assertTrue(invite.contains("scheduleInviteReconnect(client, invite, inviteShadowRound)"))
+        assertTrue(invite.contains("streamingInviteShadowRound = inviteShadowRound"))
+
+        val buffered = functionBody(controller, "private fun retryBufferedInvite(")
+        assertTrue(buffered.contains("lastCtrlInviteShadowRound"))
+
+        val wifi = functionBody(controller, "fun onWifiCredentials(")
+        assertTrue(wifi.contains("shadowRound = pending.shadowRound"))
+        assertTrue(wifi.contains("credentialsRefreshed = endpointWifiRefreshApplicable(wifi.ssid)"))
+        assertTrue(functionBody(controller, "private fun finishFailedJoinHandoff(").contains("shadowRound = late.shadowRound"))
+        assertTrue(functionBody(controller, "private fun continueWithLateEndpoint(").contains("shadowRound = late.shadowRound"))
+        val wake = functionBody(controller, "private fun wakePendingHandoffs(")
+        assertTrue(wake.contains("shadowRound = pending.shadowRound"))
+        assertTrue(wake.contains("credentialsRefreshed = pending.credentialsRefreshed"))
+        assertTrue(functionBody(controller, "private fun onLateEndpoint(").contains("shadowRound = lateShadowRound"))
+    }
+
+    @Test
+    fun lowLevelRoundHasNoSilentDefaults() {
+        assertFalse(shadow.contains("round: Long = 0L"))
+        assertFalse(shadow.contains("round: Long = roundToken"))
+        assertTrue(shadow.contains("val round: Long,"))
+        assertFalse(controller.contains("shadowRound: Long = 0L"))
+        assertFalse(controller.contains("shadowRound: Long = connectionSession.shadowRound()"))
+        assertFalse(controller.contains("shadowRound: Long = streamingInviteReplayRound"))
+        assertTrue(controller.contains("private data class PendingCarPlayEndpoint("))
+        assertTrue(controller.contains("val shadowRound: Long,"))
+        assertTrue(controller.contains("shadowRound: Long,"))
+    }
+
+    @Test
+    fun everyLateBranchDoesCleanupBeforeObserve() {
+        val late = functionBody(controller, "private fun onLateEndpoint(")
+
+        fun assertBlock(
+            branchStart: String,
+            actionMarker: String,
+        ) {
+            val start = late.indexOf(branchStart)
+            assertTrue("missing branch $branchStart", start >= 0)
+            val actionAt = late.indexOf(actionMarker, start)
+            assertTrue("missing $actionMarker after $branchStart", actionAt >= 0)
+            val end = late.indexOf("return", actionAt)
+            val block = late.substring(start, end)
+            val observeAt = block.indexOf("observeEndpointShadow(")
+            assertTrue("$actionMarker observe missing", observeAt >= 0)
+            listOf("explicitStartScreenClaim.cancel(", "rejectPreAcquired(", "releaseHandoff").forEach { cleanup ->
+                val cleanupAt = block.indexOf(cleanup)
+                if (cleanupAt >= 0) {
+                    assertTrue("$cleanup must precede observe in $actionMarker", cleanupAt < observeAt)
+                }
+            }
+        }
+        assertBlock("if (!observationCurrent)", "SessionAction.IGNORE_STALE_ENDPOINT")
+        assertBlock("if (connectCancelled)", "SessionAction.IGNORE_CANCELLED_ENDPOINT")
+        assertBlock("if (videoSender?.isRunning == true)", "SessionAction.IGNORE_REDUNDANT_ENDPOINT")
+        assertBlock("if (endpoint.observation != null &&", "SessionAction.IGNORE_STALE_ENDPOINT")
+        assertBlock("if (pendingEndpointUpdate.routeIfActive(", "SessionAction.QUEUE_ENDPOINT_FOR_HANDOFF")
+        assertBlock("if (pendingEndpointUpdate.routeIfActive(", "SessionAction.MERGE_ENDPOINT_INTO_PAIRING_CLIENT")
+        assertBlock("if (bluetoothClient?.isRunning != true", "SessionAction.IGNORE_RETIRED_ENDPOINT")
     }
 
     @Test

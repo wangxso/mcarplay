@@ -723,11 +723,14 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
 - 生产回调在事件出生点捕获 `connectionSession.shadowRound()` 并显式传到 observe：`onLateEndpoint`、`onCarPlayEndpoint`、
   `onCtrlInvite`、`onSenderLinkClosed`，暂存端点 `PendingCarPlayEndpoint` 连同 `shadowRound`/`credentialsRefreshed` 一起回放；
   attempt 的 token 在 `onCarPlayEndpoint` 创建时冻结并沿局部 `startPreparedAttempt` 传入 `AttemptEnded`，不在 `Bg.run`
-  启动时重读当前轮。observe 本身没有“读当前 token”的默认值，避免 late 回调被记到新轮。
+  启动时重读当前轮。异步邀请/重试链（`scheduleInviteRetry`、`scheduleInviteReconnect`/`reconnectEndedSessionOnInvite`、
+  `reconnectOnStreamingInvite`、`continueOnInvitedWifi`）都把出生 round 作为参数或出生点字段传递，并在执行前用
+  `connectionSession.shadowRound() == birthRound` 终止新轮后的旧任务；`watchForPendingStartSession` 用
+  `pending.shadowRound` 做同样检查。observe 与低层构造没有“读当前 token”或 `0L` 的默认值，临时构造必须显式给出 round。
 - telemetry 使用独立的**有界单线程 FIFO**（不是 `Bg` cached 池）：submit 顺序即写文件顺序，最多 128 条 pending；队列满或
   worker 拒绝时 `submit` 返回 false 并释放 seen-key 预留，允许后续观察重试。sink 抛异常由 worker 吞掉，不影响媒体/teardown。
-  `flush(timeoutMs)` 仅用于测试/诊断关停，生产 teardown 不等待它；daemon worker 或进程被杀时队列里的行可能丢失，因此
-  “没有新行”不能推断未观测，需结合 round/coverage/cap 判断。
+  `flush(timeoutMs)` 仅用于测试/诊断；`close(timeoutMs)` 先停止接收、在有界超时内 drain 已接收行再关 worker，生产 teardown
+  不等待它。daemon worker 或进程被杀时队列里的行可能丢失，因此“没有新行”不能推断未观测，需结合 round/coverage/cap 判断。
 - 观察侧在真实执行分支内取值：启动的 `START_SESSION`/`PRESERVE_RUNNING_SESSION` 由实际分支记录；`START_DEFERRED` 在
   `teardownCoordination.deferStartIfStopping` 返回 true 的入口上观察，已从纯矩阵变为真实入口可达。ctrl 邀请的事件构造
   保留冻结快照，但执行分支重新读取 `pendingNow`，`START_INVITED_WIFI_HANDOFF`（B-9）只在实际 `pendingNow != null` 时启动，
@@ -747,7 +750,8 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   `onMediaStarted`；每条 telemetry 仍走 `appendLog` 的既有写路径。
 - `disconnect()` 先冻结 phase/identity/alreadyStopping，**在观察之前** `beginShadowRound()`，再执行 `blockNewHandoffs()`、
   置 `connectCancelled`、`sessionCancelSignal.cancel()`、`terminalDisconnect()` 等关键入口，最后用 FIFO telemetry 观察；
-  慢 I/O 或抛异常的监听器不能改变 teardown 顺序。
+  慢 I/O 或抛异常的监听器不能改变 teardown 顺序。`isDisconnecting()` 在 `continueOnInvitedWifi` 入口和
+  `watchForPendingStartSession` 循环中同样检查，teardown 后的旧 watch/pending 不能取得 handoff。
 - `AttemptEnded` 使用本轮自己的 `scope`/`attemptClient`，不再读收尾时的 `currentClient`；`attemptClient` 在本轮
   `prepare` 成功时记录，`connectionGeneration` 在**收尾时**从该 client 读取，表示结束事件时点的代次（MediaReady 使用的
   `mediaConnectionGeneration` 才在媒体计划时冻结）。attempt 的 shadow round 在 `onCarPlayEndpoint` 创建时冻结，收尾时
@@ -768,11 +772,12 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
 
 ##### 行为变更与审计说明
 
-本候选不再满足 `observable_behavior_changes: 0` 的字面声明：唯一有意的生产行为 delta 是 ctrl 邀请 stop guard 优先于
-pending。基线在 `disconnecting=true`、`cancelled=false`、`pendingNow!=null` 时会启动新一轮交接；本候选固定为
-`CHECK_EXISTING_STOP_GUARDS` 并要求真实执行不得调用 `continueOnInvitedWifi`。该 delta 关联 L3 第 4 条（邀请与断开竞争），
-在取得该条设备证据前不得声称行为完全保持；其余接收端策略、握手、字节序、心跳、媒体时序与 #197 Remote USB cleanup tail
-未改变。
+**生产行为不变，仅有 shadow 观测差异。** `disconnect()` 在 `disconnectCompletion` 置位前已经调用
+`handoffOwnership.blockNewHandoffs()`，因此 `disconnecting=true` 时 `continueOnInvitedWifi` 的
+`handoffOwnership.begin(...)` 必然返回 false，基线也不会真正启动第二轮。ctrl 邀请 stop guard 优先于 pending 是
+defense-in-depth：它让 observed action 直接记为 `CHECK_EXISTING_STOP_GUARDS`，并避免无意义地提交 Bg 任务，但并非已验证的
+生产行为 delta；`observable_behavior_changes: 0` 仍成立。L3 第 4 条（邀请与断开竞争）仍用于验证该窗口的设备行为，而不是
+为已知 delta 背书。其余接收端策略、握手、字节序、心跳、媒体时序与 #197 Remote USB cleanup tail 未改变。
 
 ##### 同一候选的 L3 待验路径（设备/台架）
 

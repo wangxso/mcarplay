@@ -33,6 +33,7 @@ class SessionShadowTest {
                 input,
                 observedPhase = SessionPhase.STREAMING,
                 observedActions = setOf(SessionAction.PRESERVE_RUNNING_SESSION),
+                round = shadow.roundToken,
             )
         assertTrue(matched.matches)
         assertEquals(SessionTransitionBranch.START_DUPLICATE, matched.branch)
@@ -44,6 +45,7 @@ class SessionShadowTest {
                 input,
                 observedPhase = SessionPhase.IDLE,
                 observedActions = setOf(SessionAction.START_SESSION),
+                round = shadow.roundToken,
             )
         assertFalse(mismatch.matches)
         assertEquals(SessionPhase.STREAMING, mismatch.predictedPhase)
@@ -74,6 +76,7 @@ class SessionShadowTest {
                 ),
                 observedPhase = SessionPhase.STREAMING,
                 observedActions = setOf(SessionAction.PRESERVE_RUNNING_SESSION),
+                round = shadow.roundToken,
             )
         assertEquals(SessionShadowCoverage.MATCHED, matched.coverage)
         assertEquals(SessionShadowCoverage.MATCHED, shadow.coverage())
@@ -89,6 +92,7 @@ class SessionShadowTest {
                 ),
                 observedPhase = SessionPhase.STREAMING,
                 observedActions = setOf(SessionAction.MARK_MEDIA_READY),
+                round = shadow.roundToken,
             )
         assertEquals(SessionShadowCoverage.DIVERGED, diverged.coverage)
         assertEquals(SessionShadowCoverage.DIVERGED, shadow.coverage())
@@ -108,6 +112,7 @@ class SessionShadowTest {
                 ),
                 observedPhase = SessionPhase.ESTABLISHING,
                 observedActions = setOf(SessionAction.MARK_MEDIA_READY),
+                round = shadow.roundToken,
             )
 
         val line = shadow.telemetry(observation)
@@ -146,6 +151,9 @@ class SessionShadowTest {
         // cap 之后仍需按 seen-key 抑制已输出过的 key，不能因为 cap 丢掉集合。
         assertNull(shadow.telemetry(observation("E0")))
         assertNull(shadow.telemetry(observation("E130")))
+        // 释放一个 key 后 cap 槽位可重用（submit 失败回退路径）。
+        shadow.releaseTelemetry(observation("E0"))
+        assertNotNull(shadow.telemetry(observation("E0")))
     }
 
     @Test
@@ -183,6 +191,7 @@ class SessionShadowTest {
             ),
             observedPhase = SessionPhase.IDLE,
             observedActions = setOf(SessionAction.KEEP_IDLE_SESSION),
+            round = shadow.roundToken,
         )
         assertEquals(SessionShadowCoverage.MATCHED, shadow.coverage())
         assertNotNull(shadow.telemetry(first))
@@ -280,19 +289,6 @@ class SessionShadowTest {
     }
 
     @Test
-    fun throwingTelemetrySinkIsIsolated() {
-        assertFalse(
-            deliverShadowTelemetry("SHADOW: test") {
-                throw IllegalStateException("listener failed")
-            },
-        )
-        assertFalse(deliverShadowTelemetry(null) { throw IllegalStateException("must not run") })
-        var delivered = false
-        assertTrue(deliverShadowTelemetry("SHADOW: test") { delivered = it.startsWith("SHADOW") })
-        assertTrue(delivered)
-    }
-
-    @Test
     fun sameTupleIsEmittedAgainInANewRound() {
         val shadow = SessionShadow()
         val identity = SessionIdentity(scope = Any(), client = Any(), generation = 2)
@@ -334,7 +330,7 @@ class SessionShadowTest {
             assertTrue(queue.flush(2_000))
             assertEquals((0 until 6).map { "L$it" }, lines.toList())
         } finally {
-            queue.close()
+            assertTrue(queue.close(2_000))
         }
         assertFalse(queue.submit("after-close"))
     }
@@ -346,7 +342,42 @@ class SessionShadowTest {
             assertTrue(queue.submit("boom"))
             assertTrue(queue.flush(2_000))
         } finally {
-            queue.close()
+            assertTrue(queue.close(2_000))
+        }
+    }
+
+    @Test
+    fun shadowTelemetryQueueRejectedExecutionIsReportedAndDoesNotLeakPending() {
+        val closedWorker = Executors.newSingleThreadExecutor()
+        closedWorker.shutdown()
+        val queue = ShadowTelemetryQueue({ }, maxPending = 4, worker = closedWorker)
+        assertFalse(queue.submit("rejected"))
+        assertTrue(queue.flush(200))
+        assertTrue(queue.close(200))
+    }
+
+    @Test
+    fun closeReportsTimeoutWhileSinkBlockedThenDrainsAfterRelease() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val lines = java.util.Collections.synchronizedList(ArrayList<String>())
+        val queue =
+            ShadowTelemetryQueue(
+                {
+                    entered.countDown()
+                    release.await(2, TimeUnit.SECONDS)
+                    lines.add("drained")
+                },
+            )
+        try {
+            assertTrue(queue.submit("blocked"))
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertFalse("close must report bounded timeout", queue.close(50))
+            release.countDown()
+            assertTrue(queue.flush(2_000))
+            assertEquals(listOf("drained"), lines.toList())
+        } finally {
+            release.countDown()
         }
     }
 
@@ -369,7 +400,7 @@ class SessionShadowTest {
             release.countDown()
             assertTrue(queue.flush(2_000))
         } finally {
-            queue.close()
+            assertTrue(queue.close(2_000))
         }
     }
 
@@ -381,6 +412,7 @@ class SessionShadowTest {
             observedPhase = SessionPhase.IDLE,
             predictedActions = emptySet(),
             observedActions = emptySet(),
+            round = 0L,
         )
 
     @Test
@@ -410,6 +442,7 @@ class SessionShadowTest {
                     ),
                 observedPhase = SessionPhase.ESTABLISHING,
                 observedActions = setOf(SessionAction.MARK_MEDIA_READY),
+                round = shadow.roundToken,
             )
 
         assertEquals(SessionTransitionBranch.MEDIA_READY_STALE, observation.branch)
