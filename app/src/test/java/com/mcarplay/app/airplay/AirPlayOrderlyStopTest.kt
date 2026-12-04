@@ -25,7 +25,12 @@ class AirPlayOrderlyStopTest {
             exchange(listOf(200, 200, 200)) { client ->
                 assertTrue(client.record())
                 assertTrue(client.sessionActive)
+                client.beginOrderlyStop()
+                assertTrue(client.livenessSnapshot().stopping)
+                assertFalse(client.livenessSnapshot().confirmedDisconnected)
                 assertTrue(client.stopLikeIphone())
+                assertTrue(client.livenessSnapshot().stopping)
+                assertFalse(client.livenessSnapshot().confirmedDisconnected)
             }
         assertEquals(listOf("RECORD", "TEARDOWN", "TEARDOWN"), requests.map { it.method })
         assertEquals(mapOf("streams" to listOf(mapOf("type" to 110L))), BinaryPlist.parse(requests[1].body))
