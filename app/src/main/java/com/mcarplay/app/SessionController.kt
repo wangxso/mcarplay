@@ -215,23 +215,31 @@ internal fun observedCtrlInviteAction(
     disconnecting: Boolean,
     sessionStarting: Boolean,
 ): SessionAction =
-    if (!hasClient) {
-        when {
-            // 停止/取消优先于 pending：teardown 竞态下不得以“DIVERGED 只是 telemetry”为由继续启动新交接。
-            disconnecting || cancelled -> SessionAction.CHECK_EXISTING_STOP_GUARDS
-            pendingNowAvailable && !sessionStarting -> SessionAction.START_INVITED_WIFI_HANDOFF
-            sessionStarting -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
-            else -> SessionAction.IGNORE_UNOWNED_INVITE
+    when {
+        // 停止/取消优先于任何 client/ended/pending 分支；ended client 也不得提交 reconnect。
+        disconnecting || cancelled -> SessionAction.CHECK_EXISTING_STOP_GUARDS
+        !hasClient -> {
+            when {
+                pendingNowAvailable && !sessionStarting -> SessionAction.START_INVITED_WIFI_HANDOFF
+                sessionStarting -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
+                else -> SessionAction.IGNORE_UNOWNED_INVITE
+            }
         }
-    } else if (clientEnded) {
-        SessionAction.RECONNECT_ENDED_SESSION
-    } else {
-        when {
-            streaming && reconnectPolicyEnabled -> SessionAction.DELEGATE_STREAMING_INVITE_POLICY
-            streaming -> SessionAction.PRESERVE_STREAMING_SESSION
-            else -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
-        }
+        clientEnded -> SessionAction.RECONNECT_ENDED_SESSION
+        streaming && reconnectPolicyEnabled -> SessionAction.DELEGATE_STREAMING_INVITE_POLICY
+        streaming -> SessionAction.PRESERVE_STREAMING_SESSION
+        else -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
     }
+
+/** Immutable ctrl-invite+round snapshot; evidence and its birth round are observed atomically. */
+internal data class CtrlInviteSnapshot<N : Any>(
+    val evidence: CtrlInviteEvidence<N>,
+    val shadowRound: Long,
+)
+
+/** Returns the round only when the buffered evidence is the same object from this snapshot. */
+internal fun <N : Any> CtrlInviteSnapshot<N>?.roundFor(buffered: CtrlInviteEvidence<N>?): Long? =
+    if (this != null && buffered != null && evidence === buffered) shadowRound else null
 
 /** Empty and placeholder SSIDs never represent a credential refresh; used by remember/replay facts. */
 internal fun endpointWifiRefreshApplicable(ssid: String): Boolean = ssid.isNotBlank() && ssid != SessionController.INVITED_WIFI_LABEL
@@ -990,9 +998,10 @@ object SessionController {
 
     private var userStopGeneration = 0L
 
-    /** 最近一次 ctrl 邀请的原子快照；换目标/换网后旧邀请不能继续免除确认。 */
+    /** 最近一次 ctrl 邀请与出生 round 的单一原子快照；换目标/换网后旧邀请不能继续免除确认。 */
+    /** Single atomic snapshot (evidence + birth round); never read those two as separate volatiles. */
     @Volatile
-    private var ctrlInviteEvidence: CtrlInviteEvidence<Network>? = null
+    private var ctrlInviteEvidence: CtrlInviteSnapshot<Network>? = null
 
     private val activeReceiverObservations = ActiveReceiverObservations()
 
@@ -1526,7 +1535,7 @@ object SessionController {
         ) {
             return null
         }
-        return ctrlInviteEvidence?.verifiedNetwork(
+        return ctrlInviteEvidence?.evidence?.verifiedNetwork(
             nowMillis = SystemClock.uptimeMillis(),
             freshnessMillis = CTRL_INVITE_FRESH_MS,
             currentTarget = selected ?: observation?.binding,
@@ -2108,6 +2117,7 @@ object SessionController {
         }
         val alreadyRunning = isSessionRunning()
         // 新一轮从 UNOBSERVED 开始；同轮重复 start 保留已有 coverage，避免把“已观测一致”洗掉。
+        if (!alreadyRunning) clearStreamingInvite()
         val startRound = if (alreadyRunning) connectionSession.shadowRound() else connectionSession.beginShadowRound()
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
         if (!alreadyRunning) {
@@ -2311,6 +2321,7 @@ object SessionController {
         val alreadyStopping = disconnectCompletion != null
         // disconnect 本身开始一个停止轮次；停止事件是该轮首个对照。旧轮迟到回调只带旧 token，不覆盖它。
         val disconnectRound = connectionSession.beginShadowRound()
+        clearStreamingInvite()
         if (reason == DiagnosticCode.USER_STOP) {
             AutoConnectRequests.cancelAll()?.let { cancelled ->
                 ConnectionDiagnostics.autoConnect(
@@ -4390,8 +4401,10 @@ object SessionController {
     private fun retryBufferedInvite(client: AirPlayClient) {
         val ended = endedScreen ?: return
         if (ended.client !== client) return
-        val invite = ended.bufferedInvite(ctrlInviteEvidence) ?: return
-        scheduleInviteReconnect(client, invite, lastCtrlInviteShadowRound)
+        val snapshot = ctrlInviteEvidence ?: return
+        val invite = ended.bufferedInvite(snapshot.evidence) ?: return
+        val inviteRound = snapshot.roundFor(invite) ?: return
+        scheduleInviteReconnect(client, invite, inviteRound)
     }
 
     /**
@@ -4403,6 +4416,7 @@ object SessionController {
      *   真正的退役与端点重交付仍由 [reconnectOnStreamingInvite] 执行。
      */
     private fun onCtrlInvite(localAddress: String? = null) {
+        val inviteShadowRound = connectionSession.shadowRound()
         val local = localAddress?.substringBefore('%')?.takeIf { it.isNotBlank() }
         val observation = activeReceiverObservations.single()
         val invite =
@@ -4413,9 +4427,7 @@ object SessionController {
                 network = local?.let { wifiConnector?.wifiNetworkWithLocalAddress(it) },
                 observation = observation,
             )
-        ctrlInviteEvidence = invite
-        val inviteShadowRound = connectionSession.shadowRound()
-        lastCtrlInviteShadowRound = inviteShadowRound
+        ctrlInviteEvidence = CtrlInviteSnapshot(invite, inviteShadowRound)
         val client = currentClient
         // 事件构造用的冻结快照；真正启动交接必须在执行分支重新读取 pendingNow。
         val pendingAtEvent = pendingStartSessionEndpoint.get()
@@ -4460,33 +4472,31 @@ object SessionController {
                     }
                 }
                 action
-            } else if (endedScreen?.client === client) {
-                scheduleInviteReconnect(client, invite, inviteShadowRound)
-                observedCtrlInviteAction(
-                    hasClient = true,
-                    clientEnded = true,
-                    streaming = false,
-                    reconnectPolicyEnabled = false,
-                    pendingNowAvailable = false,
-                    cancelled = false,
-                    disconnecting = false,
-                    sessionStarting = false,
-                )
             } else {
                 val action =
                     observedCtrlInviteAction(
                         hasClient = true,
-                        clientEnded = false,
+                        clientEnded = clientEnded,
                         streaming = streamingAtInvite,
                         reconnectPolicyEnabled = reconnectOnInvite,
                         pendingNowAvailable = false,
-                        cancelled = false,
-                        disconnecting = false,
-                        sessionStarting = startingAtInvite,
+                        // 真实 stop 状态，不能硬编码 false；ended client 在 disconnecting 时也不得提交 reconnect。
+                        cancelled = connectCancelled,
+                        disconnecting = isDisconnecting(),
+                        sessionStarting = sessionStarting.get(),
                     )
-                streamingInviteClient = client
-                streamingInviteShadowRound = inviteShadowRound
-                screenOwnership.onStreamingInvite(client)
+                when (action) {
+                    SessionAction.RECONNECT_ENDED_SESSION -> scheduleInviteReconnect(client, invite, inviteShadowRound)
+                    SessionAction.CHECK_EXISTING_STOP_GUARDS -> Unit
+                    else -> {
+                        // 只在确实会进入 ScreenOwnership 延迟重连策略时保存 client/round，避免长期强引用。
+                        if (streamingAtInvite && reconnectOnInvite) {
+                            streamingInviteClient = client
+                            streamingInviteShadowRound = inviteShadowRound
+                        }
+                        screenOwnership.onStreamingInvite(client)
+                    }
+                }
                 action
             }
         observeSessionShadow(
@@ -4523,7 +4533,7 @@ object SessionController {
                 if (activeScope?.isActive != true ||
                     currentClient !== client ||
                     ended.client !== client ||
-                    ctrlInviteEvidence !== invite ||
+                    ctrlInviteEvidence?.evidence !== invite ||
                     connectionSession.shadowRound() != inviteRound ||
                     SystemClock.uptimeMillis() - invite.receivedAtMillis !in 0..CTRL_INVITE_FRESH_MS ||
                     wifiConnector?.currentNetwork != network
@@ -4534,6 +4544,7 @@ object SessionController {
                 if (target != null && target != endpoint.observation?.binding) return
                 val observation = ReceiverDetectionRuntime.observation(endpoint.peerAddress)
                 if (!ended.beginReconnect(observation, invite) { scheduleInviteReconnect(client, it, inviteRound) }) return
+                clearStreamingInvite()
                 retireSession()
                 endpoint.copy(ssid = ssid, observation = observation, wifiCredentialSource = WifiCredentialSource.CURRENT_NETWORK)
             }
@@ -4571,6 +4582,7 @@ object SessionController {
         }
         streamingDiagnosticAttempt = null
         attemptRegistry.supersedeClient(client, DiagnosticCode.SUPERSEDED)
+        clearStreamingInvite(client)
         retireSession()
         // 本地窄入口：把邀请出生 round 固定进本次重交付，保持原二参调用形态且不读当前轮。
         val onCarPlayEndpoint: (Iap2SenderSession.CarPlayEndpoint, String) -> Boolean = { replayEndpoint, replaySource ->
@@ -4578,10 +4590,6 @@ object SessionController {
         }
         onCarPlayEndpoint(endpoint, "推流中邀请重连")
     }
-
-    /** 最近一次 ctrl 邀请的出生 round；异步 reconnect/retry 通过显式传递使用它。 */
-    @Volatile
-    private var lastCtrlInviteShadowRound = 0L
 
     /** 推流邀请由 ScreenOwnership 延迟回调；只对该 client 保存出生 round。 */
     @Volatile
@@ -4592,6 +4600,13 @@ object SessionController {
 
     private fun streamingInviteRoundFor(client: AirPlayClient): Long =
         if (streamingInviteClient === client) streamingInviteShadowRound else 0L
+
+    private fun clearStreamingInvite(client: AirPlayClient? = null) {
+        if (client == null || streamingInviteClient === client) {
+            streamingInviteClient = null
+            streamingInviteShadowRound = 0L
+        }
+    }
 
     /** 本次连接内「SETUP 被车机关通道后等邀请重连」已用次数（startConnection 清零）。 */
     @Volatile
@@ -5653,7 +5668,7 @@ object SessionController {
                                         val fps = appContext?.let(DisplayPrefs::fps) ?: 30
                                         val defaultRouteLogged = AtomicBoolean(false)
                                         val mediaConnectionGeneration = client.connectionGeneration
-                                        val mediaShadowRound = connectionSession.shadowRound()
+                                        val mediaShadowRound = attemptShadowRound
                                         return attemptScreenPlanFactory.build(
                                             attempt = attempt,
                                             client = client,
@@ -5693,7 +5708,7 @@ object SessionController {
                                                     override fun currentNetwork(): Network? = wifiConnector?.currentNetwork
 
                                                     override fun currentCtrlInviteEvidence(): CtrlInviteEvidence<Network>? =
-                                                        ctrlInviteEvidence
+                                                        ctrlInviteEvidence?.evidence
 
                                                     override fun onScreenOutputSuspended(suspended: Boolean) {
                                                         ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
