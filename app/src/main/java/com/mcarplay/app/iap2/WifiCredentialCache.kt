@@ -340,8 +340,11 @@ internal class WifiCredentialCache(
 
     /** 端点 deviceIdentifier/publicKey 的加盐指纹；无端点字段返回 null。 */
     @Synchronized
-    fun endpointFingerprint(endpoint: Iap2SenderSession.CarPlayEndpoint): String? =
-        digest.endpointFingerprint(endpoint.deviceIdentifier, endpoint.publicKey)
+    fun endpointFingerprint(endpoint: Iap2SenderSession.CarPlayEndpoint): String? {
+        syncIdentityMode()
+        if (!CompatibilityPrefs.credentialIdentityRuntime) return null
+        return digest.endpointFingerprint(endpoint.deviceIdentifier, endpoint.publicKey)
+    }
 
     /** 记录最近一次成功交接的端点指纹；用于同一 binding/SSID 的接收端身份变化检测。 */
     @Synchronized
@@ -349,6 +352,8 @@ internal class WifiCredentialCache(
         targetBinding: String?,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
     ) {
+        syncIdentityMode()
+        if (!CompatibilityPrefs.credentialIdentityRuntime) return
         val binding = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return
         if (endpoint.ssid.isBlank()) return
         val fingerprint = endpointFingerprint(endpoint) ?: return
@@ -361,6 +366,8 @@ internal class WifiCredentialCache(
         targetBinding: String?,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
     ): Boolean {
+        syncIdentityMode()
+        if (!CompatibilityPrefs.credentialIdentityRuntime) return false
         val binding = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         if (endpoint.ssid.isBlank()) return false
         val fingerprint = endpointFingerprint(endpoint) ?: return false
@@ -390,6 +397,7 @@ internal class WifiCredentialCache(
         entry = null
         identifiedEntry = null
         rotation = null
+        lastBoundEndpoint = null
         identityMode = CompatibilityPrefs.credentialIdentityRuntime
     }
 
@@ -401,6 +409,7 @@ internal class WifiCredentialCache(
         entry = null
         identifiedEntry = null
         rotation = null
+        lastBoundEndpoint = null
     }
 
     private fun storeIdentified(

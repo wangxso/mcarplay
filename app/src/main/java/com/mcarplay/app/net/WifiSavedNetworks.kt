@@ -137,6 +137,13 @@ internal class WifiOwnedNetworks {
             }.map { it.netId }
     }
 
+    /** list→forget 复核：候选 netId 仍必须是同一 SSID/security 的已登记配置。 */
+    @Synchronized
+    fun stillOwned(
+        netId: Int,
+        present: List<SavedWifiNetwork>,
+    ): Boolean = entries[netId]?.securityUnchanged(present) == true
+
     /** 会话末清理：只返回仍存在且本进程登记过的 netId；不按 SSID 猜。 */
     @Synchronized
     fun presentOwnedIds(present: List<SavedWifiNetwork>): Set<Int> {

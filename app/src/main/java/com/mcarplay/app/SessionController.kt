@@ -2620,7 +2620,7 @@ object SessionController {
         targetBinding: String?,
         onResult: (Boolean) -> Unit,
     ) {
-        carWifiJoiner.autoJoinCarWifi(wifi, cancelled, canPrompt, targetBinding, onResult)
+        carWifiJoiner.autoJoinCarWifi(wifi, cancelled, canPrompt, targetBinding, onResult = onResult)
     }
 
     /** 端点先于 0x5703 到达（或上一轮换网失败）时的入网入口，遵循「互联网网络」偏好。 */
@@ -5238,9 +5238,19 @@ object SessionController {
                 endpointLookup = { wifiCredentialCache.lookupEndpointState(targetBinding, endpoint) },
             )
 
-        val endpointChanged = wifiCredentialCache.endpointChangedSinceBound(targetBinding, endpoint)
-        val endpointFingerprint = wifiCredentialCache.endpointFingerprint(endpoint)
-        val recordBoundEndpoint: () -> Unit = { wifiCredentialCache.rememberBoundEndpoint(targetBinding, endpoint) }
+        val experimentalIdentity = CompatibilityPrefs.credentialIdentityRuntime
+        val endpointChanged =
+            experimentalIdentity && wifiCredentialCache.endpointChangedSinceBound(targetBinding, endpoint)
+        val endpointFingerprint = if (experimentalIdentity) wifiCredentialCache.endpointFingerprint(endpoint) else null
+        val targetSecurityType =
+            (endpoint.accessoryWifiOrNull()?.securityType ?: endpoint.securityType.takeIf { it in 1..4 })
+        val targetChannel = endpoint.channel.takeIf { it in 1..233 }
+        val recordBoundEndpoint: (() -> Unit)? =
+            if (experimentalIdentity) {
+                ({ wifiCredentialCache.rememberBoundEndpoint(targetBinding, endpoint) })
+            } else {
+                null
+            }
         val accessoryWifiConfig = endpoint.accessoryWifiOrNull()?.copy(observation = endpoint.observation)
         return carWifiJoiner.dispatchHandoff(
             CarWifiHandoffRequest(
@@ -5259,6 +5269,8 @@ object SessionController {
                 targetBinding = targetBinding,
                 endpointChanged = endpointChanged,
                 endpointFingerprint = endpointFingerprint,
+                targetSecurityType = targetSecurityType,
+                targetChannel = targetChannel,
                 onBound = recordBoundEndpoint,
                 verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork,
                 requireCurrentBinding = attempt.input.requireCurrentBinding,
