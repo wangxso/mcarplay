@@ -1,10 +1,15 @@
 package com.mcarplay.app.session
 
 import android.app.Application
+import com.mcarplay.app.RoundActions
+import com.mcarplay.app.RoundRetirement
+import com.mcarplay.app.RoundSlots
+import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.audio.AudioCodec
 import com.mcarplay.app.audio.AudioDuckingConfig
 import com.mcarplay.app.audio.AudioSender
 import com.mcarplay.app.audio.CarLifeAudioBridge
+import com.mcarplay.app.carlife.CarLifeAudioEvent
 import com.mcarplay.app.carlife.CarLifeChannel
 import com.mcarplay.app.carlife.CarLifeFrame
 import com.mcarplay.app.carlife.CarLifeProtocol
@@ -16,7 +21,9 @@ import com.mcarplay.app.session.StreamPipelineTestSupport.pps
 import com.mcarplay.app.session.StreamPipelineTestSupport.sender
 import com.mcarplay.app.session.StreamPipelineTestSupport.slice
 import com.mcarplay.app.session.StreamPipelineTestSupport.sps720
+import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -99,11 +106,18 @@ class StreamPipelineProjectionLifecycleTest {
         pushAudio(round1)
         assertTrue("取消前桥必须实际处理音频", firstPacket1.await(3, TimeUnit.SECONDS))
 
-        // 取消终态按 RoundRetirement 的叶子顺序：停发送端、停桥、停正式源并释放租约。
-        sender1.stop()
-        bridge1.stop()
-        pipeline.stopFormal()
-        assertTrue("桥必须随取消停止", stopped1.await(3, TimeUnit.SECONDS))
+        // 取消终态驱动真实 RoundRetirement，而不是测试自己依次 stop 后只断言输出槽。
+        retire(
+            pipeline = pipeline,
+            sender = sender1,
+            audio = audio1,
+            bridge = bridge1,
+        )
+        assertFalse("RoundRetirement 必须停止本轮 sender", sender1.isRunning)
+        assertTrue("桥的发送端必须随取消停止", stopped1.await(3, TimeUnit.SECONDS))
+        val stopsAfterRetire = bridge1.acceptedMediaStops
+        bridge1.submit(CarLifeChannel.MEDIA, CarLifeAudioEvent.Stop(CarLifeProtocol.MEDIA_STOP))
+        assertEquals("RoundRetirement 停止后的桥不得再接受事件", stopsAfterRetire, bridge1.acceptedMediaStops)
         assertNull(pipeline.currentOutput())
         assertNull(pipeline.currentFormalSession())
         val packetsAfterCancel = packets1.get()
@@ -142,6 +156,71 @@ class StreamPipelineProjectionLifecycleTest {
         assertTrue(stopped2.await(3, TimeUnit.SECONDS))
         pipeline.stopFormal()
         sender2.stop()
+    }
+
+    private fun retire(
+        pipeline: StreamPipeline,
+        sender: VideoSender,
+        audio: AudioSender,
+        bridge: CarLifeAudioBridge,
+    ) {
+        val slots =
+            object : RoundSlots<AirPlayClient, VideoSender, AudioSender, CarLifeAudioBridge, Any> {
+                override var client: AirPlayClient? = null
+                override var sender: VideoSender? = sender
+                override var audio: AudioSender? = audio
+                override var bridge: CarLifeAudioBridge? = bridge
+                override val context: Any? = null
+
+                override fun clearRecovery() {
+                    pipeline.clearRecovery()
+                }
+
+                override fun clearSharedSecret() = Unit
+
+                override fun clearAudioHost() = Unit
+
+                override fun markCancelled(client: AirPlayClient) = Unit
+
+                override fun setSessionInactive() = Unit
+            }
+        val actions =
+            object : RoundActions<AirPlayClient, VideoSender, AudioSender, CarLifeAudioBridge, Any> {
+                override fun beginClient(client: AirPlayClient) = Unit
+
+                override fun stopAutoPlayWatch() = Unit
+
+                override fun stopSender(sender: VideoSender) {
+                    sender.stop()
+                }
+
+                override fun quiesceSender(sender: VideoSender) {
+                    sender.quiesceForOrderlyStop()
+                }
+
+                override fun releaseWifiLock() = Unit
+
+                override fun stopScreenMonitor(context: Any) = Unit
+
+                override fun setDimmerInactive() = Unit
+
+                override fun restorePhoneScreen(sleepIfCarSide: Boolean) = Unit
+
+                override fun stopAudio(audio: AudioSender) {
+                    audio.stop()
+                }
+
+                override fun stopBridge(bridge: CarLifeAudioBridge) {
+                    bridge.stop()
+                }
+
+                override fun stopFormalCarLife() {
+                    pipeline.stopFormal()
+                }
+
+                override fun closeClient(client: AirPlayClient) = Unit
+            }
+        RoundRetirement(slots, actions).retire(closeClient = false, preserveScreenSocket = false)
     }
 
     private fun pushIdr(

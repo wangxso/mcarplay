@@ -31,6 +31,14 @@ class CarLifeAudioBridge(
     var lastMediaPcmAtMs: Long = 0L
         private set
 
+    /**
+     * 已接受的 MEDIA 停止/结束事件数（诊断与回归）。
+     * 未发布或恢复窗口的 Ended 只有真正回退到本桥时才会增长，可用于确认没有因 output==null 丢失。
+     */
+    @Volatile
+    internal var acceptedMediaStops: Long = 0L
+        private set
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         sender.startExternalSource()
@@ -87,6 +95,7 @@ class CarLifeAudioBridge(
             dropped++
             queue.offer(channel to event)
         }
+        if (channel == CarLifeChannel.MEDIA && event is CarLifeAudioEvent.Stop) acceptedMediaStops++
     }
 
     private val converters = mutableMapOf<CarLifeChannel, PcmResampler>()

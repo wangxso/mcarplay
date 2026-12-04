@@ -92,6 +92,7 @@ import com.mcarplay.app.input.HidNavigation
 import com.mcarplay.app.input.RawHidFrame
 import com.mcarplay.app.media.AutoPlaySuppressor
 import com.mcarplay.app.media.MediaSessionsState
+import com.mcarplay.app.media.ProjectionSource
 import com.mcarplay.app.net.AirPlayFeatures
 import com.mcarplay.app.net.CarPlayCtrlAdvertiser
 import com.mcarplay.app.net.CarPlayServiceBrowser
@@ -144,6 +145,7 @@ import com.mcarplay.app.session.LegacySessionUiPort
 import com.mcarplay.app.session.MediaNavigationBridge
 import com.mcarplay.app.session.PairingPreferences
 import com.mcarplay.app.session.PreparedAttempt
+import com.mcarplay.app.session.ProjectionControlSurface
 import com.mcarplay.app.session.RealAttemptScope
 import com.mcarplay.app.session.ScreenRecoveryPort
 import com.mcarplay.app.session.ScreenRecoveryResult
@@ -407,7 +409,7 @@ object SessionController {
      * 开关关闭时仍走 [armAutoPlaySuppression]。
      */
     private fun armAutoPlayBehavior(
-        session: CarLifeSession,
+        source: ProjectionSource,
         scope: AttemptScope,
     ) {
         val context = appContext ?: return
@@ -423,16 +425,16 @@ object SessionController {
             try {
                 val readyDeadline = SystemClock.uptimeMillis() + AUTO_PLAY_READY_TIMEOUT_MS
                 if (!scope.sleep(2_000L)) return@run
-                if (currentCarLifeSession !== session) return@run
+                if (projectionControls.currentSource() !== source) return@run
                 // CarWith 的硬按键/触摸在 VIDEO_RUNNING 之前会被静默拒绝；冷启动可能远慢于 2s。
-                if (!awaitVideoRunning(session, readyDeadline, scope)) {
+                if (!awaitVideoRunning(source, readyDeadline, scope)) {
                     appendLog("AUTO-PLAY: CarWith 视频未就绪（等待超时），跳过自动起播")
                     return@run
                 }
                 var bridge = nativeAudioBridge
                 while (bridge == null && SystemClock.uptimeMillis() < readyDeadline) {
                     if (!scope.sleep(500L)) return@run
-                    if (currentCarLifeSession !== session) return@run
+                    if (projectionControls.currentSource() !== source) return@run
                     bridge = nativeAudioBridge
                 }
                 if (bridge == null) {
@@ -445,9 +447,9 @@ object SessionController {
                     return@run
                 }
                 // 1) 先发 CarWith「媒体开始」硬按键；只有 CarWith 媒体处于可恢复状态时才生效。
-                if (session.sendHardKey(CarLifeProtocol.HARD_KEY_MEDIA_START)) {
+                if (source.sendHardKey(CarLifeProtocol.HARD_KEY_MEDIA_START)) {
                     appendLog("AUTO-PLAY: 已发送 CarWith 媒体开始键，等待媒体 PCM")
-                    if (awaitMediaPcm(session, bridge, 6_000L, scope)) {
+                    if (awaitMediaPcm(source, bridge, 6_000L, scope)) {
                         appendLog("AUTO-PLAY: CarWith 媒体已起播（媒体开始键）")
                         return@run
                     }
@@ -461,18 +463,18 @@ object SessionController {
 
     /** 等待 CarWith 媒体 PCM 出现；true = 已开始播放。 */
     private fun awaitMediaPcm(
-        session: CarLifeSession,
+        source: ProjectionSource,
         bridge: CarLifeAudioBridge,
         timeoutMs: Long,
         scope: AttemptScope,
     ): Boolean {
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
-            if (currentCarLifeSession !== session) return false
+            if (projectionControls.currentSource() !== source) return false
             if (bridge.lastMediaPcmAtMs > 0L) return true
             if (!scope.sleep(200L)) return false
         }
-        return bridge.lastMediaPcmAtMs > 0L && currentCarLifeSession === session
+        return bridge.lastMediaPcmAtMs > 0L && projectionControls.currentSource() === source
     }
 
     /** CarWith 冷启动可能慢于 2s；等视频阶段最多 25s（与连接等待上限一致）。 */
@@ -480,21 +482,21 @@ object SessionController {
 
     /** 等待 CarWith 进入视频阶段；硬按键/触摸在此之前会被静默拒绝。 */
     private fun awaitVideoRunning(
-        session: CarLifeSession,
+        source: ProjectionSource,
         deadlineMs: Long,
         scope: AttemptScope,
     ): Boolean {
         var logged = false
         while (SystemClock.uptimeMillis() < deadlineMs) {
-            if (currentCarLifeSession !== session) return false
-            if (session.isVideoRunning()) return true
+            if (projectionControls.currentSource() !== source) return false
+            if (source.isVideoRunning) return true
             if (!logged) {
                 appendLog("AUTO-PLAY: 等待 CarWith 视频就绪（最多 25s）")
                 logged = true
             }
             if (!scope.sleep(200L)) return false
         }
-        return session.isVideoRunning() && currentCarLifeSession === session
+        return source.isVideoRunning && projectionControls.currentSource() === source
     }
 
     private fun stopAutoPlayWatch() {
@@ -526,7 +528,7 @@ object SessionController {
         // 用户/车机主动按播放：解除观察窗口，别把它当成“自行开始”再暂停。
         if (isPlayKey) autoPlaySuppressor.disarm()
         val hardKey = CarLifeProtocol.hardKeyFor(keyCode)
-        if (hardKey != null && currentCarLifeSession?.sendHardKey(hardKey) == true) {
+        if (hardKey != null && projectionControls.sendHardKey(hardKey)) {
             appendLog("EVENT: 车机媒体键（$source）→ CarWith 硬按键 $hardKey")
             return
         }
@@ -586,7 +588,7 @@ object SessionController {
             appendLog("HID: 导航键 $name 无 CarWith 硬按键映射")
             return
         }
-        if (currentCarLifeSession?.sendHardKey(hardKey) == true) {
+        if (projectionControls.sendHardKey(hardKey)) {
             appendLog("HID: 导航键 $name → CarWith 硬按键 $hardKey")
         } else {
             appendLog("HID: 导航键 $name → CarWith 硬按键 $hardKey 未发送")
@@ -767,6 +769,9 @@ object SessionController {
             log = ::appendLog,
             enableCarLifeHud = BuildConfig.CARWITH_ROUTE_GUIDANCE,
         )
+
+    /** 投影源控制面：每次调用都取当前正式 source，停止/重连后旧源不会被命中。 */
+    private val projectionControls = ProjectionControlSurface { streamPipeline.currentFormalSource() }
 
     private val currentCarLifeSession: CarLifeSession?
         get() = streamPipeline.currentFormalSession()
@@ -2565,7 +2570,7 @@ object SessionController {
     @Synchronized
     fun maybeStartAudioNow(context: Context) {
         if (audioChannelStarter.maybeStartAudioNow(context)) {
-            val carLife = currentCarLifeSession ?: return
+            val carLife = projectionControls.currentSource() ?: return
             val scope = attemptRegistry.activeScope() ?: return
             val ctx = appContext ?: return
             if (!MediaPrefs.autoPlayOnConnect(ctx)) return
@@ -4743,8 +4748,8 @@ object SessionController {
 
                                     override fun onInitialNightMode(nightMode: Boolean?) {
                                         synchronized(receiverNightModeLock) {
+                                            // 只记录；等本轮 source 创建并 claim 后再应用，避免误发到上一轮遗留 source。
                                             receiverNightMode = nightMode
-                                            nightMode?.let { currentCarLifeSession?.setNightMode(it) }
                                         }
                                     }
 
@@ -4832,21 +4837,29 @@ object SessionController {
                                                 }
                                             },
                                             currentCarLife = {
-                                                currentCarLifeSession?.let { carLife ->
-                                                    object : AttemptEventCarLife {
-                                                        override val videoWidth: Int
-                                                            get() = carLife.videoWidth
+                                                currentCarLifeSession?.let { session ->
+                                                    val carLife =
+                                                        projectionControls.currentSource()?.takeIf {
+                                                            currentCarLifeSession === session
+                                                        }
+                                                    if (carLife == null) {
+                                                        null
+                                                    } else {
+                                                        object : AttemptEventCarLife {
+                                                            override val videoWidth: Int
+                                                                get() = carLife.displayWidth
 
-                                                        override val videoHeight: Int
-                                                            get() = carLife.videoHeight
+                                                            override val videoHeight: Int
+                                                                get() = carLife.displayHeight
 
-                                                        override fun sendTouch(
-                                                            x: Int,
-                                                            y: Int,
-                                                            down: Boolean,
-                                                        ): Boolean = carLife.sendTouch(x, y, down)
+                                                            override fun sendTouch(
+                                                                x: Int,
+                                                                y: Int,
+                                                                down: Boolean,
+                                                            ): Boolean = carLife.sendTouch(x, y, down)
 
-                                                        override fun sendHardKey(keyCode: Int): Boolean = carLife.sendHardKey(keyCode)
+                                                            override fun sendHardKey(keyCode: Int): Boolean = carLife.sendHardKey(keyCode)
+                                                        }
                                                     }
                                                 }
                                             },
@@ -4878,7 +4891,7 @@ object SessionController {
                                                 val label = AirPlayNightMode.label(nightMode)
                                                 synchronized(receiverNightModeLock) {
                                                     this@SessionController.receiverNightMode = nightMode
-                                                    val carLife = currentCarLifeSession
+                                                    val carLife = projectionControls.currentSource()
                                                     if (carLife == null) {
                                                         appendLog("EVENT: 车机日夜模式 → $label，等待 CarWith 会话")
                                                     } else {
@@ -4940,6 +4953,9 @@ object SessionController {
                                                     override fun carLife(): CarLifeSession? = carLife()
 
                                                     override fun currentCarLife(): CarLifeSession? = currentCarLifeSession
+
+                                                    override fun currentProjectionSource(): ProjectionSource? =
+                                                        projectionControls.currentSource()
 
                                                     override fun closeDashboard() {
                                                         dashboard.get()?.let {
@@ -5178,7 +5194,7 @@ object SessionController {
                                         val claimed = streamPipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, carLifeSession)
                                         if (claimed) {
                                             synchronized(receiverNightModeLock) {
-                                                receiverNightMode?.let(carLifeSession::setNightMode)
+                                                receiverNightMode?.let { projectionControls.setNightMode(it) }
                                             }
                                         }
                                         return claimed
@@ -5201,7 +5217,7 @@ object SessionController {
                                         streamPipeline.publishOutput(diagnosticAttempt, sessionVideoSender)
                                         // 在 CarWith 启动前布防：CarWith 可能在 start() 内就恢复媒体，
                                         // 启动后再取 nowPlaying 会把自动播放误当成“连接前已在播放”。
-                                        armAutoPlayBehavior(carLifeSession, scope)
+                                        projectionControls.currentSource()?.let { armAutoPlayBehavior(it, scope) }
                                     }
 
                                     override fun startCarLife(carLifeSession: CarLifeSession): Boolean = carLifeSession.start()

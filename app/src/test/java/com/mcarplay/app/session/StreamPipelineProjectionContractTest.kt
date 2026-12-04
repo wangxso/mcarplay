@@ -101,18 +101,16 @@ class StreamPipelineProjectionContractTest {
         bridge.start()
         ports.bridge = bridge
         try {
-            session.handleAudio(
-                audioFrame(
-                    CarLifeChannel.MEDIA,
-                    CarLifeProtocol.MEDIA_INIT,
-                    CarLifeProtocol.pbInt(1, 48_000) + CarLifeProtocol.pbInt(2, 2) + CarLifeProtocol.pbInt(3, 16),
-                ),
-            )
-            session.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_DATA, ByteArray(3_840) { 1 }))
+            session.handleAudio(audioInitFrame())
+            session.handleAudio(audioPcmFrame())
 
             assertTrue("publishOutput 前音频仍须进入 nativeBridge", packets.await(3, TimeUnit.SECONDS))
             assertNull("输出未发布时不得伪造本轮输出", pipeline.currentOutput())
             assertTrue("未发布窗口不应产生时间线音频", ports.media.isEmpty())
+
+            // MEDIA_STOP（SourceAudioEvent.Ended）必须在未发布窗口到达桥，而不是被 output==null 吞掉。
+            session.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_STOP, ByteArray(0)))
+            assertEquals("未发布窗口 MEDIA_STOP/Ended 必须到达 nativeBridge", 1L, bridge.acceptedMediaStops)
 
             assertTrue("返回车机前主屏默认归手机", client.modes.phoneOwnsScreen)
             dispatchReturnToCar(session)
@@ -160,14 +158,9 @@ class StreamPipelineProjectionContractTest {
                     screenInfo = null
                     onTeardown = {
                         assertNull("installRecovery 清空窗口内 output 必须为空", pipeline.currentOutput())
-                        session.handleAudio(
-                            audioFrame(
-                                CarLifeChannel.MEDIA,
-                                CarLifeProtocol.MEDIA_INIT,
-                                CarLifeProtocol.pbInt(1, 48_000) + CarLifeProtocol.pbInt(2, 2) + CarLifeProtocol.pbInt(3, 16),
-                            ),
-                        )
-                        session.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_DATA, ByteArray(3_840) { 1 }))
+                        session.handleAudio(audioInitFrame())
+                        session.handleAudio(audioPcmFrame())
+                        session.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_STOP, ByteArray(0)))
                         dispatchReturnToCar(session)
                         fedDuringWindow = true
                     }
@@ -178,6 +171,7 @@ class StreamPipelineProjectionContractTest {
 
             assertTrue("恢复窗口必须真正执行到 output==null 分支", fedDuringWindow)
             assertTrue("恢复窗口音频仍须进入 nativeBridge", packets.await(3, TimeUnit.SECONDS))
+            assertEquals("恢复窗口 MEDIA_STOP/Ended 必须到达 nativeBridge", 1L, bridge.acceptedMediaStops)
             assertTrue("恢复窗口不应把音频塞进旧轮时间线", ports.media.isEmpty())
             assertFalse("恢复窗口返回车机仍须交还主屏", client.modes.phoneOwnsScreen)
             assertNull("恢复后输出保持待发布状态", pipeline.currentOutput())
@@ -259,6 +253,15 @@ class StreamPipelineProjectionContractTest {
             ended++
         }
     }
+
+    private fun audioInitFrame(): CarLifeFrame =
+        audioFrame(
+            CarLifeChannel.MEDIA,
+            CarLifeProtocol.MEDIA_INIT,
+            CarLifeProtocol.pbInt(1, 48_000) + CarLifeProtocol.pbInt(2, 2) + CarLifeProtocol.pbInt(3, 16),
+        )
+
+    private fun audioPcmFrame(): CarLifeFrame = audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_DATA, ByteArray(3_840) { 1 })
 
     private fun audioSender(packets: CountDownLatch): AudioSender =
         AudioSender(
