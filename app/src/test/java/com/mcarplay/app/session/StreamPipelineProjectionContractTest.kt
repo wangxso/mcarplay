@@ -12,7 +12,9 @@ import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.carlife.CarWithProjectionSource
 import com.mcarplay.app.session.StreamPipelineTestSupport.annexB
+import com.mcarplay.app.session.StreamPipelineTestSupport.client
 import com.mcarplay.app.session.StreamPipelineTestSupport.idr
+import com.mcarplay.app.session.StreamPipelineTestSupport.plan
 import com.mcarplay.app.session.StreamPipelineTestSupport.pps
 import com.mcarplay.app.session.StreamPipelineTestSupport.sender
 import com.mcarplay.app.session.StreamPipelineTestSupport.slice
@@ -22,6 +24,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** S1（Issue #205）：真实 CarWith 会话经统一投影契约进入原有门控、时间线与音频桥。 */
 class StreamPipelineProjectionContractTest {
@@ -82,6 +86,106 @@ class StreamPipelineProjectionContractTest {
         } finally {
             bridge.stop()
             audioSender.stopExternalSource()
+        }
+    }
+
+    @Test
+    fun activatedSourceKeepsAudioAndReturnToCarBeforeOutputPublished() {
+        val session = pipeline.newFormalSession(Application())
+        assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session))
+        val client = client()
+        ports.client = client
+        val packets = CountDownLatch(1)
+        val audioSender = audioSender(packets)
+        val bridge = CarLifeAudioBridge(audioSender, 48_000, AudioDuckingConfig(), {})
+        bridge.start()
+        ports.bridge = bridge
+        try {
+            session.handleAudio(
+                audioFrame(
+                    CarLifeChannel.MEDIA,
+                    CarLifeProtocol.MEDIA_INIT,
+                    CarLifeProtocol.pbInt(1, 48_000) + CarLifeProtocol.pbInt(2, 2) + CarLifeProtocol.pbInt(3, 16),
+                ),
+            )
+            session.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_DATA, ByteArray(3_840) { 1 }))
+
+            assertTrue("publishOutput 前音频仍须进入 nativeBridge", packets.await(3, TimeUnit.SECONDS))
+            assertNull("输出未发布时不得伪造本轮输出", pipeline.currentOutput())
+            assertTrue("未发布窗口不应产生时间线音频", ports.media.isEmpty())
+
+            assertTrue("返回车机前主屏默认归手机", client.modes.phoneOwnsScreen)
+            dispatchReturnToCar(session)
+            assertFalse("publishOutput 前返回车机仍须交还主屏", client.modes.phoneOwnsScreen)
+            assertTrue("返回车机应标记屏幕需要重建", client.modes.screenNeedsRebuild)
+        } finally {
+            bridge.stop()
+            audioSender.stopExternalSource()
+        }
+    }
+
+    @Test
+    fun returnToCarBeforeOutputPublishedUsesCurrentSessionRoute() {
+        val session = pipeline.newFormalSession(Application())
+        assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session))
+        val client = client()
+        ports.client = client
+        assertTrue("返回车机前主屏默认归手机", client.modes.phoneOwnsScreen)
+
+        dispatchReturnToCar(session)
+
+        assertFalse("publishOutput 前返回车机不得因 output==null 丢失", client.modes.phoneOwnsScreen)
+        assertTrue("返回车机应标记屏幕需要重建", client.modes.screenNeedsRebuild)
+        assertNull("返回车机不是输出事件，不得伪造本轮输出", pipeline.currentOutput())
+    }
+
+    @Test
+    fun activatedSourceKeepsAudioAndReturnToCarDuringRecoveryOutputWindow() {
+        val session = pipeline.newFormalSession(Application())
+        assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session))
+        val original = sender(running = true)
+        pipeline.sender = original
+        pipeline.publishOutput("recovery", original)
+        val client = client()
+        ports.client = client
+        val packets = CountDownLatch(1)
+        val audioSender = audioSender(packets)
+        val bridge = CarLifeAudioBridge(audioSender, 48_000, AudioDuckingConfig(), {})
+        bridge.start()
+        ports.bridge = bridge
+        var fedDuringWindow = false
+        try {
+            val port =
+                FakeRecoveryPort().apply {
+                    screenInfo = null
+                    onTeardown = {
+                        assertNull("installRecovery 清空窗口内 output 必须为空", pipeline.currentOutput())
+                        session.handleAudio(
+                            audioFrame(
+                                CarLifeChannel.MEDIA,
+                                CarLifeProtocol.MEDIA_INIT,
+                                CarLifeProtocol.pbInt(1, 48_000) + CarLifeProtocol.pbInt(2, 2) + CarLifeProtocol.pbInt(3, 16),
+                            ),
+                        )
+                        session.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_DATA, ByteArray(3_840) { 1 }))
+                        dispatchReturnToCar(session)
+                        fedDuringWindow = true
+                    }
+                }
+            pipeline.installRecovery(plan(RecordingScreenHooks()), client, { session }, null, "display", "recovery", port)
+
+            assertEquals(ScreenRecoveryResult.FAILED, pipeline.recoveryOrNull()!!.invoke())
+
+            assertTrue("恢复窗口必须真正执行到 output==null 分支", fedDuringWindow)
+            assertTrue("恢复窗口音频仍须进入 nativeBridge", packets.await(3, TimeUnit.SECONDS))
+            assertTrue("恢复窗口不应把音频塞进旧轮时间线", ports.media.isEmpty())
+            assertFalse("恢复窗口返回车机仍须交还主屏", client.modes.phoneOwnsScreen)
+            assertNull("恢复后输出保持待发布状态", pipeline.currentOutput())
+            assertEquals("恢复失败不得释放源租约", session, pipeline.currentFormalSession())
+        } finally {
+            bridge.stop()
+            audioSender.stopExternalSource()
+            original.stop()
         }
     }
 
@@ -154,6 +258,34 @@ class StreamPipelineProjectionContractTest {
         override fun onEnded(reason: String) {
             ended++
         }
+    }
+
+    private fun audioSender(packets: CountDownLatch): AudioSender =
+        AudioSender(
+            host = "127.0.0.1",
+            dataPort = 9,
+            streamKey = ByteArray(32) { (it + 1).toByte() },
+            log = {},
+            context = null,
+            sampleRate = 48_000,
+            codec = AudioCodec.PCM,
+            streamType = 100L,
+            onPacketSent = { packets.countDown() },
+        )
+
+    private fun dispatchReturnToCar(session: CarLifeSession) {
+        val method = CarLifeSession::class.java.getDeclaredMethod("handleCommand", CarLifeFrame::class.java)
+        method.isAccessible = true
+        method.invoke(
+            session,
+            CarLifeFrame(
+                channel = CarLifeProtocol.PORT_COMMAND,
+                kind = CarLifeProtocol.MD_RETURN_TO_CAR,
+                timestamp = 0,
+                reserved = 0,
+                payload = ByteArray(0),
+            ),
+        )
     }
 
     private fun failSession(
