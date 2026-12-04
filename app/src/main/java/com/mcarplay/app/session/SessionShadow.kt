@@ -58,11 +58,23 @@ internal class SessionShadow {
         private set
 
     private val telemetryLock = Any()
-    private var lastTelemetryKey: String? = null
+
+    /** Bounded seen-key set: A-B-A emits A once, and the set never exceeds [MAX_TELEMETRY_LINES]. */
+    private val telemetryKeys = HashSet<String>()
     private var telemetryLines = 0
 
-    /** Distinguishes "no comparison happened" from an observed consistent result. */
+    /** Distinguishes "no comparison happened in the current round" from an observed consistent result. */
     fun coverage(): SessionShadowCoverage = latestObservation?.coverage ?: SessionShadowCoverage.UNOBSERVED
+
+    /**
+     * Clears only the coverage projection for a new round/scenario. The seen-key set and the process-wide
+     * [MAX_TELEMETRY_LINES] cap are intentionally retained so repeated rounds cannot bypass log bounding.
+     */
+    fun resetCoverage() {
+        synchronized(this) {
+            latestObservation = null
+        }
+    }
 
     fun observe(
         input: SessionTransitionInput,
@@ -87,7 +99,10 @@ internal class SessionShadow {
         return observation
     }
 
-    /** Returns a log line at most once per distinct comparison, bounded per process. Never touches disk itself. */
+    /**
+     * Returns a log line at most once per distinct comparison, bounded per process. Never touches disk itself.
+     * The check-and-insert happens under one lock, so concurrent observers cannot emit the same key twice.
+     */
     fun telemetry(observation: SessionShadowObservation): String? =
         synchronized(telemetryLock) {
             if (telemetryLines >= MAX_TELEMETRY_LINES) return null
@@ -100,8 +115,7 @@ internal class SessionShadow {
                     observation.predictedActions,
                     observation.observedActions,
                 ).joinToString("|")
-            if (key == lastTelemetryKey) return null
-            lastTelemetryKey = key
+            if (!telemetryKeys.add(key)) return null
             telemetryLines++
             observation.describe()
         }

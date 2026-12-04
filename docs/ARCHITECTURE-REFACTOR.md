@@ -704,35 +704,45 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
 
 #### Phase 4b 首阶段候选边界
 
-- `SessionPhase` 从既有 `disconnectCompletion`、`videoSender`、`sessionStarting`、空端点和 BT 运行标志投影；
-  `AttemptRegistry`、`RealAttemptScope` 与 client generation 继续是身份/取消真相源。`SessionShadow` 不保存轮次、
-  不写会话状态，也不执行 `SessionAction`。
+- `SessionPhase` 从既有 `disconnectCompletion`、`videoSender`、活跃 `AttemptRegistry`、`sessionStarting`、空端点和
+  BT 运行标志投影；`AttemptRegistry`、`RealAttemptScope` 与 client generation 继续是身份/取消真相源。
+  `SessionShadow` 不保存轮次、不写会话状态，也不执行 `SessionAction`。
 - 观察接线涉及交接、取消、停止与重连决策；候选没有移动这些副作用。共享 `disconnect()` 仍走原来的清理顺序与
   `DisconnectTail` USB cleanup，Remote USB 行为由原测试与 remote USB 门禁覆盖。
 - 首帧观察从屏幕计划创建时冻结 scope/client/generation 并与当前身份对照；若旧身份的 `onFirstVideoFrame` 到达，shadow
   预测忽略，现有回调路径仍报告 `MARK_MEDIA_READY` 并执行原副作用，所以会保留 mismatch。候选不新增回调过滤；需由独立复审确认此时序是否可达或应另行立项。
 - 观察结果经现有日志面输出 `SHADOW: coverage=... event=... branch=... predictedPhase/Actions=... observedPhase/Actions=...`。
-  行内只有事件类名、phase 与动作枚举，不含接收端地址、SSID、凭据或会话对象；去重按对照元组进行，进程内上限 128 行，
-  重复的同一分歧只写一次。`coverage` 区分 `UNOBSERVED`（尚未有对照）、`MATCHED` 与 `DIVERGED`。
-- 观察侧在真实执行分支内取值：启动的 `START_SESSION`/`PRESERVE_RUNNING_SESSION` 由实际分支记录，邀请的
-  `START_INVITED_WIFI_HANDOFF`（B-9）等动作在对应 `client == null` 分支真正调用后记录；`START_DEFERRED` 在
-  `teardownCoordination.deferStartIfStopping` 返回 true 的入口上观察，已从纯矩阵变为真实入口可达。迟到端点接受路径
-  只由 `onCarPlayEndpoint` 成功返回后记录一次，被拒分支由 `onCarPlayEndpoint` 自身早退记录，避免同一端点重复观察。
+  行内只有事件类名、phase 与动作枚举，不含接收端地址、SSID、凭据或会话对象。去重使用有界 seen-key 集合：A-B-A 中第二个 A
+  不再输出，check-and-insert 在同一把锁内完成，并发交错不会重复；进程内最多 128 个不同 key（128 行 cap），达到上限后
+  新增 key 不再输出。`coverage` 区分 `UNOBSERVED`、`MATCHED` 与 `DIVERGED`，在 `startConnection` 实际进入新启动路径
+  （`!alreadyRunning`）或进入 teardown 延迟启动时重置为 `UNOBSERVED`，随后该轮首个对照立即覆盖它；seen-key 与
+  128 行 cap 跨轮保留，避免用重连绕过日志上限。
+- 观察侧在真实执行分支内取值：启动的 `START_SESSION`/`PRESERVE_RUNNING_SESSION` 由实际分支记录；`START_DEFERRED` 在
+  `teardownCoordination.deferStartIfStopping` 返回 true 的入口上观察，已从纯矩阵变为真实入口可达。ctrl 邀请的事件构造
+  保留冻结快照，但执行分支重新读取 `pendingNow`，`START_INVITED_WIFI_HANDOFF`（B-9）只在实际 `pendingNow != null` 时启动，
+  observed action 也从 `pendingNow` 推导；快照与执行事实不同时输出 `DIVERGED`，不会用同一快照伪造 `MATCHED`。
+- `onCarPlayEndpoint` 保留原 Boolean 执行返回值，但在每个早退现场记录真实结果：handoff `RETAINED` 记录
+  `QUEUE_ENDPOINT_FOR_HANDOFF`（QUEUE）；context 缺失、自动重连熔断、交接 `REJECTED`、获取后 ownership 丢失分别记录
+  各自 `IGNORE_*`/`REJECT_ENDPOINT`；成功路径在生产入口记录 `ACCEPT_ENDPOINT`。`onLateEndpoint` 不再二次观察，
+  避免同一迟到端点重复记账。
 - `AttemptEnded` 使用本轮自己的 `scope`/`attemptClient`/`connectionGeneration`（在媒体计划阶段冻结），不再读收尾时的
   `currentClient`；重连后的旧轮结束只能归到老轮。本轮从未产出 client 时 `identityComplete=false`，纯转换显式按
   scope 硬门归属，不会把缺失身份误判成当前轮的陈旧事件。
 - 八类事件（启动、端点、链路关闭、轮次结束、ctrl 邀请、媒体就绪、断开、Activity 重建）的异常分支在
   `SessionTransitionMatrixTest` 中逐条具名命中动作；B-9 `INVITE_START_WIFI_HANDOFF` 与 `START_DEFERRED` 均有覆盖。
+  `Phase4bShadowSourceContractTest` 固定检查八个真实构造、每个测试方法及精确分支/动作，删除任一事件类或测试都会失败。
 - Activity 重建仍依赖进程级 `SessionController` 单例；白名单内的 `SessionController`/`ConnectionSession` 没有现成的
   Activity 生命周期回调可复用，`ActivityRecreated` 只进入纯矩阵。**未覆盖说明**：若要现场上报，最小改动是在
   `MainActivity.onCreate`（白名单外）调用一个白名单内的 `SessionController.observeActivityRecreated()`；该改动需另开任务
   并补 Activity 重建的 L1/L2 测试，本候选不擅自越界。现场可用日志中的 `SHADOW:` 行是否出现来判断该事件未被观测。
+  因此当前七类事件有生产观察接线，**不能宣称八类事件均有生产观察**；Activity 重建仍是纯矩阵覆盖面。
 - #199 只明确记录了 DiPlay 0.2.22 合成接收端的冷启动、蓝牙 iAP2 识别/认证、Wi-Fi 入网、AirPlay SETUP/RECORD、
   持续视频、HID 触控、拆会话和重连。该记录没有触发本矩阵的异常分支；本阶段按任务约束未操控真实设备。
 
 ##### 同一候选的 L3 待验路径（设备/台架）
 
-以下场景已由纯矩阵与观察接线覆盖，但尚未在本候选取得真机/台架 L3 证据，合入前需按序补验并回填日期与环境：
+以下七条是复审报告列出的场景，已由纯矩阵与观察接线覆盖，但尚未在本候选取得真机/台架 L3 证据。**缺少这些证据会阻塞
+合并与 #207，但不阻塞 Draft PR**；取得证据后按序回填日期、手机/HyperOS/CarWith 版本、接收端与固件。
 
 1. BT 失联前（SETUP 后、Wi-Fi 交接前）断开：只取消本轮 owner 并释放交接，下一次 0x4301/邀请可重新接手。
 2. BT 失联后（Wi-Fi 交接已 detached）断开：保留 Wi-Fi 会话，继续本轮 RECORD/推流。

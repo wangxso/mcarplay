@@ -41,6 +41,11 @@ internal sealed interface SessionEvent {
         val teardownPending: Boolean,
     ) : SessionEvent
 
+    /**
+     * [contextAvailable], [reconnectBlocked], [admissionRejected] and [ownershipLost] mirror the real early exits
+     * of `onCarPlayEndpoint`; they keep the observed result attached to the branch that actually ran instead of
+     * collapsing every `false` return into one advertised action.
+     */
     data class EndpointObserved(
         override val identity: SessionIdentity,
         val observationCurrent: Boolean,
@@ -52,6 +57,10 @@ internal sealed interface SessionEvent {
         val samePairingSlot: Boolean,
         val handoffBusyForPeer: Boolean,
         val bluetoothActive: Boolean,
+        val contextAvailable: Boolean = true,
+        val reconnectBlocked: Boolean = false,
+        val admissionRejected: Boolean = false,
+        val ownershipLost: Boolean = false,
     ) : SessionEvent
 
     data class SenderLinkClosed(

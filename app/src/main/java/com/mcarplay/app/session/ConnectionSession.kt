@@ -24,8 +24,11 @@ internal class ConnectionSession(
     val latestShadowObservation: SessionShadowObservation?
         get() = shadow.latestObservation
 
-    /** UNOBSERVED until the first decision site records a comparison. */
+    /** UNOBSERVED until the first decision site records a comparison in the current round. */
     fun shadowCoverage(): SessionShadowCoverage = shadow.coverage()
+
+    /** New round / explicit scenario boundary: coverage restarts at UNOBSERVED, telemetry bounds stay process-wide. */
+    fun resetShadowCoverage() = shadow.resetCoverage()
 
     /** Shadow comparison is returned as data; callers keep the live side-effect path authoritative. */
     fun observeShadow(
