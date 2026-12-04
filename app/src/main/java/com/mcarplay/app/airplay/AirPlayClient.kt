@@ -3666,7 +3666,7 @@ class AirPlayClient(
     /**
      * probe 身份只在一次性连接上验证；这里新建控制连接前只复核 Wi-Fi 绑定，不复核身份。
      * 若接收端在 probe 与 adopt 之间重启或 IP 被重新分配，仍有身份 TOCTOU；协议没有
-     * 无副作用二次身份复核，因此该窗口列入 L3 必测，实验保持默认关闭。
+     * 无副作用二次身份复核，因此该窗口列入 L3 必测：probe→control 身份 TOCTOU，实验保持默认关闭。
      */
     private fun adoptVerifiedEndpoint(
         verified: EndpointCandidateVerifiedEndpoint,

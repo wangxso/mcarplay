@@ -104,12 +104,31 @@ class EndpointCandidateTest {
         assertNull(EndpointHosts.addressKey("does-not-resolve.invalid"))
         assertNull(EndpointHosts.addressKey("10.0.0.2:7000"))
         assertNull(EndpointHosts.addressKey("fe80::gg"))
+        assertNull(EndpointHosts.addressKey("1::2::3"))
+        assertNull(EndpointHosts.addressKey(":::"))
+        assertNull(EndpointHosts.addressKey("fe80:::1"))
+        assertNull(EndpointHosts.addressKey("1:2:3:4:5:6:7:8:9"))
         assertNull(EndpointHosts.addressKey("10.0.0.256"))
         assertNull(EndpointHosts.addressKey("10.0.0"))
         assertEquals(EndpointHosts.addressKey("10.0.0.2"), EndpointHosts.addressKey("010.0.0.2"))
+        assertEquals(EndpointHosts.addressKey("2001:db8::1"), EndpointHosts.addressKey("2001:0db8:0:0:0:0:0:1"))
+        assertFalse(EndpointHosts.sameAddress("1::2::3", "1:0:0:0:0:0:2:3"))
         assertTrue(EndpointHosts.sameAddress("receiver.local", "receiver.local"))
         assertFalse(EndpointHosts.sameAddress("receiver.local", "other.local"))
         assertEquals(listOf("10.0.0.2"), EndpointHosts.raceCandidates(listOf("receiver.local", "10.0.0.2", "10.0.0.999")))
+    }
+
+    @Test
+    fun malformedIpv6NeverEntersRacePlan() {
+        val plan =
+            EndpointCandidateRacePolicy.plan(
+                endpoint(listOf("1::2::3", ":::", "fe80:::1")),
+                enabled = true,
+                scopeForLinkLocal = { "wlan0" },
+            )
+        assertFalse(plan.raceable)
+        assertEquals("no-candidate", plan.blockedReason)
+        assertTrue(plan.candidates.isEmpty())
     }
 
     @Test
@@ -170,6 +189,43 @@ class EndpointCandidateTest {
                 EndpointCandidateIdentitySource.TRANSPORT,
             ),
         )
+    }
+
+    @Test
+    fun placeholderTransportIdentityCannotMakeExpectedAComparableWifiMac() {
+        listOf(
+            DeviceIdentity.PLACEHOLDER_MAC,
+            "00:00:00:00:00:00",
+            "FF:FF:FF:FF:FF:FF",
+            "not-a-bluetooth-address",
+        ).forEach { transport ->
+            val plan =
+                EndpointCandidateRacePolicy.plan(
+                    endpoint(listOf("10.0.0.2"), peerAddress = transport),
+                    enabled = true,
+                )
+            assertFalse("transport=$transport must not enter race", plan.raceable)
+            assertEquals("identity-source-unknown", plan.blockedReason)
+            assertTrue(plan.candidates.isEmpty())
+        }
+    }
+
+    @Test
+    fun placeholderExpectedIdentityBlocksRaceAtPlanLevel() {
+        listOf(
+            DeviceIdentity.PLACEHOLDER_MAC,
+            "00:00:00:00:00:00",
+            "FF:FF:FF:FF:FF:FF",
+        ).forEach { expected ->
+            val plan =
+                EndpointCandidateRacePolicy.plan(
+                    endpoint(listOf("10.0.0.2"), deviceIdentifier = expected),
+                    enabled = true,
+                )
+            assertFalse("expected=$expected must not enter race", plan.raceable)
+            assertEquals("identity-unverifiable", plan.blockedReason)
+            assertTrue(plan.candidates.isEmpty())
+        }
     }
 
     @Test

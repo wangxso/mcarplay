@@ -86,6 +86,83 @@ class EndpointCandidateAirPlayWiringTest {
     }
 
     @Test
+    fun placeholderTransportFallsBackWithCompleteOriginalCandidateList() {
+        val legacyLists = ArrayList<List<String>>()
+        val client = client(port = 7000, guardFactory = { _ -> wifiGuard() })
+        client.endpointCandidateRaceEnabledOverride = true
+        client.endpointCandidateLegacyConnectOverride = { candidates ->
+            legacyLists += candidates
+            true
+        }
+        client.updateEndpoint(
+            endpoint(listOf("10.0.0.2", "10.0.0.3"), peerAddress = "02:00:00:00:00:00"),
+            "test",
+        )
+        assertTrue(client.ensureConnectedForTest(1_000))
+        assertEquals(listOf("10.0.0.2", "10.0.0.3"), legacyLists.single())
+    }
+
+    @Test
+    fun rejectedEquivalentIpv6AndScopeAreExcludedFromLegacyByAddressBytes() {
+        val rejectedExpanded =
+            EndpointCandidate(
+                host = "2001:0db8:0:0:0:0:0:1",
+                port = 7000,
+                expectedIdentity = "AA:BB:CC:DD:EE:FF",
+                identitySource = EndpointCandidateIdentitySource.WIFI,
+            )
+        val winnerExpanded = rejectedExpanded.copy(host = "2001:db8::2")
+        val expandedResult =
+            EndpointCandidateRaceResult.Won(
+                candidate = winnerExpanded,
+                endpoint = null,
+                elapsedMillis = 1,
+                attempts =
+                    listOf(
+                        EndpointCandidateOutcome.Rejected(rejectedExpanded, "11:22:33:44:55:66", "identity-mismatch"),
+                        EndpointCandidateOutcome.Verified(winnerExpanded, "AA:BB:CC:DD:EE:FF", InetAddress.getLoopbackAddress()),
+                    ),
+            )
+        assertEquals(
+            listOf("10.0.0.2"),
+            legacyAfterOverriddenResult(endpoint(listOf("2001:db8::1", "10.0.0.2")), expandedResult),
+        )
+
+        val rejectedScoped = rejectedExpanded.copy(host = "fe80::1%wlan0")
+        val scopedResult =
+            EndpointCandidateRaceResult.Won(
+                candidate = rejectedScoped.copy(host = "fe80::2%wlan0"),
+                endpoint = null,
+                elapsedMillis = 1,
+                attempts =
+                    listOf(
+                        EndpointCandidateOutcome.Rejected(rejectedScoped, "11:22:33:44:55:66", "identity-mismatch"),
+                        EndpointCandidateOutcome.Verified(
+                            rejectedScoped.copy(host = "fe80::2%wlan0"),
+                            "AA:BB:CC:DD:EE:FF",
+                            InetAddress.getLoopbackAddress(),
+                        ),
+                    ),
+            )
+        assertEquals(
+            listOf("10.0.0.2"),
+            legacyAfterOverriddenResult(endpoint(listOf("fe80::1%wlan9", "10.0.0.2")), scopedResult),
+        )
+    }
+
+    @Test
+    fun probeToControlIdentityToctouIsRecordedInTrackedL3Handoff() {
+        val source =
+            com.mcarplay.app.architecture.SourceTree.mainKotlinFiles
+                .getValue("airplay/AirPlayClient.kt")
+                .readText()
+        assertTrue(
+            "L3 handoff must name the probe→control identity TOCTOU",
+            source.contains("L3 必测：probe→control 身份 TOCTOU"),
+        )
+    }
+
+    @Test
     fun endpointUpdatePreservesExistingPeerAddressWhenReplacementOmitsIt() {
         val client = client(port = 7000, guardFactory = { _ -> null })
         client.updateEndpoint(endpoint(listOf("10.0.0.2"), peerAddress = null), "test")
@@ -105,6 +182,23 @@ class EndpointCandidateAirPlayWiringTest {
     @Test
     fun winnerBindingLostWiringKeepsOnlyConfirmedWrongHostsOutOfLegacyFallback() {
         assertWonFallback(adoptOutcome = AirPlayClient.AdoptOutcome.BindingLost, withEndpoint = true)
+    }
+
+    private fun legacyAfterOverriddenResult(
+        endpoint: CarPlayEndpoint,
+        result: EndpointCandidateRaceResult,
+    ): List<String> {
+        val legacyLists = ArrayList<List<String>>()
+        val client = client(port = 7000, guardFactory = { _ -> wifiGuard() })
+        client.endpointCandidateRaceEnabledOverride = true
+        client.endpointCandidateLegacyConnectOverride = { candidates ->
+            legacyLists += candidates
+            true
+        }
+        client.updateEndpoint(endpoint, "test")
+        client.endpointCandidateRaceResultOverride = result
+        assertTrue(client.ensureConnectedForTest(1_000))
+        return legacyLists.single()
     }
 
     private fun assertWonFallback(
