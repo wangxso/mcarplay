@@ -69,6 +69,8 @@ class SessionSetupBodyTest {
         assertTrue(features.contains("viewAreas"))
         assertTrue(features.contains("h.264Level5.1"))
         assertTrue(features.contains("videoPlayback"))
+        // 视频发送路径固定为 AVC/H.264 avcC；默认不得协商未实现的 HEVC。
+        assertFalse(features.contains("hevc"))
         assertEquals(true, root["keepAliveLowPower"])
     }
 
@@ -91,20 +93,28 @@ class SessionSetupBodyTest {
         val features = withoutBuffered["features"] as List<*>
         assertFalse(features.contains("mainBuffered"))
         assertTrue("其余能力不得被误删", features.contains("viewAreas"))
-        assertTrue("默认仍保留 HEVC；MB_E 手动预设单独撤回", features.contains("hevc"))
+        assertFalse("默认不提议未实现的 HEVC", features.contains("hevc"))
     }
 
     @Test
-    fun hevcOfferCanBeWithdrawnForH264OnlyReceivers() {
-        val withoutHevc =
+    fun hevcOfferRequiresExplicitOptIn() {
+        val explicitHevc =
             BinaryPlist.parse(
                 client().buildSessionSetupBody(
                     "10:C1:97:1A:C7:44",
                     35449,
-                    includeHevc = false,
+                    includeHevc = true,
                 ),
             ) as Map<*, *>
-        val features = withoutHevc["features"] as List<*>
+        val explicitFeatures = explicitHevc["features"] as List<*>
+        assertTrue("只有显式打开时才保留未来 HEVC 输出路径", explicitFeatures.contains("hevc"))
+        assertTrue("H.264 能力必须始终保留", explicitFeatures.contains("h.264Level5.1"))
+
+        val defaultFeatures =
+            BinaryPlist.parse(
+                client().buildSessionSetupBody("10:C1:97:1A:C7:44", 35449),
+            ) as Map<*, *>
+        val features = defaultFeatures["features"] as List<*>
         assertFalse(features.contains("hevc"))
         assertTrue("H.264 能力必须保留", features.contains("h.264Level5.1"))
         assertTrue("其它通用能力不得被误删", features.contains("viewAreas"))
@@ -116,7 +126,6 @@ class SessionSetupBodyTest {
                     "10:C1:97:1A:C7:44",
                     35449,
                     includeMainBuffered = false,
-                    includeHevc = false,
                 ),
             ) as Map<*, *>
         val h264OnlyFeatures = h264OnlyWithoutBuffered["features"] as List<*>

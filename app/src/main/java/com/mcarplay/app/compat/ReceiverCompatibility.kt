@@ -112,12 +112,11 @@ object ReceiverCompatibility {
          */
         val offerMainBufferedAudio: Boolean = true,
         /**
-         * 会话 SETUP 是否提议 `hevc`。本端视频编码器始终输出 H.264；对只按能力集选解码器的
-         * 接收端，提议 HEVC 会让车机等待一条永远不会来的 HEVC 流。HyperCar 0.1.0.588 在
-         * `MB_E-P-4` 成功轮提议了 HEVC，但用户要求本车型固定走 H.264，故仅手动
-         * `MERCEDES_MB_E` 关闭；其它接收端保持既有能力集。
+         * 会话 SETUP 是否提议 `hevc`。本端视频编码器固定输出 H.264，默认必须关闭；
+         * 只有实际实现并验证 HEVC 输出后才能显式打开。按 iPhone 能力清单提议未实现的
+         * HEVC，会让只按能力集选解码器的接收端等待一条永远不会来的 HEVC 流。
          */
-        val offerHevc: Boolean = true,
+        val offerHevc: Boolean = false,
         /**
          * 屏幕 SETUP 前再发一次 `modesChanged`。HyperCar 0.1.0.588 在 `MB_E-P-4` 成功轮的
          * 顺序是 RECORD → 首次资源声明 → 第二次资源声明 → 屏幕 SETUP；第二次声明与其屏幕
@@ -249,7 +248,7 @@ object ReceiverCompatibility {
                     reconnectOnStreamingInvite = false,
                     usePanelVideoGeometry = false,
                     preferVehicleResolution = false,
-                    offerHevc = true,
+                    offerHevc = false,
                     repeatScreenModesDeclaration = false,
                     skipScreenHidArming = false,
                     rebuildScreenOnResourceReturn = false,
@@ -539,7 +538,6 @@ object ReceiverCompatibility {
             // 本轮 /info displays[0] 的合法几何门控（CarWithVideoNegotiation）。
             preferVehicleResolution = true,
             autoRequestCarplayUi = bicvGseEv3,
-            offerHevc = !roewe490,
             transcodeFromStart = roewe490,
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。

@@ -330,6 +330,8 @@ Debug 包通常无法覆盖更新为正式签名包；未记录发行标签的�
     → 无线 CarPlay 接收端
 ```
 
+![mcarplay 架构图。小米 CarWith 通过本机 CarLife 发送音视频。mcarplay 用蓝牙 iAP2 建立接收端连接，经 Wi-Fi / AirPlay 转发音视频，并把 HID 触控回传给 CarWith。](docs/diagrams/architecture.zh-CN.svg)
+
 目标分层架构见[上文](#愿景与架构)。在当前实现中，源虚拟显示和编码器由 CarWith 创建，
 mcarplay 读取其媒体，并负责接收端发现、iAP2、AirPlay、媒体传输、显示/触控映射和诊断。
 
