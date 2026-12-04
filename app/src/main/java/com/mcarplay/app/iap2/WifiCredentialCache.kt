@@ -157,6 +157,9 @@ internal class WifiNetworkIdentityDigest private constructor(
     }
 
     companion object {
+        /** 进程内共享盐：cache 与 joiner 使用同一随机盐，但不跨进程持久化。 */
+        internal val shared: WifiNetworkIdentityDigest by lazy { WifiNetworkIdentityDigest() }
+
         /** 仅测试用：固定盐以验证域分隔与比较语义；生产永远使用随机盐。 */
         internal fun forTest(salt: ByteArray): WifiNetworkIdentityDigest = WifiNetworkIdentityDigest(salt.copyOf())
 
@@ -215,7 +218,7 @@ internal fun wifiNetworkIdentity(
  * 不会合成密码或开放网络。
  */
 internal class WifiCredentialCache(
-    private val digest: WifiNetworkIdentityDigest = WifiNetworkIdentityDigest(),
+    private val digest: WifiNetworkIdentityDigest = WifiNetworkIdentityDigest.shared,
 ) {
     private data class Entry(
         val targetBinding: String,
@@ -241,7 +244,12 @@ internal class WifiCredentialCache(
     private var entry: Entry? = null
     private var identifiedEntry: IdentifiedEntry? = null
     private var rotation: WifiIdentityRotation? = null
+
+    @Volatile
     private var identityMode: Boolean = CompatibilityPrefs.credentialIdentityRuntime
+
+    @Volatile
+    private var identityRevision: Long = CompatibilityPrefs.credentialIdentityRevision
     private var lastBoundEndpoint: BoundEndpoint? = null
 
     @Synchronized
@@ -399,13 +407,16 @@ internal class WifiCredentialCache(
         rotation = null
         lastBoundEndpoint = null
         identityMode = CompatibilityPrefs.credentialIdentityRuntime
+        identityRevision = CompatibilityPrefs.credentialIdentityRevision
     }
 
     /** 实验开关运行时切换时清空两种表示，避免旧模式缓存不可见或 identifiedEntry 残留。 */
     private fun syncIdentityMode() {
         val current = CompatibilityPrefs.credentialIdentityRuntime
-        if (current == identityMode) return
+        val revision = CompatibilityPrefs.credentialIdentityRevision
+        if (current == identityMode && revision == identityRevision) return
         identityMode = current
+        identityRevision = revision
         entry = null
         identifiedEntry = null
         rotation = null
