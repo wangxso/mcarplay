@@ -74,6 +74,7 @@ import com.mcarplay.app.diagnostics.StreamEnvironment
 import com.mcarplay.app.i18n.AppLanguage
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.iap2.RouteGuidanceCue
 import com.mcarplay.app.iap2.WifiCredentialCache
 import com.mcarplay.app.iap2.WifiCredentialSource
 import com.mcarplay.app.iap2.rememberEndpoint
@@ -4011,6 +4012,17 @@ object SessionController {
         ).also { created ->
             created.onControlChannelClosed = { retryBufferedInvite(created) }
             created.onMilestone = onMilestone
+            if (BuildConfig.CARWITH_ROUTE_GUIDANCE && usb == null && sessionVideoSource == VideoSource.CAR_WITH) {
+                created.routeGuidanceSource = {
+                    if (currentClient === created && attempt.scope.isActive && sessionVideoSource == VideoSource.CAR_WITH) {
+                        currentCarLifeSession?.currentHudCue()?.let { cue ->
+                            cue.carPlayManeuver()?.let { RouteGuidanceCue(it, cue.meters) }
+                        }
+                    } else {
+                        null
+                    }
+                }
+            }
             // 车机媒体键（iAP2 0x6802 通路）：方向盘/面板的上一曲、下一曲。
             // 放在这里而不是调用点，保证重连重建 client 时也挂得上。
             created.onMediaKey = { keyCode -> routeCarMediaKey(keyCode, "iAP2 0x6802") }
@@ -5011,6 +5023,7 @@ object SessionController {
                                             context.applicationContext as android.app.Application,
                                             dimensions,
                                             preferVehicleResolution = preferVehicleResolution,
+                                            enableRouteGuidance = client.routeGuidanceSource != null,
                                         )
 
                                     override fun claimCarLife(carLifeSession: CarLifeSession): Boolean {

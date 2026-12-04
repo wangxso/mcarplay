@@ -9,6 +9,8 @@ import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.MfiLengthMemory
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.iap2.RouteGuidanceCue
+import com.mcarplay.app.iap2.RouteGuidancePublisher
 import com.mcarplay.app.input.ConsumerKeys
 import com.mcarplay.app.input.HidNavigation
 import com.mcarplay.app.input.MediaKeyEdge
@@ -202,6 +204,10 @@ class VirtualIap2Link(
     private var mfiChallengeSentAtMs = 0L
     private var mfiFinished = false
     private var authenticationNotified = false
+    private var routeGuidanceAuthenticated = false
+    private val routeGuidance = RouteGuidancePublisher()
+    internal var routeGuidanceSource: (() -> RouteGuidanceCue?)? = null
+    internal var routeGuidanceReady: (() -> Boolean)? = null
 
     init {
         engine.onEaData = { bytes -> handleEaData(bytes) }
@@ -308,6 +314,8 @@ class VirtualIap2Link(
      */
     private fun startControlRoundLocked(reason: String) {
         val now = nowMillis()
+        routeGuidance.reset()
+        routeGuidanceAuthenticated = false
         controlSynRounds++
         controlSynRoundStartedAtMs = now
         engine.initiate(now)
@@ -474,6 +482,8 @@ class VirtualIap2Link(
 
                 is Iap2LinkEngine.Event.Dead -> {
                     deferredCsms.clear()
+                    routeGuidance.reset()
+                    routeGuidanceAuthenticated = false
                     val pendingLength = mfiCurrentLength
                     if (!mfiFinished && pendingLength > 0 && pinnedMfiLength == null && csmReassembly != CsmReassembly.PROBING) {
                         mfiIdentity?.let {
@@ -500,8 +510,15 @@ class VirtualIap2Link(
                 val next = deferredCsms.removeFirst()
                 enqueueCsmLocked(next.frame, next.optional)
             }
+            sendRouteGuidanceLocked()
         }
         flushOutputLocked()
+    }
+
+    private fun sendRouteGuidanceLocked() {
+        val source = routeGuidanceSource ?: return
+        if (!routeGuidanceAuthenticated || routeGuidanceReady?.invoke() != true || engine.state != Iap2LinkEngine.State.NORMAL) return
+        routeGuidance.poll(source(), nowMillis()).forEach { frame -> sendCsmLocked(frame.messageId, frame.body, optional = true) }
     }
 
     /** 链路状态迁移只在日志里出现一次（IDLE→NEGOTIATING→NORMAL 是按键通路是否打通的分水岭）。 */
@@ -787,6 +804,7 @@ class VirtualIap2Link(
                 // 不必再在这条通路上耗（改查蓝牙/AVRCP 侧）。
                 val sends = params[6]?.value?.let(::u16List)
                 val receives = params[7]?.value?.let(::u16List)
+                if (routeGuidanceSource != null) routeGuidance.identify(receives?.toSet())
                 if (sends != null) {
                     log(
                         "IAPLINK: 车机发送清单(${sends.size})=" +
@@ -881,6 +899,7 @@ class VirtualIap2Link(
                     mfiFinished = true
                 }
                 sendCsmLocked(ids.MFI_AUTHENTICATION_SUCCEEDED)
+                if (challenged) routeGuidanceAuthenticated = true
                 if (challenged && !authenticationNotified) {
                     authenticationNotified = true
                     onAuthenticationComplete?.invoke()
@@ -890,6 +909,18 @@ class VirtualIap2Link(
                     sendMib3BurstLocked()
                 } else {
                     log("IAPLINK: 隧道 MFi 完成——等待对端订阅（随后其标记隧道就绪）")
+                }
+            }
+
+            ids.START_ROUTE_GUIDANCE_UPDATES, ids.STOP_ROUTE_GUIDANCE_UPDATES -> {
+                if (routeGuidanceSource != null) {
+                    val component = routeGuidance.onControl(frame)
+                    if (component != null) {
+                        val state = if (frame.messageId == ids.START_ROUTE_GUIDANCE_UPDATES) "订阅" else "退订"
+                        log("HUD: 网络 iAP2 ${state}组件 $component")
+                    } else if (frame.messageId == ids.START_ROUTE_GUIDANCE_UPDATES) {
+                        log("HUD: 忽略未确认能力或缺少组件的订阅")
+                    }
                 }
             }
 
