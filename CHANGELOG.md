@@ -3,6 +3,32 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.8] - 2026-12-04
+
+> Release candidate collecting changes since `v0.1.7` from the current `dev` line and the
+> `main`-only AirPlay hardening. It includes a remote-flavor wired CarPlay bench experiment;
+> the standard flavor excludes its experimental entry and root USB gadget implementation.
+> Existing DiPlay evidence is from an earlier smoke candidate, not this final candidate SHA.
+> No real-vehicle compatibility is claimed.
+
+### English
+- **Session and reconnection lifecycle:** made connection attempts, event wiring, media startup and teardown ownership more explicit; hardened lock-screen auto-connect, delayed iAP2 endpoint delivery, explicit-start screen claims and reconnect recovery.
+- **iAP2 and AirPlay protocol handling:** bounded and correlated iAP2 fragment/recovery acknowledgements, delayed replies and receiver notifications; added virtual-link fault replay. Merged the AirPlay RTSP framing and H.264-only negotiation fix: control, event and `/info` parsing now use 16 KiB header and 1 MiB body limits and reject malformed or oversized `Content-Length` values.
+- **Receiver and media behavior:** gated tunnel Wi-Fi requests on receiver capabilities, restored mid-session audio autoplay, separated app display density from projection geometry, relayed day/night mode, and added observe-only AirPlay liveness and display-geometry diagnostics. Added replay and fault-injection coverage for iAP2, screen ownership and display geometry.
+- **Experimental paths and documentation:** added a custom dashboard and virtual-display lifecycle work, plus the wired CarPlay bench in the `remote` flavor. The standard APK does not contain the remote-only wired activity, bridge activities or root gadget classes. Updated the iPhone iAP2 sender reference, compatibility guidance and bilingual architecture diagrams.
+- **Validation:** on JDK 21, local checks passed: `spotlessCheck`; standard JVM tests **2,299/2,299**; `lintStandardDebug`; `assembleStandardDebug`; remote bridge JVM tests **25/25**; remote USB JVM tests **87/87**; `assembleRemoteDebug`; and Python tool tests **104/104**. Standard and remote debug APK manifests/DEX were inspected for the flavor boundary.
+- **Device evidence and limits:** PR [#199](https://github.com/wangxso/mcarplay/pull/199) records an earlier DiPlay 0.2.22 bench smoke at `f1d62a3` on a Xiaomi 17 Pro Max with a vivo Pad Air receiver: iAP2 identification/authentication, Wi-Fi join, AirPlay SETUP/RECORD, video, HID touch, teardown and reconnect. That run did not trigger the abnormal iAP2 recovery branches, and receiver-owned screen recovery still needs head-unit evidence. This release candidate has not been tested on a CarWith phone/vehicle. Issues [#149](https://github.com/wangxso/mcarplay/issues/149), [#218](https://github.com/wangxso/mcarplay/issues/218) and [#223](https://github.com/wangxso/mcarplay/issues/223) remain open.
+
+### 简体中文
+- **会话与重连生命周期：** 明确连接尝试、事件接线、媒体启动和清理的所有权；加固锁屏自动连接、迟到的 iAP2 端点、显式启动主屏接管及重连恢复。
+- **iAP2 与 AirPlay 协议处理：** 为 iAP2 分段/恢复应答、迟到响应和接收端通知增加有界处理与关联，并加入虚拟链路故障回放。合入 AirPlay RTSP 分帧与 H.264-only 协商修复：控制、事件和 `/info` 解析统一限制为 16 KiB 头部、1 MiB 正文，并拒绝畸形或超限的 `Content-Length`。
+- **接收端与媒体行为：** 按接收端能力门控隧道 Wi-Fi 请求，恢复会话中途音频自动播放，分离应用显示密度与投屏几何，转发日夜模式，并新增只观察的 AirPlay 存活与显示几何诊断。扩展 iAP2、主屏归属和显示几何的回放及故障注入覆盖。
+- **实验路径与文档：** 增加自定义仪表盘和虚拟显示生命周期工作，以及仅供 `remote` flavor 使用的有线 CarPlay 台架。standard APK 不包含 remote 专属有线入口、调试桥 Activity 或 root gadget 类。更新 iPhone iAP2 发送端参考、兼容性说明和中英架构图。
+- **验证：** JDK 21 下本地检查通过：`spotlessCheck`；standard JVM 测试 **2,299/2,299**；`lintStandardDebug`；`assembleStandardDebug`；remote bridge JVM 测试 **25/25**；remote USB JVM 测试 **87/87**；`assembleRemoteDebug`；Python 工具测试 **104/104**。已检查 standard 与 remote debug APK 的 Manifest/DEX flavor 边界。
+- **设备证据与限制：** PR [#199](https://github.com/wangxso/mcarplay/pull/199) 记录了较早候选 `f1d62a3` 的 DiPlay 0.2.22 台架冒烟：Xiaomi 17 Pro Max 连接 vivo Pad Air 接收端，验证了 iAP2 识别/认证、Wi-Fi 入网、AirPlay SETUP/RECORD、视频、HID 触控、断开和重连。该轮未触发 iAP2 异常恢复分支，接收端主屏接管仍需车机证据。本候选尚未在 CarWith 手机/车辆上验证。Issue [#149](https://github.com/wangxso/mcarplay/issues/149)、[#218](https://github.com/wangxso/mcarplay/issues/218) 和 [#223](https://github.com/wangxso/mcarplay/issues/223) 仍开放。
+
+Full changes / 完整变更: [v0.1.7...release/v0.1.8-rc](https://github.com/wangxso/mcarplay/compare/v0.1.7...release%2Fv0.1.8-rc)
+
 ## [v0.1.7] - 2026-11-30
 
 > Stable release collecting the work since `v0.1.6`: session and reconnect lifecycle hardening, receiver-specific
