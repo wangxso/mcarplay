@@ -100,6 +100,7 @@ class EndpointCandidateTest {
     @Test
     fun addressKeysUseLiteralParsingWithoutDnsForHostnamesOrMalformedText() {
         assertNull(EndpointHosts.addressKey("receiver.local"))
+        assertNull("literal-only parsing must not resolve localhost", EndpointHosts.addressKey("localhost"))
         assertNull(EndpointHosts.addressKey("does-not-resolve.invalid"))
         assertNull(EndpointHosts.addressKey("10.0.0.2:7000"))
         assertNull(EndpointHosts.addressKey("fe80::gg"))
