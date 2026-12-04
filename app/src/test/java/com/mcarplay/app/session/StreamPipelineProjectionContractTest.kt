@@ -184,6 +184,32 @@ class StreamPipelineProjectionContractTest {
     }
 
     @Test
+    fun stoppedBridgeRejectsLateFormatPcmAndEnded() {
+        val session = pipeline.newFormalSession(Application())
+        assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session))
+        val packets = CountDownLatch(1)
+        val audioSender = audioSender(packets)
+        val bridge = CarLifeAudioBridge(audioSender, 48_000, AudioDuckingConfig(), {})
+        bridge.start()
+        ports.bridge = bridge
+        try {
+            bridge.stop()
+            audioSender.stopExternalSource()
+
+            session.handleAudio(audioInitFrame())
+            session.handleAudio(audioPcmFrame())
+            session.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_STOP, ByteArray(0)))
+
+            assertEquals("桥梁停止后不得再接受 MEDIA_STOP/Ended", 0L, bridge.acceptedMediaStops)
+            assertFalse("桥梁停止后不得再发出 PCM 包", packets.await(300, TimeUnit.MILLISECONDS))
+            assertTrue("output 未发布时格式/PCM/停止事件仍不得伪造 timeline", ports.media.isEmpty())
+        } finally {
+            bridge.stop()
+            audioSender.stopExternalSource()
+        }
+    }
+
+    @Test
     fun carWithEndedThroughAdapterStopsSenderAndReleasesLease() {
         val session = pipeline.newFormalSession(Application())
         val sender = sender(running = true)

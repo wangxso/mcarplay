@@ -628,30 +628,49 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   顺序/适配器形状（claim→初始夜间、armAutoPlay 守卫→发键、currentCarLife 绑定），属于源码
   契约而非运行行为证据；生产 claim 顺序、armAutoPlay 调用点和 currentCarLife 适配器仍未由
   SessionController 级运行测试覆盖。握手、字节序、心跳、媒体时序和接收端策略未改。
-- 回滚边界（按提交）：
+- 回滚边界（按提交，候选为线性历史）：
   1. `9ad6aa3`：`ProjectionSource`/`ProjectionOutput`/`SourceAudioEvent` 契约与 CarWith/模拟源接入；
   2. `d2264e3`：生产与模拟源共享 `ProjectionMediaOutput`，引入当前输出/源绑定；
   3. `c4268be`：P1 未发布/恢复窗口音频与返回车机回退、P2 亚秒 PTS 与共享消费引用保留；
   4. `046f264`：控制面要帧/触控/硬键/夜间/Siri 迁移到当前 source，并把初始夜间改为 claim 后应用；
   5. `2f5074b`：仅四行控制面测试断言（初始夜间 helper 契约），不改生产逻辑；
   6. `0531e98`：`applyClaimNightMode`/`sendMediaStartIfCurrent` helper、整链 E2E 与控制面测试；
-  7. `93edeac`：仅文档。
-  本轮复审追加 `a6ea03f`（整链 E2E 生产分支、控制面源码顺序测试与授权记录）和 `3d5eac8`
-  （#201 哈希文档）；两者同样属于候选回滚范围。只撤前五笔而保留 `0531e98` 会让测试引用
-  已删除的 `ProjectionSource`/`currentFormalSource`/helper
-  而无法编译；完整回滚必须包含 `0531e98` 和 `93edeac`，或对 squash 后的提交整体回退。单撤
-  `046f264` 会同时撤控制面源路由与初始夜间 claim 后应用；单撤 `2f5074b` 只撤四行测试断言。
+  7. `93edeac`：仅文档；
+  8. `a6ea03f`：整链 E2E 生产分支、控制面源码顺序测试与授权记录；
+  9. `3d5eac8`：仅 `#201` 哈希文档；
+  10. `4222b6c`：仅回滚范围文档；
+  11. 本轮复审提交：E2E 恢复出画/桥路径测试与回滚命令文档（最终 SHA 见 PR 正文）。
+  完整线性回滚已用临时 worktree dry-run 验证可执行且回到 `21b29b6` 树：
+  `git revert --no-commit $(git rev-list 21b29b6..HEAD)`，然后
+  `git commit -m "Revert #205 candidate chain"`。若候选最终以 GitHub merge commit 合并，用
+  `git revert -m 1 <merge_sha>`；若以 squash 合并，用 `git revert <squash_sha>`。
+  当前链上**不要**直接 `git revert 2f5074b`、`git revert 046f264` 或 `git revert c4268be`：
+  后续测试/文档已改同一文件，dry-run 分别在控制面测试、SessionController/文档、StreamPipeline/
+  契约测试/文档产生冲突。已验证的后缀回滚命令（`git rev-list` 输出新到旧，逐个 revert）：
+  `git revert --no-commit $(git rev-list 2f5074b^..HEAD)`（回到 `046f264`，保留控制面）；
+  `git revert --no-commit $(git rev-list 046f264^..HEAD)`（回到 `c4268be`，保留 P1/PTS）；
+  `git revert --no-commit $(git rev-list c4268be^..HEAD)`（回到 `d2264e3`，重新引入 P1/PTS）；
+  同理 `d2264e3^..HEAD` 回到 `9ad6aa3`，`9ad6aa3^..HEAD` 回到 `21b29b6`。
+  只撤前五笔而保留 `0531e98` 会让测试引用已删除的 `ProjectionSource`/`currentFormalSource`/
+  helper 而无法编译；完整回滚必须包含 `0531e98` 及后续测试/文档提交，或对 squash 后的提交
+  整体回退。单撤 `2f5074b` 只想移除四行断言时，因后续测试文件改动已冲突，需手工反打该四行
+  或连同后续证据一起用后缀命令。单撤 `046f264` 会同时撤控制面源路由与初始夜间 claim 后应用。
   `sendMediaStartIfCurrent` 是有意的当前源守卫行为收窄：旧轮竞态下从“向旧 source 发送”变为
-  “不发送”。完整七提交回滚是特性回滚并移除共享输出，不应误写成同一 P1/PTS 缺陷重新引入。
+  “不发送”。完整候选链回滚是特性回滚并移除共享输出，不应误写成同一 P1/PTS 缺陷重新引入。
   若只撤回生产 CarWith 接线而保留模拟源，必须保留 `media/*`、`SimulatedCarWithMediaSource` 与
   共享消费测试资产作为独立边界，且不得称为 #205 完整回滚。
 - 状态：离线 E2E、JVM 集成、单元与控制面测试已完成；
   `EndToEndVirtualCarPlayTest.endToEndStreamPipelineClaimReconnectCancelWithVirtualReceiver`
   已从 `claim` 经 `publishOutput`、真实消费/发送端和虚拟接收端覆盖首帧、PCM、控制面、
-  回原车暂停/重建恢复、重连、旧轮隔离与取消清理。该 E2E 是 pipeline 级证据：使用真实
-  client modes 的 `phoneOwnsScreen`，但 sender plan、`RoundSlots`/`RoundActions` 为测试装配；
-  逐轮新建 `AudioSender`/`CarLifeAudioBridge` 并验证初始化/退役，旧轮音频在新轮 pacer 停止后
-  对虚拟接收端包数做负向断言。生产 `AttemptScreenPlanFactory` 计划策略、`SessionController`
+  回原车暂停/新 IDR 恢复、重连、旧轮隔离与取消清理。该 E2E 的“恢复”是 `VideoSender`
+  的 `ScreenOutputGate` 暂停后等新 IDR 恢复，**不是** AirPlay 主屏流 re-SETUP/RECORD 或
+  `installRecovery`；后两者仍由 `StreamPipelineScreenTest`/独立恢复测试和 L3 覆盖。该 E2E
+  是 pipeline 级证据：使用真实 client modes 的 `phoneOwnsScreen`，但 sender plan、
+  `RoundSlots`/`RoundActions` 为测试装配；逐轮新建 `AudioSender`/`CarLifeAudioBridge` 并验证
+  初始化/退役，旧轮音频在新轮 pacer 停止后对虚拟接收端包数做负向断言。所有等待均为有界
+  超时，虚拟接收端只使用本机 loopback。`StreamPipelineProjectionContractTest` 另覆盖
+  未发布/恢复窗口 Format/PCM/Ended 到真实桥、桥停止后拒绝后续事件（`acceptedMediaStops` 与
+  实际发送包数为失败事实）。生产 `AttemptScreenPlanFactory` 计划策略、`SessionController`
   编排装配和 L3 行为仍由独立测试或待验覆盖。同一候选的 L3 首帧、音画同步、触控、原车恢复、
   取消清理仍待实车复核，控制面迁移也未经实车验证；L3 前不得据此宣称实车支持。
 - PR 审计与授权（2026-12-04）：协调者在本轮任务中明确授权在 #205 旧 YAML `allowed_files`
@@ -663,7 +682,7 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   接收端策略与 #197 Remote USB 尾部未改。L3 例外边界：同一候选的首帧、音画同步、触控、
   原车恢复、取消清理仍无真机/台架证据，保持 Draft，不得宣称 Ready 或实车支持。
 - #201 集成：本候选相对 `21b29b6` 的 `SessionController` 差异是控制面源路由；若 #201
-  （`d2ec58a`，R4b shadow）先合入，rebase 时保留其 `observeSessionShadow` 观察点，只把旧
+  （`5a1f6eb`，R4b shadow）先合入，rebase 时保留其 `observeSessionShadow` 观察点，只把旧
   CarLifeSession 控制调用替换为 `projectionControls`/当前 source，不改握手、字节序、心跳和
   媒体时序。实测代码自动合并，仅本文档需人工保留双方 Phase S1/4b 章节与修订记录。
 
