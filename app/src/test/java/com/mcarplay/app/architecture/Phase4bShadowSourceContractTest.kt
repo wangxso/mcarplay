@@ -60,11 +60,25 @@ class Phase4bShadowSourceContractTest {
         val shadowTelem = functionBody(controller, "private fun observeSessionShadow(")
 
         // P1：观察结果经现有日志/诊断面输出，事件/phase/动作差异均在行内。
-        assertTrue(shadowTelem.contains("publishShadowTelemetry(observation, backgroundTelemetry)"))
+        assertTrue(shadowTelem.contains("publishShadowTelemetry(observation)"))
         assertTrue(shadowTelem.contains("connectionSession.observeShadow("))
         assertTrue(shadow.contains("fun describe()"))
         assertTrue(shadow.contains("MAX_TELEMETRY_LINES"))
         assertTrue(connectionSession.contains("fun shadowCoverage("))
+        val late = functionBody(controller, "private fun onLateEndpoint(")
+        val admit = functionBody(controller, "private fun onCarPlayEndpoint(")
+        val linkClosed = functionBody(controller, "fun onSenderLinkClosed(")
+        assertTrue(late.contains("val lateShadowRound = connectionSession.shadowRound()"))
+        assertTrue(late.contains("round = lateShadowRound"))
+        assertTrue(admit.contains("val endpointShadowRound = shadowRound"))
+        assertTrue(admit.contains("round = endpointShadowRound"))
+        assertTrue(invite.contains("val inviteShadowRound = connectionSession.shadowRound()"))
+        assertTrue(invite.contains("round = inviteShadowRound"))
+        assertTrue(linkClosed.contains("val linkShadowRound = connectionSession.shadowRound()"))
+        assertTrue(linkClosed.contains("round = linkShadowRound"))
+        val endpointObserve = functionBody(controller, "private fun observeEndpointShadow(")
+        assertTrue(controller.contains("round: Long,"))
+        assertTrue(endpointObserve.contains("observedActions,\n                round,"))
 
         // 已知迟到首帧分歧通过真实入口可见。
         assertTrue(firstFrame.contains("SessionEvent.MediaReady"))
@@ -77,6 +91,15 @@ class Phase4bShadowSourceContractTest {
         assertEquals(2, Regex("beginShadowRound\\(\\)").findAll(start).count())
         assertTrue(start.contains("round = deferredRound"))
         assertTrue(start.contains("round = startRound"))
+        // begin 必须早于该轮的观察；把 begin 移到 observe 之后会让该顺序断言失败。
+        assertTrue(
+            start.indexOf("val deferredRound = connectionSession.beginShadowRound()") <
+                start.indexOf("SessionEvent.StartRequested"),
+        )
+        assertTrue(
+            start.indexOf("val startRound = if (alreadyRunning)") <
+                start.indexOf("round = startRound"),
+        )
         assertTrue(invite.contains("observedInviteAction"))
         assertTrue(invite.contains("SessionAction.START_INVITED_WIFI_HANDOFF"))
         assertTrue(invite.contains("ScreenOwnership") || controller.contains("screenOwnership.onStreamingInvite(client)"))
@@ -98,6 +121,10 @@ class Phase4bShadowSourceContractTest {
         assertTrue(invite.contains("observedCtrlInviteAction("))
         assertTrue(invite.contains("pendingNowAvailable = pendingNow != null"))
         assertTrue(invite.contains("continueOnInvitedWifi(pendingNow"))
+        assertTrue(invite.contains("val inviteShadowRound = connectionSession.shadowRound()"))
+        assertTrue(invite.contains("round = inviteShadowRound"))
+        // stop guard 决定执行：只有 START 动作才允许启动交接，CHECK/GUARD 不会落到 continueOnInvitedWifi。
+        assertTrue(invite.contains("action == SessionAction.START_INVITED_WIFI_HANDOFF && pendingNow != null"))
 
         // 旧实现用冻结 pending 决策：事件里没有 pending 时会漏启动；实际 pendingNow 存在时必须启动。
         val startWithActualPending =
@@ -207,8 +234,28 @@ class Phase4bShadowSourceContractTest {
             assertTrue("ACCEPT observation must carry refresh fact", refreshCursor in (acceptCursor + 1)..(acceptCursor + 400))
             acceptCursor = admit.indexOf("action = SessionAction.ACCEPT_ENDPOINT", acceptCursor + 1)
         }
-        assertEquals(1, Regex("credentialsRefreshed = true").findAll(controller).count())
-        assertTrue(late.contains("credentialsRefreshed = true"))
+        assertTrue(controller.contains("shadowRound: Long = connectionSession.shadowRound()"))
+        assertTrue(late.contains("val lateShadowRound = connectionSession.shadowRound()"))
+        assertTrue(late.contains("val lateCredentialsRefreshed = rememberEndpointWifi(endpoint)"))
+        assertTrue(late.contains("credentialsRefreshed = lateCredentialsRefreshed"))
+        assertTrue(late.contains("shadowRound = lateShadowRound"))
+        // 回放点必须携带 pending/late 的出生事实。
+        listOf(
+            "shadowRound = pending.shadowRound",
+            "credentialsRefreshed = pending.credentialsRefreshed",
+            "shadowRound = late.shadowRound",
+            "credentialsRefreshed = late.credentialsRefreshed",
+            "credentialsRefreshed = endpointWifiRefreshApplicable(wifi.ssid)",
+        ).forEach { marker -> assertTrue("replay must carry $marker", controller.contains(marker)) }
+        // 合并保留出生 round 与“至少发生过一次刷新”的事实。
+        val mergePending = functionBody(controller, "private fun mergePendingEndpoints(")
+        assertTrue(mergePending.contains("shadowRound = latest.shadowRound"))
+        assertTrue(mergePending.contains("credentialsRefreshed = previous.credentialsRefreshed || latest.credentialsRefreshed"))
+        assertTrue(mergePending.contains("previous.copy("))
+        // 空 SSID / 占位标签不刷新；正常 SSID 才刷新。
+        assertFalse(com.mcarplay.app.endpointWifiRefreshApplicable(""))
+        assertFalse(com.mcarplay.app.endpointWifiRefreshApplicable(com.mcarplay.app.SessionController.INVITED_WIFI_LABEL))
+        assertTrue(com.mcarplay.app.endpointWifiRefreshApplicable("CarSSID"))
 
         // 早退先 cancel/release，再异步观察；慢日志/抛异常不能改变 teardown。
         assertTrue(
@@ -216,23 +263,40 @@ class Phase4bShadowSourceContractTest {
                 admit.indexOf("observeEndpointShadow("),
         )
         assertTrue(admit.indexOf("rejectPreAcquired()") < admit.indexOf("observeEndpointShadow("))
-        assertTrue(admit.contains("backgroundTelemetry = true"))
+        // onLateEndpoint 的早退也先 cancel/释放，再观察；retired/merge 顺序必须在各自分支内成立。
+        val retiredAt = late.indexOf("SessionAction.IGNORE_RETIRED_ENDPOINT")
+        val retiredStart = late.lastIndexOf("if (bluetoothClient?.isRunning", retiredAt)
+        val retiredBlock = late.substring(retiredStart, late.indexOf("return", retiredAt))
+        assertTrue(
+            retiredBlock.indexOf("explicitStartScreenClaim.cancel(claimLease)") in 0 until retiredBlock.indexOf("observeEndpointShadow("),
+        )
+        val mergeAt = late.indexOf("SessionAction.MERGE_ENDPOINT_INTO_PAIRING_CLIENT")
+        val mergeStart = late.lastIndexOf("if (pendingEndpointUpdate.routeIfActive(", mergeAt)
+        val mergeBlock = late.substring(mergeStart, late.indexOf("return", mergeAt))
+        assertTrue(
+            mergeBlock.indexOf("explicitStartScreenClaim.cancel(claimLease)") in 0 until mergeBlock.indexOf("observeEndpointShadow("),
+        )
+        assertFalse(late.contains("backgroundTelemetry"))
     }
 
     @Test
-    fun mediaCallbackTelemetryIsAsynchronousAndRoundScoped() {
+    fun mediaCallbackTelemetryUsesTheBoundedFifoAndRoundScopedToken() {
         val firstFrame = functionBody(controller, "override fun onFirstVideoFrame()")
         val publish = functionBody(controller, "private fun publishShadowTelemetry(")
         assertTrue(firstFrame.contains("round = mediaShadowRound"))
-        assertTrue(firstFrame.contains("backgroundTelemetry = true"))
+        assertFalse(firstFrame.contains("backgroundTelemetry"))
         assertTrue(controller.contains("val mediaShadowRound = connectionSession.shadowRound()"))
-        // 后台投递 + sink 异常隔离；128/去重仍由 shadowTelemetry 同步决定。
-        assertTrue(publish.contains("Bg.run(\"shadow-telemetry\")") || publish.contains("Bg.run("))
-        assertTrue(publish.contains("runCatching { Bg.run("))
-        assertTrue(publish.contains("deliverShadowTelemetry"))
+        // 独立有界单线程 FIFO；submit 失败释放 key，sink 异常在 worker 内隔离。
+        assertTrue(controller.contains("ShadowTelemetryQueue(::appendLog)"))
+        assertTrue(publish.contains("shadowTelemetryQueue.submit(line)"))
+        assertTrue(publish.contains("releaseShadowTelemetry(observation)"))
+        assertFalse(publish.contains("Bg.run("))
+        assertTrue(shadow.contains("class ShadowTelemetryQueue("))
+        assertTrue(shadow.contains("newSingleThreadExecutor"))
+        assertTrue(shadow.contains("fun flush(timeoutMs: Long): Boolean"))
         assertTrue(shadow.contains("MAX_TELEMETRY_LINES"))
         assertTrue(shadow.contains("telemetryKeys.add(key)"))
-        assertTrue(shadow.contains("deliverShadowTelemetry"))
+        assertTrue(shadow.contains("releaseTelemetry"))
     }
 
     @Test
@@ -245,16 +309,23 @@ class Phase4bShadowSourceContractTest {
         assertTrue(block in 0 until observe)
         assertTrue(cancel in 0 until observe)
         assertTrue(terminal in 0 until observe)
-        assertTrue(disconnect.contains("beginShadowRound()"))
+        val begin = disconnect.indexOf("beginShadowRound()")
+        assertTrue(begin in 0 until observe)
+        assertTrue(disconnect.contains("round = disconnectRound"))
         assertTrue(disconnect.contains("alreadyStopping = alreadyStopping"))
-        assertTrue(disconnect.contains("backgroundTelemetry = true"))
+        assertFalse(disconnect.contains("backgroundTelemetry"))
     }
 
     @Test
-    fun attemptEndCarriesTheRoundThatStartedIt() {
+    fun attemptEndCarriesTheRoundFrozenAtAttemptCreation() {
         val attemptEnd = functionBody(controller, "fun startPreparedAttempt(facts: AttemptRunFacts)")
-        assertTrue(attemptEnd.contains("val attemptShadowRound = connectionSession.shadowRound()"))
+        assertTrue(attemptEnd.contains("val attemptShadowRound = endpointShadowRound"))
         assertTrue(attemptEnd.contains("round = attemptShadowRound"))
+        // token 不得在 Bg.run 真正启动时才读当前轮。
+        val attemptStart = attemptEnd.indexOf("val attemptShadowRound = endpointShadowRound")
+        val bgStart = attemptEnd.indexOf("Bg.run(")
+        assertTrue(attemptStart in 0 until bgStart)
+        assertFalse(attemptEnd.substring(0, bgStart).contains("connectionSession.shadowRound()"))
         assertTrue(attemptEnd.contains("attemptClient?.connectionGeneration"))
     }
 

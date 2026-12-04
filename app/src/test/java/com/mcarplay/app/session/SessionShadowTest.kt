@@ -292,6 +292,87 @@ class SessionShadowTest {
         assertTrue(delivered)
     }
 
+    @Test
+    fun sameTupleIsEmittedAgainInANewRound() {
+        val shadow = SessionShadow()
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 2)
+
+        fun observeNow(round: Long): SessionShadowObservation =
+            shadow.observe(
+                SessionTransitionInput(
+                    phase = SessionPhase.STREAMING,
+                    currentIdentity = identity,
+                    event =
+                        SessionEvent.StartRequested(
+                            identity = identity,
+                            alreadyRunning = true,
+                            sessionStarting = false,
+                            teardownPending = false,
+                        ),
+                ),
+                observedPhase = SessionPhase.STREAMING,
+                observedActions = setOf(SessionAction.PRESERVE_RUNNING_SESSION),
+                round = round,
+            )
+        val firstRound = shadow.beginRound()
+        val first = observeNow(firstRound)
+        assertNotNull(shadow.telemetry(first))
+        val secondRound = shadow.beginRound()
+        val second = observeNow(secondRound)
+        val secondLine = shadow.telemetry(second)
+        assertNotNull("same tuple in a new round must be emitted again", secondLine)
+        assertTrue(secondLine!!.contains("round=$secondRound"))
+        assertTrue(secondLine.contains("branch=START_DUPLICATE"))
+    }
+
+    @Test
+    fun shadowTelemetryQueueIsBoundedFifoAndFlushes() {
+        val lines = java.util.Collections.synchronizedList(ArrayList<String>())
+        val queue = ShadowTelemetryQueue({ lines.add(it) }, maxPending = 8)
+        try {
+            repeat(6) { index -> assertTrue(queue.submit("L$index")) }
+            assertTrue(queue.flush(2_000))
+            assertEquals((0 until 6).map { "L$it" }, lines.toList())
+        } finally {
+            queue.close()
+        }
+        assertFalse(queue.submit("after-close"))
+    }
+
+    @Test
+    fun shadowTelemetryQueueIsolatesThrowingSink() {
+        val queue = ShadowTelemetryQueue({ throw IllegalStateException("listener failed") })
+        try {
+            assertTrue(queue.submit("boom"))
+            assertTrue(queue.flush(2_000))
+        } finally {
+            queue.close()
+        }
+    }
+
+    @Test
+    fun shadowTelemetryQueueDropsWhenPendingBoundIsReached() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val queue =
+            ShadowTelemetryQueue(
+                {
+                    entered.countDown()
+                    release.await(2, TimeUnit.SECONDS)
+                },
+                maxPending = 1,
+            )
+        try {
+            assertTrue(queue.submit("first"))
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertFalse(queue.submit("second"))
+            release.countDown()
+            assertTrue(queue.flush(2_000))
+        } finally {
+            queue.close()
+        }
+    }
+
     private fun observation(event: String): SessionShadowObservation =
         SessionShadowObservation(
             event = event,

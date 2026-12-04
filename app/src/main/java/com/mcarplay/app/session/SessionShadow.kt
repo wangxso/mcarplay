@@ -40,8 +40,8 @@ internal data class SessionShadowObservation(
 }
 
 /**
- * Bounded observer: it retains only the latest immutable comparison for the current round, never a live session
- * identity or phase.
+ * Bounded observer: it retains only the latest immutable comparison for the current round plus a monotonic round
+ * token; it never stores session state, identities or phases.
  *
  * Telemetry is change-driven and capped so endpoint-heavy paths cannot flood the log. The seen-key includes the round
  * token, so the same branch/phase/action tuple is emitted once per round instead of being silently suppressed across
@@ -123,23 +123,110 @@ internal class SessionShadow {
     fun telemetry(observation: SessionShadowObservation): String? =
         synchronized(telemetryLock) {
             if (telemetryLines >= MAX_TELEMETRY_LINES) return null
-            val key =
-                listOf(
-                    observation.round,
-                    observation.event,
-                    observation.branch,
-                    observation.predictedPhase,
-                    observation.observedPhase,
-                    observation.predictedActions,
-                    observation.observedActions,
-                ).joinToString("|")
+            val key = telemetryKey(observation)
             if (!telemetryKeys.add(key)) return null
             telemetryLines++
             observation.describe()
         }
 
+    /** Undo a reservation when the bounded queue could not accept the line, so a later observation may retry. */
+    fun releaseTelemetry(observation: SessionShadowObservation) {
+        val key = telemetryKey(observation)
+        synchronized(telemetryLock) {
+            if (telemetryKeys.remove(key)) telemetryLines--
+        }
+    }
+
+    private fun telemetryKey(observation: SessionShadowObservation): String =
+        listOf(
+            observation.round,
+            observation.event,
+            observation.branch,
+            observation.predictedPhase,
+            observation.observedPhase,
+            observation.predictedActions,
+            observation.observedActions,
+        ).joinToString("|")
+
     private companion object {
         const val MAX_TELEMETRY_LINES = 128
+    }
+}
+
+/**
+ * Bounded single-thread FIFO for shadow telemetry.
+ *
+ * - Ordering: one daemon worker drains submissions in submit order.
+ * - Bounding: at most [maxPending] submitted-but-unfinished lines; overflow returns false and the caller releases
+ *   the seen-key reservation.
+ * - Exceptions: a throwing sink is swallowed by the worker and never reaches session/teardown code.
+ * - Flush: [flush] waits for in-flight work; it is for tests/diagnostic shutdown, not for teardown hot paths.
+ * - Loss boundary: a daemon worker/process kill can drop queued lines. Absence of a SHADOW line is therefore not proof
+ *   that a scenario was unobserved once the cap/drop window is possible.
+ */
+internal class ShadowTelemetryQueue(
+    private val sink: (String) -> Unit,
+    private val maxPending: Int = 128,
+) {
+    private val lock = Object()
+    private var pending = 0
+
+    @Volatile
+    private var closed = false
+    private val worker =
+        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "shadow-telemetry").apply { isDaemon = true }
+        }
+
+    fun submit(line: String): Boolean {
+        synchronized(lock) {
+            if (closed || pending >= maxPending) return false
+            pending++
+        }
+        try {
+            worker.execute {
+                try {
+                    sink(line)
+                } catch (_: Throwable) {
+                    // Diagnostics must never affect media/teardown.
+                } finally {
+                    synchronized(lock) {
+                        pending--
+                        lock.notifyAll()
+                    }
+                }
+            }
+            return true
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            synchronized(lock) {
+                pending--
+                lock.notifyAll()
+            }
+            return false
+        }
+    }
+
+    /** Waits until every accepted line has been handled. Returns false on timeout/closed-with-pending. */
+    fun flush(timeoutMs: Long): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        synchronized(lock) {
+            while (pending > 0) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) return false
+                try {
+                    lock.wait(remainingMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fun close() {
+        closed = true
+        worker.shutdown()
     }
 }
 

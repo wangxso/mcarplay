@@ -597,7 +597,8 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 
 - `SessionPhase` 从既有 `disconnectCompletion`、`videoSender`、活跃 `AttemptRegistry`、`sessionStarting`、空端点和
   BT 运行标志投影；`AttemptRegistry`、`RealAttemptScope` 与 client generation 继续是身份/取消真相源。
-  `SessionShadow` 不保存轮次、不写会话状态，也不执行 `SessionAction`。
+  `SessionShadow` 只保存单调 round token 与当前轮最近一次不可变对照，不保存会话状态/身份/phase，也不执行
+  `SessionAction`。
 - 观察接线涉及交接、取消、停止与重连决策；候选没有移动这些副作用。共享 `disconnect()` 仍走原来的清理顺序与
   `DisconnectTail` USB cleanup，Remote USB 行为由原测试与 remote USB 门禁覆盖。
 - 首帧观察从屏幕计划创建时冻结 scope/client/generation 并与当前身份对照；若旧身份的 `onFirstVideoFrame` 到达，shadow
@@ -606,9 +607,18 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
   行内只有轮次号、事件类名、phase 与动作枚举，不含接收端地址、SSID、凭据或会话对象。去重使用有界 seen-key 集合，key
   含 round：同一轮 A-B-A 中第二个 A 不再输出，check-and-insert 在同一把锁内完成，并发交错不会重复；进程内最多 128 个
   不同 key（128 行 cap），达到上限后新增 key 不再输出。`coverage` 只反映当前轮：`startConnection` 新启动、teardown 延迟
-  启动和 `disconnect()` 都通过 `beginRound()` 推进 token；disconnect 的停止事件就是新轮首个对照。旧轮回调仍可带旧 token
-  产生 telemetry，但不能覆盖新轮 `coverage`。因为行会被去重和 cap 抑制，**“没有新行”不能推断该场景未被观测**；需结合
-  `round` token、`coverage()` 与已知 cap 状态判断。
+  启动和 `disconnect()` 都**先** `beginRound()` 再观察，disconnect 的停止事件就是新轮首个对照。旧轮回调仍可带旧 token
+  产生 telemetry，但不能覆盖新轮 `coverage`（包括旧端点、旧链路、旧邀请与旧 `AttemptEnded`）。同一 tuple 在新 round 会再次
+  输出；移除 telemetry key 中的 round 会让该保证失效。因为行会被去重、cap 或队列丢弃抑制，**“没有新行”不能推断该场景
+  未被观测**；需结合 `round` token、`coverage()` 与已知 cap 状态判断。
+- 生产回调在事件出生点捕获 `connectionSession.shadowRound()` 并显式传到 observe：`onLateEndpoint`、`onCarPlayEndpoint`、
+  `onCtrlInvite`、`onSenderLinkClosed`，暂存端点 `PendingCarPlayEndpoint` 连同 `shadowRound`/`credentialsRefreshed` 一起回放；
+  attempt 的 token 在 `onCarPlayEndpoint` 创建时冻结并沿局部 `startPreparedAttempt` 传入 `AttemptEnded`，不在 `Bg.run`
+  启动时重读当前轮。observe 本身没有“读当前 token”的默认值，避免 late 回调被记到新轮。
+- telemetry 使用独立的**有界单线程 FIFO**（不是 `Bg` cached 池）：submit 顺序即写文件顺序，最多 128 条 pending；队列满或
+  worker 拒绝时 `submit` 返回 false 并释放 seen-key 预留，允许后续观察重试。sink 抛异常由 worker 吞掉，不影响媒体/teardown。
+  `flush(timeoutMs)` 仅用于测试/诊断关停，生产 teardown 不等待它；daemon worker 或进程被杀时队列里的行可能丢失，因此
+  “没有新行”不能推断未观测，需结合 round/coverage/cap 判断。
 - 观察侧在真实执行分支内取值：启动的 `START_SESSION`/`PRESERVE_RUNNING_SESSION` 由实际分支记录；`START_DEFERRED` 在
   `teardownCoordination.deferStartIfStopping` 返回 true 的入口上观察，已从纯矩阵变为真实入口可达。ctrl 邀请的事件构造
   保留冻结快照，但执行分支重新读取 `pendingNow`，`START_INVITED_WIFI_HANDOFF`（B-9）只在实际 `pendingNow != null` 时启动，
@@ -620,16 +630,19 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
   各自 `IGNORE_*`/`REJECT_ENDPOINT`；成功路径在生产入口记录 `ACCEPT_ENDPOINT`。迟到路径此前已调用
   `rememberEndpointWifi`，最终观察以 `refreshCredentials = credentialsRefreshed` 记录
   `{REFRESH_ENDPOINT_CREDENTIALS, ACCEPT_ENDPOINT}`；非迟到路径默认 false，不误报刷新。`onLateEndpoint` 不再二次观察，
-  避免同一迟到端点重复记账。早退分支先执行 `cancel`/`rejectPreAcquired`/release，再异步观察。
-- 媒体首帧回调中的 telemetry 不在热路径同步写文件：line 的去重/128 cap 仍同步决定，随后投递到共享 `Bg` 后台队列，
-  `onFirstVideoFrame` 携带媒体计划时捕获的 round token。监听器抛异常被 `runCatching`/`Bg` 隔离，不影响首帧、媒体启动或
-  #197 USB `onMediaStarted`；每条 telemetry 仍走 `appendLog` 的既有 flush 路径。
-- `disconnect()` 先冻结 phase/identity/alreadyStopping 并推进停止轮次，再执行 `blockNewHandoffs()`、置 `connectCancelled`、
-  `sessionCancelSignal.cancel()`、`terminalDisconnect()` 等关键入口，最后用后台 telemetry 观察；慢 I/O 或抛异常的监听器
-  不能改变 teardown 顺序。
+  避免同一迟到端点重复记账。早退分支先执行 `cancel`/`rejectPreAcquired`/release，再异步观察。暂存端点把
+  `shadowRound`/`credentialsRefreshed` 存进 `PendingCarPlayEndpoint`，wake、0x5703 晚到、ctrl 邀请迟到 0x4301、交接失败
+  与手动入网迟到等回放都沿用出生事实；空 SSID 与 `INVITED_WIFI_LABEL` 不产生 refresh。
+- 媒体首帧回调中的 telemetry 不在热路径同步写文件：line 的去重/128 cap 仍同步决定，随后投递到上述有界单线程 FIFO；
+  `onFirstVideoFrame` 携带媒体计划时捕获的 round token。监听器抛异常被 worker 隔离，不影响首帧、媒体启动或 #197 USB
+  `onMediaStarted`；每条 telemetry 仍走 `appendLog` 的既有写路径。
+- `disconnect()` 先冻结 phase/identity/alreadyStopping，**在观察之前** `beginShadowRound()`，再执行 `blockNewHandoffs()`、
+  置 `connectCancelled`、`sessionCancelSignal.cancel()`、`terminalDisconnect()` 等关键入口，最后用 FIFO telemetry 观察；
+  慢 I/O 或抛异常的监听器不能改变 teardown 顺序。
 - `AttemptEnded` 使用本轮自己的 `scope`/`attemptClient`，不再读收尾时的 `currentClient`；`attemptClient` 在本轮
   `prepare` 成功时记录，`connectionGeneration` 在**收尾时**从该 client 读取，表示结束事件时点的代次（MediaReady 使用的
-  `mediaConnectionGeneration` 才在媒体计划时冻结）。重连后的旧轮结束只能归到老轮。本轮从未产出 client 时
+  `mediaConnectionGeneration` 才在媒体计划时冻结）。attempt 的 shadow round 在 `onCarPlayEndpoint` 创建时冻结，收尾时
+  即使新轮已 `beginRound` 也只带旧 token；重连后的旧轮结束只能归到老轮且不能覆盖新轮 coverage。本轮从未产出 client 时
   `identityComplete=false`，纯转换显式按 scope 硬门归属，不会把缺失身份误判成当前轮的陈旧事件。
 - 八类事件（启动、端点、链路关闭、轮次结束、ctrl 邀请、媒体就绪、断开、Activity 重建）的异常分支在
   `SessionTransitionMatrixTest` 中逐条具名命中动作；B-9 `INVITE_START_WIFI_HANDOFF` 与 `START_DEFERRED` 均有覆盖。
@@ -637,11 +650,20 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 - Activity 重建仍依赖进程级 `SessionController` 单例；白名单内的 `SessionController`/`ConnectionSession` 没有现成的
   Activity 生命周期回调可复用，`ActivityRecreated` 只进入纯矩阵。**未覆盖说明**：若要现场上报，最小改动是在
   `MainActivity.onCreate`（白名单外）调用一个白名单内的 `SessionController.observeActivityRecreated()`；该改动需另开任务
-  并补 Activity 重建的 L1/L2 测试，本候选不擅自越界。现场可用日志中的 `SHADOW:` 行是否出现来判断该事件未被观测。
+  并补 Activity 重建的 L1/L2 测试，本候选不擅自越界。现场不能仅凭缺少某条 `SHADOW:` 行判断未观测（去重、cap、队列丢失与
+  轮次 token 都可能让行不出现）；需结合 round/coverage 与 cap 状态。
   因此当前七类事件有生产观察接线，**不能宣称八类事件均有生产观察**；Activity 重建仍是纯矩阵覆盖面。Draft PR 可以发布，
   但合入 #201 与 #207 权威切换受该范围及 L3 证据阻塞；#207 不能声称八类事件都已由 shadow 验证。
 - #199 只明确记录了 DiPlay 0.2.22 合成接收端的冷启动、蓝牙 iAP2 识别/认证、Wi-Fi 入网、AirPlay SETUP/RECORD、
   持续视频、HID 触控、拆会话和重连。该记录没有触发本矩阵的异常分支；本阶段按任务约束未操控真实设备。
+
+##### 行为变更与审计说明
+
+本候选不再满足 `observable_behavior_changes: 0` 的字面声明：唯一有意的生产行为 delta 是 ctrl 邀请 stop guard 优先于
+pending。基线在 `disconnecting=true`、`cancelled=false`、`pendingNow!=null` 时会启动新一轮交接；本候选固定为
+`CHECK_EXISTING_STOP_GUARDS` 并要求真实执行不得调用 `continueOnInvitedWifi`。该 delta 关联 L3 第 4 条（邀请与断开竞争），
+在取得该条设备证据前不得声称行为完全保持；其余接收端策略、握手、字节序、心跳、媒体时序与 #197 Remote USB cleanup tail
+未改变。
 
 ##### 同一候选的 L3 待验路径（设备/台架）
 
