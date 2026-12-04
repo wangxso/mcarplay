@@ -639,6 +639,34 @@ class SessionTransitionMatrixTest {
         assertEquals(SessionPhase.IDLE, idleRecreate.nextPhase)
     }
 
+    @Test
+    fun endpointEarlyExitsHitDistinctRejectBranchesWithTheirOwnActions() {
+        val noContext =
+            transition(input(event = endpoint(contextAvailable = false, observationCurrent = false)))
+        assertEquals(SessionTransitionBranch.ENDPOINT_NO_CONTEXT, noContext.branch)
+        assertEquals(setOf(SessionAction.IGNORE_ENDPOINT_WITHOUT_CONTEXT), noContext.actions)
+
+        val reconnectBlocked =
+            transition(input(event = endpoint(reconnectBlocked = true)))
+        assertEquals(SessionTransitionBranch.ENDPOINT_RECONNECT_BLOCKED, reconnectBlocked.branch)
+        assertEquals(setOf(SessionAction.IGNORE_ENDPOINT_WHILE_RECONNECT_BLOCKED), reconnectBlocked.actions)
+
+        val ownershipLost =
+            transition(input(event = endpoint(ownershipLost = true)))
+        assertEquals(SessionTransitionBranch.ENDPOINT_OWNERSHIP_LOST, ownershipLost.branch)
+        assertEquals(setOf(SessionAction.IGNORE_ENDPOINT_AFTER_OWNERSHIP_LOST), ownershipLost.actions)
+
+        val admissionRejected =
+            transition(input(event = endpoint(admissionRejected = true)))
+        assertEquals(SessionTransitionBranch.ENDPOINT_ADMISSION_REJECTED, admissionRejected.branch)
+        assertEquals(setOf(SessionAction.REJECT_ENDPOINT), admissionRejected.actions)
+
+        val queued =
+            transition(input(event = endpoint(handoffBusyForPeer = true)))
+        assertEquals(SessionTransitionBranch.ENDPOINT_HANDOFF_QUEUE, queued.branch)
+        assertEquals(setOf(SessionAction.QUEUE_ENDPOINT_FOR_HANDOFF), queued.actions)
+    }
+
     private fun input(
         phase: SessionPhase = SessionPhase.ESTABLISHING,
         identity: SessionIdentity = SessionIdentity(),
@@ -654,6 +682,10 @@ class SessionTransitionMatrixTest {
         samePairingSlot: Boolean = false,
         handoffBusyForPeer: Boolean = false,
         bluetoothActive: Boolean = true,
+        contextAvailable: Boolean = true,
+        reconnectBlocked: Boolean = false,
+        admissionRejected: Boolean = false,
+        ownershipLost: Boolean = false,
     ) = SessionEvent.EndpointObserved(
         identity = SessionIdentity(observation = "incoming"),
         observationCurrent = observationCurrent,
@@ -665,5 +697,9 @@ class SessionTransitionMatrixTest {
         samePairingSlot = samePairingSlot,
         handoffBusyForPeer = handoffBusyForPeer,
         bluetoothActive = bluetoothActive,
+        contextAvailable = contextAvailable,
+        reconnectBlocked = reconnectBlocked,
+        admissionRejected = admissionRejected,
+        ownershipLost = ownershipLost,
     )
 }

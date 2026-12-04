@@ -2,8 +2,14 @@ package com.mcarplay.app.session
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class SessionShadowTest {
     @Test
@@ -117,6 +123,85 @@ class SessionShadowTest {
         // 同一对照只写一次，避免热路径重复噪音。
         assertEquals(null, shadow.telemetry(observation))
     }
+
+    @Test
+    fun telemetrySeenKeySetSuppressesAba() {
+        val shadow = SessionShadow()
+        val a = observation("A")
+        val b = observation("B")
+
+        assertNotNull(shadow.telemetry(a))
+        assertNotNull(shadow.telemetry(b))
+        // A-B-A：A 的 key 已见过，不再输出（旧的 last-key 去重会在这里再写一次）。
+        assertNull(shadow.telemetry(a))
+    }
+
+    @Test
+    fun telemetryCapStopsAt128DistinctKeysAndKeepsSuppressingSeenKeys() {
+        val shadow = SessionShadow()
+        val emitted = (0 until 130).map { index -> shadow.telemetry(observation("E$index")) }
+        assertEquals(128, emitted.count { it != null })
+        assertNull(shadow.telemetry(observation("E129")))
+        // cap 之后仍需按 seen-key 抑制已输出过的 key，不能因为 cap 丢掉集合。
+        assertNull(shadow.telemetry(observation("E0")))
+        assertNull(shadow.telemetry(observation("E130")))
+    }
+
+    @Test
+    fun concurrentTelemetryEmitsEachKeyExactlyOnce() {
+        val shadow = SessionShadow()
+        val observations = (0 until 64).map { observation("C$it") }
+        val lines = ConcurrentLinkedQueue<String>()
+        val start = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(8)
+        try {
+            repeat(8) {
+                pool.execute {
+                    start.await()
+                    observations.forEach { observation -> shadow.telemetry(observation)?.let(lines::add) }
+                }
+            }
+            start.countDown()
+        } finally {
+            pool.shutdown()
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS))
+        }
+        assertEquals(64, lines.size)
+        assertEquals(64, lines.toSet().size)
+    }
+
+    @Test
+    fun resetCoverageStartsTheNextRoundUnobservedButKeepsProcessWideTelemetryBounds() {
+        val shadow = SessionShadow()
+        val first = observation("R1")
+        shadow.observe(
+            SessionTransitionInput(
+                phase = SessionPhase.IDLE,
+                currentIdentity = SessionIdentity(),
+                event = SessionEvent.ActivityRecreated(SessionIdentity()),
+            ),
+            observedPhase = SessionPhase.IDLE,
+            observedActions = setOf(SessionAction.KEEP_IDLE_SESSION),
+        )
+        assertEquals(SessionShadowCoverage.MATCHED, shadow.coverage())
+        assertNotNull(shadow.telemetry(first))
+
+        shadow.resetCoverage()
+        assertEquals(SessionShadowCoverage.UNOBSERVED, shadow.coverage())
+        assertNull(shadow.latestObservation)
+        // 去重集合跨轮保留：同一 key 不因重置再次写日志。
+        assertNull(shadow.telemetry(first))
+    }
+
+    private fun observation(event: String): SessionShadowObservation =
+        SessionShadowObservation(
+            event = event,
+            branch = SessionTransitionBranch.START_NEW,
+            predictedPhase = SessionPhase.IDLE,
+            observedPhase = SessionPhase.IDLE,
+            predictedActions = emptySet(),
+            observedActions = emptySet(),
+        )
 
     @Test
     fun scopeAndClientUseReferenceIdentityAndGenerationUsesExactValue() {

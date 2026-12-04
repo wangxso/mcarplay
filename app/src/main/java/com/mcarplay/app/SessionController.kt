@@ -169,6 +169,37 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
+ * Observed ctrl-invite action. [pendingNowAvailable] must be read at the execution branch; a frozen
+ * [hasClient]/[hasPendingEndpoint] snapshot belongs to the shadow event only and must never start a handoff.
+ */
+internal fun observedCtrlInviteAction(
+    hasClient: Boolean,
+    clientEnded: Boolean,
+    streaming: Boolean,
+    reconnectPolicyEnabled: Boolean,
+    pendingNowAvailable: Boolean,
+    cancelled: Boolean,
+    disconnecting: Boolean,
+    sessionStarting: Boolean,
+): SessionAction =
+    if (!hasClient) {
+        when {
+            pendingNowAvailable && !cancelled && !sessionStarting -> SessionAction.START_INVITED_WIFI_HANDOFF
+            disconnecting || cancelled -> SessionAction.CHECK_EXISTING_STOP_GUARDS
+            sessionStarting -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
+            else -> SessionAction.IGNORE_UNOWNED_INVITE
+        }
+    } else if (clientEnded) {
+        SessionAction.RECONNECT_ENDED_SESSION
+    } else {
+        when {
+            streaming && reconnectPolicyEnabled -> SessionAction.DELEGATE_STREAMING_INVITE_POLICY
+            streaming -> SessionAction.PRESERVE_STREAMING_SESSION
+            else -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
+        }
+    }
+
+/**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
  *
  * 背景（2026-10-11 用户实测发现三个连带问题）：投屏管线运行在 MainActivity 派生线程里，
@@ -939,6 +970,8 @@ object SessionController {
         when {
             disconnectCompletion != null -> SessionPhase.STOPPING
             videoSender?.isRunning == true -> SessionPhase.STREAMING
+            // 活跃 attempt 是旧路径真实的“建立中”事实；只看 sessionStarting 会漏掉普通端点轮次。
+            attemptRegistry.activeScope() != null -> SessionPhase.ESTABLISHING
             sessionStarting.get() -> SessionPhase.ESTABLISHING
             pendingStartSessionEndpoint.get() != null -> SessionPhase.AWAITING_ENDPOINT
             bluetoothServer?.isRunning == true || bluetoothClient?.isRunning == true -> SessionPhase.LISTENING
@@ -1907,6 +1940,7 @@ object SessionController {
             )
         if (waitingForTeardown) {
             // 这一分支真实执行的是「等上一轮收尾」而不是启动；从现场记录，才能让 START_DEFERRED 可达。
+            connectionSession.resetShadowCoverage()
             observeSessionShadow(
                 event =
                     SessionEvent.StartRequested(
@@ -1928,6 +1962,8 @@ object SessionController {
             clearReconnectGuard(context)
         }
         val alreadyRunning = isSessionRunning()
+        // 新一轮从 UNOBSERVED 开始；同轮重复 start 保留已有 coverage，避免把“已观测一致”洗掉。
+        if (!alreadyRunning) connectionSession.resetShadowCoverage()
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
         if (!alreadyRunning) {
             val selectedSource = VideoSourcePrefs.get(context)
@@ -3610,25 +3646,8 @@ object SessionController {
             return
         }
         appendLog(">>> [$source] 0x4301 晚到（上一轮已结束）——按新端点重走一轮连接")
-        val accepted = onCarPlayEndpoint(endpoint, "$source/0x4301 晚到", claimLease = claimLease)
-        // 接受路径只在 onCarPlayEndpoint 成功返回后记录一次；被拒分支已由 onCarPlayEndpoint 的早退各自记录，
-        // 这里再记会重复观察同一端点（P3 迟到端点重复观察）。
-        if (accepted) {
-            observeEndpointShadow(
-                endpoint,
-                observationCurrent = true,
-                cancelled = false,
-                refreshCredentials = true,
-                streaming = false,
-                samePairingSlot = false,
-                handoffBusyForPeer = false,
-                bluetoothActive = true,
-                action = SessionAction.ACCEPT_ENDPOINT,
-                phaseBefore = initialPhase,
-                observedPhase = sessionShadowPhase(),
-                currentIdentity = initialIdentity,
-            )
-        }
+        // 生产入口 onCarPlayEndpoint 已按真实结果记录 ACCEPT/QUEUE/REJECT；这里不再二次观察同一端点。
+        onCarPlayEndpoint(endpoint, "$source/0x4301 晚到", claimLease = claimLease)
     }
 
     private fun observeEndpointShadow(
@@ -3645,6 +3664,10 @@ object SessionController {
         observedPhase: SessionPhase,
         currentIdentity: SessionIdentity,
         late: Boolean = true,
+        contextAvailable: Boolean = true,
+        reconnectBlocked: Boolean = false,
+        admissionRejected: Boolean = false,
+        ownershipLost: Boolean = false,
     ) {
         val event =
             SessionEvent.EndpointObserved(
@@ -3658,6 +3681,10 @@ object SessionController {
                 samePairingSlot = samePairingSlot,
                 handoffBusyForPeer = handoffBusyForPeer,
                 bluetoothActive = bluetoothActive,
+                contextAvailable = contextAvailable,
+                reconnectBlocked = reconnectBlocked,
+                admissionRejected = admissionRejected,
+                ownershipLost = ownershipLost,
             )
         val observedActions =
             if (refreshCredentials) {
@@ -4133,7 +4160,8 @@ object SessionController {
             )
         ctrlInviteEvidence = invite
         val client = currentClient
-        val pending = pendingStartSessionEndpoint.get()
+        // 事件构造用的冻结快照；真正启动交接必须在执行分支重新读取 pendingNow。
+        val pendingAtEvent = pendingStartSessionEndpoint.get()
         val identityAtInvite = sessionShadowIdentity()
         val phaseAtInvite = sessionShadowPhase()
         val cancelledAtInvite = connectCancelled
@@ -4148,35 +4176,55 @@ object SessionController {
                 cancelled = cancelledAtInvite,
                 disconnecting = disconnectingAtInvite,
                 sessionStarting = startingAtInvite,
-                hasPendingEndpoint = pending != null,
+                hasPendingEndpoint = pendingAtEvent != null,
                 hasClient = client != null,
                 clientEnded = clientEnded,
                 streaming = streamingAtInvite,
                 reconnectPolicyEnabled = reconnectOnInvite,
             )
-        // observed 侧在真正执行的入口记录：先走原分支，再按实际走到的分支给出动作。
+        // observed 侧在真正执行的入口记录：执行分支重新读取 pendingNow，不用事件快照决策。
         val observedInviteAction =
             if (client == null) {
-                if (pending != null && !connectCancelled && !sessionStarting.get()) {
-                    Bg.run("ctrl-invite-wifi-handoff") { continueOnInvitedWifi(pending, "CTRL邀请") }
-                    SessionAction.START_INVITED_WIFI_HANDOFF
-                } else if (disconnectingAtInvite || cancelledAtInvite) {
-                    SessionAction.CHECK_EXISTING_STOP_GUARDS
-                } else if (startingAtInvite) {
-                    SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
-                } else {
-                    SessionAction.IGNORE_UNOWNED_INVITE
+                val pendingNow = pendingStartSessionEndpoint.get()
+                val action =
+                    observedCtrlInviteAction(
+                        hasClient = false,
+                        clientEnded = false,
+                        streaming = false,
+                        reconnectPolicyEnabled = false,
+                        pendingNowAvailable = pendingNow != null,
+                        cancelled = connectCancelled,
+                        disconnecting = disconnectingAtInvite,
+                        sessionStarting = sessionStarting.get(),
+                    )
+                if (action == SessionAction.START_INVITED_WIFI_HANDOFF && pendingNow != null) {
+                    Bg.run("ctrl-invite-wifi-handoff") { continueOnInvitedWifi(pendingNow, "CTRL邀请") }
                 }
+                action
             } else if (endedScreen?.client === client) {
                 scheduleInviteReconnect(client, invite)
-                SessionAction.RECONNECT_ENDED_SESSION
+                observedCtrlInviteAction(
+                    hasClient = true,
+                    clientEnded = true,
+                    streaming = false,
+                    reconnectPolicyEnabled = false,
+                    pendingNowAvailable = false,
+                    cancelled = false,
+                    disconnecting = false,
+                    sessionStarting = false,
+                )
             } else {
                 val action =
-                    when {
-                        streamingAtInvite && reconnectOnInvite -> SessionAction.DELEGATE_STREAMING_INVITE_POLICY
-                        streamingAtInvite -> SessionAction.PRESERVE_STREAMING_SESSION
-                        else -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
-                    }
+                    observedCtrlInviteAction(
+                        hasClient = true,
+                        clientEnded = false,
+                        streaming = streamingAtInvite,
+                        reconnectPolicyEnabled = reconnectOnInvite,
+                        pendingNowAvailable = false,
+                        cancelled = false,
+                        disconnecting = false,
+                        sessionStarting = startingAtInvite,
+                    )
                 screenOwnership.onStreamingInvite(client)
                 action
             }
@@ -4414,6 +4462,22 @@ object SessionController {
         }
         val context = appContext
         if (context == null) {
+            observeEndpointShadow(
+                endpoint,
+                observationCurrent = true,
+                cancelled = false,
+                refreshCredentials = false,
+                streaming = false,
+                samePairingSlot = false,
+                handoffBusyForPeer = false,
+                bluetoothActive = true,
+                action = SessionAction.IGNORE_ENDPOINT_WITHOUT_CONTEXT,
+                phaseBefore = phaseAtEndpoint,
+                observedPhase = phaseAtEndpoint,
+                currentIdentity = identityAtEndpoint,
+                late = false,
+                contextAvailable = false,
+            )
             explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
             rejectPreAcquired()
             return false
@@ -4452,6 +4516,22 @@ object SessionController {
         }
         // 自动重连熔断中：车机回连的端点也忽略。手动连接会先清空熔断，不受影响。
         if (usb == null && reconnectAttribution.block(peerAddress) != null) {
+            observeEndpointShadow(
+                endpoint,
+                observationCurrent = true,
+                cancelled = false,
+                refreshCredentials = false,
+                streaming = false,
+                samePairingSlot = false,
+                handoffBusyForPeer = false,
+                bluetoothActive = true,
+                action = SessionAction.IGNORE_ENDPOINT_WHILE_RECONNECT_BLOCKED,
+                phaseBefore = phaseAtEndpoint,
+                observedPhase = phaseAtEndpoint,
+                currentIdentity = identityAtEndpoint,
+                late = false,
+                reconnectBlocked = true,
+            )
             appendLog(">>> [$source] 自动重连已暂停——忽略车机回连端点（手动连接可解除）")
             explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
             rejectPreAcquired()
@@ -4511,10 +4591,41 @@ object SessionController {
             when (admission) {
                 SessionHandoffOwnership.BeginResult.ACQUIRED -> Unit
                 SessionHandoffOwnership.BeginResult.RETAINED -> {
+                    observeEndpointShadow(
+                        endpoint,
+                        observationCurrent = true,
+                        cancelled = false,
+                        refreshCredentials = false,
+                        streaming = false,
+                        samePairingSlot = false,
+                        handoffBusyForPeer = true,
+                        bluetoothActive = true,
+                        action = SessionAction.QUEUE_ENDPOINT_FOR_HANDOFF,
+                        phaseBefore = phaseAtEndpoint,
+                        observedPhase = phaseAtEndpoint,
+                        currentIdentity = identityAtEndpoint,
+                        late = false,
+                    )
                     appendLog(">>> [$source] 交接已被并发端点占用——端点已暂存，等待该轮释放")
                     return true
                 }
                 SessionHandoffOwnership.BeginResult.REJECTED -> {
+                    observeEndpointShadow(
+                        endpoint,
+                        observationCurrent = true,
+                        cancelled = false,
+                        refreshCredentials = false,
+                        streaming = false,
+                        samePairingSlot = false,
+                        handoffBusyForPeer = false,
+                        bluetoothActive = true,
+                        action = SessionAction.REJECT_ENDPOINT,
+                        phaseBefore = phaseAtEndpoint,
+                        observedPhase = phaseAtEndpoint,
+                        currentIdentity = identityAtEndpoint,
+                        late = false,
+                        admissionRejected = true,
+                    )
                     if (!matchesActivePeer(peerAddress)) {
                         appendLog(">>> [$source] 端点属于其它车机，忽略")
                     } else {
@@ -4526,6 +4637,22 @@ object SessionController {
             }
         }
         if (!handoffOwnership.owns(endpoint.observation)) {
+            observeEndpointShadow(
+                endpoint,
+                observationCurrent = true,
+                cancelled = false,
+                refreshCredentials = false,
+                streaming = false,
+                samePairingSlot = false,
+                handoffBusyForPeer = false,
+                bluetoothActive = true,
+                action = SessionAction.IGNORE_ENDPOINT_AFTER_OWNERSHIP_LOST,
+                phaseBefore = phaseAtEndpoint,
+                observedPhase = phaseAtEndpoint,
+                currentIdentity = identityAtEndpoint,
+                late = false,
+                ownershipLost = true,
+            )
             appendLog(">>> [$source] 交接在获取后被断开流程释放——忽略本次端点")
             explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
             return false
@@ -4601,9 +4728,39 @@ object SessionController {
             ui.phase(t(R.string.sc_waiting_4301))
             connectionSession.detachEmptyEndpointAttempt(attempt)
             releaseHandoff()
+            observeEndpointShadow(
+                endpoint,
+                observationCurrent = true,
+                cancelled = false,
+                refreshCredentials = false,
+                streaming = false,
+                samePairingSlot = false,
+                handoffBusyForPeer = false,
+                bluetoothActive = true,
+                action = SessionAction.ACCEPT_ENDPOINT,
+                phaseBefore = phaseAtEndpoint,
+                observedPhase = sessionShadowPhase(),
+                currentIdentity = identityAtEndpoint,
+                late = false,
+            )
             watchForPendingStartSession(pending, source)
             return true
         }
+        observeEndpointShadow(
+            endpoint,
+            observationCurrent = true,
+            cancelled = false,
+            refreshCredentials = false,
+            streaming = false,
+            samePairingSlot = false,
+            handoffBusyForPeer = false,
+            bluetoothActive = true,
+            action = SessionAction.ACCEPT_ENDPOINT,
+            phaseBefore = phaseAtEndpoint,
+            observedPhase = sessionShadowPhase(),
+            currentIdentity = identityAtEndpoint,
+            late = false,
+        )
         when (endpoint.wifiCredentialSource) {
             WifiCredentialSource.ACCESSORY -> {
                 ConnectionDiagnostics.timeline.milestone(

@@ -10,8 +10,12 @@ internal enum class SessionTransitionBranch {
     START_DEFERRED,
     START_DUPLICATE,
     START_NEW,
+    ENDPOINT_NO_CONTEXT,
     ENDPOINT_STALE,
+    ENDPOINT_RECONNECT_BLOCKED,
+    ENDPOINT_OWNERSHIP_LOST,
     ENDPOINT_CANCELLED,
+    ENDPOINT_ADMISSION_REJECTED,
     ENDPOINT_RETIRED,
     ENDPOINT_REDUNDANT_STREAM,
     ENDPOINT_PAIRING_MERGE,
@@ -71,6 +75,14 @@ internal fun transition(input: SessionTransitionInput): SessionTransition {
 
         is SessionEvent.EndpointObserved ->
             when {
+                !event.contextAvailable ->
+                    endpointResult(
+                        phase,
+                        event,
+                        SessionAction.IGNORE_ENDPOINT_WITHOUT_CONTEXT,
+                        SessionTransitionBranch.ENDPOINT_NO_CONTEXT,
+                    )
+
                 !event.observationCurrent ->
                     endpointResult(
                         phase,
@@ -79,11 +91,35 @@ internal fun transition(input: SessionTransitionInput): SessionTransition {
                         SessionTransitionBranch.ENDPOINT_STALE,
                     )
 
+                event.reconnectBlocked ->
+                    endpointResult(
+                        phase,
+                        event,
+                        SessionAction.IGNORE_ENDPOINT_WHILE_RECONNECT_BLOCKED,
+                        SessionTransitionBranch.ENDPOINT_RECONNECT_BLOCKED,
+                    )
+
+                event.ownershipLost ->
+                    endpointResult(
+                        phase,
+                        event,
+                        SessionAction.IGNORE_ENDPOINT_AFTER_OWNERSHIP_LOST,
+                        SessionTransitionBranch.ENDPOINT_OWNERSHIP_LOST,
+                    )
+
                 event.cancelled || phase == SessionPhase.STOPPING ->
                     result(
                         phase,
                         SessionAction.IGNORE_CANCELLED_ENDPOINT,
                         SessionTransitionBranch.ENDPOINT_CANCELLED,
+                    )
+
+                event.admissionRejected ->
+                    endpointResult(
+                        phase,
+                        event,
+                        SessionAction.REJECT_ENDPOINT,
+                        SessionTransitionBranch.ENDPOINT_ADMISSION_REJECTED,
                     )
 
                 event.late && !event.bluetoothActive ->

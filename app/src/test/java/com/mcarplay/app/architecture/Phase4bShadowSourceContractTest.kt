@@ -1,7 +1,16 @@
 package com.mcarplay.app.architecture
 
+import com.mcarplay.app.observedCtrlInviteAction
+import com.mcarplay.app.session.SessionAction
+import com.mcarplay.app.session.SessionEvent
+import com.mcarplay.app.session.SessionIdentity
+import com.mcarplay.app.session.SessionPhase
+import com.mcarplay.app.session.SessionShadow
+import com.mcarplay.app.session.SessionShadowCoverage
+import com.mcarplay.app.session.SessionTransitionInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -65,6 +74,7 @@ class Phase4bShadowSourceContractTest {
         assertTrue(start.contains("var observedStartAction"))
         assertTrue(start.contains("SessionAction.PRESERVE_RUNNING_SESSION"))
         assertTrue(start.contains("SessionEvent.StartRequested"))
+        assertTrue(start.contains("resetShadowCoverage()"))
         assertTrue(invite.contains("observedInviteAction"))
         assertTrue(invite.contains("SessionAction.START_INVITED_WIFI_HANDOFF"))
         assertTrue(invite.contains("ScreenOwnership") || controller.contains("screenOwnership.onStreamingInvite(client)"))
@@ -77,38 +87,258 @@ class Phase4bShadowSourceContractTest {
     }
 
     @Test
-    fun theEightEventClassesAllHaveExceptionBranchCoverageInTheMatrix() {
-        val matrix =
-            KotlinSource
-                .scan(
-                    File(SourceTree.repoRoot, "app/src/test/java/com/mcarplay/app/session/SessionTransitionMatrixTest.kt")
-                        .readText(),
-                ).code
-        // 八类事件各自至少一条异常/边界分支被具名断言（B-9 邀请入网交接包含在内）。
-        listOf(
-            "START_DEFERRED",
-            "START_DUPLICATE",
-            "ENDPOINT_STALE",
-            "ENDPOINT_CANCELLED",
-            "ENDPOINT_RETIRED",
-            "ENDPOINT_REDUNDANT_STREAM",
-            "ENDPOINT_HANDOFF_QUEUE",
-            "LINK_CLOSE_TEARDOWN",
-            "LINK_CLOSE_KEEP_BY_POLICY",
-            "LINK_CLOSE_CANCEL_OWNER",
-            "ATTEMPT_END_OLD_SCOPE",
-            "ATTEMPT_END_REPLAY_PENDING",
-            "ATTEMPT_END_FINISH",
-            "INVITE_STOP_GUARD",
-            "INVITE_START_WIFI_HANDOFF",
-            "INVITE_RECONNECT_ENDED",
-            "INVITE_STREAMING_POLICY",
-            "MEDIA_READY_STALE",
-            "DISCONNECT_ALREADY_STOPPING",
-            "ACTIVITY_RECREATE_ACTIVE",
-            "ACTIVITY_RECREATE_IDLE",
-        ).forEach { branch -> assertTrue("matrix must name $branch", matrix.contains(branch)) }
+    fun ctrlInviteExecutionUsesPendingReadAtTheBranchAndReportsDivergenceFromTheFrozenEvent() {
+        val invite = functionBody(controller, "private fun onCtrlInvite(")
+        // 事件构造用冻结快照，执行分支必须重新读取 pendingNow，并把 pendingNow 传给 continueOnInvitedWifi。
+        assertEquals(2, Regex("pendingStartSessionEndpoint\\.get\\(\\)").findAll(invite).count())
+        assertTrue(invite.contains("val pendingAtEvent = pendingStartSessionEndpoint.get()"))
+        assertTrue(invite.contains("val pendingNow = pendingStartSessionEndpoint.get()"))
+        assertTrue(invite.contains("observedCtrlInviteAction("))
+        assertTrue(invite.contains("pendingNowAvailable = pendingNow != null"))
+        assertTrue(invite.contains("continueOnInvitedWifi(pendingNow"))
+
+        // 旧实现用冻结 pending 决策：事件里没有 pending 时会漏启动；实际 pendingNow 存在时必须启动。
+        val startWithActualPending =
+            observedCtrlInviteAction(
+                hasClient = false,
+                clientEnded = false,
+                streaming = false,
+                reconnectPolicyEnabled = false,
+                pendingNowAvailable = true,
+                cancelled = false,
+                disconnecting = false,
+                sessionStarting = false,
+            )
+        assertEquals(SessionAction.START_INVITED_WIFI_HANDOFF, startWithActualPending)
+
+        val staleFrozenPending =
+            observedCtrlInviteAction(
+                hasClient = false,
+                clientEnded = false,
+                streaming = false,
+                reconnectPolicyEnabled = false,
+                pendingNowAvailable = false,
+                cancelled = false,
+                disconnecting = false,
+                sessionStarting = false,
+            )
+        assertEquals(SessionAction.IGNORE_UNOWNED_INVITE, staleFrozenPending)
+
+        // 冻结事件与执行事实不同：必须输出 DIVERGED，不能用同一快照伪造 MATCHED。
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 1)
+        val frozenEvent =
+            SessionEvent.CtrlInvite(
+                identity = identity,
+                cancelled = false,
+                disconnecting = false,
+                sessionStarting = false,
+                hasPendingEndpoint = false,
+                hasClient = false,
+                clientEnded = false,
+                streaming = false,
+                reconnectPolicyEnabled = false,
+            )
+        val observation =
+            SessionShadow().observe(
+                SessionTransitionInput(
+                    phase = SessionPhase.AWAITING_ENDPOINT,
+                    currentIdentity = identity,
+                    event = frozenEvent,
+                ),
+                observedPhase = SessionPhase.AWAITING_ENDPOINT,
+                observedActions = setOf(startWithActualPending),
+            )
+        assertEquals(SessionShadowCoverage.DIVERGED, observation.coverage)
+        assertEquals(setOf(SessionAction.IGNORE_UNOWNED_INVITE), observation.predictedActions)
+        assertEquals(setOf(SessionAction.START_INVITED_WIFI_HANDOFF), observation.observedActions)
+        assertNotNull(observation.describe().takeIf { it.contains("coverage=DIVERGED") })
     }
+
+    @Test
+    fun endpointAdmissionRecordsDistinctQueueRejectAndAcceptResultsAtEachExit() {
+        val admit = functionBody(controller, "private fun onCarPlayEndpoint(")
+        val late = functionBody(controller, "private fun onLateEndpoint(")
+
+        // handoff RETAINED 现场记为 QUEUE。
+        assertTrue(admit.contains("BeginResult.RETAINED"))
+        assertTrue(admit.contains("SessionAction.QUEUE_ENDPOINT_FOR_HANDOFF"))
+        // 交接 REJECTED、ownership 丢失、熔断、context 缺失都在各自早退现场记录真实结果。
+        listOf(
+            "contextAvailable = false",
+            "reconnectBlocked = true",
+            "admissionRejected = true",
+            "ownershipLost = true",
+            "SessionAction.IGNORE_ENDPOINT_WITHOUT_CONTEXT",
+            "SessionAction.IGNORE_ENDPOINT_WHILE_RECONNECT_BLOCKED",
+            "SessionAction.REJECT_ENDPOINT",
+            "SessionAction.IGNORE_ENDPOINT_AFTER_OWNERSHIP_LOST",
+        ).forEach { marker -> assertTrue("admission must observe $marker", admit.contains(marker)) }
+        // 成功 ACCEPT 在生产入口记录，late 入口不再二次观察。
+        assertTrue(admit.contains("SessionAction.ACCEPT_ENDPOINT"))
+        assertTrue(admit.contains("return attemptRunner.joinWifi(attempt, ::startPreparedAttempt)"))
+        assertFalse(late.contains("SessionAction.ACCEPT_ENDPOINT"))
+    }
+
+    @Test
+    fun theEightEventClassesAndTheirExceptionTestsAreAllStillPresent() {
+        val eventSource = SourceTree.mainKotlinFiles.getValue("session/SessionEvent.kt").readText()
+        val matrixSource =
+            File(SourceTree.repoRoot, "app/src/test/java/com/mcarplay/app/session/SessionTransitionMatrixTest.kt").readText()
+
+        // 八类事件必须是真实构造函数；删除任一类都会失败。
+        val constructors =
+            listOf(
+                "StartRequested",
+                "EndpointObserved",
+                "SenderLinkClosed",
+                "AttemptEnded",
+                "CtrlInvite",
+                "MediaReady",
+                "DisconnectRequested",
+                "ActivityRecreated",
+            )
+        constructors.forEach { name ->
+            assertTrue("SessionEvent must declare $name", eventSource.contains("data class $name("))
+            assertTrue("matrix must construct SessionEvent.$name", matrixSource.contains("SessionEvent.$name("))
+        }
+
+        // 每个具名测试及其精确分支/关键动作仍存在；删除任一测试或改掉分支都会失败。
+        val required =
+            listOf(
+                TestContract(
+                    "repeatedStartDuringStreamingPreservesTheExistingSession",
+                    listOf("START_DUPLICATE"),
+                    listOf("PRESERVE_RUNNING_SESSION"),
+                ),
+                TestContract(
+                    "oldDuplicateAndLateEndpointsHitDistinctBranchesAndPlans",
+                    listOf(
+                        "ENDPOINT_STALE",
+                        "ENDPOINT_REDUNDANT_STREAM",
+                        "ENDPOINT_PAIRING_MERGE",
+                        "ENDPOINT_HANDOFF_QUEUE",
+                        "ENDPOINT_ADMITTED",
+                    ),
+                    listOf(
+                        "IGNORE_STALE_ENDPOINT",
+                        "IGNORE_REDUNDANT_ENDPOINT",
+                        "MERGE_ENDPOINT_INTO_PAIRING_CLIENT",
+                        "QUEUE_ENDPOINT_FOR_HANDOFF",
+                        "ACCEPT_ENDPOINT",
+                    ),
+                ),
+                TestContract(
+                    "bluetoothLossBeforeWifiHandoffCancelsOnlyItsOwnerButLossAfterHandoffKeepsWifi",
+                    listOf("LINK_CLOSE_CANCEL_OWNER", "LINK_CLOSE_KEEP_WIFI_DETACHED", "LINK_CLOSE_KEEP_BY_POLICY"),
+                    listOf("CANCEL_OWNED_ATTEMPT_AND_RELEASE_HANDOFF", "KEEP_WIFI_SESSION"),
+                ),
+                TestContract(
+                    "pairingFailureReplaysMatchingPendingEndpointExactlyOnce",
+                    listOf("ATTEMPT_END_REPLAY_PENDING"),
+                    listOf("REPLAY_PENDING_ENDPOINT_ONCE"),
+                ),
+                TestContract(
+                    "ctrlInviteDuringDisconnectUsesExistingStopGuardsAndCannotRestart",
+                    listOf("INVITE_STOP_GUARD"),
+                    listOf("CHECK_EXISTING_STOP_GUARDS"),
+                ),
+                TestContract(
+                    "lateMediaReadyIsRejectedAcrossScopeClientOrGeneration",
+                    listOf("MEDIA_READY_STALE", "MEDIA_READY_CURRENT"),
+                    listOf("IGNORE_STALE_MEDIA_READY", "MARK_MEDIA_READY"),
+                ),
+                TestContract(
+                    "oldAttemptEndCannotFinishOrReplayIntoTheCurrentScope",
+                    listOf("ATTEMPT_END_OLD_SCOPE"),
+                    listOf("IGNORE_OLD_ATTEMPT_END"),
+                ),
+                TestContract(
+                    "activityRecreationKeepsTheProcessSessionAndDisconnectMovesToStopping",
+                    listOf("ACTIVITY_RECREATE_ACTIVE", "DISCONNECT_BEGIN_STOP"),
+                    listOf("PRESERVE_PROCESS_SESSION", "BEGIN_STOP"),
+                ),
+                TestContract(
+                    "startDeferredAndFreshStartHitTheirOwnBranches",
+                    listOf("START_DEFERRED", "START_NEW"),
+                    listOf("DEFER_START_UNTIL_STOP_COMPLETES", "START_SESSION"),
+                ),
+                TestContract(
+                    "cancelledLateEndpointIsIgnoredBeforeAnyCredentialRefresh",
+                    listOf("ENDPOINT_CANCELLED"),
+                    listOf("IGNORE_CANCELLED_ENDPOINT"),
+                ),
+                TestContract(
+                    "linkCloseTeardownAndNonOwnerProduceTheSameIgnoreActionOnDistinctBranches",
+                    listOf("LINK_CLOSE_TEARDOWN", "LINK_CLOSE_IGNORE_NON_OWNER"),
+                    listOf("IGNORE_NON_OWNER_LINK_CLOSE"),
+                ),
+                TestContract(
+                    "attemptEndFinishCancelledAndMissingClientIdentityStayAttributable",
+                    listOf("ATTEMPT_END_FINISH", "ATTEMPT_END_CANCELLED", "ATTEMPT_END_OLD_SCOPE"),
+                    listOf("FINISH_CURRENT_ATTEMPT", "IGNORE_OLD_ATTEMPT_END"),
+                ),
+                TestContract(
+                    "ctrlInviteExceptionBranchesIncludingWifiHandoffHitTheirActions",
+                    listOf(
+                        "INVITE_START_WIFI_HANDOFF",
+                        "INVITE_IGNORE_UNOWNED",
+                        "INVITE_DEFER_TO_ATTEMPT",
+                        "INVITE_RECONNECT_ENDED",
+                        "INVITE_STREAMING_POLICY",
+                        "INVITE_STREAMING_PRESERVE",
+                    ),
+                    listOf(
+                        "START_INVITED_WIFI_HANDOFF",
+                        "IGNORE_UNOWNED_INVITE",
+                        "DEFER_INVITE_TO_CURRENT_ATTEMPT",
+                        "RECONNECT_ENDED_SESSION",
+                        "DELEGATE_STREAMING_INVITE_POLICY",
+                        "PRESERVE_STREAMING_SESSION",
+                    ),
+                ),
+                TestContract(
+                    "disconnectWhileStoppingAndIdleActivityRecreationHitTheirBranches",
+                    listOf("DISCONNECT_ALREADY_STOPPING", "ACTIVITY_RECREATE_IDLE"),
+                    listOf("PRESERVE_STOPPING_SESSION", "KEEP_IDLE_SESSION"),
+                ),
+                TestContract(
+                    "endpointEarlyExitsHitDistinctRejectBranchesWithTheirOwnActions",
+                    listOf(
+                        "ENDPOINT_NO_CONTEXT",
+                        "ENDPOINT_RECONNECT_BLOCKED",
+                        "ENDPOINT_OWNERSHIP_LOST",
+                        "ENDPOINT_ADMISSION_REJECTED",
+                        "ENDPOINT_HANDOFF_QUEUE",
+                    ),
+                    listOf(
+                        "IGNORE_ENDPOINT_WITHOUT_CONTEXT",
+                        "IGNORE_ENDPOINT_WHILE_RECONNECT_BLOCKED",
+                        "IGNORE_ENDPOINT_AFTER_OWNERSHIP_LOST",
+                        "REJECT_ENDPOINT",
+                        "QUEUE_ENDPOINT_FOR_HANDOFF",
+                    ),
+                ),
+            )
+        required.forEach { contract ->
+            val body = functionBody(matrixSource, "fun ${contract.name}(")
+            contract.branches.forEach { branch ->
+                assertTrue("${contract.name} must assert branch $branch", body.contains(branch))
+            }
+            contract.actions.forEach { action ->
+                assertTrue("${contract.name} must assert action $action", body.contains(action))
+            }
+        }
+        assertEquals(required.size, Regex("@Test").findAll(matrixSource).count())
+
+        // ActivityRecreated 仍只有纯矩阵：生产控制器不得声称已接线。
+        assertFalse(controller.contains("ActivityRecreated"))
+    }
+
+    private data class TestContract(
+        val name: String,
+        val branches: List<String>,
+        val actions: List<String>,
+    )
 
     @Test
     fun shadowReturnsPredictionsButContainsNoProductionActionDispatch() {
