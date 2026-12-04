@@ -636,7 +636,9 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   5. `2f5074b`：仅四行控制面测试断言（初始夜间 helper 契约），不改生产逻辑；
   6. `0531e98`：`applyClaimNightMode`/`sendMediaStartIfCurrent` helper、整链 E2E 与控制面测试；
   7. `93edeac`：仅文档。
-  只撤前五笔而保留 `0531e98` 会让测试引用已删除的 `ProjectionSource`/`currentFormalSource`/helper
+  本轮复审追加 `a6ea03f`（整链 E2E 生产分支、控制面源码顺序测试与授权记录）和 `3d5eac8`
+  （#201 哈希文档）；两者同样属于候选回滚范围。只撤前五笔而保留 `0531e98` 会让测试引用
+  已删除的 `ProjectionSource`/`currentFormalSource`/helper
   而无法编译；完整回滚必须包含 `0531e98` 和 `93edeac`，或对 squash 后的提交整体回退。单撤
   `046f264` 会同时撤控制面源路由与初始夜间 claim 后应用；单撤 `2f5074b` 只撤四行测试断言。
   `sendMediaStartIfCurrent` 是有意的当前源守卫行为收窄：旧轮竞态下从“向旧 source 发送”变为
