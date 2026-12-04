@@ -186,27 +186,33 @@ object EndpointHosts {
         return groups.take(4).joinToString(":")
     }
 
-    /** 把 IPv6 文本展开为 8 组（处理 `::` 压缩），返回小写 hextet 列表。 */
+    /** 把 IPv6 文本展开为 8 组（只接受一个合法的 `::` 压缩），返回小写 hextet 列表。 */
     private fun expandIpv6(host: String): List<String>? {
         if (!host.contains(':')) return null
         val doubleColon = host.indexOf("::")
+        if (doubleColon >= 0 && host.indexOf("::", doubleColon + 2) >= 0) return null
         val head: List<String>
         val tail: List<String>
         if (doubleColon >= 0) {
-            head = host.substring(0, doubleColon).split(':').filter { it.isNotEmpty() }
-            tail = host.substring(doubleColon + 2).split(':').filter { it.isNotEmpty() }
+            val before = host.substring(0, doubleColon)
+            val after = host.substring(doubleColon + 2)
+            if (before.startsWith(':') || before.endsWith(':') || after.startsWith(':') || after.endsWith(':')) return null
+            head = if (before.isEmpty()) emptyList() else before.split(':')
+            tail = if (after.isEmpty()) emptyList() else after.split(':')
+            if (head.any { it.isEmpty() } || tail.any { it.isEmpty() }) return null
+            if (head.size + tail.size >= 8) return null
         } else {
             head = host.split(':')
             tail = emptyList()
+            if (head.size != 8 || head.any { it.isEmpty() }) return null
         }
-        if (head.size + tail.size > 8) return null
         val fill = 8 - head.size - tail.size
         val groups = ArrayList<String>(8)
         groups += head
         repeat(fill) { groups += "0" }
         groups += tail
         if (groups.size != 8) return null
-        if (groups.any { it.length > 4 || it.any { c -> c.digitToIntOrNull(16) == null } }) return null
+        if (groups.any { it.length !in 1..4 || it.any { c -> c.digitToIntOrNull(16) == null } }) return null
         return groups.map { it.lowercase().padStart(4, '0') }
     }
 }

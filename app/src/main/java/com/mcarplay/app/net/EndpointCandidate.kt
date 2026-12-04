@@ -60,11 +60,12 @@ internal object EndpointCandidateRacePolicy {
         val expected = endpoint.deviceIdentifier?.trim()?.takeIf { it.isNotEmpty() }
         val expectedMac = EndpointCandidateIdentity.canonicalMac(expected)
         val transportMac = EndpointCandidateIdentity.canonicalMac(endpoint.peerAddress)
+        val transportComparable = transportMac != null && !EndpointCandidateIdentity.isPlaceholderMac(transportMac)
         val identitySource =
             when {
                 expected == null || expectedMac == null -> EndpointCandidateIdentitySource.UNKNOWN
                 EndpointCandidateIdentity.isPlaceholderMac(expectedMac) -> EndpointCandidateIdentitySource.UNKNOWN
-                transportMac == null -> EndpointCandidateIdentitySource.UNKNOWN
+                !transportComparable -> EndpointCandidateIdentitySource.UNKNOWN
                 transportMac == expectedMac -> EndpointCandidateIdentitySource.TRANSPORT
                 else -> EndpointCandidateIdentitySource.WIFI
             }
@@ -142,8 +143,12 @@ internal enum class EndpointCandidateIdentityVerdict { MATCH, MISMATCH, UNKNOWN 
  * 比较 0x4301/mDNS 给出的期望身份与候选 `/info` 自报身份。
  *
  * 只有期望值和观测值都能规范化为同一个 MAC 命名空间时才允许 MISMATCH；UUID、占位 ID、
- * 非 MAC 文本、蓝牙 MAC（等于 ACL peer）和无法规范化的值一律 UNKNOWN，让调用方保留旧
- * 单路径而不是永久排除可能有效的车机地址。
+ * 非 MAC 文本、蓝牙 MAC（等于 ACL peer）、蓝牙占位/不可用地址和无法规范化的值一律
+ * UNKNOWN，让调用方保留旧单路径而不是永久排除可能有效的车机地址。
+ *
+ * 当前 `CarPlayEndpoint` 不携带 `deviceIdentifier` 的来源（mDNS/AirPlay/0x4301）；peer
+ * 缺失或与蓝牙同 MAC 时只能保守判 UNKNOWN/TRANSPORT，实验对这些接收端不生效。这是已知
+ * under-generalization，只有拿到 L3/L4 证据并新增来源元数据后才考虑放宽。
  */
 internal object EndpointCandidateIdentity {
     fun verdict(
