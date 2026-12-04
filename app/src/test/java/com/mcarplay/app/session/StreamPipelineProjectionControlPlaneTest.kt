@@ -152,6 +152,10 @@ class StreamPipelineProjectionControlPlaneTest {
         assertTrue("触摸适配器必须从当前源取当前轮句柄", controller.contains("projectionControls.currentSource()"))
         assertTrue("夜间模式必须走当前源门面", controller.contains("projectionControls.setNightMode("))
         assertTrue(
+            "初始夜间模式必须在 claim 后经当前源应用",
+            controller.contains("receiverNightMode?.let { projectionControls.setNightMode(it) }"),
+        )
+        assertTrue(
             "图传 keyframe 必须读 AttemptScreenPlanPort 的当前源",
             SourceTree.mainKotlinFiles
                 .getValue("session/AttemptScreenPlanFactory.kt")
