@@ -54,6 +54,8 @@ class CarLifeAudioBridge(
         private set
 
     fun start() {
+        // 旧 worker 仍存活时拒绝 restart；每轮生产使用新 bridge，复用场景由调用方先 stop/等待。
+        if (workerThread?.isAlive == true) return
         if (!running.compareAndSet(false, true)) return
         sender.startExternalSource()
         val worker =
@@ -76,7 +78,8 @@ class CarLifeAudioBridge(
                     } finally {
                         mixer.reset()
                         sender.stopExternalSource()
-                        workerThread = null
+                        // 只清理自己；若 stop 超时后已启动新 worker，旧 finally 不得覆盖新句柄。
+                        clearWorkerIfCurrent(Thread.currentThread())
                     }
                 },
                 "carlife-audio-bridge",
@@ -199,6 +202,11 @@ class CarLifeAudioBridge(
         if (pcm.isNotEmpty()) sender.submitExternalPcm(pcm)
     }
 
+    /** 只允许当前 worker 清理自己的句柄，避免超时后旧 finally 覆盖新 worker。 */
+    internal fun clearWorkerIfCurrent(worker: Thread) {
+        if (workerThread === worker) workerThread = null
+    }
+
     /** 幂等停止；最多等待 [WORKER_STOP_JOIN_MILLIS] 让 worker 退出，超时保持 isWorkerAlive=true。 */
     fun stop() {
         running.set(false)
@@ -206,7 +214,14 @@ class CarLifeAudioBridge(
         val worker = workerThread
         if (worker != null && worker !== Thread.currentThread()) {
             worker.interrupt()
-            worker.join(WORKER_STOP_JOIN_MILLIS)
+            try {
+                worker.join(WORKER_STOP_JOIN_MILLIS)
+            } catch (_: InterruptedException) {
+                // 停止路径可能运行在已中断的取消线程：恢复标志并继续按 isAlive 收尾，
+                // 不把 InterruptedException 抛给 RoundRetirement 的后续动作。
+                Thread.currentThread().interrupt()
+                log("AUDIO: 等待音频桥 worker 退出时被中断（继续停止）")
+            }
         }
         if (workerThread?.isAlive != true) workerThread = null
     }

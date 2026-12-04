@@ -22,10 +22,12 @@ import com.mcarplay.app.session.StreamPipelineTestSupport.sps720
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** S1（Issue #205）：真实 CarWith 会话经统一投影契约进入原有门控、时间线与音频桥。 */
 class StreamPipelineProjectionContractTest {
@@ -252,7 +254,7 @@ class StreamPipelineProjectionContractTest {
     }
 
     @Test
-    fun staleRoundVideoAndAudioAreIsolatedAfterRoundSwitch() {
+    fun staleRoundVideoAudioAndReturnToCarAreIsolatedAfterRoundSwitch() {
         val first = pipeline.newFormalSession(Application())
         val firstSender = sender(running = true)
         assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, first))
@@ -263,14 +265,107 @@ class StreamPipelineProjectionContractTest {
         assertTrue(pipeline.release(first))
         assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, second))
         pipeline.publishOutput("second", secondSender)
+        val client = client()
+        ports.client = client
+        assertTrue("新轮主屏默认归手机", client.modes.phoneOwnsScreen)
 
         first.handleVideo(videoFrame(timestamp = 1, payload = annexB(sps720, pps, idr)))
         first.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_DATA, ByteArray(8)))
+        dispatchReturnToCar(first)
 
         assertEquals("旧轮视频不得进入新一轮门控", 0, pipeline.currentOutput()!!.gate.joins)
         assertTrue("旧轮音频不得进入新一轮时间线", ports.media.isEmpty())
+        assertTrue("旧轮迟到返回车机不得改变新轮模式", client.modes.phoneOwnsScreen)
+        assertFalse("旧轮迟到返回车机不得标记新轮重建", client.modes.screenNeedsRebuild)
         assertTrue(firstSender.isRunning)
         assertTrue(secondSender.isRunning)
+
+        dispatchReturnToCar(second)
+        assertFalse("新轮合法返回车机仍须交还主屏", client.modes.phoneOwnsScreen)
+        assertTrue(client.modes.screenNeedsRebuild)
+    }
+
+    @Test
+    fun interruptedStopDoesNotThrowAndWorkerExits() {
+        val session = pipeline.newFormalSession(Application())
+        assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session))
+        val audioSender = audioSender(CountDownLatch(1))
+        val bridge = CarLifeAudioBridge(audioSender, 48_000, AudioDuckingConfig(), {})
+        bridge.start()
+        try {
+            Thread.currentThread().interrupt()
+            bridge.stop()
+            assertTrue("stop 必须保留调用线程中断标志", Thread.currentThread().isInterrupted)
+            Thread.interrupted()
+            assertTrue("中断后 bridge worker 最终必须退出", awaitCondition(2_000L) { !bridge.isWorkerAlive })
+        } finally {
+            Thread.interrupted()
+            bridge.stop()
+            audioSender.stopExternalSource()
+        }
+    }
+
+    @Test
+    fun bridgeRestartAfterStopTracksNewWorker() {
+        val audioSender = audioSender(CountDownLatch(1))
+        val bridge = CarLifeAudioBridge(audioSender, 48_000, AudioDuckingConfig(), {})
+        try {
+            bridge.start()
+            assertTrue("bridge 启动后 worker 必须存活", bridge.isWorkerAlive)
+            bridge.stop()
+            assertFalse("bridge 停止后 worker 必须退出", bridge.isWorkerAlive)
+            bridge.start()
+            assertTrue("正常停止后 restart 必须跟踪新 worker", bridge.isWorkerAlive)
+            bridge.stop()
+            assertFalse(bridge.isWorkerAlive)
+        } finally {
+            bridge.stop()
+            audioSender.stopExternalSource()
+        }
+    }
+
+    @Test
+    fun bridgeStopTimeoutKeepsWorkerVisibleRejectsRestartAndOldFinallyCannotClearNewWorker() {
+        val audioSender = audioSender(CountDownLatch(1))
+        val bridge = CarLifeAudioBridge(audioSender, 48_000, AudioDuckingConfig(), {})
+        val release = AtomicBoolean(false)
+        val oldWorker =
+            Thread(
+                {
+                    while (!release.get()) {
+                        try {
+                            Thread.sleep(20L)
+                        } catch (_: InterruptedException) {
+                            // Deliberately ignore interrupt to simulate a stuck worker past join timeout.
+                        }
+                    }
+                },
+                "fake-old-bridge-worker",
+            ).apply { isDaemon = true }
+        val field = CarLifeAudioBridge::class.java.getDeclaredField("workerThread").apply { isAccessible = true }
+        try {
+            oldWorker.start()
+            field.set(bridge, oldWorker)
+            bridge.start()
+            assertSame("旧 worker 存活时 start 必须拒绝替换", oldWorker, field.get(bridge))
+
+            val startedAt = System.nanoTime()
+            bridge.stop()
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+            assertTrue("stop 等待必须有界", elapsedMs < 3_000L)
+            assertTrue("join 超时后 worker 必须仍被观测为存活", bridge.isWorkerAlive)
+
+            val newWorker = Thread({}, "fake-new-bridge-worker")
+            field.set(bridge, newWorker)
+            bridge.clearWorkerIfCurrent(oldWorker)
+            assertSame("旧 worker 的 finally 不得覆盖新 worker", newWorker, field.get(bridge))
+        } finally {
+            release.set(true)
+            oldWorker.interrupt()
+            oldWorker.join(2_000L)
+            field.set(bridge, null)
+            audioSender.stopExternalSource()
+        }
     }
 
     private class RecordingOutput : com.mcarplay.app.media.ProjectionOutput {
@@ -286,6 +381,18 @@ class StreamPipelineProjectionContractTest {
         override fun onEnded(reason: String) {
             ended++
         }
+    }
+
+    private fun awaitCondition(
+        timeoutMs: Long,
+        condition: () -> Boolean,
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return true
+            Thread.sleep(10L)
+        }
+        return condition()
     }
 
     private fun audioInitFrame(): CarLifeFrame =
