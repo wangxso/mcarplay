@@ -4194,7 +4194,7 @@ object SessionController {
                         reconnectPolicyEnabled = false,
                         pendingNowAvailable = pendingNow != null,
                         cancelled = connectCancelled,
-                        disconnecting = disconnectingAtInvite,
+                        disconnecting = isDisconnecting(),
                         sessionStarting = sessionStarting.get(),
                     )
                 if (action == SessionAction.START_INVITED_WIFI_HANDOFF && pendingNow != null) {
