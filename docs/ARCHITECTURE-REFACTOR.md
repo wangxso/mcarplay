@@ -755,8 +755,9 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   置 `connectCancelled`、`sessionCancelSignal.cancel()`、`terminalDisconnect()` 等关键入口，最后用 FIFO telemetry 观察；
   慢 I/O 或抛异常的监听器不能改变 teardown 顺序。`isDisconnecting()` 在 `continueOnInvitedWifi` 入口和
   `watchForPendingStartSession` 循环中同样检查，teardown 后的旧 watch/pending 不能取得 handoff。推流邀请只在实际
-  `streamingAtInvite && reconnectOnInvite` 时保存 `(client, round)`，并在 `retireSession`、新轮 start、disconnect 时清空，
-  不长期强引用旧 AirPlayClient。
+  `streamingAtInvite && reconnectOnInvite` 时保存 `(client, round)`，并在重连入口调用 `retireSession` **之前**、新轮 start、
+  disconnect 时清空；`retireSession`/`retireRound` 的通用退役回调也会清空，覆盖正常退役、失败、重连和取消，不长期强引用
+  旧 AirPlayClient。
 - `AttemptEnded` 使用本轮自己的 `scope`/`attemptClient`，不再读收尾时的 `currentClient`；`attemptClient` 在本轮
   `prepare` 成功时记录，`connectionGeneration` 在**收尾时**从该 client 读取，表示结束事件时点的代次（MediaReady 使用的
   `mediaConnectionGeneration` 才在媒体计划时冻结）。attempt 的 shadow round 在 `onCarPlayEndpoint` 创建时冻结，收尾时
