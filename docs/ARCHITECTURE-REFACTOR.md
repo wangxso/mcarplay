@@ -601,8 +601,12 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   `media/ProjectionOutput` 定义视频访问单元、类型明确的 `SourceAudioEvent`（格式/PCM/结束）与结束/返回车机事件。
 - `carlife/CarWithProjectionSource` 把现有 `CarLifeSession` 七口、握手、解析与反控适配到契约；
   `session/StreamPipeline.newFormalSession` 只负责把契约事件接回原有 IDR 门控、时间线、有界队列与音频桥。
-- `SimulatedCarWithMediaSource` 同样实现契约，并接入既有虚拟接收端 E2E，证明模拟源与真实 CarWith
-  共用画面、音频、触控、IDR 要帧与断开清理路径。
+- `SimulatedCarWithMediaSource` 同样实现契约，并接入既有虚拟接收端 E2E；两者共用
+  `session/ProjectionMediaOutput` 的 IDR 门控、时间线、视频尺寸协商、音频桥与 `onEnded` 上抛，
+  E2E 覆盖源中止后的重连、旧轮迟到音视频隔离与取消清理。
+- 反向调用现状：生产要帧仍经 `AttemptScreenPlanFactory` 的 `ExternalVideoSource` 适配器调用
+  `CarLifeSession.requestKeyFrame`，触控/硬键/夜间仍由 `SessionController` 直接调用 `CarLifeSession`；
+  这些调用端在 #205 白名单之外，契约适配器已提供等价入口，接线切换留待协调者单独授权。
 - 回滚：恢复 `StreamPipeline` 直接以 `CarLifeSession` 回调接线，保留模拟源供重跑；不涉及设备参数或接收端策略。
 - 状态：离线 E2E 与单元测试已完成；L3 首帧、音画同步、触控与恢复待同一候选 SHA 实车复核。
 
