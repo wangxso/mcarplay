@@ -5,6 +5,8 @@
     <string name="sc_hotspot_lost">车机热点已断开（%1$s）</string>
     <string name="sc_hotspot_lost_hint">车机热点 \"%1$s\" 已断开——请重新启动连接</string>
     <string name="sc_bt_ready">蓝牙就绪，等待车机回连…</string>
+    <string name="sc_bt_listener_conflict">检测到另一个 mcarplay 正在使用蓝牙，当前连接已停止</string>
+    <string name="sc_bt_listener_conflict_hint">只保留一个 mcarplay 版本运行；正式版启动时会自动接管调试版的蓝牙监听</string>
     <string name="sc_tap_phone_on_receiver">等待车机「%1$s」回连——请在车机上点选本机…</string>
     <string name="sc_tap_phone_on_receiver_hint">车机「%1$s」不接受手机主动连接：请在车机的蓝牙或 CarPlay 设备列表中点选本机</string>
     <string name="sc_got_credentials">拿到车机热点凭据，绑定 WiFi…</string>

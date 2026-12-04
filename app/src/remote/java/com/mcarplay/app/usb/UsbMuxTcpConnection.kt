@@ -182,7 +182,8 @@ class UsbMuxTcpConnection(
         val sequence = segment.sequence.toLong() and UINT32_MASK
         synchronized(lock) {
             checkOpenLocked()
-            if (sequence == expectedReceiveSequence) expectedReceiveSequence = add(sequence, 1)
+            val finSequence = add(sequence, segment.payload.size)
+            if (finSequence == expectedReceiveSequence) expectedReceiveSequence = add(finSequence, 1)
             inputClosed = true
             writeFrame(
                 UsbMuxProtocol.tcpFrame(

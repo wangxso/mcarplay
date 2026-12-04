@@ -5,6 +5,8 @@ import com.mcarplay.app.bt.AutoReconnectGuard
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -136,5 +138,34 @@ class ReconnectAttributionTest {
             )
         assertFalse(attribution.record("attempt", DiagnosticCode.SETUP_FAILED, "AA:BB"))
         assertEquals(0, store.failureCount)
+    }
+
+    @Test
+    fun targetBlockQueryDoesNotLeakAnotherReceiversBreaker() {
+        var now = 1_000L
+        val query = MemoryReconnectGuardStore(nowMs = { now })
+        val attribution =
+            ReconnectAttribution(
+                store = query,
+                query = query,
+                context = { testContext },
+                snapshot = { null },
+                appendLog = { },
+            )
+        val peerA = "AA:BB:CC:DD:EE:01"
+        val peerB = "BB:CC:DD:EE:FF:02"
+        val other = "CC:DD:EE:FF:00:03"
+
+        repeat(3) { index ->
+            now += 1_000L
+            query.recordFastFailure(testContext, peerA, "a-$index")
+            now += 1_000L
+            query.recordFastFailure(testContext, peerB, "b-$index")
+        }
+
+        assertEquals(3, attribution.blockForTarget(testContext, peerA, now)?.failures)
+        assertEquals(3, attribution.blockForTarget(testContext, peerB, now)?.failures)
+        assertNull("another receiver's block must not be attributed to a known target", attribution.blockForTarget(testContext, other, now))
+        assertNotNull("auto/unknown mode keeps the generic active-block fallback", attribution.blockForTarget(testContext, null, now))
     }
 }

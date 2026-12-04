@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * 五通道 UI 写入经 SessionUiPort 接线后的完整清单：
- * 生产点保持 45 phase + 10 hint + 2 SSID + 1 ask + 1 dismiss（零减少），
+ * 生产点保持 48 phase + 13 hint + 2 SSID + 1 ask + 1 dismiss（零减少），
  * 另计 SessionController 装配 CarWifiJoiner 的窄 UI 桥接边（1 phase + 1 hint，惰性直传）。
  */
 private object SourceUiPortInventory {
@@ -27,8 +27,10 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onSenderLinkClosed", "ui.phase(closedHint)"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.phase(t(R.string.sc_hotspot_lost, ssid))"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.phase(t(R.string.sc_tap_phone_on_receiver, name))"),
+            UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.phase(t(R.string.sc_bt_listener_conflict))"),
             UiWriteSite(CONTROLLER, "retryAfterWifiHandoff", "ui.phase(t(R.string.sc_bt_ready))"),
             UiWriteSite(CONTROLLER, "startConnection", "ui.phase(t(R.string.sc_bt_ready))"),
+            UiWriteSite(CONTROLLER, "startConnection", "ui.phase(t(R.string.sc_bt_listener_conflict))"),
             UiWriteSite(CONTROLLER, "disconnect", "ui.phase(null)"),
             UiWriteSite(CONTROLLER, "onWifiCredentials", "ui.phase(t(R.string.sc_got_credentials))"),
             UiWriteSite(JOINER, "autoJoinCarWifi", "ui.phase(t(R.string.sc_bind_failed))"),
@@ -86,6 +88,7 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "startConnection", "ui.hint { t(R.string.car_dashboard_unavailable) }"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_tap_phone_on_receiver_hint, name) }"),
+            UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_bt_listener_conflict_hint) }"),
             UiWriteSite(JOINER, "waitForWifiEnabled", "ui.hint { t(R.string.sc_turn_on_wifi) }"),
             UiWriteSite(JOINER, "legacyJoinCarWifi", "ui.hint { t(R.string.sc_not_staying_hint, wifi.ssid) }"),
             UiWriteSite(CONTROLLER, "copyHotspotPsk", "ui.hint { t(R.string.sc_psk_copied, passphrase.length) }"),
@@ -98,6 +101,7 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.sc_record_unconfirmed) }"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.car_dashboard_unavailable) }"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.sc_setup_rejected_hint) }"),
+            UiWriteSite(CONTROLLER, "startConnection", "ui.hint { t(R.string.sc_bt_listener_conflict_hint) }"),
             UiWriteSite(JOINER, "waitForManualWifiThenContinue", "ui.hint { t(R.string.sc_not_joined_hint, wifi.ssid) }"),
         )
 
@@ -437,19 +441,19 @@ class SessionUiPortInventoryTest {
         val controllerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedController).count()
         val joinerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedJoiner).count()
 
-        assertEquals(16, controllerProductionPhase)
+        assertEquals(18, controllerProductionPhase)
         assertEquals(27, joinerProductionPhase)
         assertEquals(3, runnerProductionPhase)
         assertEquals(1, controllerBridgePhase)
-        assertEquals(46, SourceUiPortInventory.PHASE_WRITES.size)
-        assertEquals(46, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
+        assertEquals(48, SourceUiPortInventory.PHASE_WRITES.size)
+        assertEquals(48, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
 
-        assertEquals(8, controllerProductionHint)
+        assertEquals(10, controllerProductionHint)
         assertEquals(3, joinerProductionHint)
         assertEquals(1, controllerBridgeHint)
         assertEquals(0, joinerParenHint)
-        assertEquals(11, SourceUiPortInventory.HINT_WRITES.size)
-        assertEquals(11, controllerProductionHint + joinerProductionHint)
+        assertEquals(13, SourceUiPortInventory.HINT_WRITES.size)
+        assertEquals(13, controllerProductionHint + joinerProductionHint)
 
         assertEquals(2, controllerSsidCount)
         assertEquals(0, joinerSsidCount)

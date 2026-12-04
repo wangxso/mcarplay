@@ -71,6 +71,7 @@ import com.mcarplay.app.ui.ScreenDimmer
 import com.mcarplay.app.ui.TargetPickerController
 import com.mcarplay.app.ui.WhatsNewDialog
 import com.mcarplay.app.ui.kit.StepperView
+import com.mcarplay.app.ui.reconnectGuidanceBlock
 import com.mcarplay.app.update.WhatsNew
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DeviceIdentity
@@ -102,6 +103,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var heroStateText: TextView
     private lateinit var btnResidualCleanup: TextView
     private lateinit var heroSubline: TextView
+    private lateinit var reconnectGuidance: TextView
     private lateinit var heroStats: TextView
     private lateinit var heroProgress: View
     private lateinit var ctaButton: LinearLayout
@@ -937,6 +939,7 @@ class MainActivity : AppCompatActivity() {
             pendingResidualDisplays?.let { promptResidualDisplays(it) }
         }
         heroSubline = findViewById(R.id.heroSubline)
+        reconnectGuidance = findViewById(R.id.reconnectGuidance)
         heroStats = findViewById(R.id.heroStats)
         heroProgress = findViewById(R.id.heroProgress)
         ctaButton = findViewById(R.id.ctaButton)
@@ -1596,13 +1599,22 @@ class MainActivity : AppCompatActivity() {
         }
         // 自动重连熔断：空闲时明确告诉用户「不是没连上，是暂缓自动重连」，并给出剩余时间。
         // 有残留屏要清理时让残留提示优先（用户需要先处理那一项）。
+        val reconnectBlock =
+            reconnectGuidanceBlock(
+                heroIdle = s == HeroState.IDLE,
+                residualPending = pendingResidualDisplays != null,
+                startupCheckRunning = startupCheckRunning,
+                selectedAddress = selected?.address,
+            ) { targetAddress ->
+                SessionController.activeReconnectBlock(this, targetAddress)
+            }
+        reconnectGuidance.visibility = if (reconnectBlock != null) View.VISIBLE else View.GONE
         if (s == HeroState.IDLE && pendingResidualDisplays == null) {
-            val block = SessionController.activeReconnectBlock(this)
-            if (block != null) {
+            if (reconnectBlock != null) {
                 idleAutoPauseShown = true
                 heroStateText.text = getString(R.string.main_hero_auto_paused)
                 heroSubline.text =
-                    getString(R.string.main_hero_auto_paused_hint, block.failures, block.remainingSeconds.toInt())
+                    getString(R.string.main_hero_auto_paused_hint, reconnectBlock.failures, reconnectBlock.remainingSeconds.toInt())
             } else if (idleAutoPauseShown) {
                 idleAutoPauseShown = false
                 if (diagnosis?.status == "failed") {
