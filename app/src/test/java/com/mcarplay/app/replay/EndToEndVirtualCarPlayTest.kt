@@ -5,12 +5,17 @@ import com.mcarplay.app.airplay.AirPlayCrypto
 import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.audio.AudioCodec
 import com.mcarplay.app.audio.AudioSender
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.iap2.WifiCredentialCache
+import com.mcarplay.app.iap2.WifiCredentialSource
+import com.mcarplay.app.iap2.WifiIdentityChange
+import com.mcarplay.app.iap2.rememberEndpoint
 import com.mcarplay.app.net.EndpointResolver
 import com.mcarplay.app.session.AttemptScope
 import com.mcarplay.app.session.EventCommandRouter
@@ -569,4 +574,71 @@ class EndToEndVirtualCarPlayTest {
             0xC0.toByte(),
             0xC0.toByte(),
         )
+
+    @Test
+    fun credentialRotationReplaySameSsidNewBindingIdentityMustNotReuseStalePassword() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        try {
+            val first = runIap2CredentialRound(passphrase = "RoundOnePass", channel = 36, security = 2, device = "uuid-one")
+            val second = runIap2CredentialRound(passphrase = "RoundTwoPass", channel = 149, security = 3, device = "uuid-two")
+            assertEquals("同名热点必须来自同一轮的同一 SSID", first.ssid, second.ssid)
+            assertFalse(first.passphrase == second.passphrase)
+
+            val cache = WifiCredentialCache()
+            assertTrue(cache.rememberEndpoint("binding-same", first))
+            val firstIdentity = requireNotNull(cache.identity("binding-same", first.ssid))
+            assertEquals(first.passphrase, requireNotNull(cache.lookup("binding-same", first.ssid)).passphrase)
+
+            val roundTwoKnownSsid =
+                second.copy(
+                    passphrase = "",
+                    channel = 0,
+                    securityType = 0,
+                    wifiCredentialSource = WifiCredentialSource.KNOWN_SSID,
+                )
+            assertNull(
+                "同名同绑定但端点 UUID 已变化：不得把旧密码交给仅 SSID 的交接",
+                cache.lookupEndpoint("binding-same", roundTwoKnownSsid),
+            )
+            assertNull("另一台车机的绑定不得命中该缓存", cache.lookup("binding-other", first.ssid))
+
+            assertTrue(cache.rememberEndpoint("binding-same", second))
+            val secondIdentity = requireNotNull(cache.identity("binding-same", second.ssid))
+            assertFalse("同名换凭据必须重新识别网络身份", firstIdentity.sameNetworkAs(secondIdentity))
+            assertTrue(
+                WifiIdentityChange.CREDENTIAL in secondIdentity.changesFrom(firstIdentity),
+            )
+            assertTrue(
+                WifiIdentityChange.ENDPOINT in secondIdentity.changesFrom(firstIdentity),
+            )
+            val cached = requireNotNull(cache.lookup("binding-same", second.ssid))
+            assertEquals(second.passphrase, cached.passphrase)
+            assertEquals(second.channel, cached.channel)
+            assertEquals(second.securityType, cached.securityType)
+            assertEquals(second.accessoryWifiOrNull(), cache.lookupEndpoint("binding-same", second))
+            assertFalse(firstIdentity.toString().contains(first.passphrase))
+        } finally {
+            CompatibilityPrefs.credentialIdentityRuntime = false
+        }
+    }
+
+    private fun runIap2CredentialRound(
+        passphrase: String,
+        channel: Int,
+        security: Int,
+        device: String,
+    ): Iap2SenderSession.CarPlayEndpoint =
+        VirtualIap2Receiver(
+            VirtualIap2Receiver.Config(
+                wifiSsid = "RotatingCar-5G",
+                wifiPassphrase = passphrase,
+                wifiChannel = channel,
+                wifiSecurity = security,
+                deviceIdentifier = device,
+                airPlayIp = "127.0.0.1",
+            ),
+        ).use { receiver ->
+            val iap2Channel = Iap2LinkChannel(receiver.stream, name = "c23-iap2", role = Iap2LinkChannel.Role.INITIATOR)
+            Iap2SenderSession(iap2Channel, log = {}, bluetoothMac = "5C:40:71:A4:0A:90").run(timeoutMillis = 10_000L)
+        }
 }

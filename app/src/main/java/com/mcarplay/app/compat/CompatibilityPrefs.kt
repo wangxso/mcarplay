@@ -19,12 +19,14 @@ object CompatibilityPrefs {
     private const val KEY_TRANSCODE_ON_GEOMETRY_MISMATCH = "compat_transcode_geometry_mismatch"
 
     private const val KEY_EXPERIMENTAL_WIRED_USB = "compat_experimental_wired_usb"
+    private const val KEY_CREDENTIAL_IDENTITY = "compat_credential_identity"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
     const val PLAIN_FALLBACK_DEFAULT = false
     const val AUDIO_BASELINE_DEFAULT = false
     const val CHERY_DISABLE_BLUETOOTH_DEFAULT = false
     const val TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT = false
+    const val CREDENTIAL_IDENTITY_DEFAULT = false
 
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 在无 Context 调用处读取；启动与设置变更时同步。 */
     @Volatile
@@ -36,9 +38,19 @@ object CompatibilityPrefs {
     var transcodeOnGeometryMismatchRuntime: Boolean = TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT
         private set
 
+    /**
+     * 进程内缓存：按车机绑定/凭据摘要识别同名热点轮换（C2-3 实验）。
+     *
+     * 默认关；关闭时凭据缓存与入网交接保持原 SSID-only 行为。测试可直接写入内部 setter。
+     */
+    @Volatile
+    var credentialIdentityRuntime: Boolean = CREDENTIAL_IDENTITY_DEFAULT
+        internal set
+
     fun loadRuntime(context: Context) {
         cheryDisableBluetoothRuntime = cheryDisableBluetooth(context)
         transcodeOnGeometryMismatchRuntime = transcodeOnGeometryMismatch(context)
+        credentialIdentityRuntime = credentialIdentity(context)
     }
 
     /** Recognize a generic identity only for a receiver previously confirmed by its normal identity. */
@@ -68,6 +80,25 @@ object CompatibilityPrefs {
             .edit()
             .putBoolean(KEY_EXPERIMENTAL_WIRED_USB, enabled)
             .apply()
+    }
+
+    /**
+     * 实验（默认关）：同名热点按车机绑定、安全类型、频道与凭据摘要重新识别网络身份，
+     * 只清理本进程确认由 App 创建的过期 Wi-Fi 配置。
+     */
+    fun credentialIdentity(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CREDENTIAL_IDENTITY, CREDENTIAL_IDENTITY_DEFAULT)
+
+    fun setCredentialIdentity(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_CREDENTIAL_IDENTITY, enabled)
+            .apply()
+        credentialIdentityRuntime = enabled
     }
 
     /** 配对失败（非 403）但 RTSP 连上过时，再试一次 et=NONE 明文会话。 */

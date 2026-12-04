@@ -75,6 +75,23 @@ class DiagnosticRedactorTest {
     }
 
     @Test
+    fun hidesCredentialIdentityFieldsDigestsAndNetworkIds() {
+        val digest = "ab".repeat(32)
+        val safe =
+            DiagnosticRedactor().redact(
+                "networkIdentity=identity-value credentialDigest=$digest identityKey=key-value " +
+                    "endpointFingerprint=$digest targetBinding=peer-value netId=42 passphrase=Sup3rSecret",
+            )
+        listOf("identity-value", "key-value", "peer-value", "42", digest, "Sup3rSecret").forEach {
+            assertFalse("身份字段不得出现在脱敏报告：$it", safe.contains(it))
+        }
+        assertTrue(safe.contains("networkIdentity=<redacted>"))
+        assertTrue(safe.contains("credentialDigest=<redacted>"))
+        assertTrue(safe.contains("endpointFingerprint=<redacted>"))
+        assertTrue(safe.contains("netId=<redacted>"))
+    }
+
+    @Test
     fun removesBearerCredentialsAndPemBlocks() {
         val pem = "-----BEGIN " + "PRIVATE KEY-----\nprivate-base64-material\n-----END PRIVATE KEY-----"
         val safe = DiagnosticRedactor().redact("Authorization: Bearer special-access-token\n$pem")

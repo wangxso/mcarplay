@@ -2,10 +2,14 @@ package com.mcarplay.app.net
 
 import androidx.annotation.StringRes
 import com.mcarplay.app.R
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.WifiCredentialSource
 import com.mcarplay.app.iap2.WifiHandoffAction
 import com.mcarplay.app.iap2.WifiHandoffPolicy
+import com.mcarplay.app.iap2.WifiNetworkIdentity
+import com.mcarplay.app.iap2.WifiNetworkIdentityDigest
+import com.mcarplay.app.iap2.wifiNetworkIdentity
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -149,6 +153,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
 ) {
     private val wifiBindLock: Any = bindingLock
 
+    /** C2-3 身份实验的每进程盐与 App 自建网络 netId 登记；默认关闭时不使用。 */
+    private val identityDigest = WifiNetworkIdentityDigest()
+    private val ownedNetworks = WifiOwnedNetworks()
+
     private val wifiConnector: CarWifiLink<N>?
         get() = link()
 
@@ -178,6 +186,98 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ): String = text(id, args)
 
     private fun currentNetworkToken(): T? = captureToken()
+
+    private fun identityRotationEnabled(): Boolean = CompatibilityPrefs.credentialIdentityRuntime
+
+    private fun wifiIdentityOf(wifi: Iap2SenderSession.WifiConfiguration): WifiNetworkIdentity? =
+        wifiNetworkIdentity(wifi.observation?.binding, wifi, identityDigest)
+
+    /**
+     * C2-3：入网前只清理本进程登记、且同一 SSID 下身份已变化的 App 自建系统配置。
+     *
+     * 返回清理前的系统已保存网络快照供新建登记使用；无 Shizuku、读不到列表或身份不完整时
+     * 返回 null 并继续入网——宁可不清理，也不按 SSID 猜测所有权。
+     */
+    private fun prepareOwnedNetworkForJoin(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        isCancelled: () -> Boolean,
+    ): List<SavedWifiNetwork>? {
+        if (!identityRotationEnabled()) return null
+        if (!shellWifiReady()) {
+            appendLog("WIFI: [身份] 无 Shizuku——跳过 App 自建网络身份清理（缓存/提示路径不受影响）")
+            return null
+        }
+        if (isCancelled()) return null
+        val present = savedNetworksForIdentity() ?: return null
+        val identity = wifiIdentityOf(wifi) ?: return present
+        val stale = ownedNetworks.staleFor(identity, present)
+        if (stale.isEmpty()) return present
+        appendLog("WIFI: [身份] 发现 ${stale.size} 个 App 自建的同 SSID 过期配置——只按 netId 清理")
+        var cleaned = 0
+        for (netId in stale) {
+            if (isCancelled()) break
+            val result = shell.exec("cmd wifi forget-network $netId", 5_000L)
+            if (result.ok) {
+                ownedNetworks.forget(netId)
+                cleaned++
+            } else {
+                appendLog("WIFI: [身份] 清理 App 自建过期网络失败（exit=${result.exitCode}）")
+            }
+        }
+        if (cleaned > 0) appendLog("WIFI: [身份] 已清理 $cleaned 个 App 自建过期网络")
+        return present
+    }
+
+    /** `connect-network` 成功后登记本次新建（或原地更新）的 App 自建 netId。 */
+    private fun recordCreatedNetworks(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        before: List<SavedWifiNetwork>?,
+    ) {
+        if (!identityRotationEnabled() || before == null) return
+        val identity = wifiIdentityOf(wifi) ?: return
+        val after = savedNetworksForIdentity() ?: return
+        val beforeIds = before.mapTo(HashSet()) { it.netId }
+        val created =
+            after
+                .filter { it.netId !in beforeIds && it.ssid == wifi.ssid }
+                .map { it.netId }
+                .distinct()
+        if (created.isNotEmpty()) {
+            created.forEach { ownedNetworks.record(it, identity) }
+            appendLog("WIFI: [身份] 已登记 App 自建 Wi-Fi 配置 ${created.size} 个（仅按 netId 清理）")
+            return
+        }
+        // connect-network 可能原地更新已有配置：只有当前 SSID 恰好只有一个已登记 netId 时才更新身份，
+        // 多个候选时留给下一次身份变化按 netId 清理，避免把用户网络归到 App 名下。
+        val owned = ownedNetworks.ownedIds(wifi.ssid, after)
+        if (owned.size == 1) {
+            ownedNetworks.record(owned.single(), identity)
+            appendLog("WIFI: [身份] 已更新 App 自建 Wi-Fi 配置身份（同 netId，仅按 netId 清理）")
+        }
+    }
+
+    private fun savedNetworksForIdentity(): List<SavedWifiNetwork>? {
+        val listing = shell.exec("cmd wifi list-networks", 5_000L)
+        if (!listing.ok) {
+            appendLog("WIFI: [身份] 无法读取系统已保存网络（exit=${listing.exitCode}）——跳过身份清理")
+            return null
+        }
+        return WifiSavedNetworks.networks(listing.output)
+    }
+
+    /**
+     * 实时网络身份与目标凭据冲突：只在 C2-3 实验开启且双方字段都可读时成立。
+     * 调用方必须先确认当前 SSID 与目标一致，避免把另一张 Wi-Fi 的信息套到目标上。
+     */
+    private fun liveIdentityConflicts(target: Iap2SenderSession.WifiConfiguration): Boolean {
+        if (!identityRotationEnabled()) return false
+        val probe = wifiConnector as? CarWifiLiveIdentityProbe ?: return false
+        val live = probe.currentWifiLinkIdentity() ?: return false
+        val targetChannel = target.channel.takeIf { it in 1..196 }
+        if (targetChannel != null && live.channel != null && targetChannel != live.channel) return true
+        val targetSecurity = target.securityType.takeIf { it in 0..4 }
+        return targetSecurity != null && live.securityTypes.isNotEmpty() && targetSecurity !in live.securityTypes
+    }
 
     private fun askWifiJoinChoice(
         spec: CarWifiDialogPrompt,
@@ -353,14 +453,23 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (!ensureWifiEnabledSilently(sleepFn, isCancelled)) return CarWifiLink.JoinResult.Unavailable
         if (isCancelled()) return CarWifiLink.JoinResult.Unavailable
         val current = liveWifiSsid()
-        if (current == wifi.ssid) {
+        val liveIdentityConflict = current == wifi.ssid && liveIdentityConflicts(wifi)
+        if (current == wifi.ssid && !liveIdentityConflict) {
             appendLog("WIFI: 手机已连在车机热点 \"${wifi.ssid}\"——直接建立网络通道并绑定")
         } else {
+            if (liveIdentityConflict) {
+                appendLog("WIFI: [身份] 当前同名网络的安全类型/频道与目标不符——不直接绑定，按本轮凭据重新加入")
+            }
+            if (wifi.securityType != 0 && wifi.passphrase.isEmpty()) {
+                appendLog("WIFI: 车机安全类型=${wifi.securityType} 但没有密码——不合成开放热点，转手动/当前网络核对")
+                return CarWifiLink.JoinResult.Unavailable
+            }
             ui.phase(t(R.string.sc_silent_join, wifi.ssid))
             appendLog(
                 ">>> 静默加入车机热点 \"${wifi.ssid}\"（cmd wifi connect-network，0 弹窗；" +
                     "当前 ${wifiForLog(current, "未连接")}）",
             )
+            val ownedBefore = prepareOwnedNetworkForJoin(wifi, isCancelled)
             // 命令把连接投给 WifiService 就返回，exit=0 不代表已连上 —— 必须轮询 SSID
             val result =
                 shell.exec(
@@ -374,7 +483,12 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 )
                 return CarWifiLink.JoinResult.Unavailable
             }
+            recordCreatedNetworks(wifi, ownedBefore)
             if (!waitForCarSsid(wifi.ssid, CAR_WIFI_JOIN_WAIT_MS, sleepFn, isCancelled)) {
+                return CarWifiLink.JoinResult.Unavailable
+            }
+            if (liveIdentityConflict && liveIdentityConflicts(wifi)) {
+                appendLog("WIFI: [身份] 重新加入后当前网络身份仍与目标不符——不绑定该网络")
                 return CarWifiLink.JoinResult.Unavailable
             }
         }
@@ -486,16 +600,20 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ): CarWifiLink.JoinResult<N> {
         val connector = wifiConnector ?: return CarWifiLink.JoinResult.Unavailable
         if (allowExistingSystemWifi && liveWifiMatches(wifi.ssid) == true) {
-            appendLog("WIFI: 系统已连接同一局域网 \"${wifi.ssid}\"——直接绑定现有 Wi-Fi，跳过加入请求")
-            val existing = bindExistingCarWifi(connector, wifi.ssid, sleepFn = sleepFn, isCancelled = isCancelled)
-            if (existing != null) {
-                boundCarSsid = wifi.ssid
-                ui.phase(t(R.string.sc_bound_existing))
-                reannounce(wifi.ssid, true, existing)
-                appendLog(">>> 现有 Wi-Fi 已绑定，ctrl 广播已重新注册，等待车机邀请")
-                return CarWifiLink.JoinResult.Joined(existing)
+            if (liveIdentityConflicts(wifi)) {
+                appendLog("WIFI: [身份] 当前同名网络的安全类型/频道与目标不符——不直接绑定现有连接")
+            } else {
+                appendLog("WIFI: 系统已连接同一局域网 \"${wifi.ssid}\"——直接绑定现有 Wi-Fi，跳过加入请求")
+                val existing = bindExistingCarWifi(connector, wifi.ssid, sleepFn = sleepFn, isCancelled = isCancelled)
+                if (existing != null) {
+                    boundCarSsid = wifi.ssid
+                    ui.phase(t(R.string.sc_bound_existing))
+                    reannounce(wifi.ssid, true, existing)
+                    appendLog(">>> 现有 Wi-Fi 已绑定，ctrl 广播已重新注册，等待车机邀请")
+                    return CarWifiLink.JoinResult.Joined(existing)
+                }
+                appendLog("WIFI: 检测到同一局域网，但现有 Wi-Fi 网络通道绑定失败——继续尝试专用网络")
             }
-            appendLog("WIFI: 检测到同一局域网，但现有 Wi-Fi 网络通道绑定失败——继续尝试专用网络")
         }
         ui.phase(t(R.string.sc_joining_no_data, wifi.ssid))
         appendLog(
@@ -588,20 +706,31 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             "WIFI: specifier 两窗均无回调——深度兜底 connect-network 直连 \"${wifi.ssid}\"" +
                 "（本轮窗口大概率已过，为下一轮占位）",
         )
-        val savedIds = savedNetworkIds(wifi.ssid)
+        if (wifi.securityType != 0 && wifi.passphrase.isEmpty()) {
+            appendLog("WIFI: 车机安全类型=${wifi.securityType} 但没有密码——不合成开放热点，跳过深度兜底")
+            return null
+        }
+        val ownedBefore = prepareOwnedNetworkForJoin(wifi, isCancelled)
+        val savedIds =
+            ownedBefore
+                ?.filter { it.ssid == wifi.ssid }
+                ?.map { it.netId }
+                ?.distinct()
+                ?: savedNetworkIds(wifi.ssid)
         val preExisting = savedIds == null || savedIds.isNotEmpty()
-        val security =
-            if (wifi.passphrase.isEmpty()) "open" else "wpa2 ${shellQuote(wifi.passphrase)}"
-        val r = shell.exec("cmd wifi connect-network ${shellQuote(wifi.ssid)} $security", 10_000L)
+        val r = shell.exec(WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType), 10_000L)
         if (!r.ok) {
             appendLog("WIFI: connect-network 失败（${r.output.take(80)}）")
             return null
         }
+        recordCreatedNetworks(wifi, ownedBefore)
         when {
             savedIds == null ->
                 appendLog("WIFI: 无法读取 \"${wifi.ssid}\" 的系统保存状态——为防误删，不作会话末清除")
             preExisting ->
                 appendLog("WIFI: \"${wifi.ssid}\" 此前已保存在系统（用户选过保留）——不作会话末清除")
+            identityRotationEnabled() ->
+                appendLog("WIFI: [身份] 新存配置仅按 netId 归属清理，不登记 SSID 级会话末清除")
             else -> {
                 shellFallbackCleanupSsid = wifi.ssid
                 appendLog("WIFI: connect-network 已执行（新存系统网络，已登记会话末自动清除）")
@@ -664,6 +793,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
      */
     fun promptForgetSavedNetworkIfAny(ssid: String) {
         if (!forgetPromptHandled.add(ssid)) return
+        if (identityRotationEnabled()) {
+            promptForgetOwnedNetworkIfAny(ssid)
+            return
+        }
         val ids = savedNetworkIds(ssid) ?: return
         if (ids.isEmpty()) return
         appendLog(
@@ -694,6 +827,44 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             false -> appendLog("WIFI: 用户选择保留系统保存的 \"$ssid\"——继续以应用专属网络连接")
 
             // 无人应答（UI 不在前台）：按「保留」处理，绝不在用户未确认时删网络
+            null -> appendLog("WIFI: 无人应答是否清除保存的网络——按保留处理（不改用户配置）")
+        }
+    }
+
+    /** C2-3：只删除本进程登记为 App 自建的 netId，用户保存的同名网络保持不动。 */
+    private fun promptForgetOwnedNetworkIfAny(ssid: String) {
+        val present = savedNetworksForIdentity() ?: return
+        val ids = ownedNetworks.ownedIds(ssid, present)
+        if (ids.isEmpty()) {
+            appendLog("WIFI: [身份] \"$ssid\" 的系统保存网络不属于本进程创建的配置——不删除用户网络")
+            return
+        }
+        appendLog("WIFI: [身份] 系统里已保存本进程创建的 \"$ssid\" 配置 ${ids.size} 个——询问用户是否清除")
+        val forget =
+            askWifiJoinChoice(
+                CarWifiDialogPrompt(
+                    title = t(R.string.sc_saved_title),
+                    message = t(R.string.sc_saved_body, ssid),
+                    positive = t(R.string.sc_saved_forget),
+                    negative = t(R.string.sc_saved_keep),
+                ),
+            )
+        if (connectCancelled) return
+        when (forget) {
+            true -> {
+                var cleaned = 0
+                ids.forEach { id ->
+                    val result = shell.exec("cmd wifi forget-network $id", 5_000L)
+                    if (result.ok) {
+                        ownedNetworks.forget(id)
+                        cleaned++
+                    }
+                }
+                appendLog("WIFI: [身份] 已按用户选择清除 $cleaned 个本进程创建的 \"$ssid\" 配置")
+            }
+
+            false -> appendLog("WIFI: 用户选择保留系统保存的 \"$ssid\"——继续以应用专属网络连接")
+
             null -> appendLog("WIFI: 无人应答是否清除保存的网络——按保留处理（不改用户配置）")
         }
     }
@@ -920,6 +1091,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             return
         }
         if (isCancelled()) return
+        if (wifi.securityType != 0 && wifi.passphrase.isEmpty()) {
+            appendLog("WIFI: 车机安全类型=${wifi.securityType} 但没有密码——不合成开放热点，转手动 WLAN 加入")
+            manualJoinCarWifi(wifi, isCancelled, sleepFn, awaitLatchFn)
+            return
+        }
         val choice =
             askWifiJoinChoice(
                 CarWifiDialogPrompt(
@@ -948,6 +1124,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 "经 Shizuku 自动切换到 \"${wifi.ssid}\"",
         )
         if (isCancelled()) return
+        val ownedBefore = prepareOwnedNetworkForJoin(wifi, isCancelled)
         val result =
             shell.exec(
                 WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType),
@@ -961,6 +1138,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             )
             return
         }
+        recordCreatedNetworks(wifi, ownedBefore)
         ui.phase(t(R.string.sc_joining_may_revert, wifi.ssid))
         appendLog("WIFI: connect-network 已发起（自动保存网络，等待切换…）")
         // 系统切换是异步的（断开当前网/扫描/关联/DHCP，2-10 秒）：轮询 SSID 确认。

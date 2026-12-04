@@ -19,6 +19,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+/** 当前已连接 Wi-Fi 的本地可读身份；字段未知时不参与身份比较。 */
+internal data class LiveWifiIdentity(
+    val securityTypes: Set<Int>,
+    val channel: Int?,
+)
+
+/** `CarWifiJoiner` 只通过这个窄端口读取实时 Wi-Fi 安全类型/频道（不新增 Android 依赖）。 */
+internal interface CarWifiLiveIdentityProbe {
+    fun currentWifiLinkIdentity(): LiveWifiIdentity?
+}
+
 /**
  * 用车机热点承载 CarPlay 流量。
  *
@@ -38,7 +49,8 @@ import java.util.concurrent.atomic.AtomicReference
 internal class WifiCarPlayConnector(
     private val context: Context,
     private val log: (String) -> Unit,
-) : CarWifiLink<Network> {
+) : CarWifiLink<Network>,
+    CarWifiLiveIdentityProbe {
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
@@ -250,6 +262,61 @@ internal class WifiCarPlayConnector(
                     if (network != target) return
                     val ssid = WifiIdentity.normalizeSsid((capabilities.transportInfo as? WifiInfo)?.ssid) ?: return
                     if (result.compareAndSet(null, ssid)) latch.countDown()
+                }
+            }
+        val request =
+            NetworkRequest
+                .Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+        return try {
+            connectivityManager.registerNetworkCallback(request, observer)
+            latch.await(1_000, TimeUnit.MILLISECONDS)
+            result.get()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { connectivityManager.unregisterNetworkCallback(observer) }
+        }
+    }
+
+    /**
+     * 读取当前 Wi-Fi 的安全类型候选与频道，供 C2-3 身份实验判断缓存是否已过期。
+     * 无定位权限或读不到时返回 null；绝不按不可读信息猜测网络身份。
+     */
+    override fun currentWifiLinkIdentity(): LiveWifiIdentity? {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+
+        fun isWifi(network: Network): Boolean =
+            runCatching {
+                connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }.getOrDefault(false)
+        val target =
+            chooseWifiNetworkTarget(binding.current(), connectivityManager.activeNetwork, ::isWifi)
+                ?: return null
+        val result = AtomicReference<LiveWifiIdentity?>(null)
+        val latch = CountDownLatch(1)
+        val observer =
+            object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    capabilities: NetworkCapabilities,
+                ) {
+                    if (network != target) return
+                    val info = capabilities.transportInfo as? WifiInfo ?: return
+                    val identity =
+                        LiveWifiIdentity(
+                            securityTypes = securityTypesOf(info.currentSecurityType),
+                            channel = channelForFrequency(info.frequency),
+                        )
+                    if (identity.securityTypes.isEmpty() && identity.channel == null) return
+                    if (result.compareAndSet(null, identity)) latch.countDown()
                 }
             }
         val request =
@@ -698,6 +765,32 @@ internal class WifiCarPlayConnector(
     }
 
     companion object {
+        /**
+         * Android `WifiInfo` 安全类型 → iAP2 0x5703 安全类型候选。
+         *
+         * PSK 可能同时代表 WPA2 与 WPA3 过渡（过渡 AP 的 ReportedSecurityType），无法区分时
+         * 返回两个候选，避免把 WPA3 过渡误判成另一张网络。未知类型返回空集合。
+         */
+        internal fun securityTypesOf(systemSecurityType: Int): Set<Int> =
+            when (systemSecurityType) {
+                WifiInfo.SECURITY_TYPE_OPEN -> setOf(0)
+                WifiInfo.SECURITY_TYPE_WEP -> setOf(1)
+                WifiInfo.SECURITY_TYPE_PSK -> setOf(2, 3)
+                WifiInfo.SECURITY_TYPE_SAE -> setOf(4)
+                else -> emptySet()
+            }
+
+        /** Wi-Fi 频率（MHz）→ 信道；未知/非标准返回 null。 */
+        internal fun channelForFrequency(mhz: Int): Int? =
+            when {
+                mhz == 2484 -> 14
+                mhz in 2412..2472 -> (mhz - 2407) / 5
+                mhz == 5935 -> 2
+                mhz in 5000..5895 -> (mhz - 5000) / 5
+                mhz in 5955..7115 -> (mhz - 5950) / 5
+                else -> null
+            }
+
         /** 仍在的绑定 Wi-Fi 优先；否则使用 active Wi-Fi，绝不从多个 Wi-Fi 回调里任取第一个。 */
         internal fun <T> chooseWifiNetworkTarget(
             bound: T?,

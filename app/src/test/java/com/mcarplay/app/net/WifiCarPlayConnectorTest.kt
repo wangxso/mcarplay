@@ -1,0 +1,44 @@
+package com.mcarplay.app.net
+
+import android.net.wifi.WifiInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * C2-3：实时 Wi-Fi 身份映射的纯函数测试。真正读取 `WifiInfo` 的路径仍需设备证据，
+ * 这里固定「什么算同一安全类型/信道」的判据，避免把 WPA3 过渡或未知字段误判成另一张网络。
+ */
+class WifiCarPlayConnectorTest {
+    @Test
+    fun mapsSystemSecurityTypesToKnownIap2Candidates() {
+        assertEquals(setOf(0), WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_OPEN))
+        assertEquals(setOf(1), WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_WEP))
+        assertEquals(
+            "PSK 可能同时是 WPA2 与 WPA3 过渡，不能单值判定",
+            setOf(2, 3),
+            WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_PSK),
+        )
+        assertEquals(setOf(4), WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_SAE))
+        assertTrue(WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_OWE).isEmpty())
+        assertTrue(WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_UNKNOWN).isEmpty())
+    }
+
+    @Test
+    fun mapsWifiFrequencyToChannelFor24And5And6Ghz() {
+        assertEquals(1, WifiCarPlayConnector.channelForFrequency(2412))
+        assertEquals(13, WifiCarPlayConnector.channelForFrequency(2472))
+        assertEquals(14, WifiCarPlayConnector.channelForFrequency(2484))
+        assertEquals(36, WifiCarPlayConnector.channelForFrequency(5180))
+        assertEquals(149, WifiCarPlayConnector.channelForFrequency(5745))
+        assertEquals(1, WifiCarPlayConnector.channelForFrequency(5955))
+        assertEquals(2, WifiCarPlayConnector.channelForFrequency(5935))
+    }
+
+    @Test
+    fun unknownOrNonStandardFrequenciesStayUnknown() {
+        assertEquals(null, WifiCarPlayConnector.channelForFrequency(0))
+        assertEquals(null, WifiCarPlayConnector.channelForFrequency(2400))
+        assertEquals(null, WifiCarPlayConnector.channelForFrequency(5900))
+    }
+}
