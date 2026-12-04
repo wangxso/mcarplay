@@ -1,7 +1,5 @@
 package com.mcarplay.app.net
 
-import java.net.InetAddress
-
 /**
  * 接收端地址候选的排序与判定（纯函数，单测覆盖）。
  *
@@ -51,13 +49,38 @@ object EndpointHosts {
      */
     fun hasUsable(addresses: List<String>): Boolean = candidates(addresses).isNotEmpty()
 
-    /** 规范化地址键：按 IP 字节而不是文本比较，压缩/展开与 scope 文本差异不影响。 */
+    /**
+     * 规范化地址键：只解析字面量 IPv4/IPv6，绝不调用 `InetAddress.getByName`（避免在
+     * 配对/回退线程上触发无界 DNS）。主机名、畸形点分/冒号文本返回 null。
+     */
     fun addressKey(host: String): String? {
         val base = stripScope(host.trim())
-        if (base.isEmpty() || (!isIpv4(base) && !isIpv6(base))) return null
-        return runCatching {
-            InetAddress.getByName(base).address.joinToString("") { "%02x".format(it) }
-        }.getOrNull()
+        val bytes = ipv4Bytes(base) ?: ipv6Bytes(base) ?: return null
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun ipv4Bytes(host: String): ByteArray? {
+        if (!isIpv4(host)) return null
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (index in parts.indices) {
+            val value = parts[index].toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+            bytes[index] = value.toByte()
+        }
+        return bytes
+    }
+
+    private fun ipv6Bytes(host: String): ByteArray? {
+        if (!isIpv6(host)) return null
+        val groups = expandIpv6(host) ?: return null
+        val bytes = ByteArray(16)
+        for (index in 0 until 8) {
+            val value = groups[index].toInt(16)
+            bytes[index * 2] = (value shr 8).toByte()
+            bytes[index * 2 + 1] = value.toByte()
+        }
+        return bytes
     }
 
     /** 两个地址文本是否指向同一 IP（忽略 scope 与 IPv6 压缩形式）。 */

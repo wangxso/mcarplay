@@ -98,12 +98,27 @@ class EndpointCandidateTest {
     }
 
     @Test
+    fun addressKeysUseLiteralParsingWithoutDnsForHostnamesOrMalformedText() {
+        assertNull(EndpointHosts.addressKey("receiver.local"))
+        assertNull(EndpointHosts.addressKey("does-not-resolve.invalid"))
+        assertNull(EndpointHosts.addressKey("10.0.0.2:7000"))
+        assertNull(EndpointHosts.addressKey("fe80::gg"))
+        assertNull(EndpointHosts.addressKey("10.0.0.256"))
+        assertNull(EndpointHosts.addressKey("10.0.0"))
+        assertEquals(EndpointHosts.addressKey("10.0.0.2"), EndpointHosts.addressKey("010.0.0.2"))
+        assertTrue(EndpointHosts.sameAddress("receiver.local", "receiver.local"))
+        assertFalse(EndpointHosts.sameAddress("receiver.local", "other.local"))
+        assertEquals(listOf("10.0.0.2"), EndpointHosts.raceCandidates(listOf("receiver.local", "10.0.0.2", "10.0.0.999")))
+    }
+
+    @Test
     fun identityComparesOnlyComparableMacNamespaces() {
         assertEquals(
             EndpointCandidateIdentityVerdict.MATCH,
             EndpointCandidateIdentity.verdict(
                 "AA:BB:CC:DD:EE:FF",
                 EndpointCandidateObservedIdentity(deviceId = "aa-bb-cc-dd-ee-ff", macAddress = null),
+                EndpointCandidateIdentitySource.WIFI,
             ),
         )
         assertEquals(
@@ -111,6 +126,7 @@ class EndpointCandidateTest {
             EndpointCandidateIdentity.verdict(
                 "AA:BB:CC:DD:EE:FF",
                 EndpointCandidateObservedIdentity(deviceId = "11:22:33:44:55:66", macAddress = "11-22-33-44-55-66"),
+                EndpointCandidateIdentitySource.WIFI,
             ),
         )
         assertEquals(
@@ -118,6 +134,7 @@ class EndpointCandidateTest {
             EndpointCandidateIdentity.verdict(
                 "5f2c8f8e-4d5a-4f0e-9f4a-123456789abc",
                 EndpointCandidateObservedIdentity(deviceId = "AA:BB:CC:DD:EE:FF", macAddress = null),
+                EndpointCandidateIdentitySource.UNKNOWN,
             ),
         )
         assertEquals(
@@ -125,6 +142,7 @@ class EndpointCandidateTest {
             EndpointCandidateIdentity.verdict(
                 "receiver-placeholder-id",
                 EndpointCandidateObservedIdentity(deviceId = "AA:BB:CC:DD:EE:FF", macAddress = null),
+                EndpointCandidateIdentitySource.UNKNOWN,
             ),
         )
         assertEquals(
@@ -132,6 +150,7 @@ class EndpointCandidateTest {
             EndpointCandidateIdentity.verdict(
                 DeviceIdentity.PLACEHOLDER_MAC,
                 EndpointCandidateObservedIdentity(deviceId = "AA:BB:CC:DD:EE:FF", macAddress = null),
+                EndpointCandidateIdentitySource.UNKNOWN,
             ),
         )
         assertEquals(
@@ -139,6 +158,7 @@ class EndpointCandidateTest {
             EndpointCandidateIdentity.verdict(
                 "AA:BB:CC:DD:EE:FF",
                 EndpointCandidateObservedIdentity(deviceId = "5f2c8f8e-4d5a-4f0e-9f4a-123456789abc", macAddress = null),
+                EndpointCandidateIdentitySource.WIFI,
             ),
         )
         assertEquals(
@@ -146,7 +166,57 @@ class EndpointCandidateTest {
             EndpointCandidateIdentity.verdict(
                 "AA:BB:CC:DD:EE:FF",
                 EndpointCandidateObservedIdentity(deviceId = "AA:BB:CC:DD:EE:FF", macAddress = null),
-                expectedIsTransportAddress = true,
+                EndpointCandidateIdentitySource.TRANSPORT,
+            ),
+        )
+    }
+
+    @Test
+    fun missingPeerIdentitySourceKeepsRaceOffAndVerdictUnknown() {
+        val plan =
+            EndpointCandidateRacePolicy.plan(
+                endpoint(listOf("10.0.0.2"), peerAddress = null),
+                enabled = true,
+            )
+        assertFalse(plan.raceable)
+        assertEquals("identity-source-unknown", plan.blockedReason)
+        assertEquals(
+            EndpointCandidateIdentityVerdict.UNKNOWN,
+            EndpointCandidateIdentity.verdict(
+                "AA:BB:CC:DD:EE:FF",
+                EndpointCandidateObservedIdentity(deviceId = "11:22:33:44:55:66", macAddress = null),
+                EndpointCandidateIdentitySource.UNKNOWN,
+            ),
+        )
+    }
+
+    @Test
+    fun wifiIdentityNeedsDistinctTransportPeerBeforeMismatchIsAllowed() {
+        val plan = EndpointCandidateRacePolicy.plan(endpoint(listOf("10.0.0.2")), enabled = true)
+        assertTrue(plan.raceable)
+        assertEquals(EndpointCandidateIdentitySource.WIFI, plan.candidates.single().identitySource)
+        assertEquals(
+            EndpointCandidateIdentityVerdict.MATCH,
+            EndpointCandidateIdentity.verdict(
+                "AA:BB:CC:DD:EE:FF",
+                EndpointCandidateObservedIdentity(deviceId = "aa-bb-cc-dd-ee-ff", macAddress = null),
+                EndpointCandidateIdentitySource.WIFI,
+            ),
+        )
+        assertEquals(
+            EndpointCandidateIdentityVerdict.MISMATCH,
+            EndpointCandidateIdentity.verdict(
+                "AA:BB:CC:DD:EE:FF",
+                EndpointCandidateObservedIdentity(deviceId = "11:22:33:44:55:66", macAddress = null),
+                EndpointCandidateIdentitySource.WIFI,
+            ),
+        )
+        assertEquals(
+            EndpointCandidateIdentityVerdict.UNKNOWN,
+            EndpointCandidateIdentity.verdict(
+                "AA:BB:CC:DD:EE:FF",
+                EndpointCandidateObservedIdentity(deviceId = "11:22:33:44:55:66", macAddress = null),
+                EndpointCandidateIdentitySource.TRANSPORT,
             ),
         )
     }
@@ -204,7 +274,7 @@ class EndpointCandidateTest {
     private fun endpoint(
         addresses: List<String>,
         deviceIdentifier: String? = "AA:BB:CC:DD:EE:FF",
-        peerAddress: String? = null,
+        peerAddress: String? = "11:22:33:44:55:66",
         port: Int = 7000,
     ): CarPlayEndpoint =
         CarPlayEndpoint(

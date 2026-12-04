@@ -312,6 +312,7 @@ internal class EndpointResolver(
                 advertisedFeatures = late.advertisedFeatures ?: fallback.advertisedFeatures,
                 wifiCredentialSource =
                     if (wifiFromFallback) fallback.wifiCredentialSource else late.wifiCredentialSource,
+                peerAddress = late.peerAddress ?: fallback.peerAddress,
                 receiverSignals =
                     if (late.receiverSignals == ReceiverProfile.Signals()) fallback.receiverSignals else late.receiverSignals,
             )

@@ -99,8 +99,14 @@ class EndpointCandidateProbeTest {
                     resolveCalls.incrementAndGet()
                     InetAddress.getByName(it)
                 },
-            ).start(EndpointCandidate(host = "fe80::1", port = 7000, expectedIdentity = "AA:BB:CC:DD:EE:FF"))
-                .connectAndVerify()
+            ).start(
+                EndpointCandidate(
+                    host = "fe80::1",
+                    port = 7000,
+                    expectedIdentity = "AA:BB:CC:DD:EE:FF",
+                    identitySource = EndpointCandidateIdentitySource.WIFI,
+                ),
+            ).connectAndVerify()
 
         assertTrue(outcome is EndpointCandidateOutcome.Failed)
         assertEquals("link-local-scope-missing", (outcome as EndpointCandidateOutcome.Failed).reason)
@@ -151,7 +157,17 @@ class EndpointCandidateProbeTest {
                 return
             }
         server.use {
-            val result = race(listOf(EndpointCandidate(host = "::1", port = server.port(), expectedIdentity = "AA:BB:CC:DD:EE:FF")))
+            val result =
+                race(
+                    listOf(
+                        EndpointCandidate(
+                            host = "::1",
+                            port = server.port(),
+                            expectedIdentity = "AA:BB:CC:DD:EE:FF",
+                            identitySource = EndpointCandidateIdentitySource.WIFI,
+                        ),
+                    ),
+                )
             val won = result as EndpointCandidateRaceResult.Won
             assertEquals("::1", won.candidate.host)
             assertNotNull(won.endpoint)
@@ -191,7 +207,13 @@ class EndpointCandidateProbeTest {
     private fun candidate(
         port: Int,
         expectedIdentity: String,
-    ): EndpointCandidate = EndpointCandidate(host = "127.0.0.1", port = port, expectedIdentity = expectedIdentity)
+    ): EndpointCandidate =
+        EndpointCandidate(
+            host = "127.0.0.1",
+            port = port,
+            expectedIdentity = expectedIdentity,
+            identitySource = EndpointCandidateIdentitySource.WIFI,
+        )
 
     private class InfoServer(
         private val identity: String,

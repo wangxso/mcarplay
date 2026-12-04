@@ -94,7 +94,7 @@ internal class EndpointCandidateProbeAttempt(
                     deviceId = identityText(info["deviceID"]),
                     macAddress = identityText(info["macAddress"]),
                 )
-            when (EndpointCandidateIdentity.verdict(candidate.expectedIdentity, observed)) {
+            when (EndpointCandidateIdentity.verdict(candidate.expectedIdentity, observed, candidate.identitySource)) {
                 EndpointCandidateIdentityVerdict.MATCH -> {
                     val endpoint = EndpointCandidateVerifiedEndpoint(candidate, resolved)
                     synchronized(this) {

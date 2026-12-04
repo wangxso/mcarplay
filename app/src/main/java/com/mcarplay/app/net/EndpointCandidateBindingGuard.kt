@@ -37,7 +37,7 @@ internal class EndpointCandidateBindingGuard private constructor(
             val manager =
                 context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                     ?: return null
-            return open(AndroidBindingSource(manager))
+            return open(AndroidEndpointCandidateBindingSource(manager))
         }
 
         internal fun open(source: EndpointCandidateBindingSource): EndpointCandidateBindingGuard? {
@@ -57,22 +57,22 @@ internal class EndpointCandidateBindingGuard private constructor(
             return EndpointCandidateBindingGuard(binding, interfaceName)
         }
     }
+}
 
-    private class AndroidBindingSource(
-        private val manager: ConnectivityManager,
-    ) : EndpointCandidateBindingSource {
-        override fun boundNetwork(): Any? = manager.boundNetworkForProcess
+internal class AndroidEndpointCandidateBindingSource(
+    private val manager: ConnectivityManager,
+) : EndpointCandidateBindingSource {
+    override fun boundNetwork(): Any? = manager.boundNetworkForProcess
 
-        override fun isWifi(network: Any): Boolean {
-            val wifi = network as? Network ?: return false
-            return runCatching {
-                manager.getNetworkCapabilities(wifi)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            }.getOrDefault(false)
-        }
-
-        override fun interfaceName(network: Any): String? =
-            (network as? Network)?.let { wifi ->
-                runCatching { manager.getLinkProperties(wifi)?.interfaceName }.getOrNull()
-            }
+    override fun isWifi(network: Any): Boolean {
+        val wifi = network as? Network ?: return false
+        return runCatching {
+            manager.getNetworkCapabilities(wifi)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }.getOrDefault(false)
     }
+
+    override fun interfaceName(network: Any): String? =
+        (network as? Network)?.let { wifi ->
+            runCatching { manager.getLinkProperties(wifi)?.interfaceName }.getOrNull()
+        }
 }
