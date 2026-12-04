@@ -12,6 +12,7 @@ import com.mcarplay.app.net.EndpointCandidateVerifiedEndpoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
@@ -168,6 +169,33 @@ class EndpointCandidateRaceReplayTest {
                     ),
             )
         assertEquals(setOf(rejected.host), result.confirmedWrongHosts())
+    }
+
+    @Test
+    fun runtimeWinnerWithoutEndpointStillReturnsOnlyRejectedHostsForFallback() {
+        val rejected = candidate("10.0.0.2")
+        val winner = candidate("10.0.0.3")
+        val result =
+            EndpointCandidateRace(clock = { 0L }, log = {}).run(
+                candidates = listOf(rejected, winner),
+                budgetMillis = 1_000,
+                isCancelled = { false },
+                isBindingValid = { true },
+                starter =
+                    EndpointCandidateStarter { target, report ->
+                        if (target == rejected) {
+                            report.report(EndpointCandidateOutcome.Rejected(target, "11:22:33:44:55:66", "identity-mismatch"))
+                            FakeHandle(null)
+                        } else {
+                            report.report(EndpointCandidateOutcome.Verified(target, "AA:BB:CC:DD:EE:FF", address()))
+                            FakeHandle(null)
+                        }
+                    },
+            )
+        val won = result as EndpointCandidateRaceResult.Won
+        assertEquals(winner, won.candidate)
+        assertNull(won.endpoint)
+        assertEquals(setOf(rejected.host), won.confirmedWrongHosts())
     }
 
     @Test
