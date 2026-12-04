@@ -38,11 +38,14 @@ internal class ConnectionSession(
         input: SessionTransitionInput,
         observedPhase: SessionPhase,
         observedActions: Set<SessionAction>,
-        round: Long = shadow.roundToken,
+        round: Long,
     ): SessionShadowObservation = shadow.observe(input, observedPhase, observedActions, round)
 
     /** Bounded, identifier-free telemetry; null when the same comparison already produced a line. */
     fun shadowTelemetry(observation: SessionShadowObservation): String? = shadow.telemetry(observation)
+
+    /** Release the seen-key reservation when the bounded FIFO rejects/drops the line. */
+    fun releaseShadowTelemetry(observation: SessionShadowObservation) = shadow.releaseTelemetry(observation)
 
     fun activateAttempt(
         input: AttemptInput,

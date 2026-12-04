@@ -160,8 +160,8 @@ import com.mcarplay.app.session.SessionPhase
 import com.mcarplay.app.session.SessionShadowObservation
 import com.mcarplay.app.session.SessionTransitionInput
 import com.mcarplay.app.session.SessionUiPort
+import com.mcarplay.app.session.ShadowTelemetryQueue
 import com.mcarplay.app.session.StreamPipeline
-import com.mcarplay.app.session.deliverShadowTelemetry
 import com.mcarplay.app.settings.DashboardMaps
 import com.mcarplay.app.settings.DisplayPrefs
 import com.mcarplay.app.settings.InternetNetwork
@@ -232,6 +232,9 @@ internal fun observedCtrlInviteAction(
             else -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
         }
     }
+
+/** Empty and placeholder SSIDs never represent a credential refresh; used by remember/replay facts. */
+internal fun endpointWifiRefreshApplicable(ssid: String): Boolean = ssid.isNotBlank() && ssid != SessionController.INVITED_WIFI_LABEL
 
 /**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
@@ -1062,6 +1065,9 @@ object SessionController {
     /** Phase 4a-1b：代理现有 scope、交接、client 槽与具名 BT 请求，不新增生命周期状态。 */
     private val connectionSession = ConnectionSession(attemptRegistry, handoffOwnership, currentClientSlot, bluetoothDetachRequests)
 
+    /** 有界单线程 FIFO：shadow telemetry 顺序投递，异常在 worker 内吞掉，不阻塞媒体/teardown。 */
+    private val shadowTelemetryQueue = ShadowTelemetryQueue(::appendLog)
+
     /** Phase 4a-2b：单轮事件通道装配、屏幕发送计划工厂与媒体启动编排器。 */
     private val attemptEventWiring = AttemptEventWiring()
     private val attemptScreenPlanFactory = AttemptScreenPlanFactory(environmentSampleMs = ENVIRONMENT_SAMPLE_MS)
@@ -1105,8 +1111,7 @@ object SessionController {
         observedActions: Set<SessionAction>,
         currentIdentity: SessionIdentity = sessionShadowIdentity(),
         phase: SessionPhase = sessionShadowPhase(),
-        round: Long = connectionSession.shadowRound(),
-        backgroundTelemetry: Boolean = false,
+        round: Long,
     ): SessionShadowObservation {
         val observation =
             connectionSession.observeShadow(
@@ -1119,27 +1124,24 @@ object SessionController {
                 observedActions,
                 round,
             )
-        publishShadowTelemetry(observation, backgroundTelemetry)
+        publishShadowTelemetry(observation)
         return observation
     }
 
     /**
-     * Telemetry is best-effort: the seen-key/cap decision is synchronous, but the file/logcat write either goes to the
-     * shared [Bg] pool (media callbacks, disconnect, endpoint rejects) or is wrapped so a throwing log listener cannot
-     * change session/teardown behavior. Each line still flows through the normal appendLog sink, which flushes the file.
+     * Telemetry is best-effort: the seen-key/cap decision is synchronous, then the line goes to the bounded single-thread
+     * FIFO. A rejected/full queue releases the seen-key reservation so a later observation can retry. A throwing sink is
+     * swallowed by the worker and can never change media/teardown behavior. Each line still flows through appendLog.
      */
-    private fun publishShadowTelemetry(
-        observation: SessionShadowObservation,
-        background: Boolean,
-    ) {
+    private fun publishShadowTelemetry(observation: SessionShadowObservation) {
         val line = connectionSession.shadowTelemetry(observation) ?: return
-        if (background) {
-            // 池拒绝/关闭也不能从观察路径抛回 teardown。
-            runCatching { Bg.run("shadow-telemetry") { appendLog(line) } }
-        } else {
-            deliverShadowTelemetry(line, ::appendLog)
+        if (!shadowTelemetryQueue.submit(line)) {
+            connectionSession.releaseShadowTelemetry(observation)
         }
     }
+
+    /** Explicit drain for tests/diagnostic shutdown; production teardown never waits on telemetry I/O. */
+    internal fun flushShadowTelemetry(timeoutMs: Long = 500L): Boolean = shadowTelemetryQueue.flush(timeoutMs)
 
     /** 会话级（跨轮次）取消信号：只由终态 disconnect 置位，新一轮 startConnection 换发新代次。 */
     private val sessionCancelSignal = SessionCancelSignal()
@@ -1200,10 +1202,15 @@ object SessionController {
             explicitStartScreenClaim.lease()
         }
 
-    /** 暂存端点必须连同创建它的显式启动租约一起回放，不能用投递时的新租约重新绑定。 */
+    /**
+     * 暂存端点必须连同创建它的显式启动租约、shadow round 与已发生的凭据刷新事实一起回放。
+     * round/refresh 是事件出生点事实：回放时不得读取当时的当前轮或重新猜测。
+     */
     private data class PendingCarPlayEndpoint(
         val endpoint: Iap2SenderSession.CarPlayEndpoint,
         val claimLease: ExplicitStartScreenClaim.Lease?,
+        val shadowRound: Long = 0L,
+        val credentialsRefreshed: Boolean = false,
     )
 
     /** 同槽回调可能乱序；claim 的 generation/attempt 比到达顺序更能代表端点新旧。 */
@@ -1227,13 +1234,18 @@ object SessionController {
                 )
         if (previousWins) {
             if (previousLease !== latestLease) explicitStartScreenClaim.cancel(latestLease)
-            return previous.copy(endpoint = preferEndpoint(previous.endpoint, latest.endpoint))
+            return previous.copy(
+                endpoint = preferEndpoint(previous.endpoint, latest.endpoint),
+                credentialsRefreshed = previous.credentialsRefreshed || latest.credentialsRefreshed,
+            )
         }
         val retainedLease = latestRetained ?: previousRetained
         if (previousLease !== retainedLease) explicitStartScreenClaim.cancel(previousLease)
         return PendingCarPlayEndpoint(
             endpoint = preferEndpoint(latest.endpoint, previous.endpoint),
             claimLease = retainedLease,
+            shadowRound = latest.shadowRound,
+            credentialsRefreshed = previous.credentialsRefreshed || latest.credentialsRefreshed,
         )
     }
 
@@ -1324,6 +1336,7 @@ object SessionController {
         observation: ReceiverObservation? = null,
         peerAddress: String? = null,
     ) {
+        val linkShadowRound = connectionSession.shadowRound()
         val phaseBeforeLinkLoss = sessionShadowPhase()
         val linkIdentity = sessionShadowIdentity(observation = observation)
         val lossAction = bluetoothDisconnectAction()
@@ -1342,6 +1355,7 @@ object SessionController {
                 observedActions = setOf(SessionAction.KEEP_WIFI_SESSION),
                 currentIdentity = linkIdentity,
                 phase = phaseBeforeLinkLoss,
+                round = linkShadowRound,
             )
             // 保留会话期间不能释放交接所有权。车机可能在 SETUP 后立即回连并重发
             // 0x4301，而 sessionStarting 仍被本轮占用；释放后会放行这个端点，
@@ -1370,6 +1384,7 @@ object SessionController {
                 observedActions = setOf(SessionAction.KEEP_WIFI_SESSION),
                 currentIdentity = linkIdentity,
                 phase = phaseBeforeLinkLoss,
+                round = linkShadowRound,
             )
             appendLog("WIFI: 蓝牙控制链路已断开——继续本轮 Wi-Fi 交接")
             return
@@ -1431,6 +1446,7 @@ object SessionController {
                 ),
             currentIdentity = linkIdentity,
             phase = phaseBeforeLinkLoss,
+            round = linkShadowRound,
         )
         if (ownedHandoffEnded) {
             appendLog(">>> 本轮蓝牙链路断开——释放「会话处理中」，等待车机重连端点接手")
@@ -1561,14 +1577,14 @@ object SessionController {
         }
     }
 
-    /** 0x4301 端点（含晚到）也要在进入配对前刷新目标+SSID 缓存。 */
-    private fun rememberEndpointWifi(endpoint: Iap2SenderSession.CarPlayEndpoint) {
-        if (endpoint.ssid.isBlank() || endpoint.ssid == INVITED_WIFI_LABEL) return
+    /** 0x4301 端点（含晚到）也要在进入配对前刷新目标+SSID 缓存。返回是否真的刷新了可用凭据。 */
+    private fun rememberEndpointWifi(endpoint: Iap2SenderSession.CarPlayEndpoint): Boolean {
+        if (!endpointWifiRefreshApplicable(endpoint.ssid)) return false
         // SSID 与密码成对替换：仅 SSID（KNOWN_SSID）时密码为 null，必须清掉上一轮，
         // 否则手动 WLAN 兜底按钮会把上一台车的密码复制给用户。
         val wifi = endpoint.accessoryWifiOrNull()
         carWifiState.remember(endpoint.ssid, wifi?.passphrase)
-        if (wifi == null) return
+        if (wifi == null) return true
         if (!wifiCredentialCache.rememberEndpoint(
                 wifiCacheBinding(endpoint.observation),
                 endpoint,
@@ -1576,6 +1592,7 @@ object SessionController {
         ) {
             appendLog("WIFI: 0x4301 完整凭据未进入缓存（目标实例或 SSID 不可用）——仅本轮内存使用")
         }
+        return true
     }
 
     /**
@@ -2334,7 +2351,6 @@ object SessionController {
             currentIdentity = identityBeforeDisconnect,
             phase = phaseBeforeDisconnect,
             round = disconnectRound,
-            backgroundTelemetry = true,
         )
         // 先读本轮 attempt：retireSession 后时间线仍保留结果，但这里尽早固定标识
         val autoAttempt = ConnectionDiagnostics.timeline.snapshot()?.id
@@ -2915,7 +2931,13 @@ object SessionController {
                     securityType = wifi.securityType,
                     wifiCredentialSource = WifiCredentialSource.ACCESSORY,
                 )
-            onCarPlayEndpoint(endpoint, "0x5703 晚到", claimLease = pending.claimLease)
+            onCarPlayEndpoint(
+                endpoint,
+                "0x5703 晚到",
+                claimLease = pending.claimLease,
+                shadowRound = pending.shadowRound,
+                credentialsRefreshed = endpointWifiRefreshApplicable(wifi.ssid),
+            )
         }
     }
 
@@ -3682,6 +3704,9 @@ object SessionController {
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         source: String,
     ) {
+        // 事件出生点捕获 round：即使回调在 disconnect/start 的 beginShadowRound 之后才 observe，
+        // 也必须带旧轮 token，不能覆盖新轮 coverage。
+        val lateShadowRound = connectionSession.shadowRound()
         val initialPhase = sessionShadowPhase()
         val initialIdentity = sessionShadowIdentity()
         val observationCurrent = ReceiverDetectionRuntime.isCurrent(endpoint.observation)
@@ -3699,6 +3724,7 @@ object SessionController {
                 phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
+                round = lateShadowRound,
             )
             return
         }
@@ -3716,12 +3742,14 @@ object SessionController {
                 phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
+                round = lateShadowRound,
             )
             appendLog(">>> [$source] 0x4301 晚到（已取消连接）——忽略")
             return
         }
         // 晚到端点即使只供当前 client 热更新，也要把完整配置留给下一轮仅 SSID 重连。
-        rememberEndpointWifi(endpoint)
+        // 返回值是出生点事实：空 SSID/占位标签不会误报 refresh。
+        val lateCredentialsRefreshed = rememberEndpointWifi(endpoint)
         if (endpoint.hasCompleteWifiCredentials) {
             endpoint.peerAddress?.let { handoffOwnership.setWifiPeer(endpoint.observation, it) }
         }
@@ -3730,7 +3758,7 @@ object SessionController {
                 endpoint,
                 observationCurrent = true,
                 cancelled = false,
-                refreshCredentials = true,
+                refreshCredentials = lateCredentialsRefreshed,
                 streaming = true,
                 samePairingSlot = false,
                 handoffBusyForPeer = false,
@@ -3739,6 +3767,7 @@ object SessionController {
                 phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
+                round = lateShadowRound,
             )
             appendLog(">>> [$source] 0x4301 晚到（推流中）——忽略冗余端点")
             return
@@ -3752,7 +3781,7 @@ object SessionController {
                 endpoint,
                 observationCurrent = false,
                 cancelled = false,
-                refreshCredentials = true,
+                refreshCredentials = lateCredentialsRefreshed,
                 streaming = false,
                 samePairingSlot = false,
                 handoffBusyForPeer = false,
@@ -3761,13 +3790,14 @@ object SessionController {
                 phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
+                round = lateShadowRound,
             )
             appendLog(">>> [$source] 0x4301 晚到（检测轮次已更替）——忽略")
             return
         }
         var pairingClient: AirPlayClient? = null
         if (pendingEndpointUpdate.routeIfActive(
-                PendingCarPlayEndpoint(endpoint, claimLease),
+                PendingCarPlayEndpoint(endpoint, claimLease, lateShadowRound, lateCredentialsRefreshed),
                 merge = ::mergePendingEndpoints,
             ) {
                 pairingClient =
@@ -3777,18 +3807,22 @@ object SessionController {
                         client.pairingInProgress &&
                             pendingEndpointUpdate.sameSlot(
                                 PendingCarPlayEndpoint(client.currentEndpoint, null),
-                                PendingCarPlayEndpoint(endpoint, claimLease),
+                                PendingCarPlayEndpoint(endpoint, claimLease, lateShadowRound, lateCredentialsRefreshed),
                             )
                     }
                 pairingClient != null
             }
         ) {
             val client = pairingClient
+            // 先释放不再需要的 claim，再异步观察；merge/queue 的副作用顺序保持原路径。
+            if (client != null) {
+                explicitStartScreenClaim.cancel(claimLease)
+            }
             observeEndpointShadow(
                 endpoint,
                 observationCurrent = true,
                 cancelled = false,
-                refreshCredentials = true,
+                refreshCredentials = lateCredentialsRefreshed,
                 streaming = false,
                 samePairingSlot = client != null,
                 handoffBusyForPeer = client == null,
@@ -3802,6 +3836,7 @@ object SessionController {
                 phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
+                round = lateShadowRound,
             )
             if (client != null) {
                 // 合并而非替换：0x4301 可能不带 IPv4（Audi MMI 9310 实测端点解析依赖
@@ -3815,7 +3850,6 @@ object SessionController {
                         ">>> [$source] 0x4301 晚到（配对进行中）——端点无变化，忽略"
                     },
                 )
-                explicitStartScreenClaim.cancel(claimLease)
             } else {
                 appendLog(">>> [$source] 0x4301 晚到（交接尚未创建配对客户端）——暂存，配对起步时采用")
             }
@@ -3823,11 +3857,13 @@ object SessionController {
         }
         // 用户已断开（BT 组件已停）时不得用晚到消息复活会话
         if (bluetoothClient?.isRunning != true && bluetoothServer?.isRunning != true) {
+            // retired 必须先取消 claim，再观察；避免慢 telemetry 延迟释放。
+            explicitStartScreenClaim.cancel(claimLease)
             observeEndpointShadow(
                 endpoint,
                 observationCurrent = true,
                 cancelled = false,
-                refreshCredentials = true,
+                refreshCredentials = lateCredentialsRefreshed,
                 streaming = false,
                 samePairingSlot = false,
                 handoffBusyForPeer = false,
@@ -3836,19 +3872,19 @@ object SessionController {
                 phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
+                round = lateShadowRound,
             )
             appendLog(">>> [$source] 0x4301 晚到（蓝牙链路已退役）——忽略")
-            explicitStartScreenClaim.cancel(claimLease)
             return
         }
         appendLog(">>> [$source] 0x4301 晚到（上一轮已结束）——按新端点重走一轮连接")
         // 生产入口 onCarPlayEndpoint 已按真实结果记录 ACCEPT/QUEUE/REJECT；这里不再二次观察同一端点。
-        // 本路径此前已 rememberEndpointWifi，因此把真实发生的凭据刷新事实传给最终观察。
         onCarPlayEndpoint(
             endpoint,
             "$source/0x4301 晚到",
             claimLease = claimLease,
-            credentialsRefreshed = true,
+            shadowRound = lateShadowRound,
+            credentialsRefreshed = lateCredentialsRefreshed,
         )
     }
 
@@ -3865,12 +3901,12 @@ object SessionController {
         phaseBefore: SessionPhase,
         observedPhase: SessionPhase,
         currentIdentity: SessionIdentity,
+        round: Long,
         late: Boolean = true,
         contextAvailable: Boolean = true,
         reconnectBlocked: Boolean = false,
         admissionRejected: Boolean = false,
         ownershipLost: Boolean = false,
-        backgroundTelemetry: Boolean = false,
     ) {
         val event =
             SessionEvent.EndpointObserved(
@@ -3904,8 +3940,9 @@ object SessionController {
                 ),
                 observedPhase,
                 observedActions,
+                round,
             )
-        publishShadowTelemetry(observation, backgroundTelemetry)
+        publishShadowTelemetry(observation)
     }
 
     /** 把交接期间暂存的晚到端点并入新建的客户端（建 client 与收到 0x4301 的竞态窗口）。 */
@@ -3959,6 +3996,8 @@ object SessionController {
                             pending.endpoint,
                             "0x4301 晚到（交接释放后唤醒）",
                             claimLease = pending.claimLease,
+                            shadowRound = pending.shadowRound,
+                            credentialsRefreshed = pending.credentialsRefreshed,
                         ) ||
                             handoffOwnership.owns(pending.endpoint.observation) ||
                             pendingStartSessionEndpoint.get()?.endpoint === pending.endpoint
@@ -4060,6 +4099,8 @@ object SessionController {
                         "$source/手动入网",
                         verifiedCurrentNetwork = confirmedNetwork,
                         claimLease = pending.claimLease,
+                        shadowRound = pending.shadowRound,
+                        credentialsRefreshed = pending.credentialsRefreshed,
                     )
                     return@run
                 }
@@ -4140,6 +4181,8 @@ object SessionController {
                             "$source/ctrl邀请晚到0x4301",
                             ownershipPreAcquired = true,
                             claimLease = late.claimLease,
+                            shadowRound = late.shadowRound,
+                            credentialsRefreshed = late.credentialsRefreshed,
                         )
                         transferred = true
                         return true
@@ -4163,6 +4206,8 @@ object SessionController {
                     verifiedCurrentNetwork = if (late == null) inviteNetwork else null,
                     requireCurrentBinding = late == null,
                     claimLease = if (late != null) late.claimLease else claimLease,
+                    shadowRound = late?.shadowRound ?: connectionSession.shadowRound(),
+                    credentialsRefreshed = late?.credentialsRefreshed ?: false,
                 )
                 transferred = true
                 return true
@@ -4364,6 +4409,7 @@ object SessionController {
                 observation = observation,
             )
         ctrlInviteEvidence = invite
+        val inviteShadowRound = connectionSession.shadowRound()
         val client = currentClient
         // 事件构造用的冻结快照；真正启动交接必须在执行分支重新读取 pendingNow。
         val pendingAtEvent = pendingStartSessionEndpoint.get()
@@ -4439,6 +4485,7 @@ object SessionController {
             observedActions = setOf(observedInviteAction),
             currentIdentity = identityAtInvite,
             phase = phaseAtInvite,
+            round = inviteShadowRound,
         )
     }
 
@@ -4655,9 +4702,11 @@ object SessionController {
         requireCurrentBinding: Boolean = false,
         claimLease: ExplicitStartScreenClaim.Lease? = claimLeaseForEndpoint(endpoint.observation),
         usb: UsbMediaEndpoint? = null,
+        shadowRound: Long = connectionSession.shadowRound(),
         credentialsRefreshed: Boolean = false,
     ): Boolean {
         val explicitStartScreenClaimLease = claimLease
+        val endpointShadowRound = shadowRound
         val phaseAtEndpoint = sessionShadowPhase()
         val identityAtEndpoint = sessionShadowIdentity()
 
@@ -4686,9 +4735,9 @@ object SessionController {
                 phaseBefore = phaseAtEndpoint,
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
+                round = endpointShadowRound,
                 late = false,
                 contextAvailable = false,
-                backgroundTelemetry = true,
             )
             return false
         }
@@ -4719,8 +4768,8 @@ object SessionController {
                     phaseBefore = phaseAtEndpoint,
                     observedPhase = phaseAtEndpoint,
                     currentIdentity = identityAtEndpoint,
+                    round = endpointShadowRound,
                     late = false,
-                    backgroundTelemetry = true,
                 )
                 return false
             }
@@ -4743,9 +4792,9 @@ object SessionController {
                 phaseBefore = phaseAtEndpoint,
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
+                round = endpointShadowRound,
                 late = false,
                 reconnectBlocked = true,
-                backgroundTelemetry = true,
             )
             return false
         }
@@ -4770,8 +4819,8 @@ object SessionController {
                 phaseBefore = phaseAtEndpoint,
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
+                round = endpointShadowRound,
                 late = false,
-                backgroundTelemetry = true,
             )
             return false
         }
@@ -4792,7 +4841,12 @@ object SessionController {
                                 false
                             } else {
                                 pendingEndpointUpdate.mergeOrPut(
-                                    PendingCarPlayEndpoint(endpoint, explicitStartScreenClaimLease),
+                                    PendingCarPlayEndpoint(
+                                        endpoint,
+                                        explicitStartScreenClaimLease,
+                                        endpointShadowRound,
+                                        credentialsRefreshed,
+                                    ),
                                     ::mergePendingEndpoints,
                                 )
                                 true
@@ -4818,8 +4872,8 @@ object SessionController {
                         phaseBefore = phaseAtEndpoint,
                         observedPhase = phaseAtEndpoint,
                         currentIdentity = identityAtEndpoint,
+                        round = endpointShadowRound,
                         late = false,
-                        backgroundTelemetry = true,
                     )
                     return true
                 }
@@ -4843,9 +4897,9 @@ object SessionController {
                         phaseBefore = phaseAtEndpoint,
                         observedPhase = phaseAtEndpoint,
                         currentIdentity = identityAtEndpoint,
+                        round = endpointShadowRound,
                         late = false,
                         admissionRejected = true,
-                        backgroundTelemetry = true,
                     )
                     return false
                 }
@@ -4867,9 +4921,9 @@ object SessionController {
                 phaseBefore = phaseAtEndpoint,
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
+                round = endpointShadowRound,
                 late = false,
                 ownershipLost = true,
-                backgroundTelemetry = true,
             )
             return false
         }
@@ -4933,7 +4987,7 @@ object SessionController {
         // WiFi——用户手动连上车机热点（密码车机设置可知，凯迪拉克 CT5 实测）后经确认
         // 可直接以该 SSID 合成端点走 mDNS/网关路径。
         if (endpoint.ssid.isEmpty()) {
-            val pending = PendingCarPlayEndpoint(endpoint, explicitStartScreenClaimLease)
+            val pending = PendingCarPlayEndpoint(endpoint, explicitStartScreenClaimLease, endpointShadowRound, credentialsRefreshed)
             pendingStartSessionEndpoint.set(pending)
             ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.BLUETOOTH)
             ConnectionDiagnostics.timeline.issue(diagnosticAttempt, DiagnosticCode.ENDPOINT_PENDING)
@@ -4956,6 +5010,7 @@ object SessionController {
                 phaseBefore = phaseAtEndpoint,
                 observedPhase = sessionShadowPhase(),
                 currentIdentity = identityAtEndpoint,
+                round = endpointShadowRound,
                 late = false,
                 refreshCredentials = credentialsRefreshed,
             )
@@ -4974,6 +5029,7 @@ object SessionController {
             phaseBefore = phaseAtEndpoint,
             observedPhase = sessionShadowPhase(),
             currentIdentity = identityAtEndpoint,
+            round = endpointShadowRound,
             late = false,
             refreshCredentials = credentialsRefreshed,
         )
@@ -5317,11 +5373,11 @@ object SessionController {
             )
 
         fun startPreparedAttempt(facts: AttemptRunFacts) {
+            // attempt 创建于 onCarPlayEndpoint；token 在该入口冻结，后台任务启动时不得重新读当前轮。
+            val attemptShadowRound = endpointShadowRound
             Bg.run("airplay-pairing") {
                 // 本轮自己的 client 身份：收尾时只读它，不能读 currentClient（重连后已指向新轮）。
                 var attemptClient: AirPlayClient? = null
-                // 本轮的 shadow token：收尾时即使新轮已 beginRound，AttemptEnded 也只属于旧轮。
-                val attemptShadowRound = connectionSession.shadowRound()
                 try {
                     val prepared = attemptRunner.prepare(attempt, facts)
                     if (prepared != null) {
@@ -5623,8 +5679,6 @@ object SessionController {
                                                             currentIdentity = identityAtMediaReady,
                                                             phase = phaseAtMediaReady,
                                                             round = mediaShadowRound,
-                                                            // 媒体回调不得同步写文件：telemetry 投递到 Bg，监听器异常由 Bg 隔离。
-                                                            backgroundTelemetry = true,
                                                         )
                                                         if (usb != null && usbMediaEndpoint === usb) {
                                                             val onMediaStarted = usbMediaStartedCallback
@@ -6081,6 +6135,8 @@ object SessionController {
                                         pending.endpoint,
                                         "0x4301 晚到（本轮收尾补投）",
                                         claimLease = pending.claimLease,
+                                        shadowRound = pending.shadowRound,
+                                        credentialsRefreshed = pending.credentialsRefreshed,
                                     )
                             } finally {
                                 explicitStartScreenClaimRetries.finish(admitted, lateRetryLease) { failedLeases ->
@@ -6179,6 +6235,8 @@ object SessionController {
                 "$source/交接失败晚到0x4301",
                 ownershipPreAcquired = true,
                 claimLease = late.claimLease,
+                shadowRound = late.shadowRound,
+                credentialsRefreshed = late.credentialsRefreshed,
             )
         } else {
             cancelJoinClaim(attempt)
@@ -6224,6 +6282,8 @@ object SessionController {
             "$source/手动入网晚到0x4301",
             ownershipPreAcquired = true,
             claimLease = late.claimLease,
+            shadowRound = late.shadowRound,
+            credentialsRefreshed = late.credentialsRefreshed,
         )
         return true
     }
