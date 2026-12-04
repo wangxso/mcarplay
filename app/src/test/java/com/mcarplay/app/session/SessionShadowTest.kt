@@ -47,6 +47,78 @@ class SessionShadowTest {
     }
 
     @Test
+    fun coverageStartsUnobservedThenDistinguishesMatchedAndDiverged() {
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 1)
+        val shadow = SessionShadow()
+        assertEquals(SessionShadowCoverage.UNOBSERVED, shadow.coverage())
+        assertEquals(null, shadow.latestObservation)
+
+        val matched =
+            shadow.observe(
+                SessionTransitionInput(
+                    phase = SessionPhase.STREAMING,
+                    currentIdentity = identity,
+                    event =
+                        SessionEvent.StartRequested(
+                            identity = identity,
+                            alreadyRunning = true,
+                            sessionStarting = false,
+                            teardownPending = false,
+                        ),
+                ),
+                observedPhase = SessionPhase.STREAMING,
+                observedActions = setOf(SessionAction.PRESERVE_RUNNING_SESSION),
+            )
+        assertEquals(SessionShadowCoverage.MATCHED, matched.coverage)
+        assertEquals(SessionShadowCoverage.MATCHED, shadow.coverage())
+        assertEquals(1L, shadow.comparisonCount)
+        assertEquals(0L, shadow.mismatchCount)
+
+        val diverged =
+            shadow.observe(
+                SessionTransitionInput(
+                    phase = SessionPhase.STREAMING,
+                    currentIdentity = identity,
+                    event = SessionEvent.MediaReady(SessionIdentity(scope = Any(), client = identity.client, generation = 1)),
+                ),
+                observedPhase = SessionPhase.STREAMING,
+                observedActions = setOf(SessionAction.MARK_MEDIA_READY),
+            )
+        assertEquals(SessionShadowCoverage.DIVERGED, diverged.coverage)
+        assertEquals(SessionShadowCoverage.DIVERGED, shadow.coverage())
+        assertEquals(1L, shadow.mismatchCount)
+    }
+
+    @Test
+    fun telemetryDescribesTheKnownLateFirstFrameDivergenceWithoutIdentifiersAndDeduplicates() {
+        val active = SessionIdentity(scope = Any(), client = Any(), generation = 9)
+        val shadow = SessionShadow()
+        val observation =
+            shadow.observe(
+                SessionTransitionInput(
+                    phase = SessionPhase.ESTABLISHING,
+                    currentIdentity = active,
+                    event = SessionEvent.MediaReady(SessionIdentity(scope = Any(), client = active.client, generation = 9)),
+                ),
+                observedPhase = SessionPhase.ESTABLISHING,
+                observedActions = setOf(SessionAction.MARK_MEDIA_READY),
+            )
+
+        val line = shadow.telemetry(observation)
+        checkNotNull(line)
+        assertTrue(line.contains("coverage=DIVERGED"))
+        assertTrue(line.contains("event=MediaReady"))
+        assertTrue(line.contains("branch=MEDIA_READY_STALE"))
+        assertTrue(line.contains("predictedActions=IGNORE_STALE_MEDIA_READY"))
+        assertTrue(line.contains("observedActions=MARK_MEDIA_READY"))
+        // 不含接收端地址/SSID/凭据等现场标识。
+        assertFalse(line.contains("@"))
+
+        // 同一对照只写一次，避免热路径重复噪音。
+        assertEquals(null, shadow.telemetry(observation))
+    }
+
+    @Test
     fun scopeAndClientUseReferenceIdentityAndGenerationUsesExactValue() {
         val scope = Any()
         val client = Any()

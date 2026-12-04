@@ -373,6 +373,272 @@ class SessionTransitionMatrixTest {
         assertEquals(setOf(SessionAction.BEGIN_STOP), disconnected.actions)
     }
 
+    @Test
+    fun startDeferredAndFreshStartHitTheirOwnBranches() {
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 41)
+        val deferred =
+            transition(
+                input(
+                    phase = SessionPhase.STOPPING,
+                    identity = identity,
+                    event =
+                        SessionEvent.StartRequested(
+                            identity = identity,
+                            alreadyRunning = false,
+                            sessionStarting = false,
+                            teardownPending = true,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.START_DEFERRED, deferred.branch)
+        assertEquals(SessionPhase.STOPPING, deferred.nextPhase)
+        assertEquals(setOf(SessionAction.DEFER_START_UNTIL_STOP_COMPLETES), deferred.actions)
+
+        val fresh =
+            transition(
+                input(
+                    phase = SessionPhase.IDLE,
+                    identity = identity,
+                    event =
+                        SessionEvent.StartRequested(
+                            identity = identity,
+                            alreadyRunning = false,
+                            sessionStarting = false,
+                            teardownPending = false,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.START_NEW, fresh.branch)
+        assertEquals(SessionPhase.LISTENING, fresh.nextPhase)
+        assertEquals(setOf(SessionAction.START_SESSION), fresh.actions)
+    }
+
+    @Test
+    fun cancelledLateEndpointIsIgnoredBeforeAnyCredentialRefresh() {
+        val cancelled =
+            transition(
+                input(
+                    event = endpoint(refreshCredentials = true, cancelled = true),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.ENDPOINT_CANCELLED, cancelled.branch)
+        assertEquals(setOf(SessionAction.IGNORE_CANCELLED_ENDPOINT), cancelled.actions)
+    }
+
+    @Test
+    fun linkCloseTeardownAndNonOwnerProduceTheSameIgnoreActionOnDistinctBranches() {
+        val identity = SessionIdentity(scope = Any(), observation = "obs-link")
+        val duringTeardown =
+            transition(
+                input(
+                    identity = identity,
+                    event =
+                        SessionEvent.SenderLinkClosed(
+                            identity = identity,
+                            keepNetworkByPolicy = false,
+                            wifiHandoffDetached = false,
+                            ownedHandoff = false,
+                            teardownPending = true,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.LINK_CLOSE_TEARDOWN, duringTeardown.branch)
+        assertEquals(setOf(SessionAction.IGNORE_NON_OWNER_LINK_CLOSE), duringTeardown.actions)
+
+        val nonOwner =
+            transition(
+                input(
+                    identity = identity,
+                    event =
+                        SessionEvent.SenderLinkClosed(
+                            identity = identity,
+                            keepNetworkByPolicy = false,
+                            wifiHandoffDetached = false,
+                            ownedHandoff = false,
+                            teardownPending = false,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.LINK_CLOSE_IGNORE_NON_OWNER, nonOwner.branch)
+        assertEquals(setOf(SessionAction.IGNORE_NON_OWNER_LINK_CLOSE), nonOwner.actions)
+    }
+
+    @Test
+    fun attemptEndFinishCancelledAndMissingClientIdentityStayAttributable() {
+        val scope = Any()
+        val client = Any()
+        val active = SessionIdentity(scope = scope, client = client, generation = 51)
+        val finish =
+            transition(
+                input(
+                    phase = SessionPhase.ESTABLISHING,
+                    identity = active,
+                    event =
+                        SessionEvent.AttemptEnded(
+                            identity = active,
+                            outcome = AttemptOutcome.OTHER_FAILURE,
+                            scopeActive = true,
+                            cancelled = false,
+                            recovered = false,
+                            pendingEndpoint = false,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.ATTEMPT_END_FINISH, finish.branch)
+        assertEquals(setOf(SessionAction.FINISH_CURRENT_ATTEMPT), finish.actions)
+
+        val guarded =
+            transition(
+                input(
+                    phase = SessionPhase.ESTABLISHING,
+                    identity = active,
+                    event =
+                        SessionEvent.AttemptEnded(
+                            identity = active,
+                            outcome = AttemptOutcome.OTHER_FAILURE,
+                            scopeActive = false,
+                            cancelled = true,
+                            recovered = false,
+                            pendingEndpoint = false,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.ATTEMPT_END_CANCELLED, guarded.branch)
+        assertEquals(setOf(SessionAction.FINISH_CURRENT_ATTEMPT), guarded.actions)
+
+        // 本轮从未产出 client：identityComplete=false 时只按 scope 归属，不把缺失 client 当成老轮。
+        val missingClient =
+            transition(
+                input(
+                    phase = SessionPhase.ESTABLISHING,
+                    identity = active,
+                    event =
+                        SessionEvent.AttemptEnded(
+                            identity = SessionIdentity(scope = scope, client = Any(), generation = 52),
+                            outcome = AttemptOutcome.OTHER_FAILURE,
+                            scopeActive = true,
+                            cancelled = false,
+                            recovered = false,
+                            pendingEndpoint = false,
+                            identityComplete = false,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.ATTEMPT_END_FINISH, missingClient.branch)
+        assertEquals(setOf(SessionAction.FINISH_CURRENT_ATTEMPT), missingClient.actions)
+
+        // 老 scope 即使 client 缺失也必须归老轮，不能误结束当前轮。
+        val oldScopeMissingClient =
+            transition(
+                input(
+                    phase = SessionPhase.ESTABLISHING,
+                    identity = active,
+                    event =
+                        SessionEvent.AttemptEnded(
+                            identity = SessionIdentity(scope = Any(), client = null, generation = null),
+                            outcome = AttemptOutcome.OTHER_FAILURE,
+                            scopeActive = true,
+                            cancelled = false,
+                            recovered = false,
+                            pendingEndpoint = false,
+                            identityComplete = false,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.ATTEMPT_END_OLD_SCOPE, oldScopeMissingClient.branch)
+        assertEquals(setOf(SessionAction.IGNORE_OLD_ATTEMPT_END), oldScopeMissingClient.actions)
+    }
+
+    @Test
+    fun ctrlInviteExceptionBranchesIncludingWifiHandoffHitTheirActions() {
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 61)
+
+        fun invite(
+            cancelled: Boolean = false,
+            disconnecting: Boolean = false,
+            sessionStarting: Boolean = false,
+            hasPendingEndpoint: Boolean = false,
+            hasClient: Boolean = true,
+            clientEnded: Boolean = false,
+            streaming: Boolean = false,
+            reconnectPolicyEnabled: Boolean = false,
+        ) = transition(
+            input(
+                phase = SessionPhase.ESTABLISHING,
+                identity = identity,
+                event =
+                    SessionEvent.CtrlInvite(
+                        identity = identity,
+                        cancelled = cancelled,
+                        disconnecting = disconnecting,
+                        sessionStarting = sessionStarting,
+                        hasPendingEndpoint = hasPendingEndpoint,
+                        hasClient = hasClient,
+                        clientEnded = clientEnded,
+                        streaming = streaming,
+                        reconnectPolicyEnabled = reconnectPolicyEnabled,
+                    ),
+            ),
+        )
+
+        // B-9：无 client 但有暂存端点 -> 真正执行邀请入网交接。
+        val wifiHandoff = invite(hasClient = false, hasPendingEndpoint = true)
+        assertEquals(SessionTransitionBranch.INVITE_START_WIFI_HANDOFF, wifiHandoff.branch)
+        assertEquals(setOf(SessionAction.START_INVITED_WIFI_HANDOFF), wifiHandoff.actions)
+
+        val unowned = invite(hasClient = false)
+        assertEquals(SessionTransitionBranch.INVITE_IGNORE_UNOWNED, unowned.branch)
+        assertEquals(setOf(SessionAction.IGNORE_UNOWNED_INVITE), unowned.actions)
+
+        val deferred = invite()
+        assertEquals(SessionTransitionBranch.INVITE_DEFER_TO_ATTEMPT, deferred.branch)
+        assertEquals(setOf(SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT), deferred.actions)
+
+        val started = invite(sessionStarting = true)
+        assertEquals(SessionTransitionBranch.INVITE_DEFER_TO_ATTEMPT, started.branch)
+        assertEquals(setOf(SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT), started.actions)
+
+        val reconnect = invite(clientEnded = true)
+        assertEquals(SessionTransitionBranch.INVITE_RECONNECT_ENDED, reconnect.branch)
+        assertEquals(setOf(SessionAction.RECONNECT_ENDED_SESSION), reconnect.actions)
+
+        val streamingPolicy = invite(streaming = true, reconnectPolicyEnabled = true)
+        assertEquals(SessionTransitionBranch.INVITE_STREAMING_POLICY, streamingPolicy.branch)
+        assertEquals(setOf(SessionAction.DELEGATE_STREAMING_INVITE_POLICY), streamingPolicy.actions)
+
+        val streamingPreserve = invite(streaming = true)
+        assertEquals(SessionTransitionBranch.INVITE_STREAMING_PRESERVE, streamingPreserve.branch)
+        assertEquals(setOf(SessionAction.PRESERVE_STREAMING_SESSION), streamingPreserve.actions)
+    }
+
+    @Test
+    fun disconnectWhileStoppingAndIdleActivityRecreationHitTheirBranches() {
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 71)
+        val alreadyStopping =
+            transition(
+                input(
+                    phase = SessionPhase.STOPPING,
+                    identity = identity,
+                    event = SessionEvent.DisconnectRequested(identity, alreadyStopping = true),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.DISCONNECT_ALREADY_STOPPING, alreadyStopping.branch)
+        assertEquals(setOf(SessionAction.PRESERVE_STOPPING_SESSION), alreadyStopping.actions)
+        assertEquals(SessionPhase.STOPPING, alreadyStopping.nextPhase)
+
+        val idleRecreate =
+            transition(
+                input(
+                    phase = SessionPhase.IDLE,
+                    identity = identity,
+                    event = SessionEvent.ActivityRecreated(identity),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.ACTIVITY_RECREATE_IDLE, idleRecreate.branch)
+        assertEquals(setOf(SessionAction.KEEP_IDLE_SESSION), idleRecreate.actions)
+        assertEquals(SessionPhase.IDLE, idleRecreate.nextPhase)
+    }
+
     private fun input(
         phase: SessionPhase = SessionPhase.ESTABLISHING,
         identity: SessionIdentity = SessionIdentity(),
