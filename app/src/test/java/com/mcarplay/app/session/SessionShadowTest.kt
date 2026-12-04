@@ -112,6 +112,7 @@ class SessionShadowTest {
 
         val line = shadow.telemetry(observation)
         checkNotNull(line)
+        assertTrue(line.contains("round="))
         assertTrue(line.contains("coverage=DIVERGED"))
         assertTrue(line.contains("event=MediaReady"))
         assertTrue(line.contains("branch=MEDIA_READY_STALE"))
@@ -191,6 +192,104 @@ class SessionShadowTest {
         assertNull(shadow.latestObservation)
         // 去重集合跨轮保留：同一 key 不因重置再次写日志。
         assertNull(shadow.telemetry(first))
+    }
+
+    @Test
+    fun olderRoundCallbackEmitsButCannotOverwriteCurrentRoundCoverage() {
+        val shadow = SessionShadow()
+        val firstRound = shadow.beginRound()
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 1)
+        val matched =
+            shadow.observe(
+                SessionTransitionInput(
+                    phase = SessionPhase.STREAMING,
+                    currentIdentity = identity,
+                    event =
+                        SessionEvent.StartRequested(
+                            identity = identity,
+                            alreadyRunning = true,
+                            sessionStarting = false,
+                            teardownPending = false,
+                        ),
+                ),
+                observedPhase = SessionPhase.STREAMING,
+                observedActions = setOf(SessionAction.PRESERVE_RUNNING_SESSION),
+                round = firstRound,
+            )
+        assertEquals(SessionShadowCoverage.MATCHED, shadow.coverage())
+        assertNotNull(shadow.telemetry(matched))
+
+        val secondRound = shadow.beginRound()
+        assertTrue(secondRound > firstRound)
+        assertEquals(SessionShadowCoverage.UNOBSERVED, shadow.coverage())
+
+        // 旧轮回调仍可产生 telemetry（带旧 round），但不得覆盖新轮 coverage。
+        val stale =
+            shadow.observe(
+                SessionTransitionInput(
+                    phase = SessionPhase.STREAMING,
+                    currentIdentity = identity,
+                    event = SessionEvent.MediaReady(SessionIdentity(scope = Any(), client = identity.client, generation = 1)),
+                ),
+                observedPhase = SessionPhase.STREAMING,
+                observedActions = setOf(SessionAction.MARK_MEDIA_READY),
+                round = firstRound,
+            )
+        assertEquals(SessionShadowCoverage.UNOBSERVED, shadow.coverage())
+        val staleLine = shadow.telemetry(stale)
+        assertNotNull(staleLine)
+        assertTrue(staleLine!!.contains("round=$firstRound"))
+
+        val current =
+            shadow.observe(
+                SessionTransitionInput(
+                    phase = SessionPhase.IDLE,
+                    currentIdentity = SessionIdentity(),
+                    event = SessionEvent.ActivityRecreated(SessionIdentity()),
+                ),
+                observedPhase = SessionPhase.IDLE,
+                observedActions = setOf(SessionAction.KEEP_IDLE_SESSION),
+                round = secondRound,
+            )
+        assertEquals(current, shadow.latestObservation)
+        assertEquals(SessionShadowCoverage.MATCHED, shadow.coverage())
+    }
+
+    @Test
+    fun roundTokensAreUniqueUnderConcurrentResetsAndResetCoverage() {
+        val shadow = SessionShadow()
+        val tokens = ConcurrentLinkedQueue<Long>()
+        val start = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(8)
+        try {
+            repeat(8) {
+                pool.execute {
+                    start.await()
+                    tokens.add(shadow.beginRound())
+                }
+            }
+            start.countDown()
+        } finally {
+            pool.shutdown()
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS))
+        }
+        assertEquals(8, tokens.size)
+        assertEquals(8, tokens.toSet().size)
+        assertEquals(SessionShadowCoverage.UNOBSERVED, shadow.coverage())
+        assertEquals(tokens.maxOrNull(), shadow.roundToken)
+    }
+
+    @Test
+    fun throwingTelemetrySinkIsIsolated() {
+        assertFalse(
+            deliverShadowTelemetry("SHADOW: test") {
+                throw IllegalStateException("listener failed")
+            },
+        )
+        assertFalse(deliverShadowTelemetry(null) { throw IllegalStateException("must not run") })
+        var delivered = false
+        assertTrue(deliverShadowTelemetry("SHADOW: test") { delivered = it.startsWith("SHADOW") })
+        assertTrue(delivered)
     }
 
     private fun observation(event: String): SessionShadowObservation =

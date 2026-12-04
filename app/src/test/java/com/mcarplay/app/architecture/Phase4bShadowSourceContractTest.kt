@@ -60,8 +60,8 @@ class Phase4bShadowSourceContractTest {
         val shadowTelem = functionBody(controller, "private fun observeSessionShadow(")
 
         // P1：观察结果经现有日志/诊断面输出，事件/phase/动作差异均在行内。
-        assertTrue(shadowTelem.contains("connectionSession.shadowTelemetry(observation)"))
-        assertTrue(shadowTelem.contains("appendLog"))
+        assertTrue(shadowTelem.contains("publishShadowTelemetry(observation, backgroundTelemetry)"))
+        assertTrue(shadowTelem.contains("connectionSession.observeShadow("))
         assertTrue(shadow.contains("fun describe()"))
         assertTrue(shadow.contains("MAX_TELEMETRY_LINES"))
         assertTrue(connectionSession.contains("fun shadowCoverage("))
@@ -74,7 +74,9 @@ class Phase4bShadowSourceContractTest {
         assertTrue(start.contains("var observedStartAction"))
         assertTrue(start.contains("SessionAction.PRESERVE_RUNNING_SESSION"))
         assertTrue(start.contains("SessionEvent.StartRequested"))
-        assertTrue(start.contains("resetShadowCoverage()"))
+        assertEquals(2, Regex("beginShadowRound\\(\\)").findAll(start).count())
+        assertTrue(start.contains("round = deferredRound"))
+        assertTrue(start.contains("round = startRound"))
         assertTrue(invite.contains("observedInviteAction"))
         assertTrue(invite.contains("SessionAction.START_INVITED_WIFI_HANDOFF"))
         assertTrue(invite.contains("ScreenOwnership") || controller.contains("screenOwnership.onStreamingInvite(client)"))
@@ -123,6 +125,25 @@ class Phase4bShadowSourceContractTest {
                 sessionStarting = false,
             )
         assertEquals(SessionAction.IGNORE_UNOWNED_INVITE, staleFrozenPending)
+
+        // stop guard 优先于 pending：disconnecting=true 时不得继续启动交接。
+        val stopGuardWins =
+            observedCtrlInviteAction(
+                hasClient = false,
+                clientEnded = false,
+                streaming = false,
+                reconnectPolicyEnabled = false,
+                pendingNowAvailable = true,
+                cancelled = false,
+                disconnecting = true,
+                sessionStarting = false,
+            )
+        assertEquals(SessionAction.CHECK_EXISTING_STOP_GUARDS, stopGuardWins)
+        val helperSource = controller.substringAfter("internal fun observedCtrlInviteAction(").substringBefore("\n}\n")
+        assertTrue(
+            "stop guard must be checked before pending",
+            helperSource.indexOf("disconnecting || cancelled") < helperSource.indexOf("pendingNowAvailable &&"),
+        )
 
         // 冻结事件与执行事实不同：必须输出 DIVERGED，不能用同一快照伪造 MATCHED。
         val identity = SessionIdentity(scope = Any(), client = Any(), generation = 1)
@@ -177,6 +198,64 @@ class Phase4bShadowSourceContractTest {
         assertTrue(admit.contains("SessionAction.ACCEPT_ENDPOINT"))
         assertTrue(admit.contains("return attemptRunner.joinWifi(attempt, ::startPreparedAttempt)"))
         assertFalse(late.contains("SessionAction.ACCEPT_ENDPOINT"))
+
+        // P2：迟到路径已 rememberEndpointWifi，ACCEPT 观察必须带 REFRESH；非迟到路径不得误报。
+        assertTrue(admit.contains("refreshCredentials = credentialsRefreshed"))
+        var acceptCursor = admit.indexOf("action = SessionAction.ACCEPT_ENDPOINT")
+        while (acceptCursor >= 0) {
+            val refreshCursor = admit.indexOf("refreshCredentials = credentialsRefreshed", acceptCursor)
+            assertTrue("ACCEPT observation must carry refresh fact", refreshCursor in (acceptCursor + 1)..(acceptCursor + 400))
+            acceptCursor = admit.indexOf("action = SessionAction.ACCEPT_ENDPOINT", acceptCursor + 1)
+        }
+        assertEquals(1, Regex("credentialsRefreshed = true").findAll(controller).count())
+        assertTrue(late.contains("credentialsRefreshed = true"))
+
+        // 早退先 cancel/release，再异步观察；慢日志/抛异常不能改变 teardown。
+        assertTrue(
+            admit.indexOf("explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)") <
+                admit.indexOf("observeEndpointShadow("),
+        )
+        assertTrue(admit.indexOf("rejectPreAcquired()") < admit.indexOf("observeEndpointShadow("))
+        assertTrue(admit.contains("backgroundTelemetry = true"))
+    }
+
+    @Test
+    fun mediaCallbackTelemetryIsAsynchronousAndRoundScoped() {
+        val firstFrame = functionBody(controller, "override fun onFirstVideoFrame()")
+        val publish = functionBody(controller, "private fun publishShadowTelemetry(")
+        assertTrue(firstFrame.contains("round = mediaShadowRound"))
+        assertTrue(firstFrame.contains("backgroundTelemetry = true"))
+        assertTrue(controller.contains("val mediaShadowRound = connectionSession.shadowRound()"))
+        // 后台投递 + sink 异常隔离；128/去重仍由 shadowTelemetry 同步决定。
+        assertTrue(publish.contains("Bg.run(\"shadow-telemetry\")") || publish.contains("Bg.run("))
+        assertTrue(publish.contains("runCatching { Bg.run("))
+        assertTrue(publish.contains("deliverShadowTelemetry"))
+        assertTrue(shadow.contains("MAX_TELEMETRY_LINES"))
+        assertTrue(shadow.contains("telemetryKeys.add(key)"))
+        assertTrue(shadow.contains("deliverShadowTelemetry"))
+    }
+
+    @Test
+    fun disconnectFreezesFactsThenClosesAndObservesAsynchronously() {
+        val disconnect = functionBody(controller, "fun disconnect(")
+        val block = disconnect.indexOf("handoffOwnership.blockNewHandoffs()")
+        val cancel = disconnect.indexOf("connectCancelled = true")
+        val terminal = disconnect.indexOf("explicitStartScreenClaim.terminalDisconnect()")
+        val observe = disconnect.indexOf("SessionEvent.DisconnectRequested")
+        assertTrue(block in 0 until observe)
+        assertTrue(cancel in 0 until observe)
+        assertTrue(terminal in 0 until observe)
+        assertTrue(disconnect.contains("beginShadowRound()"))
+        assertTrue(disconnect.contains("alreadyStopping = alreadyStopping"))
+        assertTrue(disconnect.contains("backgroundTelemetry = true"))
+    }
+
+    @Test
+    fun attemptEndCarriesTheRoundThatStartedIt() {
+        val attemptEnd = functionBody(controller, "fun startPreparedAttempt(facts: AttemptRunFacts)")
+        assertTrue(attemptEnd.contains("val attemptShadowRound = connectionSession.shadowRound()"))
+        assertTrue(attemptEnd.contains("round = attemptShadowRound"))
+        assertTrue(attemptEnd.contains("attemptClient?.connectionGeneration"))
     }
 
     @Test
@@ -302,6 +381,11 @@ class Phase4bShadowSourceContractTest {
                     listOf("PRESERVE_STOPPING_SESSION", "KEEP_IDLE_SESSION"),
                 ),
                 TestContract(
+                    "ctrlInviteStopGuardWinsOverPendingWhenDisconnecting",
+                    listOf("INVITE_STOP_GUARD"),
+                    listOf("CHECK_EXISTING_STOP_GUARDS"),
+                ),
+                TestContract(
                     "endpointEarlyExitsHitDistinctRejectBranchesWithTheirOwnActions",
                     listOf(
                         "ENDPOINT_NO_CONTEXT",
@@ -347,7 +431,7 @@ class Phase4bShadowSourceContractTest {
         listOf("Bg.run(", "disconnect(", "startConnection(", "client.stop(", "sender.stop(", "Socket(", "connect(")
             .forEach { forbidden -> assertFalse("shadow must not execute $forbidden", shadow.contains(forbidden)) }
         assertTrue(connectionSession.contains("fun observeShadow("))
-        assertTrue(connectionSession.contains("shadow.observe(input, observedPhase, observedActions)"))
+        assertTrue(connectionSession.contains("shadow.observe(input, observedPhase, observedActions, round)"))
     }
 
     @Test

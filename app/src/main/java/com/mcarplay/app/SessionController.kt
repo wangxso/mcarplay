@@ -161,6 +161,7 @@ import com.mcarplay.app.session.SessionShadowObservation
 import com.mcarplay.app.session.SessionTransitionInput
 import com.mcarplay.app.session.SessionUiPort
 import com.mcarplay.app.session.StreamPipeline
+import com.mcarplay.app.session.deliverShadowTelemetry
 import com.mcarplay.app.settings.DashboardMaps
 import com.mcarplay.app.settings.DisplayPrefs
 import com.mcarplay.app.settings.InternetNetwork
@@ -216,8 +217,9 @@ internal fun observedCtrlInviteAction(
 ): SessionAction =
     if (!hasClient) {
         when {
-            pendingNowAvailable && !cancelled && !sessionStarting -> SessionAction.START_INVITED_WIFI_HANDOFF
+            // 停止/取消优先于 pending：teardown 竞态下不得以“DIVERGED 只是 telemetry”为由继续启动新交接。
             disconnecting || cancelled -> SessionAction.CHECK_EXISTING_STOP_GUARDS
+            pendingNowAvailable && !sessionStarting -> SessionAction.START_INVITED_WIFI_HANDOFF
             sessionStarting -> SessionAction.DEFER_INVITE_TO_CURRENT_ATTEMPT
             else -> SessionAction.IGNORE_UNOWNED_INVITE
         }
@@ -1103,6 +1105,8 @@ object SessionController {
         observedActions: Set<SessionAction>,
         currentIdentity: SessionIdentity = sessionShadowIdentity(),
         phase: SessionPhase = sessionShadowPhase(),
+        round: Long = connectionSession.shadowRound(),
+        backgroundTelemetry: Boolean = false,
     ): SessionShadowObservation {
         val observation =
             connectionSession.observeShadow(
@@ -1113,9 +1117,28 @@ object SessionController {
                 ),
                 observedPhase,
                 observedActions,
+                round,
             )
-        connectionSession.shadowTelemetry(observation)?.let(::appendLog)
+        publishShadowTelemetry(observation, backgroundTelemetry)
         return observation
+    }
+
+    /**
+     * Telemetry is best-effort: the seen-key/cap decision is synchronous, but the file/logcat write either goes to the
+     * shared [Bg] pool (media callbacks, disconnect, endpoint rejects) or is wrapped so a throwing log listener cannot
+     * change session/teardown behavior. Each line still flows through the normal appendLog sink, which flushes the file.
+     */
+    private fun publishShadowTelemetry(
+        observation: SessionShadowObservation,
+        background: Boolean,
+    ) {
+        val line = connectionSession.shadowTelemetry(observation) ?: return
+        if (background) {
+            // 池拒绝/关闭也不能从观察路径抛回 teardown。
+            runCatching { Bg.run("shadow-telemetry") { appendLog(line) } }
+        } else {
+            deliverShadowTelemetry(line, ::appendLog)
+        }
     }
 
     /** 会话级（跨轮次）取消信号：只由终态 disconnect 置位，新一轮 startConnection 换发新代次。 */
@@ -2046,7 +2069,7 @@ object SessionController {
             )
         if (waitingForTeardown) {
             // 这一分支真实执行的是「等上一轮收尾」而不是启动；从现场记录，才能让 START_DEFERRED 可达。
-            connectionSession.resetShadowCoverage()
+            val deferredRound = connectionSession.beginShadowRound()
             observeSessionShadow(
                 event =
                     SessionEvent.StartRequested(
@@ -2059,6 +2082,7 @@ object SessionController {
                 observedActions = setOf(SessionAction.DEFER_START_UNTIL_STOP_COMPLETES),
                 currentIdentity = shadowIdentityBeforeStart,
                 phase = shadowPhaseBeforeStart,
+                round = deferredRound,
             )
             return true
         }
@@ -2069,7 +2093,7 @@ object SessionController {
         }
         val alreadyRunning = isSessionRunning()
         // 新一轮从 UNOBSERVED 开始；同轮重复 start 保留已有 coverage，避免把“已观测一致”洗掉。
-        if (!alreadyRunning) connectionSession.resetShadowCoverage()
+        val startRound = if (alreadyRunning) connectionSession.shadowRound() else connectionSession.beginShadowRound()
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
         if (!alreadyRunning) {
             val selectedSource = VideoSourcePrefs.get(context)
@@ -2191,6 +2215,7 @@ object SessionController {
             observedActions = setOf(observedStartAction),
             currentIdentity = shadowIdentityBeforeStart,
             phase = shadowPhaseBeforeStart,
+            round = startRound,
         )
         // 后台发布：start() 首次要向 Shizuku 解析真实蓝牙 MAC（shell），不能在主线程做
         Bg.run("ctrl-publish") { ctrlAdvertiser?.start() }
@@ -2269,24 +2294,8 @@ object SessionController {
         val identityBeforeDisconnect = sessionShadowIdentity()
         val phaseBeforeDisconnect = sessionShadowPhase()
         val alreadyStopping = disconnectCompletion != null
-        observeSessionShadow(
-            event =
-                SessionEvent.DisconnectRequested(
-                    identity = identityBeforeDisconnect,
-                    alreadyStopping = alreadyStopping,
-                ),
-            observedPhase = SessionPhase.STOPPING,
-            observedActions =
-                setOf(
-                    if (alreadyStopping) {
-                        SessionAction.PRESERVE_STOPPING_SESSION
-                    } else {
-                        SessionAction.BEGIN_STOP
-                    },
-                ),
-            currentIdentity = identityBeforeDisconnect,
-            phase = phaseBeforeDisconnect,
-        )
+        // disconnect 本身开始一个停止轮次；停止事件是该轮首个对照。旧轮迟到回调只带旧 token，不覆盖它。
+        val disconnectRound = connectionSession.beginShadowRound()
         if (reason == DiagnosticCode.USER_STOP) {
             AutoConnectRequests.cancelAll()?.let { cancelled ->
                 ConnectionDiagnostics.autoConnect(
@@ -2306,6 +2315,27 @@ object SessionController {
         genericReceiverIdentityWarningPeer = null
         synchronized(automaticClaimLeaseLock) { pendingAutomaticClaimLease.getAndSet(null) }
         explicitStartScreenClaim.terminalDisconnect()
+        // 关键入口（关闭交接、置取消、终止 claim）完成后再异步观察；观察异常/慢 I/O 不得改变 teardown 顺序。
+        observeSessionShadow(
+            event =
+                SessionEvent.DisconnectRequested(
+                    identity = identityBeforeDisconnect,
+                    alreadyStopping = alreadyStopping,
+                ),
+            observedPhase = SessionPhase.STOPPING,
+            observedActions =
+                setOf(
+                    if (alreadyStopping) {
+                        SessionAction.PRESERVE_STOPPING_SESSION
+                    } else {
+                        SessionAction.BEGIN_STOP
+                    },
+                ),
+            currentIdentity = identityBeforeDisconnect,
+            phase = phaseBeforeDisconnect,
+            round = disconnectRound,
+            backgroundTelemetry = true,
+        )
         // 先读本轮 attempt：retireSession 后时间线仍保留结果，但这里尽早固定标识
         val autoAttempt = ConnectionDiagnostics.timeline.snapshot()?.id
         if (reason == DiagnosticCode.USER_STOP) {
@@ -3813,7 +3843,13 @@ object SessionController {
         }
         appendLog(">>> [$source] 0x4301 晚到（上一轮已结束）——按新端点重走一轮连接")
         // 生产入口 onCarPlayEndpoint 已按真实结果记录 ACCEPT/QUEUE/REJECT；这里不再二次观察同一端点。
-        onCarPlayEndpoint(endpoint, "$source/0x4301 晚到", claimLease = claimLease)
+        // 本路径此前已 rememberEndpointWifi，因此把真实发生的凭据刷新事实传给最终观察。
+        onCarPlayEndpoint(
+            endpoint,
+            "$source/0x4301 晚到",
+            claimLease = claimLease,
+            credentialsRefreshed = true,
+        )
     }
 
     private fun observeEndpointShadow(
@@ -3834,6 +3870,7 @@ object SessionController {
         reconnectBlocked: Boolean = false,
         admissionRejected: Boolean = false,
         ownershipLost: Boolean = false,
+        backgroundTelemetry: Boolean = false,
     ) {
         val event =
             SessionEvent.EndpointObserved(
@@ -3868,7 +3905,7 @@ object SessionController {
                 observedPhase,
                 observedActions,
             )
-        connectionSession.shadowTelemetry(observation)?.let(::appendLog)
+        publishShadowTelemetry(observation, backgroundTelemetry)
     }
 
     /** 把交接期间暂存的晚到端点并入新建的客户端（建 client 与收到 0x4301 的竞态窗口）。 */
@@ -4618,6 +4655,7 @@ object SessionController {
         requireCurrentBinding: Boolean = false,
         claimLease: ExplicitStartScreenClaim.Lease? = claimLeaseForEndpoint(endpoint.observation),
         usb: UsbMediaEndpoint? = null,
+        credentialsRefreshed: Boolean = false,
     ): Boolean {
         val explicitStartScreenClaimLease = claimLease
         val phaseAtEndpoint = sessionShadowPhase()
@@ -4633,11 +4671,13 @@ object SessionController {
         }
         val context = appContext
         if (context == null) {
+            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
+            rejectPreAcquired()
             observeEndpointShadow(
                 endpoint,
                 observationCurrent = true,
                 cancelled = false,
-                refreshCredentials = false,
+                refreshCredentials = credentialsRefreshed,
                 streaming = false,
                 samePairingSlot = false,
                 handoffBusyForPeer = false,
@@ -4648,9 +4688,8 @@ object SessionController {
                 currentIdentity = identityAtEndpoint,
                 late = false,
                 contextAvailable = false,
+                backgroundTelemetry = true,
             )
-            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-            rejectPreAcquired()
             return false
         }
 
@@ -4665,11 +4704,13 @@ object SessionController {
         // 入口在构造 attempt scope 之前直查检测归属：过期端点不得触碰交接互斥。
         if (usb == null) {
             if (!ReceiverDetectionRuntime.isCurrent(endpoint.observation)) {
+                explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
+                rejectPreAcquired()
                 observeEndpointShadow(
                     endpoint,
                     observationCurrent = false,
                     cancelled = false,
-                    refreshCredentials = false,
+                    refreshCredentials = credentialsRefreshed,
                     streaming = false,
                     samePairingSlot = false,
                     handoffBusyForPeer = false,
@@ -4679,19 +4720,21 @@ object SessionController {
                     observedPhase = phaseAtEndpoint,
                     currentIdentity = identityAtEndpoint,
                     late = false,
+                    backgroundTelemetry = true,
                 )
-                explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-                rejectPreAcquired()
                 return false
             }
         }
         // 自动重连熔断中：车机回连的端点也忽略。手动连接会先清空熔断，不受影响。
         if (usb == null && reconnectAttribution.block(peerAddress) != null) {
+            appendLog(">>> [$source] 自动重连已暂停——忽略车机回连端点（手动连接可解除）")
+            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
+            rejectPreAcquired()
             observeEndpointShadow(
                 endpoint,
                 observationCurrent = true,
                 cancelled = false,
-                refreshCredentials = false,
+                refreshCredentials = credentialsRefreshed,
                 streaming = false,
                 samePairingSlot = false,
                 handoffBusyForPeer = false,
@@ -4702,10 +4745,8 @@ object SessionController {
                 currentIdentity = identityAtEndpoint,
                 late = false,
                 reconnectBlocked = true,
+                backgroundTelemetry = true,
             )
-            appendLog(">>> [$source] 自动重连已暂停——忽略车机回连端点（手动连接可解除）")
-            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-            rejectPreAcquired()
             return false
         }
         // 冗余端点防护：接收端控制器（DiPlay 实测）在我们配对推流后才完成既有的
@@ -4713,11 +4754,14 @@ object SessionController {
         // （编码器 stop 竞态 = 「连上后自动断开」循环的根因）。推流中的端点一律忽略；
         // 真断连时推流自行终止（isRunning=false），下一个端点自然接续重连。
         if (videoSender?.isRunning == true) {
+            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
+            rejectPreAcquired()
+            appendLog(">>> [$source] 会话推流中——忽略冗余端点（接收端周期重连的重复 0x4301）")
             observeEndpointShadow(
                 endpoint,
                 observationCurrent = true,
                 cancelled = false,
-                refreshCredentials = false,
+                refreshCredentials = credentialsRefreshed,
                 streaming = true,
                 samePairingSlot = false,
                 handoffBusyForPeer = false,
@@ -4727,10 +4771,8 @@ object SessionController {
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
                 late = false,
+                backgroundTelemetry = true,
             )
-            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-            rejectPreAcquired()
-            appendLog(">>> [$source] 会话推流中——忽略冗余端点（接收端周期重连的重复 0x4301）")
             return false
         }
         val wifiPeer = endpoint.peerAddress?.takeIf { endpoint.hasCompleteWifiCredentials }
@@ -4762,11 +4804,12 @@ object SessionController {
             when (admission) {
                 SessionHandoffOwnership.BeginResult.ACQUIRED -> Unit
                 SessionHandoffOwnership.BeginResult.RETAINED -> {
+                    appendLog(">>> [$source] 交接已被并发端点占用——端点已暂存，等待该轮释放")
                     observeEndpointShadow(
                         endpoint,
                         observationCurrent = true,
                         cancelled = false,
-                        refreshCredentials = false,
+                        refreshCredentials = credentialsRefreshed,
                         streaming = false,
                         samePairingSlot = false,
                         handoffBusyForPeer = true,
@@ -4776,16 +4819,22 @@ object SessionController {
                         observedPhase = phaseAtEndpoint,
                         currentIdentity = identityAtEndpoint,
                         late = false,
+                        backgroundTelemetry = true,
                     )
-                    appendLog(">>> [$source] 交接已被并发端点占用——端点已暂存，等待该轮释放")
                     return true
                 }
                 SessionHandoffOwnership.BeginResult.REJECTED -> {
+                    if (!matchesActivePeer(peerAddress)) {
+                        appendLog(">>> [$source] 端点属于其它车机，忽略")
+                    } else {
+                        appendLog(">>> [$source] 交接入口已关闭——忽略本次端点")
+                    }
+                    explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
                     observeEndpointShadow(
                         endpoint,
                         observationCurrent = true,
                         cancelled = false,
-                        refreshCredentials = false,
+                        refreshCredentials = credentialsRefreshed,
                         streaming = false,
                         samePairingSlot = false,
                         handoffBusyForPeer = false,
@@ -4796,23 +4845,20 @@ object SessionController {
                         currentIdentity = identityAtEndpoint,
                         late = false,
                         admissionRejected = true,
+                        backgroundTelemetry = true,
                     )
-                    if (!matchesActivePeer(peerAddress)) {
-                        appendLog(">>> [$source] 端点属于其它车机，忽略")
-                    } else {
-                        appendLog(">>> [$source] 交接入口已关闭——忽略本次端点")
-                    }
-                    explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
                     return false
                 }
             }
         }
         if (!handoffOwnership.owns(endpoint.observation)) {
+            appendLog(">>> [$source] 交接在获取后被断开流程释放——忽略本次端点")
+            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
             observeEndpointShadow(
                 endpoint,
                 observationCurrent = true,
                 cancelled = false,
-                refreshCredentials = false,
+                refreshCredentials = credentialsRefreshed,
                 streaming = false,
                 samePairingSlot = false,
                 handoffBusyForPeer = false,
@@ -4823,9 +4869,8 @@ object SessionController {
                 currentIdentity = identityAtEndpoint,
                 late = false,
                 ownershipLost = true,
+                backgroundTelemetry = true,
             )
-            appendLog(">>> [$source] 交接在获取后被断开流程释放——忽略本次端点")
-            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
             return false
         }
         explicitStartScreenClaim.adopt(explicitStartScreenClaimLease)
@@ -4903,7 +4948,6 @@ object SessionController {
                 endpoint,
                 observationCurrent = true,
                 cancelled = false,
-                refreshCredentials = false,
                 streaming = false,
                 samePairingSlot = false,
                 handoffBusyForPeer = false,
@@ -4913,6 +4957,7 @@ object SessionController {
                 observedPhase = sessionShadowPhase(),
                 currentIdentity = identityAtEndpoint,
                 late = false,
+                refreshCredentials = credentialsRefreshed,
             )
             watchForPendingStartSession(pending, source)
             return true
@@ -4921,7 +4966,6 @@ object SessionController {
             endpoint,
             observationCurrent = true,
             cancelled = false,
-            refreshCredentials = false,
             streaming = false,
             samePairingSlot = false,
             handoffBusyForPeer = false,
@@ -4931,6 +4975,7 @@ object SessionController {
             observedPhase = sessionShadowPhase(),
             currentIdentity = identityAtEndpoint,
             late = false,
+            refreshCredentials = credentialsRefreshed,
         )
         when (endpoint.wifiCredentialSource) {
             WifiCredentialSource.ACCESSORY -> {
@@ -5275,6 +5320,8 @@ object SessionController {
             Bg.run("airplay-pairing") {
                 // 本轮自己的 client 身份：收尾时只读它，不能读 currentClient（重连后已指向新轮）。
                 var attemptClient: AirPlayClient? = null
+                // 本轮的 shadow token：收尾时即使新轮已 beginRound，AttemptEnded 也只属于旧轮。
+                val attemptShadowRound = connectionSession.shadowRound()
                 try {
                     val prepared = attemptRunner.prepare(attempt, facts)
                     if (prepared != null) {
@@ -5507,6 +5554,7 @@ object SessionController {
                                         val fps = appContext?.let(DisplayPrefs::fps) ?: 30
                                         val defaultRouteLogged = AtomicBoolean(false)
                                         val mediaConnectionGeneration = client.connectionGeneration
+                                        val mediaShadowRound = connectionSession.shadowRound()
                                         return attemptScreenPlanFactory.build(
                                             attempt = attempt,
                                             client = client,
@@ -5574,6 +5622,9 @@ object SessionController {
                                                             observedActions = setOf(SessionAction.MARK_MEDIA_READY),
                                                             currentIdentity = identityAtMediaReady,
                                                             phase = phaseAtMediaReady,
+                                                            round = mediaShadowRound,
+                                                            // 媒体回调不得同步写文件：telemetry 投递到 Bg，监听器异常由 Bg 隔离。
+                                                            backgroundTelemetry = true,
                                                         )
                                                         if (usb != null && usbMediaEndpoint === usb) {
                                                             val onMediaStarted = usbMediaStartedCallback
@@ -6015,6 +6066,7 @@ object SessionController {
                         observedActions = attemptEndActions,
                         currentIdentity = currentIdentityAtEnd,
                         phase = phaseAtEnd,
+                        round = attemptShadowRound,
                     )
                     // 收尾竞态：晚到 0x4301 若恰好在「配对已失败、互斥尚未释放」的
                     // 窗口内到达，会被暂存但没人消费。此处补投一次——车机等 15s
