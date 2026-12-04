@@ -218,6 +218,44 @@ class StreamPipelineProjectionControlPlaneTest {
     }
 
     @Test
+    fun controllerSourceContractPinsProductionWiringOrder() {
+        val controller = SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText()
+        val wiringStart = controller.indexOf("attemptEventWiring.wire(")
+        val wiringEnd = controller.indexOf("override fun onRecordUnconfirmed(", wiringStart)
+        assertTrue(wiringStart >= 0 && wiringEnd > wiringStart)
+        val wiring = controller.substring(wiringStart, wiringEnd)
+        val sessionAt = wiring.indexOf("currentCarLifeSession?.let")
+        val sourceAt = wiring.indexOf("projectionControls.currentSource()?.takeIf")
+        val touchAt = wiring.indexOf("carLife.sendTouch(x, y, down)")
+        val hardKeyAt = wiring.indexOf("carLife.sendHardKey(keyCode)")
+        assertTrue("生产适配器必须先取 formal session", sessionAt >= 0)
+        assertTrue("生产适配器必须再取当前 source 并复核 session", sourceAt > sessionAt)
+        assertTrue("触摸必须经捕获的当前 source", touchAt > sourceAt)
+        assertTrue("硬键必须经捕获的当前 source", hardKeyAt > sourceAt)
+
+        val armStart = controller.indexOf("private fun armAutoPlayBehavior(")
+        val armEnd = controller.indexOf("private fun awaitMediaPcm(", armStart)
+        assertTrue(armStart >= 0 && armEnd > armStart)
+        val arm = controller.substring(armStart, armEnd)
+        val currentGuardAt = arm.indexOf("projectionControls.currentSource() !== source")
+        val mediaStartAt = arm.indexOf("sendMediaStartIfCurrent(source)")
+        val awaitAt = arm.indexOf("awaitMediaPcm(source")
+        assertTrue("自动起播必须先判当前轮 source", currentGuardAt >= 0 && currentGuardAt < mediaStartAt)
+        assertTrue("MEDIA_START 必须先于等待媒体 PCM", mediaStartAt in 0 until awaitAt)
+
+        val claimAt = controller.indexOf("val claimed = streamPipeline.claim(")
+        val nightAt = controller.indexOf("applyClaimNightMode(receiverNightMode, projectionControls)", claimAt)
+        assertTrue("claim 必须先于初始夜间应用", claimAt >= 0 && nightAt > claimAt)
+        val initialStart = controller.indexOf("override fun onInitialNightMode(")
+        val initialEnd = controller.indexOf("override fun onPreparedCredentials(", initialStart)
+        assertTrue(initialStart >= 0 && initialEnd > initialStart)
+        assertFalse(
+            "初始夜间只记录，不得在 claim 前误发旧 source",
+            controller.substring(initialStart, initialEnd).contains("setNightMode"),
+        )
+    }
+
+    @Test
     fun controllerControlPlaneIsWiredToProjectionSource() {
         val controller = SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText()
         assertTrue("媒体/导航硬键必须走当前源门面", controller.contains("projectionControls.sendHardKey("))
