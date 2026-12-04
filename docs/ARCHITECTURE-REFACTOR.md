@@ -624,20 +624,42 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   不到旧源，命令仍同步返回。`StreamPipelineProjectionControlPlaneTest` 覆盖要帧恰好一次、
   触控、硬键、初始夜间 claim、Siri/VR 适配、HARD_KEY_MEDIA_START 当前源守卫与旧源隔离。
   初始夜间与 MEDIA_START 有生产 helper 行为测试；Siri/VR 由 `AttemptEventWiring` 行为测试
-  覆盖，SessionController 的 source 适配绑定由源码契约断言兜底。握手、字节序、心跳、
-  媒体时序和接收端策略未改。
-- 回滚边界：候选链为 `9ad6aa3 → d2264e3 → c4268be → 046f264 → 2f5074b`；本轮复审提交只改
-  文档、测试证据与控制面等价 helper（`applyClaimNightMode`/`sendMediaStartIfCurrent`），
-  不改变已授权控制面行为。单撤 `2f5074b` 只撤回初始夜间模式接线，单撤 `046f264` 只撤回控制面源路由，
-  两者都保留 `c4268be` 的 P1/PTS 修复，不会重新引入旧回归；只有撤回 `c4268be` 或整条候选链
-  才会重新引入 P1/PTS 回归，因此整项回滚必须撤回整链或对 squash 提交整体回退。若只撤回生产
-  CarWith 接线而保留模拟源，必须保留 `media/*`、`SimulatedCarWithMediaSource` 与共享消费测试
-  资产作为独立边界，且不得称为 #205 完整回滚。
+  覆盖。`controllerSourceContractPinsProductionWiringOrder` 只钉住 SessionController 的源码
+  顺序/适配器形状（claim→初始夜间、armAutoPlay 守卫→发键、currentCarLife 绑定），属于源码
+  契约而非运行行为证据；生产 claim 顺序、armAutoPlay 调用点和 currentCarLife 适配器仍未由
+  SessionController 级运行测试覆盖。握手、字节序、心跳、媒体时序和接收端策略未改。
+- 回滚边界（按提交）：
+  1. `9ad6aa3`：`ProjectionSource`/`ProjectionOutput`/`SourceAudioEvent` 契约与 CarWith/模拟源接入；
+  2. `d2264e3`：生产与模拟源共享 `ProjectionMediaOutput`，引入当前输出/源绑定；
+  3. `c4268be`：P1 未发布/恢复窗口音频与返回车机回退、P2 亚秒 PTS 与共享消费引用保留；
+  4. `046f264`：控制面要帧/触控/硬键/夜间/Siri 迁移到当前 source，并把初始夜间改为 claim 后应用；
+  5. `2f5074b`：仅四行控制面测试断言（初始夜间 helper 契约），不改生产逻辑；
+  6. `0531e98`：`applyClaimNightMode`/`sendMediaStartIfCurrent` helper、整链 E2E 与控制面测试；
+  7. `93edeac`：仅文档。
+  只撤前五笔而保留 `0531e98` 会让测试引用已删除的 `ProjectionSource`/`currentFormalSource`/helper
+  而无法编译；完整回滚必须包含 `0531e98` 和 `93edeac`，或对 squash 后的提交整体回退。单撤
+  `046f264` 会同时撤控制面源路由与初始夜间 claim 后应用；单撤 `2f5074b` 只撤四行测试断言。
+  `sendMediaStartIfCurrent` 是有意的当前源守卫行为收窄：旧轮竞态下从“向旧 source 发送”变为
+  “不发送”。完整七提交回滚是特性回滚并移除共享输出，不应误写成同一 P1/PTS 缺陷重新引入。
+  若只撤回生产 CarWith 接线而保留模拟源，必须保留 `media/*`、`SimulatedCarWithMediaSource` 与
+  共享消费测试资产作为独立边界，且不得称为 #205 完整回滚。
 - 状态：离线 E2E、JVM 集成、单元与控制面测试已完成；
   `EndToEndVirtualCarPlayTest.endToEndStreamPipelineClaimReconnectCancelWithVirtualReceiver`
   已从 `claim` 经 `publishOutput`、真实消费/发送端和虚拟接收端覆盖首帧、PCM、控制面、
-  重连、旧轮隔离与取消清理。同一候选的 L3 首帧、音画同步、触控、原车恢复、取消清理仍待
-  实车复核，控制面迁移也未经实车验证；L3 前不得据此宣称实车支持。
+  回原车暂停/重建恢复、重连、旧轮隔离与取消清理。该 E2E 是 pipeline 级证据：使用真实
+  client modes 的 `phoneOwnsScreen`，但 sender plan、`RoundSlots`/`RoundActions` 为测试装配；
+  逐轮新建 `AudioSender`/`CarLifeAudioBridge` 并验证初始化/退役，旧轮音频在新轮 pacer 停止后
+  对虚拟接收端包数做负向断言。生产 `AttemptScreenPlanFactory` 计划策略、`SessionController`
+  编排装配和 L3 行为仍由独立测试或待验覆盖。同一候选的 L3 首帧、音画同步、触控、原车恢复、
+  取消清理仍待实车复核，控制面迁移也未经实车验证；L3 前不得据此宣称实车支持。
+- PR 审计与授权（2026-12-04）：协调者在本轮任务中明确授权在 #205 旧 YAML `allowed_files`
+  之外修改 `SessionController.kt` 与 `AttemptScreenPlanFactory.kt`；这是实际任务授权，不是
+  GitHub 批准。相对 `21b29b6` 的可观察变化：新增投影源契约与共享输出；P1 未发布/恢复窗口
+  音频与返回车机不再因 `output==null` 丢失；P2 共享消费保留亚秒 PTS 与引用；控制面要帧、
+  触控、硬键、日夜（初始改为 claim 后应用）和 Siri 改经当前 `ProjectionSource`；
+  `sendMediaStartIfCurrent` 在旧轮竞态下不发送而非误发旧源。握手、字节序、心跳、媒体时序、
+  接收端策略与 #197 Remote USB 尾部未改。L3 例外边界：同一候选的首帧、音画同步、触控、
+  原车恢复、取消清理仍无真机/台架证据，保持 Draft，不得宣称 Ready 或实车支持。
 - #201 集成：本候选相对 `21b29b6` 的 `SessionController` 差异是控制面源路由；若 #201
   （`f31b558`，R4b shadow）先合入，rebase 时保留其 `observeSessionShadow` 观察点，只把旧
   CarLifeSession 控制调用替换为 `projectionControls`/当前 source，不改握手、字节序、心跳和
