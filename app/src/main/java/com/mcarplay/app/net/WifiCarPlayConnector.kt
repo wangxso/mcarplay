@@ -289,7 +289,12 @@ internal class WifiCarPlayConnector(
      * 无定位权限或读不到时返回 null；绝不按不可读信息猜测网络身份。
      */
     override fun currentWifiLinkIdentity(): LiveWifiIdentity? {
-        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        if (context.checkPermission(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                android.os.Process.myPid(),
+                android.os.Process.myUid(),
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
             return null
         }
 

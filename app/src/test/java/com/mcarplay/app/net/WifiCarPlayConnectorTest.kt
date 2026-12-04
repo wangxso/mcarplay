@@ -1,9 +1,16 @@
 package com.mcarplay.app.net
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.net.wifi.WifiInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 
 /**
  * C2-3：实时 Wi-Fi 身份映射的纯函数测试。真正读取 `WifiInfo` 的路径仍需设备证据，
@@ -46,5 +53,34 @@ class WifiCarPlayConnectorTest {
         assertEquals(null, WifiCarPlayConnector.channelForFrequency(0))
         assertEquals(null, WifiCarPlayConnector.channelForFrequency(2400))
         assertEquals(null, WifiCarPlayConnector.channelForFrequency(5900))
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+class WifiCarPlayConnectorProbeTest {
+    private class DeniedLocationContext(
+        base: Context,
+    ) : ContextWrapper(base) {
+        override fun checkPermission(
+            permission: String,
+            pid: Int,
+            uid: Int,
+        ): Int = PackageManager.PERMISSION_DENIED
+    }
+
+    @Test
+    fun noLocationPermissionSafelyReturnsUnknownIdentity() {
+        val context = DeniedLocationContext(RuntimeEnvironment.getApplication())
+        val connector = WifiCarPlayConnector(context) {}
+        assertNull("无定位权限时 probe 必须安全失败，不猜网络身份", connector.currentWifiLinkIdentity())
+    }
+
+    @Test
+    fun wifiSelectionNeverPicksAnUnboundNonWifiOrArbitraryCallback() {
+        assertEquals(
+            "wifi:car",
+            WifiCarPlayConnector.chooseWifiNetworkTarget("wifi:car", "wifi:home") { it.startsWith("wifi:") },
+        )
+        assertNull(WifiCarPlayConnector.chooseWifiNetworkTarget(null, "cell:5g") { it.startsWith("wifi:") })
     }
 }
