@@ -667,6 +667,33 @@ class SessionTransitionMatrixTest {
         assertEquals(setOf(SessionAction.QUEUE_ENDPOINT_FOR_HANDOFF), queued.actions)
     }
 
+    @Test
+    fun ctrlInviteStopGuardWinsOverPendingWhenDisconnecting() {
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 81)
+        val result =
+            transition(
+                input(
+                    phase = SessionPhase.ESTABLISHING,
+                    identity = identity,
+                    event =
+                        SessionEvent.CtrlInvite(
+                            identity = identity,
+                            cancelled = false,
+                            disconnecting = true,
+                            sessionStarting = false,
+                            hasPendingEndpoint = true,
+                            hasClient = false,
+                            clientEnded = false,
+                            streaming = false,
+                            reconnectPolicyEnabled = false,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.INVITE_STOP_GUARD, result.branch)
+        assertEquals(setOf(SessionAction.CHECK_EXISTING_STOP_GUARDS), result.actions)
+        assertEquals(SessionPhase.ESTABLISHING, result.nextPhase)
+    }
+
     private fun input(
         phase: SessionPhase = SessionPhase.ESTABLISHING,
         identity: SessionIdentity = SessionIdentity(),

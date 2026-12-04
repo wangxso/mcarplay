@@ -27,15 +27,19 @@ internal class ConnectionSession(
     /** UNOBSERVED until the first decision site records a comparison in the current round. */
     fun shadowCoverage(): SessionShadowCoverage = shadow.coverage()
 
+    /** Current round token; callbacks that can outlive a boundary carry this into [observeShadow]. */
+    fun shadowRound(): Long = shadow.roundToken
+
     /** New round / explicit scenario boundary: coverage restarts at UNOBSERVED, telemetry bounds stay process-wide. */
-    fun resetShadowCoverage() = shadow.resetCoverage()
+    fun beginShadowRound(): Long = shadow.beginRound()
 
     /** Shadow comparison is returned as data; callers keep the live side-effect path authoritative. */
     fun observeShadow(
         input: SessionTransitionInput,
         observedPhase: SessionPhase,
         observedActions: Set<SessionAction>,
-    ): SessionShadowObservation = shadow.observe(input, observedPhase, observedActions)
+        round: Long = shadow.roundToken,
+    ): SessionShadowObservation = shadow.observe(input, observedPhase, observedActions, round)
 
     /** Bounded, identifier-free telemetry; null when the same comparison already produced a line. */
     fun shadowTelemetry(observation: SessionShadowObservation): String? = shadow.telemetry(observation)
