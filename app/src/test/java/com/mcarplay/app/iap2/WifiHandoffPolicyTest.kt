@@ -149,6 +149,100 @@ class WifiHandoffPolicyTest {
     }
 
     @Test
+    fun bindingUnknownOrDifferentNeverSilentlyBindsTheCurrentNetwork() {
+        assertEquals(
+            WifiHandoffAction.ASK_CONFIRM_CURRENT,
+            decide(
+                WifiCredentialSource.KNOWN_SSID,
+                liveSsidMatches = true,
+                liveWifiPresent = true,
+                bindingMatch = WifiBindingMatch.UNKNOWN,
+            ),
+        )
+        assertEquals(
+            WifiHandoffAction.ASK_JOIN_KNOWN,
+            decide(
+                WifiCredentialSource.KNOWN_SSID,
+                liveSsidMatches = true,
+                liveWifiPresent = true,
+                bindingMatch = WifiBindingMatch.DIFFERENT,
+            ),
+        )
+        assertEquals(
+            WifiHandoffAction.ASK_CONFIRM_CURRENT,
+            decide(
+                WifiCredentialSource.CURRENT_NETWORK,
+                liveSsidMatches = null,
+                liveWifiPresent = true,
+                bindingMatch = WifiBindingMatch.UNKNOWN,
+            ),
+        )
+        assertEquals(
+            WifiHandoffAction.ASK_JOIN_KNOWN,
+            decide(
+                WifiCredentialSource.CURRENT_NETWORK,
+                liveSsidMatches = null,
+                liveWifiPresent = true,
+                bindingMatch = WifiBindingMatch.DIFFERENT,
+            ),
+        )
+        assertEquals(
+            WifiHandoffAction.ASK_CONFIRM_CURRENT,
+            decide(
+                WifiCredentialSource.NONE,
+                liveSsidMatches = null,
+                liveWifiPresent = true,
+                freshInvite = true,
+                bindingMatch = WifiBindingMatch.UNKNOWN,
+            ),
+        )
+        assertEquals(
+            WifiHandoffAction.WAIT,
+            decide(
+                WifiCredentialSource.NONE,
+                liveSsidMatches = null,
+                liveWifiPresent = true,
+                freshInvite = true,
+                bindingMatch = WifiBindingMatch.DIFFERENT,
+            ),
+        )
+    }
+
+    @Test
+    fun cachedCredentialsRequireVerifiedBinding() {
+        assertEquals(
+            WifiHandoffAction.JOIN_CACHED,
+            decide(
+                WifiCredentialSource.KNOWN_SSID,
+                liveSsidMatches = false,
+                liveWifiPresent = true,
+                cachedCredentials = true,
+                bindingMatch = WifiBindingMatch.MATCH,
+            ),
+        )
+        assertEquals(
+            WifiHandoffAction.ASK_JOIN_KNOWN,
+            decide(
+                WifiCredentialSource.KNOWN_SSID,
+                liveSsidMatches = false,
+                liveWifiPresent = true,
+                cachedCredentials = true,
+                bindingMatch = WifiBindingMatch.UNKNOWN,
+            ),
+        )
+        assertEquals(
+            WifiHandoffAction.ASK_JOIN_KNOWN,
+            decide(
+                WifiCredentialSource.KNOWN_SSID,
+                liveSsidMatches = false,
+                liveWifiPresent = true,
+                cachedCredentials = true,
+                bindingMatch = WifiBindingMatch.DIFFERENT,
+            ),
+        )
+    }
+
+    @Test
     fun staleRoundOrWrongTargetIsIgnored() {
         assertEquals(
             WifiHandoffAction.IGNORE,
@@ -185,6 +279,7 @@ class WifiHandoffPolicyTest {
         freshInvite: Boolean = false,
         cachedCredentials: Boolean = false,
         staleCachedCredentials: Boolean = false,
+        bindingMatch: WifiBindingMatch = WifiBindingMatch.MATCH,
     ): WifiHandoffAction =
         WifiHandoffPolicy.decide(
             source = source,
@@ -194,5 +289,6 @@ class WifiHandoffPolicyTest {
             freshInvite = freshInvite,
             cachedCredentials = cachedCredentials,
             staleCachedCredentials = staleCachedCredentials,
+            bindingMatch = bindingMatch,
         )
 }

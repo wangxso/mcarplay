@@ -33,6 +33,21 @@ object WifiSavedNetworks {
         ssid: String,
     ): List<Int> = networks(listNetworksOutput).filter { it.ssid == ssid }.map { it.netId }.distinct()
 
+    /** 目标 iAP2 安全类型与 `list-networks` 系统字符串是否一致（Transition 接受 PSK/SAE）。 */
+    internal fun securityMatches(
+        iap2SecurityType: Int,
+        systemSecurity: String,
+    ): Boolean {
+        val value = systemSecurity.lowercase()
+        return when {
+            value == "open" -> iap2SecurityType == 0
+            value.startsWith("wep") -> iap2SecurityType == 1
+            "wpa3-sae" in value -> iap2SecurityType == 3 || iap2SecurityType == 4
+            "wpa2" in value || "wpa-psk" in value -> iap2SecurityType == 2 || iap2SecurityType == 3
+            else -> false
+        }
+    }
+
     /** 完整行视图；供 App 自建网络所有权与 netId 差集使用。 */
     internal fun networks(listNetworksOutput: String): List<SavedWifiNetwork> =
         listNetworksOutput
@@ -58,6 +73,8 @@ internal class WifiOwnedNetworks {
     private data class Owned(
         val netId: Int,
         val identity: WifiNetworkIdentity,
+        val security: Set<String>,
+        val sessionEndCleanup: Boolean,
     )
 
     private val entries = LinkedHashMap<Int, Owned>()
@@ -66,9 +83,16 @@ internal class WifiOwnedNetworks {
     fun record(
         netId: Int,
         identity: WifiNetworkIdentity,
+        security: Set<String>,
+        sessionEndCleanup: Boolean = false,
     ) {
-        entries[netId] = Owned(netId, identity)
+        if (identity.targetBinding == null || security.isEmpty()) return
+        entries[netId] = Owned(netId, identity, security, sessionEndCleanup)
     }
+
+    /** 系统 security 与登记不符视为用户编辑/复用 netId：丢弃所有权，不自动删除。 */
+    private fun Owned.securityUnchanged(present: List<SavedWifiNetwork>): Boolean =
+        present.any { it.netId == netId && it.security in security }
 
     @Synchronized
     fun forget(netId: Int) {
@@ -78,12 +102,17 @@ internal class WifiOwnedNetworks {
     /** 已登记且仍存在于系统列表中的同 SSID netId。 */
     @Synchronized
     fun ownedIds(
+        binding: String?,
         ssid: String,
         present: List<SavedWifiNetwork>,
     ): Set<Int> {
+        val target = binding?.trim()?.takeIf { it.isNotEmpty() } ?: return emptySet()
         val presentIds = present.mapTo(HashSet()) { it.netId }
         entries.keys.retainAll { it in presentIds }
-        return entries.values.filter { it.identity.ssid == ssid }.mapTo(LinkedHashSet()) { it.netId }
+        entries.values.removeAll { !it.securityUnchanged(present) }
+        return entries.values
+            .filter { it.identity.targetBinding == target && it.identity.ssid == ssid }
+            .mapTo(LinkedHashSet()) { it.netId }
     }
 
     /**
@@ -97,13 +126,24 @@ internal class WifiOwnedNetworks {
     ): List<Int> {
         val presentIds = present.mapTo(HashSet()) { it.netId }
         entries.keys.retainAll { it in presentIds }
+        entries.values.removeAll { !it.securityUnchanged(present) }
         return entries.values
             .filter {
-                // 绑定未知时也不跨绑定删除：只清理同一车机绑定（两端都未知也视为同组）。
-                it.identity.targetBinding == identity.targetBinding &&
+                // 只清理同一已确认车机绑定；任一端未知都不猜、不删。
+                it.identity.targetBinding != null &&
+                    it.identity.targetBinding == identity.targetBinding &&
                     it.identity.ssid == identity.ssid &&
                     !it.identity.sameNetworkAs(identity)
             }.map { it.netId }
+    }
+
+    /** 会话末清理：只返回仍存在且本进程登记过的 netId；不按 SSID 猜。 */
+    @Synchronized
+    fun presentOwnedIds(present: List<SavedWifiNetwork>): Set<Int> {
+        val presentIds = present.mapTo(HashSet()) { it.netId }
+        entries.keys.retainAll { it in presentIds }
+        entries.values.removeAll { !it.securityUnchanged(present) }
+        return entries.values.filter { it.sessionEndCleanup }.mapTo(LinkedHashSet()) { it.netId }
     }
 
     @Synchronized

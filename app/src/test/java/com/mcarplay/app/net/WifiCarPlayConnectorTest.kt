@@ -19,7 +19,11 @@ class WifiCarPlayConnectorTest {
             setOf(2, 3),
             WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_PSK),
         )
-        assertEquals(setOf(4), WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_SAE))
+        assertEquals(
+            "SAE 关联可能是 WPA3 transition，也可能是 SAE-only；target=3/4 的细判由 policy/连接结果决定",
+            setOf(3, 4),
+            WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_SAE),
+        )
         assertTrue(WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_OWE).isEmpty())
         assertTrue(WifiCarPlayConnector.securityTypesOf(WifiInfo.SECURITY_TYPE_UNKNOWN).isEmpty())
     }
@@ -33,6 +37,8 @@ class WifiCarPlayConnectorTest {
         assertEquals(149, WifiCarPlayConnector.channelForFrequency(5745))
         assertEquals(1, WifiCarPlayConnector.channelForFrequency(5955))
         assertEquals(2, WifiCarPlayConnector.channelForFrequency(5935))
+        assertEquals(197, WifiCarPlayConnector.channelForFrequency(6935))
+        assertEquals(233, WifiCarPlayConnector.channelForFrequency(7115))
     }
 
     @Test

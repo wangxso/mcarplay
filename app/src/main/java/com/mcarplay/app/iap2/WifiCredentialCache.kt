@@ -6,6 +6,9 @@ import java.security.SecureRandom
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+/** iAP2/CarPlay 可表达的 Wi-Fi 信道上限（含 6 GHz 的 197..233）。 */
+internal const val WIFI_CHANNEL_MAX = 233
+
 /** 同名热点身份变化的已知字段；只用于固定的诊断/测试结论，不携带字段值。 */
 internal enum class WifiIdentityChange {
     BINDING,
@@ -161,6 +164,12 @@ internal class WifiNetworkIdentityDigest private constructor(
     }
 }
 
+/** 端点查询结果：`stale=true` 表示同一 binding+SSID 的已知身份字段与本轮端点冲突。 */
+internal data class WifiCredentialLookup(
+    val configuration: Iap2SenderSession.WifiConfiguration?,
+    val stale: Boolean,
+)
+
 /** 一次缓存条目替换中观察到的字段变化；只保留枚举，不含任何原始值。 */
 internal data class WifiIdentityRotation(
     val changes: Set<WifiIdentityChange>,
@@ -181,7 +190,7 @@ internal fun wifiNetworkIdentity(
         targetBinding = targetBinding?.trim()?.takeIf { it.isNotEmpty() },
         ssid = configuration.ssid,
         securityType = configuration.securityType,
-        channel = configuration.channel.takeIf { it in 1..196 },
+        channel = configuration.channel.takeIf { it in 1..WIFI_CHANNEL_MAX },
         credentialDigest =
             digest.credentialDigest(
                 configuration.ssid,
@@ -218,12 +227,14 @@ internal class WifiCredentialCache(
     private var entry: Entry? = null
     private var identifiedEntry: IdentifiedEntry? = null
     private var rotation: WifiIdentityRotation? = null
+    private var identityMode: Boolean = CompatibilityPrefs.credentialIdentityRuntime
 
     @Synchronized
     fun remember(
         targetBinding: String?,
         configuration: Iap2SenderSession.WifiConfiguration,
     ): Boolean {
+        syncIdentityMode()
         val target = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         // 首尾空格可以属于真实 SSID；只检查“全空白”，不得 trim 后写回配置。
         if (!configuration.isCompleteForCache()) return false
@@ -243,6 +254,7 @@ internal class WifiCredentialCache(
         configuration: Iap2SenderSession.WifiConfiguration,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
     ): Boolean {
+        syncIdentityMode()
         val target = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         if (!configuration.isCompleteForCache()) return false
         if (!CompatibilityPrefs.credentialIdentityRuntime) {
@@ -260,6 +272,7 @@ internal class WifiCredentialCache(
         targetBinding: String?,
         ssid: String,
     ): Iap2SenderSession.WifiConfiguration? {
+        syncIdentityMode()
         val target = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (ssid.isBlank()) return null
         if (CompatibilityPrefs.credentialIdentityRuntime) {
@@ -276,21 +289,39 @@ internal class WifiCredentialCache(
 
     /**
      * 端点专用的严格查询：当前端点身份与缓存身份已知字段冲突时不返回旧密码。
-     * 未接线的旧调用仍走 [lookup]；本方法供后续把端点身份接到交接决策的调用方使用。
+     *
+     * 返回值显式区分 miss 与 stale，调用层可把 stale 传给 [WifiHandoffPolicy]，
+     * 避免“cache 返回 null 但决策仍按旧缓存进入 JOIN_CACHED”。
      */
+    @Synchronized
+    fun lookupEndpointState(
+        targetBinding: String?,
+        endpoint: Iap2SenderSession.CarPlayEndpoint,
+    ): WifiCredentialLookup {
+        syncIdentityMode()
+        val target = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return WifiCredentialLookup(null, stale = false)
+        if (endpoint.ssid.isBlank()) return WifiCredentialLookup(null, stale = false)
+        if (!CompatibilityPrefs.credentialIdentityRuntime) {
+            return WifiCredentialLookup(lookup(target, endpoint.ssid), stale = false)
+        }
+        val cached = identifiedEntry ?: return WifiCredentialLookup(null, stale = false)
+        if (cached.identity.targetBinding != target || cached.configuration.ssid != endpoint.ssid) {
+            return WifiCredentialLookup(null, stale = false)
+        }
+        val hint = identityOfEndpoint(target, endpoint) ?: return WifiCredentialLookup(null, stale = false)
+        return if (cached.identity.sameNetworkAs(hint)) {
+            WifiCredentialLookup(cached.configuration, stale = false)
+        } else {
+            WifiCredentialLookup(null, stale = true)
+        }
+    }
+
+    /** 兼容旧调用：只返回值；需要 stale 语义时用 [lookupEndpointState]。 */
     @Synchronized
     fun lookupEndpoint(
         targetBinding: String?,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
-    ): Iap2SenderSession.WifiConfiguration? {
-        val target = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (endpoint.ssid.isBlank()) return null
-        if (!CompatibilityPrefs.credentialIdentityRuntime) return lookup(target, endpoint.ssid)
-        val cached = identifiedEntry ?: return null
-        if (cached.identity.targetBinding != target || cached.configuration.ssid != endpoint.ssid) return null
-        val hint = identityOfEndpoint(target, endpoint) ?: return null
-        return cached.configuration.takeIf { cached.identity.sameNetworkAs(hint) }
-    }
+    ): Iap2SenderSession.WifiConfiguration? = lookupEndpointState(targetBinding, endpoint).configuration
 
     /** 当前缓存身份；仅测试/诊断读取，不含凭据原文。 */
     @Synchronized
@@ -298,6 +329,7 @@ internal class WifiCredentialCache(
         targetBinding: String?,
         ssid: String,
     ): WifiNetworkIdentity? {
+        syncIdentityMode()
         val target = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val cached = identifiedEntry ?: return null
         return cached.identity.takeIf { it.targetBinding == target && it.ssid == ssid }
@@ -309,6 +341,17 @@ internal class WifiCredentialCache(
 
     @Synchronized
     fun clear() {
+        entry = null
+        identifiedEntry = null
+        rotation = null
+        identityMode = CompatibilityPrefs.credentialIdentityRuntime
+    }
+
+    /** 实验开关运行时切换时清空两种表示，避免旧模式缓存不可见或 identifiedEntry 残留。 */
+    private fun syncIdentityMode() {
+        val current = CompatibilityPrefs.credentialIdentityRuntime
+        if (current == identityMode) return
+        identityMode = current
         entry = null
         identifiedEntry = null
         rotation = null
@@ -360,7 +403,7 @@ internal class WifiCredentialCache(
             targetBinding = target,
             ssid = configuration.ssid,
             securityType = configuration.securityType,
-            channel = configuration.channel.takeIf { it in 1..196 },
+            channel = configuration.channel.takeIf { it in 1..WIFI_CHANNEL_MAX },
             credentialDigest = digest.credentialDigest(configuration.ssid, configuration.securityType, configuration.passphrase),
             endpointFingerprint = endpointFingerprint,
         )

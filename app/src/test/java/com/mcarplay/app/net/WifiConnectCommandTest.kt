@@ -37,12 +37,11 @@ class WifiConnectCommandTest {
     }
 
     @Test
-    fun emptyPassphraseFallsBackToOpen() {
-        // 参数自相矛盾（给了 WPA2 却没密码）时不生成半条命令，按开放热点试
-        assertEquals(
-            "cmd wifi connect-network 'DIRECT-BMW' open",
-            WifiConnectCommand.build("DIRECT-BMW", "", 2),
-        )
+    fun secureEmptyPassphraseDoesNotSynthesizeOpen() {
+        // 安全类型但没密码是矛盾输入：返回 null，调用方不得把安全网络当开放热点。
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW", "", 2))
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW", "", 3))
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW", "", 4))
     }
 
     @Test
@@ -55,7 +54,9 @@ class WifiConnectCommandTest {
 
     @Test
     fun wpa3TransitionAndWepFallBackToWpa2() {
-        // 过渡模式 AP 同时接受 WPA2；WEP 没有关键字，同样按 wpa2 试一次
+        // iAP2 3=Transition：AOSP 只有 wpa2/wpa3 两种 PSK 配置，过渡 AP 接受 WPA2-PSK；
+        // live identity 对 target=3 同时接受 PSK 与 SAE 关联，不把它误判成换网络。
+        // WEP 没有关键字，同样按 wpa2 试一次。
         assertEquals(
             "cmd wifi connect-network 'DIRECT-BMW' wpa2 'secret123'",
             WifiConnectCommand.build("DIRECT-BMW", "secret123", 3),
