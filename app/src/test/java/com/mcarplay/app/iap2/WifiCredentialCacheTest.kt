@@ -5,6 +5,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -215,6 +216,21 @@ class WifiCredentialCacheTest {
             assertEquals(wpa3, cache.lookup("target-a", "Car_AP"))
             assertFalse(cache.remember("target-a", wpa3.copy(passphrase = "")))
         }
+    }
+
+    @Test
+    fun rapidToggleWithoutIntermediateCacheAccessStillClearsRevisionState() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        val endpoint = endpoint(deviceIdentifier = "device-uuid-a")
+        assertTrue(cache.rememberEndpoint("target-a", endpoint))
+        assertNotNull(cache.lookup("target-a", "Car_AP"))
+        cache.rememberBoundEndpoint("target-a", endpoint)
+
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        assertNull("off→on 中间无 API 访问也必须由 revision 清空身份缓存", cache.lookup("target-a", "Car_AP"))
+        assertFalse(cache.endpointChangedSinceBound("target-a", endpoint))
     }
 
     @Test

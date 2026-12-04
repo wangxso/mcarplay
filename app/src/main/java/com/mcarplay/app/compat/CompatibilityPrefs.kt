@@ -1,6 +1,7 @@
 package com.mcarplay.app.compat
 
 import android.content.Context
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 兼容兜底开关（均默认关）。打开后恢复统一兼容策略之前的宽松行为，供个别车机
@@ -47,13 +48,14 @@ object CompatibilityPrefs {
     var credentialIdentityRuntime: Boolean = CREDENTIAL_IDENTITY_DEFAULT
         internal set(value) {
             field = value
-            credentialIdentityRevision++
+            credentialIdentityRevisionAtomic.incrementAndGet()
         }
 
+    private val credentialIdentityRevisionAtomic = AtomicLong(0L)
+
     /** 单调递增的运行时开关版本；供进程内组件在关闭/开启切换时丢弃旧历史。 */
-    @Volatile
-    internal var credentialIdentityRevision: Long = 0L
-        private set
+    internal val credentialIdentityRevision: Long
+        get() = credentialIdentityRevisionAtomic.get()
 
     fun loadRuntime(context: Context) {
         cheryDisableBluetoothRuntime = cheryDisableBluetooth(context)

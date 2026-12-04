@@ -233,7 +233,12 @@ and the receiver binding is known. Multiple new rows, an existing user-saved sam
 network, incomplete reads, unknown/different bindings and failed commands never create
 ownership. A same-SSID row present before the command is treated as user-owned or an
 in-place edit, so its ownership is dropped rather than updated; a changed system security
-string for a registered netId also drops ownership without deleting it. Before the next
+string for a registered netId also drops ownership without deleting it. `cmd wifi
+list-networks` exposes only netId, SSID and security, so a password-only edit of the same
+SSID/security row cannot be distinguished; L3 must verify that boundary. The rejoin proof
+uses Network value equality (netId), so a same-netId in-place reconnect is conservatively
+rejected and falls back to user confirmation; this cost is intentional and must be checked
+on real hardware. Before the next
 join for the same SSID and binding, a different identity
 forgets only registered netIds; a user-saved same-SSID network is never removed
 automatically. At session end the same process-lifetime registry can forget only its own
