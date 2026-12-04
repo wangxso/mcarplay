@@ -1,6 +1,7 @@
 package com.mcarplay.app.net
 
 import com.mcarplay.app.airplay.BinaryPlist
+import com.mcarplay.app.compat.InfoRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -12,16 +13,18 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * C2-2 L2：用本地虚拟 AirPlay `/info` 服务验证「socket 连通」与「身份通过」分离、
- * 错误身份抢先、有效候选晚到、取消回收和链路本地 scope 缺失。
+ * 一次性 probe socket、错误身份抢先、有效候选晚到、POST /info、严格状态码、取消回收
+ * 和链路本地 scope 缺失。
  */
 class EndpointCandidateProbeTest {
     @Test
-    fun connectedSocketWithWrongIdentityIsRejected() {
+    fun connectedSocketWithWrongIdentityIsRejectedAndClosed() {
         InfoServer(identity = "11:22:33:44:55:66").use { server ->
             val outcome =
                 EndpointCandidateProbe(
@@ -33,11 +36,12 @@ class EndpointCandidateProbeTest {
 
             assertTrue("wrong identity must never verify: $outcome", outcome is EndpointCandidateOutcome.Rejected)
             assertEquals("identity-mismatch", (outcome as EndpointCandidateOutcome.Rejected).reason)
+            assertTrue("probe socket must be closed after rejection", server.peerClosed.await(2, TimeUnit.SECONDS))
         }
     }
 
     @Test
-    fun matchingIdentityVerifiesAndHandsOffTheSameSocket() {
+    fun matchingIdentityClosesProbeSocketAndReturnsVerifiedAddressOnly() {
         InfoServer(identity = "AA:BB:CC:DD:EE:FF").use { server ->
             val attempt =
                 EndpointCandidateProbe(
@@ -48,11 +52,41 @@ class EndpointCandidateProbeTest {
 
             val outcome = attempt.connectAndVerify()
             assertTrue("expected verify, got $outcome", outcome is EndpointCandidateOutcome.Verified)
-            val channel = attempt.takeVerifiedChannel()
-            assertNotNull(channel)
-            assertEquals("127.0.0.1", channel!!.address.hostAddress)
-            channel.socket.close()
-            assertTrue(server.peerClosed.await(2, TimeUnit.SECONDS))
+            assertTrue("probe socket must be closed before control socket is opened", server.peerClosed.await(2, TimeUnit.SECONDS))
+            val endpoint = attempt.takeVerifiedEndpoint()
+            assertNotNull(endpoint)
+            assertEquals("127.0.0.1", endpoint!!.address.hostAddress)
+            assertEquals(null, attempt.takeVerifiedEndpoint())
+        }
+    }
+
+    @Test
+    fun postInfoRequestIsSupportedWhenNegotiated() {
+        InfoServer(identity = "AA:BB:CC:DD:EE:FF").use { server ->
+            val outcome =
+                EndpointCandidateProbe(
+                    resolveAddress = { InetAddress.getByName(it) },
+                    connectTimeoutMillis = 500,
+                    readTimeoutMillis = 500,
+                    infoRequest = InfoRequest.POST_EMPTY_PLIST,
+                ).start(candidate(server.port(), "AA:BB:CC:DD:EE:FF"))
+                    .connectAndVerify()
+            assertTrue("expected POST /info to verify: $outcome", outcome is EndpointCandidateOutcome.Verified)
+            assertEquals("POST", server.requestMethod.get())
+        }
+    }
+
+    @Test
+    fun nonExactStatusLineIsNotAccepted() {
+        InfoServer(identity = "AA:BB:CC:DD:EE:FF", statusLine = "RTSP/1.0 2001 Not-OK").use { server ->
+            val outcome =
+                EndpointCandidateProbe(
+                    resolveAddress = { InetAddress.getByName(it) },
+                    connectTimeoutMillis = 500,
+                    readTimeoutMillis = 500,
+                ).start(candidate(server.port(), "AA:BB:CC:DD:EE:FF"))
+                    .connectAndVerify()
+            assertTrue("strict 200 status required: $outcome", outcome is EndpointCandidateOutcome.Failed)
         }
     }
 
@@ -81,9 +115,8 @@ class EndpointCandidateProbeTest {
                 val result = race(candidates)
                 val won = result as EndpointCandidateRaceResult.Won
                 assertEquals(valid.port(), won.candidate.port)
-                assertNotNull(won.channel)
-                assertTrue("wrong-identity socket must be released", wrong.peerClosed.await(2, TimeUnit.SECONDS))
-                won.channel!!.socket.close()
+                assertNotNull(won.endpoint)
+                assertTrue("both one-shot probe sockets must be closed", wrong.peerClosed.await(2, TimeUnit.SECONDS))
                 assertTrue(valid.peerClosed.await(2, TimeUnit.SECONDS))
             }
         }
@@ -92,9 +125,7 @@ class EndpointCandidateProbeTest {
     @Test
     fun raceCancellationClosesCandidatesThatAlreadyConnected() {
         InfoServer(identity = "AA:BB:CC:DD:EE:FF", responseDelayMillis = 5_000).use { server ->
-            val cancelled =
-                java.util.concurrent.atomic
-                    .AtomicBoolean(false)
+            val cancelled = AtomicBoolean(false)
             val result = AtomicReference<EndpointCandidateRaceResult>()
             val worker =
                 Thread {
@@ -123,8 +154,7 @@ class EndpointCandidateProbeTest {
             val result = race(listOf(EndpointCandidate(host = "::1", port = server.port(), expectedIdentity = "AA:BB:CC:DD:EE:FF")))
             val won = result as EndpointCandidateRaceResult.Won
             assertEquals("::1", won.candidate.host)
-            assertNotNull(won.channel)
-            won.channel!!.socket.close()
+            assertNotNull(won.endpoint)
         }
     }
 
@@ -132,10 +162,7 @@ class EndpointCandidateProbeTest {
         candidates: List<EndpointCandidate>,
         isCancelled: () -> Boolean = { false },
     ): EndpointCandidateRaceResult =
-        EndpointCandidateRace(
-            clock = System::currentTimeMillis,
-            log = {},
-        ).run(
+        EndpointCandidateRace(clock = System::currentTimeMillis, log = {}).run(
             candidates = candidates,
             budgetMillis = 2_500,
             isCancelled = isCancelled,
@@ -156,7 +183,7 @@ class EndpointCandidateProbeTest {
                 object : EndpointCandidateRaceHandle {
                     override fun cancelAndRelease() = attempt.release()
 
-                    override fun takeVerifiedChannel(): EndpointCandidateVerifiedChannel? = attempt.takeVerifiedChannel()
+                    override fun takeVerifiedEndpoint(): EndpointCandidateVerifiedEndpoint? = attempt.takeVerifiedEndpoint()
                 }
             },
         )
@@ -169,11 +196,13 @@ class EndpointCandidateProbeTest {
     private class InfoServer(
         private val identity: String,
         private val responseDelayMillis: Long = 0,
+        private val statusLine: String = "RTSP/1.0 200 OK",
         bindAddress: InetAddress = InetAddress.getByName("127.0.0.1"),
     ) : AutoCloseable {
         private val server = ServerSocket(0, 8, bindAddress)
         val accepted = CountDownLatch(1)
         val peerClosed = CountDownLatch(1)
+        val requestMethod = AtomicReference<String?>(null)
         private val thread =
             Thread({
                 runCatching {
@@ -190,7 +219,7 @@ class EndpointCandidateProbeTest {
                         }
                         val body = BinaryPlist.encode(linkedMapOf<String, Any?>("deviceID" to identity))
                         val head =
-                            "RTSP/1.0 200 OK\r\n" +
+                            "$statusLine\r\n" +
                                 "Content-Length: ${body.size}\r\n\r\n"
                         socket.getOutputStream().apply {
                             write(head.toByteArray(Charsets.US_ASCII) + body)
@@ -229,6 +258,7 @@ class EndpointCandidateProbeTest {
                     val index = text.indexOf("\r\n\r\n")
                     if (index >= 0) {
                         headerEnd = index + 4
+                        requestMethod.set(text.substringBefore(' ').trim())
                         contentLength =
                             Regex("Content-Length:\\s*(\\d+)", RegexOption.IGNORE_CASE)
                                 .find(text)

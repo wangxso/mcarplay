@@ -1,12 +1,13 @@
 package com.mcarplay.app.net
 
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.util.DeviceIdentity
 
 /**
  * 一次有界候选竞速中的单个接收端地址。
  *
- * [expectedIdentity] 只取本轮车机端点自带的身份（0x4301 的 `deviceIdentifier`）；
- * 没有权威身份时不能仅凭 socket 连通确认胜者，调用方应保持原单路径逻辑。
+ * [expectedIdentity] 只取本轮车机端点自带的身份（0x4301 或 mDNS 的 `deviceIdentifier`）；
+ * 没有可比较的 Wi-Fi/AirPlay 身份时不能仅凭 socket 连通确认胜者，调用方应保持原单路径逻辑。
  */
 internal data class EndpointCandidate(
     val host: String,
@@ -16,14 +17,15 @@ internal data class EndpointCandidate(
     val label: String get() = "$host:$port"
 }
 
-/** 被候选计划排除的地址及原因（scope 缺失、身份缺失或实验关闭）。 */
+/** 被候选计划排除的地址及原因（scope 无法核对、身份不可比或实验关闭）。 */
 internal data class EndpointCandidateSkip(
     val host: String,
     val reason: String,
 )
 
 /**
- * 竞速计划：候选按 [EndpointHosts.candidates] 的 IPv4 → 全局 IPv6 → 链路本地 IPv6 顺序生成。
+ * 竞速计划：候选按 [EndpointHosts.raceCandidates] 的 IPv4 → 全局 IPv6 → 链路本地 IPv6
+ * 顺序生成，按 IP 字节去重。
  *
  * [blockedReason] 非空表示本轮不进入竞速，调用方必须保持既有单路径解析。
  */
@@ -40,8 +42,8 @@ internal data class EndpointCandidatePlan(
  *
  * 地址来自 [EndpointResolver] 合并后的 `CarPlayEndpoint.ipAddresses`（0x4301、晚到 mDNS
  * 与网关兜底都在这里按同一目标处理），本层只负责有限预算的并行候选。
- * 链路本地 IPv6 只接受显式 scope，或由调用方按**当前实际绑定的车机网络接口**给出的 scope；
- * 绝不借用其它 Wi-Fi/以太网接口，避免把 `fe80::` 发到错误链路。
+ * 链路本地 IPv6 只接受当前实际绑定网络的 scope：显式 `%iface` 与绑定接口不一致时改写，
+ * 无法核对时只跳过竞速候选；竞速失败后的旧单路径仍可自行补 scope。
  */
 internal object EndpointCandidateRacePolicy {
     fun plan(
@@ -51,22 +53,36 @@ internal object EndpointCandidateRacePolicy {
     ): EndpointCandidatePlan {
         if (!enabled) return EndpointCandidatePlan(emptyList(), blockedReason = "experiment-disabled")
         val port = endpoint.airPlayPort
-        val identity = endpoint.deviceIdentifier?.trim()?.takeIf { it.isNotEmpty() }
+        val expected = endpoint.deviceIdentifier?.trim()?.takeIf { it.isNotEmpty() }
+        val expectedMac = EndpointCandidateIdentity.canonicalMac(expected)
+        val transportMac = EndpointCandidateIdentity.canonicalMac(endpoint.peerAddress)
+        val identityBlocked =
+            when {
+                expected == null -> "identity-unavailable"
+                expectedMac == null -> "identity-unverifiable"
+                EndpointCandidateIdentity.isPlaceholderMac(expectedMac) -> "identity-unverifiable"
+                transportMac != null && transportMac == expectedMac -> "identity-transport"
+                else -> null
+            }
         val hosts = ArrayList<String>()
         val skipped = ArrayList<EndpointCandidateSkip>()
-        // 同 base 的显式 scope 形式优先，避免 0x4301 的无 scope 链路本地把 mDNS 的可用 scope 去重掉。
-        val orderedAddresses =
-            endpoint.ipAddresses.filterNot(EndpointHosts::isLinkLocalWithoutScope) +
-                endpoint.ipAddresses.filter(EndpointHosts::isLinkLocalWithoutScope)
-        EndpointHosts.candidates(orderedAddresses).forEach { rawHost ->
+        EndpointHosts.raceCandidates(endpoint.ipAddresses).forEach { rawHost ->
             val host =
-                if (EndpointHosts.isLinkLocalWithoutScope(rawHost)) {
-                    val scope = scopeForLinkLocal(rawHost)?.trim()?.removePrefix("%")?.takeIf { it.isNotEmpty() }
-                    if (scope == null) {
-                        skipped += EndpointCandidateSkip(rawHost, "link-local-scope-missing")
+                if (EndpointHosts.isLinkLocalIpv6(rawHost)) {
+                    val actualScope = scopeForLinkLocal(rawHost)?.trim()?.removePrefix("%")?.takeIf { it.isNotEmpty() }
+                    if (actualScope == null) {
+                        skipped +=
+                            EndpointCandidateSkip(
+                                rawHost,
+                                if (EndpointHosts.hasExplicitScope(rawHost)) {
+                                    "link-local-scope-unverifiable"
+                                } else {
+                                    "link-local-scope-missing"
+                                },
+                            )
                         return@forEach
                     }
-                    "${EndpointHosts.stripScope(rawHost)}%$scope"
+                    "${EndpointHosts.stripScope(rawHost)}%$actualScope"
                 } else {
                     rawHost
                 }
@@ -75,13 +91,15 @@ internal object EndpointCandidateRacePolicy {
         val blockedReason =
             when {
                 port !in 1..65535 -> "port-unavailable"
-                identity == null -> "identity-unavailable"
+                identityBlocked != null -> identityBlocked
                 hosts.isEmpty() -> "no-candidate"
                 else -> null
             }
         val candidates =
             if (blockedReason == null) {
-                hosts.map { host -> EndpointCandidate(host = host, port = port, expectedIdentity = requireNotNull(identity)) }
+                hosts.map { host ->
+                    EndpointCandidate(host = host, port = port, expectedIdentity = requireNotNull(expected))
+                }
             } else {
                 emptyList()
             }
@@ -104,32 +122,45 @@ internal enum class EndpointCandidateIdentityVerdict { MATCH, MISMATCH, UNKNOWN 
 /**
  * 比较 0x4301/mDNS 给出的期望身份与候选 `/info` 自报身份。
  *
- * MAC 形式的身份按 12 位十六进制归一（大小写、`:`/`-` 分隔符不敏感）；
- * 只有明确不相等才算 MISMATCH。任一字段缺失或格式不可比时返回 UNKNOWN，
- * 让调用方退回已验证的单路径，而不是误判为错误接收端。
+ * 只有期望值和观测值都能规范化为同一个 MAC 命名空间时才允许 MISMATCH；UUID、占位 ID、
+ * 非 MAC 文本、蓝牙 MAC（等于 ACL peer）和无法规范化的值一律 UNKNOWN，让调用方保留旧
+ * 单路径而不是永久排除可能有效的车机地址。
  */
 internal object EndpointCandidateIdentity {
     fun verdict(
         expected: String?,
         observed: EndpointCandidateObservedIdentity,
+        expectedIsTransportAddress: Boolean = false,
     ): EndpointCandidateIdentityVerdict {
-        val expectedKey = canonical(expected) ?: return EndpointCandidateIdentityVerdict.UNKNOWN
-        val values = listOfNotNull(observed.deviceId, observed.macAddress).mapNotNull(::canonical)
-        if (values.isEmpty()) return EndpointCandidateIdentityVerdict.UNKNOWN
-        return if (values.any { it == expectedKey }) {
+        if (expectedIsTransportAddress) return EndpointCandidateIdentityVerdict.UNKNOWN
+        val expectedMac = canonicalMac(expected) ?: return EndpointCandidateIdentityVerdict.UNKNOWN
+        if (isPlaceholderMac(expectedMac)) return EndpointCandidateIdentityVerdict.UNKNOWN
+        val observedMacs =
+            listOfNotNull(
+                canonicalMac(observed.deviceId),
+                canonicalMac(observed.macAddress),
+            ).filterNot(::isPlaceholderMac)
+        if (observedMacs.isEmpty()) return EndpointCandidateIdentityVerdict.UNKNOWN
+        return if (observedMacs.any { it == expectedMac }) {
             EndpointCandidateIdentityVerdict.MATCH
         } else {
             EndpointCandidateIdentityVerdict.MISMATCH
         }
     }
 
-    fun canonical(value: String?): String? {
+    /** 仅接受标准 MAC 形式；UUID、名称、占位字符串等返回 null。 */
+    fun canonicalMac(value: String?): String? {
         val trimmed = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val hex = trimmed.replace(":", "").replace("-", "")
-        return if (hex.length == 12 && hex.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
-            hex.lowercase()
-        } else {
-            trimmed.lowercase()
-        }
+        if (hex.length != 12) return null
+        if (!hex.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) return null
+        return hex.lowercase()
+    }
+
+    fun isPlaceholderMac(mac: String): Boolean {
+        val normalized = mac.lowercase()
+        return normalized == "000000000000" ||
+            normalized == "ffffffffffff" ||
+            normalized == DeviceIdentity.PLACEHOLDER_MAC.replace(":", "").lowercase()
     }
 }
