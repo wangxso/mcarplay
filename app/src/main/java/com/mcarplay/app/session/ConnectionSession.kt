@@ -19,6 +19,18 @@ internal class ConnectionSession(
     private val clientSlot: CurrentClientSlot,
     private val bluetooth: BluetoothDetachRequests,
 ) {
+    private val shadow = SessionShadow()
+
+    val latestShadowObservation: SessionShadowObservation?
+        get() = shadow.latestObservation
+
+    /** Shadow comparison is returned as data; callers keep the live side-effect path authoritative. */
+    fun observeShadow(
+        input: SessionTransitionInput,
+        observedPhase: SessionPhase,
+        observedActions: Set<SessionAction>,
+    ): SessionShadowObservation = shadow.observe(input, observedPhase, observedActions)
+
     fun activateAttempt(
         input: AttemptInput,
         scope: RealAttemptScope,
