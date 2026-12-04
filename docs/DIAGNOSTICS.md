@@ -236,6 +236,48 @@ aliases. Details redacted before journal storage use generic placeholders, not
 cross-event identities. APK/signing fingerprints are deliberately retained.
 Arbitrary free text cannot be guaranteed anonymous: review before sharing.
 
+### Wi-Fi credential identity experiment (C2-3)
+
+The `compat_credential_identity` compatibility preference (default **off**) enables a
+same-SSID network identity experiment. When off, the existing SSID-only/KNOWN_SSID
+handoff and the single-entry target+SSID credential cache are unchanged. When on, the
+cache also stores an in-memory identity built from the stable receiver binding, the exact
+SSID, the iAP2 security type, the channel (when known), a credential digest and, when a
+complete endpoint provides one, a device/public-key fingerprint. A complete 0x5703/0x4301
+configuration for the same binding and SSID with different known fields replaces the old
+entry and records only fixed change tokens (`BINDING`, `SSID`, `SECURITY`, `CHANNEL`,
+`CREDENTIAL`, `ENDPOINT`).
+
+The credential and endpoint digests are HMAC-SHA256 over length-prefixed fields with a
+fixed domain separator and a random 32-byte salt generated once per app process. The salt
+and digests are never persisted, logged or exported. Digest comparisons use constant-time
+equality. A KNOWN_SSID-only endpoint therefore cannot prove a password rotation by itself;
+the experiment only rejects cached credentials when a known endpoint/identity field
+conflicts. It does not invent a password, an open network or a security type.
+
+When the experiment is on and Shizuku is available, `cmd wifi list-networks` snapshots
+before and after an App `connect-network` command identify newly created netIds. Only
+those netIds are registered as App-owned for this process. Before the next join for the
+same SSID and the same receiver binding, a different identity forgets only registered
+netIds; unknown or different bindings are never cross-cleaned, and a user-saved same-SSID
+network is never removed automatically. Without Shizuku, list/forget is skipped and the
+cache/manual-join hints still work. The ownership registry ends with the process, so a
+restart cleanly falls back to "do not delete". The legacy deep-fallback SSID cleanup is
+not armed in this mode.
+
+Diagnostics may mention that an identity changed, but not the binding, SSID, digest,
+fingerprint, netId, passphrase or raw key material. If such a field ever reaches a log,
+`DiagnosticRedactor` treats `networkIdentity`, `credentialDigest`,
+`credentialFingerprint`, `identityKey`, `endpointFingerprint`, `targetBinding`,
+`wifiBinding`, `ownedNetwork` and `netId` as secrets.
+
+Rollback: turn `compat_credential_identity` off (or call
+`CompatibilityPrefs.setCredentialIdentity(context, false)`) and restart the app. The legacy
+handoff path returns, and the in-memory identities, ownership registry and digests from
+the experiment are dropped. Existing JVM replay and virtual-receiver coverage does not
+establish a real vehicle or receiver result; L3 same-SSID rotation, cancellation, reconnect
+and WPA3 Transition/SAE testing is still required before any default-on decision.
+
 ### Unredacted remote/debug export
 
 `DiagnosticExportPolicy` permits raw exports only when flavor is exactly `remote`,

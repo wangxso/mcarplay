@@ -1,5 +1,14 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.iap2.WifiNetworkIdentity
+
+/** `cmd wifi list-networks` 的一行（同一 netId 可能有多行不同安全类型）。 */
+internal data class SavedWifiNetwork(
+    val netId: Int,
+    val ssid: String,
+    val security: String,
+)
+
 /**
  * 解析 `cmd wifi list-networks` 的输出（纯函数，单测覆盖）。
  *
@@ -22,7 +31,10 @@ object WifiSavedNetworks {
     fun idsOf(
         listNetworksOutput: String,
         ssid: String,
-    ): List<Int> =
+    ): List<Int> = networks(listNetworksOutput).filter { it.ssid == ssid }.map { it.netId }.distinct()
+
+    /** 完整行视图；供 App 自建网络所有权与 netId 差集使用。 */
+    internal fun networks(listNetworksOutput: String): List<SavedWifiNetwork> =
         listNetworksOutput
             .lineSequence()
             .drop(1)
@@ -32,7 +44,70 @@ object WifiSavedNetworks {
                 if (parts.size < 3) return@mapNotNull null
                 val id = parts.first().toIntOrNull() ?: return@mapNotNull null
                 val name = parts.subList(1, parts.size - 1).joinToString(" ")
-                if (name == ssid) id else null
-            }.distinct()
-            .toList()
+                SavedWifiNetwork(netId = id, ssid = name, security = parts.last())
+            }.toList()
+}
+
+/**
+ * 本进程确认由 App 通过 `cmd wifi connect-network` 新建/更新的系统 Wi-Fi 配置。
+ *
+ * 只按 netId 记录，不按 SSID 删除；进程重启后丢失（宁可不清理，也不猜所有权）。
+ * 身份变化时只清理同一 SSID 下身份不同、且登记为本进程创建的 netId。
+ */
+internal class WifiOwnedNetworks {
+    private data class Owned(
+        val netId: Int,
+        val identity: WifiNetworkIdentity,
+    )
+
+    private val entries = LinkedHashMap<Int, Owned>()
+
+    @Synchronized
+    fun record(
+        netId: Int,
+        identity: WifiNetworkIdentity,
+    ) {
+        entries[netId] = Owned(netId, identity)
+    }
+
+    @Synchronized
+    fun forget(netId: Int) {
+        entries.remove(netId)
+    }
+
+    /** 已登记且仍存在于系统列表中的同 SSID netId。 */
+    @Synchronized
+    fun ownedIds(
+        ssid: String,
+        present: List<SavedWifiNetwork>,
+    ): Set<Int> {
+        val presentIds = present.mapTo(HashSet()) { it.netId }
+        entries.keys.retainAll { it in presentIds }
+        return entries.values.filter { it.identity.ssid == ssid }.mapTo(LinkedHashSet()) { it.netId }
+    }
+
+    /**
+     * 同 SSID 但身份不同的已登记配置；同时丢弃已不在系统列表里的旧登记。
+     * 身份字段未知时 [WifiNetworkIdentity.sameNetworkAs] 视为同一网络，不会误删。
+     */
+    @Synchronized
+    fun staleFor(
+        identity: WifiNetworkIdentity,
+        present: List<SavedWifiNetwork>,
+    ): List<Int> {
+        val presentIds = present.mapTo(HashSet()) { it.netId }
+        entries.keys.retainAll { it in presentIds }
+        return entries.values
+            .filter {
+                // 绑定未知时也不跨绑定删除：只清理同一车机绑定（两端都未知也视为同组）。
+                it.identity.targetBinding == identity.targetBinding &&
+                    it.identity.ssid == identity.ssid &&
+                    !it.identity.sameNetworkAs(identity)
+            }.map { it.netId }
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
 }

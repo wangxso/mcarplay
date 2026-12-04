@@ -32,6 +32,9 @@ internal enum class WifiHandoffAction {
  *
  * `liveSsidMatches = null` 表示系统没有给出可读 SSID（常见于未授予精确定位的手机），
  * 此时只有新鲜邀请或用户确认才能证明当前网络的归属。
+ *
+ * `staleCachedCredentials` 只由 C2-3 身份实验在确认缓存与本轮网络身份冲突时置 true；
+ * 旧调用保持默认 false，行为与原先一致。
  */
 internal object WifiHandoffPolicy {
     fun decide(
@@ -41,6 +44,7 @@ internal object WifiHandoffPolicy {
         liveWifiPresent: Boolean,
         freshInvite: Boolean,
         cachedCredentials: Boolean,
+        staleCachedCredentials: Boolean = false,
     ): WifiHandoffAction {
         if (!targetCurrent) return WifiHandoffAction.IGNORE
         return when (source) {
@@ -48,7 +52,7 @@ internal object WifiHandoffPolicy {
             WifiCredentialSource.CURRENT_NETWORK -> WifiHandoffAction.BIND_CURRENT
             WifiCredentialSource.KNOWN_SSID ->
                 when {
-                    cachedCredentials -> WifiHandoffAction.JOIN_CACHED
+                    cachedCredentials && !staleCachedCredentials -> WifiHandoffAction.JOIN_CACHED
                     liveSsidMatches == true -> WifiHandoffAction.BIND_KNOWN
                     liveSsidMatches == false -> WifiHandoffAction.ASK_JOIN_KNOWN
                     freshInvite && liveWifiPresent -> WifiHandoffAction.BIND_CURRENT

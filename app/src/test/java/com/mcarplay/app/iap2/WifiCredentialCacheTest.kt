@@ -1,13 +1,21 @@
 package com.mcarplay.app.iap2
 
+import com.mcarplay.app.compat.CompatibilityPrefs
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WifiCredentialCacheTest {
     private val wifi = Iap2SenderSession.WifiConfiguration("Car_AP", "secret", 36, 2)
+
+    @After
+    fun resetCredentialIdentityExperiment() {
+        CompatibilityPrefs.credentialIdentityRuntime = false
+    }
 
     @Test
     fun lookupRequiresBothTargetAndSsidToMatch() {
@@ -101,4 +109,140 @@ class WifiCredentialCacheTest {
         assertFalse(cache.rememberEndpoint("target-a", endpoint))
         assertNull(cache.lookup("target-a", "Car_AP"))
     }
+
+    @Test
+    fun identityRotationChangesCredentialSecurityAndChannelForSameBindingAndSsid() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        val first = wifi.copy(passphrase = "old-secret", channel = 36, securityType = 2)
+        val second = wifi.copy(passphrase = "new-secret", channel = 149, securityType = 3)
+
+        assertTrue(cache.remember("target-a", first))
+        val before = requireNotNull(cache.identity("target-a", "Car_AP"))
+        assertTrue(cache.remember("target-a", second))
+        val after = requireNotNull(cache.identity("target-a", "Car_AP"))
+
+        assertFalse("同名同绑定换凭据必须重新识别", before.sameNetworkAs(after))
+        assertEquals(
+            setOf(WifiIdentityChange.CREDENTIAL, WifiIdentityChange.CHANNEL, WifiIdentityChange.SECURITY),
+            after.changesFrom(before),
+        )
+        assertEquals(
+            setOf(WifiIdentityChange.CREDENTIAL, WifiIdentityChange.CHANNEL, WifiIdentityChange.SECURITY),
+            cache.lastRotation()?.changes,
+        )
+        assertEquals(second, cache.lookup("target-a", "Car_AP"))
+    }
+
+    @Test
+    fun bindingChangeNeverReturnsAnotherCarsCredentials() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        assertTrue(cache.remember("target-a", wifi))
+
+        assertNull(cache.lookup("target-b", "Car_AP"))
+        assertNull(cache.identity("target-b", "Car_AP"))
+        assertEquals(
+            setOf(WifiIdentityChange.BINDING),
+            cache.identity("target-a", "Car_AP")!!.changesFrom(
+                WifiNetworkIdentity(
+                    targetBinding = "target-b",
+                    ssid = "Car_AP",
+                    securityType = 2,
+                    channel = 36,
+                    credentialDigest = null,
+                    endpointFingerprint = null,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun endpointFingerprintChangeInvalidatesStrictLookupWithoutRevealingPassword() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        val endpointA = endpoint(deviceIdentifier = "device-uuid-a")
+        val endpointB = endpoint(deviceIdentifier = "device-uuid-b")
+
+        assertTrue(cache.rememberEndpoint("target-a", endpointA))
+        assertEquals(wifi, cache.lookupEndpoint("target-a", endpointA))
+        assertNull("同名同凭据但端点 UUID 变化时不得复用旧密码", cache.lookupEndpoint("target-a", endpointB))
+
+        assertTrue(cache.rememberEndpoint("target-a", endpointB))
+        assertEquals(wifi, cache.lookupEndpoint("target-a", endpointB))
+        assertEquals(setOf(WifiIdentityChange.ENDPOINT), cache.lastRotation()?.changes)
+    }
+
+    @Test
+    fun digestIsDomainSeparatedSaltedAndNeverCarriesThePassphrase() {
+        val first = WifiNetworkIdentityDigest.forTest(ByteArray(32) { 1 })
+        val second = WifiNetworkIdentityDigest.forTest(ByteArray(32) { 2 })
+        val digest = first.credentialDigest("Car_AP", 2, "secret-passphrase")
+
+        assertEquals(digest, first.credentialDigest("Car_AP", 2, "secret-passphrase"))
+        assertNotEquals(digest, second.credentialDigest("Car_AP", 2, "secret-passphrase"))
+        assertNotEquals(
+            "SSID、安全类型和密码都必须参与域分隔摘要",
+            digest,
+            first.credentialDigest("Car_AP", 3, "secret-passphrase"),
+        )
+        assertNotEquals(
+            "凭据摘要与端点指纹必须使用不同域",
+            digest,
+            first.endpointFingerprint("secret-passphrase", null),
+        )
+        assertNull(first.endpointFingerprint(null, null))
+        assertFalse(digest.contains("secret-passphrase"))
+        val identity =
+            WifiNetworkIdentity(
+                targetBinding = "target-a",
+                ssid = "Car_AP",
+                securityType = 2,
+                channel = 36,
+                credentialDigest = digest,
+                endpointFingerprint = first.endpointFingerprint("device-uuid-a", null),
+            )
+        assertFalse(identity.toString().contains("secret-passphrase"))
+        assertFalse(identity.toString().contains(digest))
+    }
+
+    @Test
+    fun wpa3TransitionAndSaeRemainCacheableWhileSecureEmptyPasswordsDoNot() {
+        for (security in listOf(3, 4)) {
+            val cache = WifiCredentialCache()
+            val wpa3 = wifi.copy(passphrase = "wpa3-secret", securityType = security)
+            assertTrue("安全类型 $security 必须保留", cache.remember("target-a", wpa3))
+            assertEquals(wpa3, cache.lookup("target-a", "Car_AP"))
+            assertFalse(cache.remember("target-a", wpa3.copy(passphrase = "")))
+        }
+    }
+
+    @Test
+    fun lookupEndpointRejectsSecurityAndChannelChanges() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        assertTrue(cache.rememberEndpoint("target-a", endpoint(chan = 36, security = 2)))
+
+        assertNull(cache.lookupEndpoint("target-a", endpoint(chan = 149, security = 2)))
+        assertNull(cache.lookupEndpoint("target-a", endpoint(chan = 36, security = 4)))
+        assertEquals(wifi, cache.lookupEndpoint("target-a", endpoint(chan = 36, security = 2)))
+    }
+
+    private fun endpoint(
+        deviceIdentifier: String? = "device-uuid-a",
+        chan: Int = 36,
+        security: Int = 2,
+    ): Iap2SenderSession.CarPlayEndpoint =
+        Iap2SenderSession.CarPlayEndpoint(
+            ssid = "Car_AP",
+            passphrase = "secret",
+            channel = chan,
+            securityType = security,
+            airPlayPort = 7000,
+            deviceIdentifier = deviceIdentifier,
+            publicKey = "public-key",
+            sourceVersion = "320.17.7",
+            ipAddresses = emptyList(),
+            wifiCredentialSource = WifiCredentialSource.ACCESSORY,
+        )
 }
