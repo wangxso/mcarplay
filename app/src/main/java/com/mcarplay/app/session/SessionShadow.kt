@@ -22,7 +22,7 @@ internal data class SessionShadowObservation(
     val observedPhase: SessionPhase,
     val predictedActions: Set<SessionAction>,
     val observedActions: Set<SessionAction>,
-    val round: Long = 0L,
+    val round: Long,
 ) {
     val matches: Boolean
         get() = predictedPhase == observedPhase && predictedActions == observedActions
@@ -94,7 +94,7 @@ internal class SessionShadow {
         input: SessionTransitionInput,
         observedPhase: SessionPhase,
         observedActions: Set<SessionAction>,
-        round: Long = roundToken,
+        round: Long,
     ): SessionShadowObservation {
         val prediction = transition(input)
         val observation =
@@ -160,23 +160,21 @@ internal class SessionShadow {
  * - Bounding: at most [maxPending] submitted-but-unfinished lines; overflow returns false and the caller releases
  *   the seen-key reservation.
  * - Exceptions: a throwing sink is swallowed by the worker and never reaches session/teardown code.
- * - Flush: [flush] waits for in-flight work; it is for tests/diagnostic shutdown, not for teardown hot paths.
+ * - Flush/close: [flush] waits for in-flight work; [close] drains accepted work up to a bounded timeout before shutdown.
+ *   Production teardown never waits on this queue.
  * - Loss boundary: a daemon worker/process kill can drop queued lines. Absence of a SHADOW line is therefore not proof
  *   that a scenario was unobserved once the cap/drop window is possible.
  */
 internal class ShadowTelemetryQueue(
     private val sink: (String) -> Unit,
     private val maxPending: Int = 128,
+    private val worker: java.util.concurrent.ExecutorService = defaultWorker(),
 ) {
     private val lock = Object()
     private var pending = 0
 
     @Volatile
     private var closed = false
-    private val worker =
-        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "shadow-telemetry").apply { isDaemon = true }
-        }
 
     fun submit(line: String): Boolean {
         synchronized(lock) {
@@ -224,17 +222,18 @@ internal class ShadowTelemetryQueue(
         return true
     }
 
-    fun close() {
+    /** Stops new submissions, drains accepted work up to [timeoutMs], then shuts the worker down. */
+    fun close(timeoutMs: Long = 500L): Boolean {
         closed = true
+        val drained = flush(timeoutMs)
         worker.shutdown()
+        return drained
     }
-}
 
-/** Runs one telemetry sink call in isolation: a throwing log listener must never break the caller. */
-internal fun deliverShadowTelemetry(
-    line: String?,
-    sink: (String) -> Unit,
-): Boolean {
-    if (line == null) return false
-    return runCatching { sink(line) }.isSuccess
+    private companion object {
+        fun defaultWorker(): java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "shadow-telemetry").apply { isDaemon = true }
+            }
+    }
 }
