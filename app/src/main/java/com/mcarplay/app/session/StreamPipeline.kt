@@ -16,6 +16,7 @@ import com.mcarplay.app.carlife.toCarLifeChannel
 import com.mcarplay.app.carlife.toSourceAudioEvent
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.media.ProjectionOutput
+import com.mcarplay.app.media.ProjectionSource
 import com.mcarplay.app.media.SourceAudioEvent
 import com.mcarplay.app.video.ExternalVideoFrame
 import com.mcarplay.app.video.ExternalVideoSource
@@ -44,6 +45,9 @@ internal class StreamPipeline(
 ) {
     private val registry = CarLifeSessionRegistry()
 
+    /** 正式会话到其投影源适配器的绑定；跟随 claim/release 生命周期，用于当前控制面。 */
+    private val formalSources = java.util.concurrent.ConcurrentHashMap<CarLifeSession, CarWithProjectionSource>()
+
     /** Formal CarPlay session currently bridging Xiaomi CarWith. */
     @Volatile
     private var formal: CarLifeSession? = null
@@ -68,6 +72,9 @@ internal class StreamPipeline(
 
     fun currentFormalSession(): CarLifeSession? = formal
 
+    /** 当前正式源的契约入口；停止/重连后为 null，调用方不得缓存旧 source。 */
+    fun currentFormalSource(): ProjectionSource? = formal?.let { formalSources[it] }
+
     fun runningDiagnosticSession(): CarLifeSession? = diagnostic?.takeIf { it.isRunning }
 
     fun claim(
@@ -85,10 +92,12 @@ internal class StreamPipeline(
 
     fun release(session: CarLifeSession): Boolean =
         synchronized(registry) {
-            if (!registry.release(session.lease)) return@synchronized false
+            val released = registry.release(session.lease)
+            // 即使租约已提前释放，也要清掉该会话自己的源绑定；键是会话身份，不影响其它轮。
+            formalSources.remove(session)
             if (formal === session) formal = null
             if (diagnostic === session) diagnostic = null
-            true
+            released
         }
 
     fun stopFormal() {
@@ -100,6 +109,7 @@ internal class StreamPipeline(
         synchronized(registry) {
             formal = null
         }
+        formalSources.clear()
     }
 
     fun currentOutput(): CarLifeOutput? = output
@@ -342,6 +352,7 @@ internal class StreamPipeline(
                 log = { line -> ports.log(line) },
             )
         val session = source.session
+        formalSources[session] = source
         source.attach(
             object : ProjectionOutput {
                 override fun onVideoFrame(frame: ExternalVideoFrame) {
@@ -510,10 +521,35 @@ internal fun interface ProjectionAudioSink {
 }
 
 /**
+ * 当前正式投影源的控制面门面。
+ *
+ * 每次调用都重新解析当前 source；停止、取消或重连后 provider 返回新 source/null，
+ * 调用方缓存的旧 source 不会继续收到触控、硬键、夜间模式或要帧。
+ */
+internal class ProjectionControlSurface(
+    private val current: () -> ProjectionSource?,
+) {
+    fun currentSource(): ProjectionSource? = current()
+
+    fun requestKeyFrame(): Boolean = current()?.requestKeyFrame() == true
+
+    fun sendTouch(
+        x: Int,
+        y: Int,
+        down: Boolean,
+    ): Boolean = current()?.sendTouch(x, y, down) == true
+
+    fun sendHardKey(keyCode: Int): Boolean = current()?.sendHardKey(keyCode) == true
+
+    fun setNightMode(night: Boolean): Boolean = current()?.setNightMode(night) == true
+}
+
+/**
  * 生产投影消费路径：IDR 门控、时间线、尺寸协商、视频提交与音频桥。
  *
- * 真实 CarWith 的 [CarLifeOutput] 与模拟源 E2E 都构造本类。旧轮隔离在
- * [CarWithProjectionSource] 的 `formal === session` 绑定处只做一次，本类不再重复身份检查；
+ * 真实 CarWith 的 [CarLifeOutput] 与模拟源 E2E 都构造本类。共享消费不重复判轮：
+ * 旧轮身份守卫保留在 [StreamPipeline.newFormalSession] 为 [CarWithProjectionSource] 附着的
+ * 输出绑定层，以及 [StreamPipeline] 的 video/audio/return-to-car/onEnded 事件入口；
  * [isCurrent] 仅供直接消费模拟源的 E2E/单测按轮模拟，生产路径保持默认实现。
  * [onEnded] 始终上抛，由持有者按源租约决定是否停发送端。
  */
