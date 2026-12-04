@@ -478,6 +478,7 @@ class EndToEndVirtualCarPlayTest {
                 // Return-to-car through the published output: the real mode arbiter hands the
                 // screen to the car and VideoSender must pause until a new IDR after recovery.
                 val packetsBeforePause = rtspReceiver.receivedScreenPackets.size
+                val opcode0BeforePause = rtspReceiver.receivedScreenPackets.count { it.opcode == 0 }
                 streamPipeline.currentOutput()!!.onReturnToCar()
                 assertFalse("返回车机必须交还主屏", airPlay.modes.phoneOwnsScreen)
                 assertTrue(airPlay.modes.screenNeedsRebuild)
@@ -492,6 +493,18 @@ class EndToEndVirtualCarPlayTest {
                 assertTrue(
                     "恢复后必须重新出画",
                     rtspReceiver.awaitScreenPackets(minCount = packetsBeforePause + 1, timeoutMs = 4_000L),
+                )
+                assertTrue(
+                    "恢复后必须出现新的 opcode=0 可见视频帧（新 IDR），不能只看到 VideoConfig",
+                    awaitCondition(4_000L) {
+                        rtspReceiver.receivedScreenPackets
+                            .drop(packetsBeforePause)
+                            .any { it.opcode == 0 }
+                    },
+                )
+                assertTrue(
+                    "恢复后可见视频帧计数必须增长",
+                    rtspReceiver.receivedScreenPackets.count { it.opcode == 0 } > opcode0BeforePause,
                 )
 
                 val audioPacketsBefore = rtspReceiver.receivedAudioPackets.size
@@ -574,9 +587,13 @@ class EndToEndVirtualCarPlayTest {
                 assertTrue("新轮 AudioSender 必须可退役", awaitCondition(2_000L) { !round2Audio.isRunning })
                 val audioSettled = awaitSettledAudioCount(rtspReceiver)
                 pushPipelineAudio(round1, pcmFrames = 1)
-                awaitCondition(200L) { false }
+                val staleAudioLeak =
+                    awaitCondition(400L) {
+                        rtspReceiver.receivedAudioPackets.size > audioSettled
+                    }
+                assertFalse("旧轮迟到音频不得再写虚拟接收端", staleAudioLeak)
                 assertEquals("旧轮迟到音频不得进入新轮时间线", mediaAfterRound2Audio, ports.media.toList())
-                assertEquals("旧轮迟到音频不得再写虚拟接收端", audioSettled, rtspReceiver.receivedAudioPackets.size)
+                assertEquals("旧轮迟到音频不得再写虚拟接收端（计数）", audioSettled, rtspReceiver.receivedAudioPackets.size)
 
                 // Cancel cleanup through RoundRetirement; same pipeline can reclaim/release.
                 retirePipelineRound(streamPipeline, round2Sender, round2Audio, round2Bridge)
