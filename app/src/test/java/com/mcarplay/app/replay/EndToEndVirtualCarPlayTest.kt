@@ -11,12 +11,13 @@ import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.media.ProjectionOutput
+import com.mcarplay.app.media.SourceAudioEvent
 import com.mcarplay.app.net.EndpointResolver
 import com.mcarplay.app.session.AttemptScope
 import com.mcarplay.app.session.EventCommandRouter
 import com.mcarplay.app.transport.Iap2LinkChannel
 import com.mcarplay.app.video.ExternalVideoFrame
-import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -80,16 +81,6 @@ class EndToEndVirtualCarPlayTest {
                 assertEquals(rtspReceiver.screenDataPort, screen!!.dataPort)
 
                 val mediaSource = SimulatedCarWithMediaSource(setup.displayWidth, setup.displayHeight)
-                val rawSps =
-                    SimulatedCarWithMediaSource.ANNEX_B_SPS.copyOfRange(
-                        4,
-                        SimulatedCarWithMediaSource.ANNEX_B_SPS.size,
-                    )
-                val rawPps =
-                    SimulatedCarWithMediaSource.ANNEX_B_PPS.copyOfRange(
-                        4,
-                        SimulatedCarWithMediaSource.ANNEX_B_PPS.size,
-                    )
 
                 // 1. Production VideoSender (128B headers + avcC config + encrypted frames)
                 val senderVideo =
@@ -100,27 +91,47 @@ class EndToEndVirtualCarPlayTest {
                         width = setup.displayWidth,
                         height = setup.displayHeight,
                         log = {},
-                        externalVideoSource =
-                            object : ExternalVideoSource {
-                                override fun requestKeyFrame(): Boolean = true
-                            },
+                        // S1：接收端要帧走统一 ProjectionSource 控制面
+                        externalVideoSource = mediaSource,
                         uptimeMs = { System.nanoTime() / 1_000_000L },
                     ).also { videoSender = it }
                 assertTrue(senderVideo.start {})
-                repeat(3) { idx ->
-                    val au = mediaSource.nextVideoAccessUnit()
-                    assertTrue(
-                        senderVideo.submitExternalFrame(
-                            ExternalVideoFrame(
-                                data = au,
-                                keyFrame = idx == 0,
-                                timestampUs = idx * 33_333L,
-                                sps = rawSps,
-                                pps = rawPps,
-                            ),
-                        ),
-                    )
-                }
+
+                // 2. Production AudioSender (RTP header + ChaCha20-Poly1305 sealed big-endian PCM + 8B nonce)
+                val audioKey = ByteArray(32) { (it + 1).toByte() }
+                val senderAudio =
+                    AudioSender(
+                        host = "127.0.0.1",
+                        dataPort = rtspReceiver.audioDataPort,
+                        streamKey = audioKey,
+                        log = {},
+                        context = null,
+                        sampleRate = 48_000,
+                        codec = AudioCodec.PCM,
+                        streamType = 100L,
+                    ).also { audioSender = it }
+                assertTrue(senderAudio.startExternalSource())
+
+                // S1：模拟源与真实 CarWith 走同一个 ProjectionOutput 契约。
+                val projectionOutput =
+                    object : ProjectionOutput {
+                        override fun onVideoFrame(frame: ExternalVideoFrame) {
+                            assertTrue(senderVideo.submitExternalFrame(frame))
+                        }
+
+                        override fun onAudioEvent(event: SourceAudioEvent) {
+                            when (event) {
+                                is SourceAudioEvent.Pcm -> senderAudio.submitExternalPcm(event.littleEndian)
+                                is SourceAudioEvent.Format, is SourceAudioEvent.Ended -> Unit
+                            }
+                        }
+
+                        override fun onEnded(reason: String) = Unit
+                    }
+                assertTrue(mediaSource.attach(projectionOutput))
+                repeat(3) { assertTrue(mediaSource.emitNextVideoFrame()) }
+                repeat(3) { assertTrue(mediaSource.emitNextAudioFrame()) }
+
                 assertTrue(
                     "Virtual receiver must receive VideoConfig (opcode=1) and 3 encrypted video frames (opcode=0)",
                     rtspReceiver.awaitScreenPackets(minCount = 4, timeoutMs = 4_000L),
@@ -139,24 +150,10 @@ class EndToEndVirtualCarPlayTest {
                 val videoFrames = screenPackets.filter { it.opcode == 0 }
                 assertTrue("Expected at least 3 opcode=0 video frames, got ${videoFrames.size}", videoFrames.size >= 3)
                 assertTrue(videoFrames.all { it.header.size == 128 && it.body.isNotEmpty() })
-
-                // 2. Production AudioSender (RTP header + ChaCha20-Poly1305 sealed big-endian PCM + 8B nonce)
-                val audioKey = ByteArray(32) { (it + 1).toByte() }
-                val senderAudio =
-                    AudioSender(
-                        host = "127.0.0.1",
-                        dataPort = rtspReceiver.audioDataPort,
-                        streamKey = audioKey,
-                        log = {},
-                        context = null,
-                        sampleRate = 48_000,
-                        codec = AudioCodec.PCM,
-                        streamType = 100L,
-                    ).also { audioSender = it }
-                assertTrue(senderAudio.startExternalSource())
-                repeat(3) {
-                    senderAudio.submitExternalPcm(mediaSource.nextAudioPcmFrame())
-                }
+                assertTrue("VideoSender must route receiver key-frame requests to the source", mediaSource.requestKeyFrame())
+                assertEquals(1, mediaSource.keyFrameRequests)
+                assertTrue(mediaSource.setNightMode(true))
+                assertEquals(listOf(true), mediaSource.nightModesRecorded)
                 assertTrue(
                     "Virtual receiver must observe encrypted RTP audio packets over UDP",
                     rtspReceiver.awaitAudioPackets(minCount = 2, timeoutMs = 4_000L),
@@ -190,9 +187,10 @@ class EndToEndVirtualCarPlayTest {
                             y: Int,
                             down: Boolean,
                         ): Boolean {
+                            val accepted = mediaSource.sendTouch(x, y, down)
                             deliveredTouches += RecordedTouch(x, y, down)
                             touchesLatch.countDown()
-                            return true
+                            return accepted
                         }
                     }
                 val router =
@@ -273,10 +271,18 @@ class EndToEndVirtualCarPlayTest {
                 assertTrue("Production EventCommandRouter must dispatch DOWN and UP touches", touchesLatch.await(3, TimeUnit.SECONDS))
                 assertEquals(listOf(true, false), deliveredTouches.map { it.down })
                 assertTrue(deliveredTouches.all { it.x in 638..642 && it.y in 358..362 })
+                assertEquals(
+                    "ProjectionSource must receive the same DOWN/UP taps",
+                    listOf(SimulatedCarWithMediaSource.ACTION_DOWN, SimulatedCarWithMediaSource.ACTION_UP),
+                    mediaSource.touchEventsRecorded.map { it.action },
+                )
 
                 client.startFeedbackLoop()
                 assertNotNull(rtspReceiver.awaitRequest(3_000L) { it.method == "POST" && it.path.endsWith("/feedback") })
 
+                assertTrue(mediaSource.emitEnded("e2e_teardown"))
+                mediaSource.detach()
+                assertFalse("Detached source must not emit into the old output", mediaSource.emitNextVideoFrame())
                 audioSender?.stopExternalSource()
                 videoSender?.stop()
                 client.beginOrderlyStop()
