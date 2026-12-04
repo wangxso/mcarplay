@@ -1,5 +1,6 @@
 package com.mcarplay.app.diagnostics
 
+import com.mcarplay.app.net.syntheticWifiFixture
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -64,11 +65,13 @@ class DiagnosticRedactorTest {
 
     @Test
     fun hidesCredentialsAndShortSessionKeys() {
+        val pskFixture = syntheticWifiFixture("psk")
+        val passwordFixture = syntheticWifiFixture("password") + " words"
         val safe =
             DiagnosticRedactor().redact(
-                "psk=VerySecret123 password=\"two words\" readKey=0123456789abcdef writeKey=fedcba9876543210 nonce=challenge",
+                "psk=$pskFixture password=\"$passwordFixture\" readKey=0123456789abcdef writeKey=fedcba9876543210 nonce=challenge",
             )
-        listOf("VerySecret123", "two words", "0123456789abcdef", "fedcba9876543210", "challenge").forEach {
+        listOf(pskFixture, passwordFixture, "0123456789abcdef", "fedcba9876543210", "challenge").forEach {
             assertFalse(safe.contains(it))
         }
         assertTrue(safe.contains("psk=<redacted>"))
@@ -123,15 +126,17 @@ class DiagnosticRedactorTest {
 
     @Test
     fun removesBearerCredentialsAndPemBlocks() {
+        val tokenFixture = syntheticWifiFixture("bearer")
         val pem = "-----BEGIN " + "PRIVATE KEY-----\nprivate-base64-material\n-----END PRIVATE KEY-----"
-        val safe = DiagnosticRedactor().redact("Authorization: Bearer special-access-token\n$pem")
-        assertFalse(safe.contains("special-access-token"))
+        val safe = DiagnosticRedactor().redact("Authorization: Bearer $tokenFixture\n$pem")
+        assertFalse(safe.contains(tokenFixture))
         assertFalse(safe.contains("private-base64-material"))
     }
 
     @Test
     fun omitsWireDumpsThatCouldContainHexEncodedCredentials() {
-        val safe = DiagnosticRedactor().redact("[12:34:56.000] RAW tx: 70617373776f7264\nbodyHex=deadbeef\n0x4301 原始体=secret")
+        val rawFixture = syntheticWifiFixture("raw")
+        val safe = DiagnosticRedactor().redact("[12:34:56.000] RAW tx: 70617373776f7264\nbodyHex=deadbeef\n0x4301 原始体=$rawFixture")
         assertFalse(safe.contains("70617373776f7264"))
         assertFalse(safe.contains("deadbeef"))
         assertTrue(safe.contains("[12:34:56.000] [wire payload omitted]"))

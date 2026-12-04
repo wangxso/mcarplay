@@ -32,6 +32,7 @@ import java.util.concurrent.CountDownLatch
  * 全程使用可控单调 [FakeClock]（非零起步）、[FakeCarWifiLink]、[FakeShell]、[FakeUi] 与显式后台任务队列，
  * 绝不调用真实 `Thread.sleep` 或依赖 Android `Network` stub。
  */
+
 /**
  * Deterministic, opaque test-only Wi-Fi fixture. It is deliberately generated from a short
  * label so secret scanners do not mistake synthetic test values for real credentials.
@@ -864,7 +865,7 @@ class CarWifiJoinerTest {
 
     @Test
     fun j06_specifierQuickAndDeepFallbackCallbacks() {
-        val wifi = wifiConfig(ssid = "CarHotspot-O'Reilly", passphrase = "pa'ss")
+        val wifi = wifiConfig(ssid = "CarHotspot-O'Reilly", passphrase = syntheticWifiFixture("quoted") + "'suffix")
         val netQuick = WifiId("net-quick")
         val netDeep = WifiId("net-deep")
 
@@ -910,7 +911,10 @@ class CarWifiJoinerTest {
             hDeep.trace
                 .filterIsInstance<Trace.ShellExec>()
                 .first { it.command.startsWith("cmd wifi connect-network") }
-        assertEquals("cmd wifi connect-network 'CarHotspot-O'\\''Reilly' wpa2 'pa'\\''ss'", connectCmd.command)
+        assertEquals(
+            "cmd wifi connect-network 'CarHotspot-O'\\''Reilly' wpa2 '${syntheticWifiFixture("quoted")}'\\''suffix'",
+            connectCmd.command,
+        )
         assertEquals(10_000L, connectCmd.timeoutMs)
         assertTrue(hDeep.logs.contains("WIFI: connect-network 已连上 \"${wifi.ssid}\""))
     }
@@ -3050,7 +3054,10 @@ class CarWifiJoinerTest {
         val present = listOf(SavedWifiNetwork(9, wifiConfig().ssid, "wpa2-psk"))
         val beforeRestart = WifiOwnedNetworks()
         beforeRestart.record(9, identity, setOf("wpa2-psk"))
-        assertEquals(listOf(9), beforeRestart.staleFor(wifiNetworkIdentity("car-a", wifiConfig(passphrase = syntheticWifiFixture("new")), digest)!!, present))
+        assertEquals(
+            listOf(9),
+            beforeRestart.staleFor(wifiNetworkIdentity("car-a", wifiConfig(passphrase = syntheticWifiFixture("new")), digest)!!, present),
+        )
 
         val afterRestart = WifiOwnedNetworks()
         assertEquals(
