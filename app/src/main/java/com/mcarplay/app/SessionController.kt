@@ -2161,11 +2161,12 @@ object SessionController {
         address: String? = activePeerAddress,
     ): Boolean = reconnectAttribution.record(attempt, code, address)
 
-    /** 首页展示用薄 facade；Context 与墙钟都由调用方显式传入。 */
+    /** 首页展示用薄 facade；已知目标只查询该接收端，空地址才回退到任意活动熔断。 */
     internal fun activeReconnectBlock(
         context: Context,
+        targetAddress: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-    ): AutoReconnectGuard.Block? = reconnectAttribution.activeBlock(context, nowMs)
+    ): AutoReconnectGuard.Block? = reconnectAttribution.blockForTarget(context, targetAddress, nowMs)
 
     /** 手动清空自动重连熔断的薄 facade。 */
     internal fun clearReconnectGuard(context: Context) {

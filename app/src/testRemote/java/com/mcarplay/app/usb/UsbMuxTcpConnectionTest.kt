@@ -45,6 +45,42 @@ class UsbMuxTcpConnectionTest {
     }
 
     @Test
+    fun combinedDataAndFinAcknowledgesTheFinSequenceAfterThePayload() {
+        val connection = UsbMuxTcpConnection(1, 62_078, frames::add)
+        connection.accept(segment(UsbMuxProtocol.TCP_SYN, 0))
+
+        connection.accept(
+            segment(
+                flags = UsbMuxProtocol.TCP_ACK or UsbMuxProtocol.TCP_FIN,
+                sequence = 1,
+                payload = byteArrayOf(1, 2, 3),
+            ),
+        )
+
+        assertArrayEquals(byteArrayOf(1, 2, 3), connection.receive(16, 100))
+        val finAck = frames.map(::tcp).last { it.flags == (UsbMuxProtocol.TCP_FIN or UsbMuxProtocol.TCP_ACK) }
+        assertEquals(5, finAck.acknowledgement)
+    }
+
+    @Test
+    fun combinedDataAndFinConsumesWrappedFinSequence() {
+        val connection = UsbMuxTcpConnection(1, 62_078, frames::add)
+        connection.accept(segment(UsbMuxProtocol.TCP_SYN, -2))
+
+        connection.accept(
+            segment(
+                flags = UsbMuxProtocol.TCP_ACK or UsbMuxProtocol.TCP_FIN,
+                sequence = -1,
+                payload = byteArrayOf(1, 2),
+            ),
+        )
+
+        assertArrayEquals(byteArrayOf(1, 2), connection.receive(16, 100))
+        val finAck = frames.map(::tcp).last { it.flags == (UsbMuxProtocol.TCP_FIN or UsbMuxProtocol.TCP_ACK) }
+        assertEquals(2, finAck.acknowledgement)
+    }
+
+    @Test
     fun retransmittedSynKeepsTheOriginalSynAckSequence() {
         val connection =
             UsbMuxTcpConnection(

@@ -10,6 +10,8 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 class BluetoothListenerLeaseTest {
     @Test
@@ -55,17 +57,64 @@ class BluetoothListenerLeaseTest {
 
     @Test
     fun releasingOwnerLetsAnotherBuildAcquire() {
-        val port = freePort()
-        val first = BluetoothListenerLease(BluetoothListenerLease.Owner.STANDARD, port)
-        val second = BluetoothListenerLease(BluetoothListenerLease.Owner.REMOTE_DEBUG, port)
-        try {
-            assertEquals(BluetoothListenerLease.Result.ACQUIRED, first.acquire())
-            first.close()
-            assertEquals(BluetoothListenerLease.Result.ACQUIRED, second.acquire())
-            assertTrue(second.isHeld)
-        } finally {
-            first.close()
-            second.close()
+        repeat(25) {
+            val port = freePort()
+            val first = BluetoothListenerLease(BluetoothListenerLease.Owner.STANDARD, port)
+            val second = BluetoothListenerLease(BluetoothListenerLease.Owner.REMOTE_DEBUG, port)
+            try {
+                assertEquals(BluetoothListenerLease.Result.ACQUIRED, first.acquire())
+                first.close()
+                assertEquals(BluetoothListenerLease.Result.ACQUIRED, second.acquire())
+                assertTrue(second.isHeld)
+            } finally {
+                first.close()
+                second.close()
+            }
+        }
+    }
+
+    @Test
+    fun transientBusyProbeRetriesUntilTheOldOwnerFinishesClosing() {
+        repeat(10) {
+            val port = freePort()
+            val occupant = ServerSocket(port, 2, InetAddress.getByName("127.0.0.1"))
+            val busySent = CountDownLatch(1)
+            val closeOccupant = CountDownLatch(1)
+            val occupantThread =
+                thread(name = "usbmux-lease-handoff") {
+                    runCatching {
+                        occupant.accept().use { socket ->
+                            socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
+                            socket.getOutputStream().bufferedWriter(Charsets.UTF_8).run {
+                                write("busy\n")
+                                flush()
+                            }
+                            busySent.countDown()
+                            check(closeOccupant.await(2, TimeUnit.SECONDS))
+                        }
+                        occupant.close()
+                    }
+                }
+            val lease = BluetoothListenerLease(BluetoothListenerLease.Owner.REMOTE_DEBUG, port)
+            val result = AtomicReference<BluetoothListenerLease.Result?>()
+            val contender =
+                thread(name = "usbmux-lease-contender") {
+                    result.set(lease.acquire())
+                }
+            try {
+                assertTrue(busySent.await(1, TimeUnit.SECONDS))
+                closeOccupant.countDown()
+                contender.join(3_000)
+                assertFalse("contender must not outlive the acquire deadline", contender.isAlive)
+                assertEquals(BluetoothListenerLease.Result.ACQUIRED, result.get())
+                assertTrue(lease.isHeld)
+            } finally {
+                closeOccupant.countDown()
+                occupant.close()
+                lease.close()
+                occupantThread.join(1_000)
+                contender.join(1_000)
+            }
         }
     }
 

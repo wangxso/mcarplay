@@ -57,22 +57,23 @@ internal class BluetoothListenerLease(
 
     /** Blocking loopback I/O; call from a worker thread. */
     fun acquire(): Result {
+        val deadline = System.nanoTime() + YIELD_WAIT_NANOS
         synchronized(monitor) {
             if (server != null) return Result.ALREADY_HELD
             when (probe()) {
                 ProbeResult.ACQUIRED -> return Result.ACQUIRED
-                ProbeResult.BLOCKED, ProbeResult.NOT_MINE -> return Result.BLOCKED
-                ProbeResult.YIELDED -> Unit
+                // The old owner clears its server before closing the socket. Its listener
+                // can therefore answer "busy" or refuse the claim during that handoff;
+                // retry within the bounded wait instead of treating the stale answer as final.
+                ProbeResult.BLOCKED, ProbeResult.NOT_MINE, ProbeResult.YIELDED -> Unit
             }
         }
 
-        val deadline = System.nanoTime() + YIELD_WAIT_NANOS
         while (System.nanoTime() < deadline) {
             synchronized(monitor) {
                 when (probe()) {
                     ProbeResult.ACQUIRED -> return Result.ACQUIRED
-                    ProbeResult.YIELDED -> Unit
-                    ProbeResult.BLOCKED -> return Result.BLOCKED
+                    ProbeResult.BLOCKED, ProbeResult.YIELDED -> Unit
                     // The yielding process may close between our bind attempt and claim.
                     // Treat that one refused loopback connection as transient and retry.
                     ProbeResult.NOT_MINE -> Unit
