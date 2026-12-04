@@ -688,9 +688,11 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   接收端策略与 #197 Remote USB 尾部未改。L3 例外边界：同一候选的首帧、音画同步、触控、
   原车恢复、取消清理仍无真机/台架证据，保持 Draft，不得宣称 Ready 或实车支持。
 - #201 集成：本候选相对 `21b29b6` 的 `SessionController` 差异是控制面源路由；若 #201
-  （`5a1f6eb`，R4b shadow）先合入，rebase 时保留其 `observeSessionShadow` 观察点，只把旧
+  （`da59bb1`，R4b shadow）先合入，rebase 时保留其 `observeSessionShadow` 观察点，只把旧
   CarLifeSession 控制调用替换为 `projectionControls`/当前 source，不改握手、字节序、心跳和
-  媒体时序。实测代码自动合并，仅本文档需人工保留双方 Phase S1/4b 章节与修订记录。
+  媒体时序。同一 SHA merge-tree 实测 `SessionController.kt` 自动合并，仅本文档需人工保留双方
+  Phase S1/4b 章节与修订记录；临时合并树定向运行 Phase4b/SessionShadow/SessionTransition/
+  ProjectionContract/ProjectionControlPlane 测试通过。
 
 ### Phase 5：拆 `AirPlayClient`（可选）
 

@@ -7,6 +7,7 @@ import com.mcarplay.app.RoundSlots
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayCrypto
 import com.mcarplay.app.airplay.ModeArbiter
+import com.mcarplay.app.airplay.StreamFrameCipher
 import com.mcarplay.app.audio.AudioCodec
 import com.mcarplay.app.audio.AudioDuckingConfig
 import com.mcarplay.app.audio.AudioSender
@@ -480,21 +481,22 @@ class EndToEndVirtualCarPlayTest {
                 val packetsBeforePause = rtspReceiver.receivedScreenPackets.size
                 val opcode0BeforePause = rtspReceiver.receivedScreenPackets.count { it.opcode == 0 }
                 val configsBeforePause = rtspReceiver.receivedScreenPackets.count { it.opcode == 1 }
+                val mediaPacketsBeforePause = mediaPacketCount(rtspReceiver)
                 streamPipeline.currentOutput()!!.onReturnToCar()
                 assertFalse("返回车机必须交还主屏", airPlay.modes.phoneOwnsScreen)
                 assertTrue(airPlay.modes.screenNeedsRebuild)
                 pushPipelineVideo(round1, firstTimestamp = 3)
                 assertTrue("返回车机后必须暂停屏幕输出", awaitCondition(2_000L) { true in hooks.suspended })
-                assertEquals("暂停期间不得再写虚拟接收端", packetsBeforePause, rtspReceiver.receivedScreenPackets.size)
+                assertEquals("暂停期间不得再写视频/配置包（keepalive 不计）", mediaPacketsBeforePause, mediaPacketCount(rtspReceiver))
 
                 airPlay.modes.onUserRequestedUi(takeAudio = false)
                 assertTrue("用户重进 CarPlay 后主屏必须归还手机", airPlay.modes.phoneOwnsScreen)
-                val packetsBeforeResumeProbe = rtspReceiver.receivedScreenPackets.size
+                val mediaPacketsBeforeResumeProbe = mediaPacketCount(rtspReceiver)
                 val configsBeforeResumeProbe = rtspReceiver.receivedScreenPackets.count { it.opcode == 1 }
                 pushPipelineInterFrame(round1, firstTimestamp = 5)
                 val pFrameLeaked =
                     awaitCondition(400L) {
-                        rtspReceiver.receivedScreenPackets.size > packetsBeforeResumeProbe ||
+                        mediaPacketCount(rtspReceiver) > mediaPacketsBeforeResumeProbe ||
                             rtspReceiver.receivedScreenPackets.count { it.opcode == 1 } > configsBeforeResumeProbe
                     }
                 assertFalse("P 帧不得在恢复 IDR 前放行", pFrameLeaked)
@@ -511,9 +513,12 @@ class EndToEndVirtualCarPlayTest {
                         resumed.any { it.opcode == 1 } && resumed.any { it.opcode == 0 }
                     },
                 )
-                val resumedPackets = rtspReceiver.receivedScreenPackets.drop(packetsBeforePause)
-                val configIndex = resumedPackets.indexOfFirst { it.opcode == 1 }
-                val resumedFrameIndex = resumedPackets.indexOfFirst { it.opcode == 0 }
+                val resumedMedia =
+                    rtspReceiver.receivedScreenPackets
+                        .drop(packetsBeforePause)
+                        .filter { it.opcode == 0 || it.opcode == 1 }
+                val configIndex = resumedMedia.indexOfFirst { it.opcode == 1 }
+                val resumedFrameIndex = resumedMedia.indexOfFirst { it.opcode == 0 }
                 assertTrue("恢复时必须先发 VideoConfig 再放行新 IDR", configIndex >= 0 && resumedFrameIndex > configIndex)
                 assertTrue(
                     "恢复后 VideoConfig 计数必须增长（P 帧恢复不应通过）",
@@ -522,6 +527,18 @@ class EndToEndVirtualCarPlayTest {
                 assertTrue(
                     "恢复后可见视频帧计数必须增长",
                     rtspReceiver.receivedScreenPackets.count { it.opcode == 0 } > opcode0BeforePause,
+                )
+                assertTrue(
+                    "config 与首个恢复视频帧之间不得夹入其它 opcode=0",
+                    resumedMedia.subList(configIndex + 1, resumedFrameIndex).none { it.opcode == 0 },
+                )
+                val allOpcode0 = rtspReceiver.receivedScreenPackets.filter { it.opcode == 0 }
+                assertTrue("恢复首帧必须已到达虚拟接收端", allOpcode0.size > opcode0BeforePause)
+                val resumedPlaintext =
+                    decryptOpcode0Frames(rtspReceiver.receivedScreenPackets, screen.cipher)[opcode0BeforePause]
+                assertTrue(
+                    "恢复后首个 opcode=0 必须是含 IDR（NAL type 5）的访问单元",
+                    5 in nalTypes(resumedPlaintext),
                 )
 
                 val audioPacketsBefore = rtspReceiver.receivedAudioPackets.size
@@ -767,6 +784,48 @@ class EndToEndVirtualCarPlayTest {
             Thread.sleep(10L)
         }
         return receiver.receivedAudioPackets.size
+    }
+
+    private fun mediaPacketCount(receiver: VirtualAirPlayRtspReceiver): Int =
+        receiver.receivedScreenPackets.count { it.opcode == 0 || it.opcode == 1 }
+
+    private fun decryptOpcode0Frames(
+        packets: List<VirtualAirPlayRtspReceiver.ScreenPacket>,
+        cipher: StreamFrameCipher,
+    ): List<ByteArray> {
+        val frames = packets.filter { it.opcode == 0 }
+        return when (cipher) {
+            is StreamFrameCipher.ChaCha ->
+                frames.mapIndexed { index, packet ->
+                    AirPlayCrypto.chachaOpen(
+                        key = cipher.key,
+                        nonce = AirPlayCrypto.nonce64(index.toLong()),
+                        ciphertextAndTag = packet.body,
+                        aad = packet.header,
+                    )
+                }
+            is StreamFrameCipher.AesCtr -> {
+                val stream = AirPlayCrypto.Aes128CtrStream(cipher.key, cipher.iv)
+                frames.map { packet -> packet.body.copyOf().also(stream::applyKeystream) }
+            }
+        }
+    }
+
+    private fun nalTypes(lengthPrefixed: ByteArray): List<Int> {
+        val types = mutableListOf<Int>()
+        var offset = 0
+        while (offset + 5 <= lengthPrefixed.size) {
+            val length =
+                ((lengthPrefixed[offset].toInt() and 0xFF) shl 24) or
+                    ((lengthPrefixed[offset + 1].toInt() and 0xFF) shl 16) or
+                    ((lengthPrefixed[offset + 2].toInt() and 0xFF) shl 8) or
+                    (lengthPrefixed[offset + 3].toInt() and 0xFF)
+            offset += 4
+            if (length <= 0 || offset + length > lengthPrefixed.size) break
+            types += lengthPrefixed[offset].toInt() and 0x1F
+            offset += length
+        }
+        return types
     }
 
     private fun awaitCondition(
