@@ -1,5 +1,7 @@
 package com.mcarplay.app.net
 
+import java.net.InetAddress
+
 /**
  * 接收端地址候选的排序与判定（纯函数，单测覆盖）。
  *
@@ -48,6 +50,52 @@ object EndpointHosts {
      * 供「端点是否自足」「是否需要 mDNS 补全」判断，勿再写 `contains('.')`。
      */
     fun hasUsable(addresses: List<String>): Boolean = candidates(addresses).isNotEmpty()
+
+    /** 规范化地址键：按 IP 字节而不是文本比较，压缩/展开与 scope 文本差异不影响。 */
+    fun addressKey(host: String): String? {
+        val base = stripScope(host.trim())
+        if (base.isEmpty() || (!isIpv4(base) && !isIpv6(base))) return null
+        return runCatching {
+            InetAddress.getByName(base).address.joinToString("") { "%02x".format(it) }
+        }.getOrNull()
+    }
+
+    /** 两个地址文本是否指向同一 IP（忽略 scope 与 IPv6 压缩形式）。 */
+    fun sameAddress(
+        first: String,
+        second: String,
+    ): Boolean {
+        val a = addressKey(first)
+        val b = addressKey(second)
+        return if (a != null && b != null) a == b else stripScope(first).equals(stripScope(second), ignoreCase = true)
+    }
+
+    /**
+     * 竞速候选排序：与 [candidates] 相同的 IPv4 → 全局 IPv6 → 链路本地 IPv6 顺序，
+     * 但按 IP 字节去重，并在同一链路本地地址的多个 scope 形式中优先保留显式 scope。
+     * 默认单路径仍使用 [candidates]，不改既有文本去重语义。
+     */
+    fun raceCandidates(addresses: List<String>): List<String> {
+        val ipv4 = addresses.filter(::isIpv4)
+        val globalIpv6 = addresses.filter { isIpv6(it) && !isLinkLocalIpv6(it) }
+        val linkLocal = addresses.filter(::isLinkLocalIpv6)
+        val selected = LinkedHashMap<String, String>()
+
+        fun add(host: String) {
+            val trimmed = host.trim()
+            val key = addressKey(trimmed) ?: return
+            val existing = selected[key]
+            if (existing == null) {
+                selected[key] = trimmed
+            } else if (!hasExplicitScope(existing) && hasExplicitScope(trimmed)) {
+                selected[key] = trimmed
+            }
+        }
+        ipv4.forEach(::add)
+        globalIpv6.forEach(::add)
+        linkLocal.forEach(::add)
+        return selected.values.toList()
+    }
 
     /** 排序 + 去重。空串/纯 scope 一律剔除。 */
     fun candidates(addresses: List<String>): List<String> {

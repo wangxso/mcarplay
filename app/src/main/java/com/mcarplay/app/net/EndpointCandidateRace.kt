@@ -1,6 +1,5 @@
 package com.mcarplay.app.net
 
-import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -12,6 +11,7 @@ internal sealed interface EndpointCandidateOutcome {
     data class Verified(
         override val candidate: EndpointCandidate,
         val observedIdentity: String?,
+        val address: java.net.InetAddress,
     ) : EndpointCandidateOutcome
 
     data class Rejected(
@@ -30,13 +30,12 @@ internal sealed interface EndpointCandidateOutcome {
 internal interface EndpointCandidateRaceHandle {
     fun cancelAndRelease()
 
-    /** 只有胜者的句柄允许转移 socket 所有权。 */
-    fun takeVerifiedChannel(): EndpointCandidateVerifiedChannel?
+    /** 只有胜者的句柄允许交出已关闭 probe socket 后留下的地址。 */
+    fun takeVerifiedEndpoint(): EndpointCandidateVerifiedEndpoint?
 }
 
-internal data class EndpointCandidateVerifiedChannel(
+internal data class EndpointCandidateVerifiedEndpoint(
     val candidate: EndpointCandidate,
-    val socket: Socket,
     val address: java.net.InetAddress,
 )
 
@@ -55,9 +54,16 @@ internal fun interface EndpointCandidateStarter {
 internal sealed interface EndpointCandidateRaceResult {
     val attempts: List<EndpointCandidateOutcome>
 
+    /** 只有身份比对明确失败的 host 才允许从回退中排除。 */
+    fun confirmedWrongHosts(): Set<String> =
+        attempts
+            .filterIsInstance<EndpointCandidateOutcome.Rejected>()
+            .map { it.candidate.host }
+            .toSet()
+
     data class Won(
         val candidate: EndpointCandidate,
-        val channel: EndpointCandidateVerifiedChannel?,
+        val endpoint: EndpointCandidateVerifiedEndpoint?,
         val elapsedMillis: Long,
         override val attempts: List<EndpointCandidateOutcome>,
     ) : EndpointCandidateRaceResult
@@ -132,7 +138,7 @@ internal class EndpointCandidateRaceState(
                 return settle(
                     EndpointCandidateRaceResult.Won(
                         candidate = candidate,
-                        channel = null,
+                        endpoint = null,
                         elapsedMillis = 0L,
                         attempts = attempts.toList(),
                     ),
@@ -183,10 +189,10 @@ internal class EndpointCandidateRaceState(
             ),
         )
 
-    fun withWinnerChannel(channel: EndpointCandidateVerifiedChannel?): EndpointCandidateRaceResult {
+    fun withWinnerEndpoint(endpoint: EndpointCandidateVerifiedEndpoint?): EndpointCandidateRaceResult {
         val result = settled ?: error("候选竞速尚未结算")
         return if (result is EndpointCandidateRaceResult.Won) {
-            result.copy(channel = channel)
+            result.copy(endpoint = endpoint)
         } else {
             result
         }
@@ -220,18 +226,12 @@ internal class EndpointCandidateRaceState(
  * 有界候选竞速运行时：按状态机启动候选工作，把结果排成胜者或明确失败，
  * 并在取消、到期、绑定丢失和结算时关闭所有未采用的 socket。
  *
- * 生产路径使用守护线程并行探测；单测可注入同步 [launcher] 与可控时钟。
+ * 生产路径使用守护线程并行探测；单测可注入同步 [starter] 与可控时钟。
  */
 internal class EndpointCandidateRace(
     private val clock: () -> Long,
     private val log: (String) -> Unit,
     private val maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
-    private val launcher: (Runnable) -> Unit = { runnable ->
-        Thread(runnable, "endpoint-candidate-race").apply {
-            isDaemon = true
-            start()
-        }
-    },
 ) {
     fun run(
         candidates: List<EndpointCandidate>,
@@ -245,42 +245,55 @@ internal class EndpointCandidateRace(
         val state = EndpointCandidateRaceState(candidates, maxConcurrent)
         val inbox = LinkedBlockingQueue<EndpointCandidateOutcome>()
         val handles = LinkedHashMap<EndpointCandidate, EndpointCandidateRaceHandle>()
+        val launchQueue = ArrayDeque<EndpointCandidate>()
         val settled = AtomicBoolean(false)
         var action = state.begin()
         while (true) {
             when (val next = action) {
                 is EndpointCandidateRaceAction.Launch -> {
-                    var launchAction: EndpointCandidateRaceAction? = null
-                    for (candidate in next.candidates) {
-                        if (settled.get()) break
+                    launchQueue.addAll(next.candidates)
+                    action = EndpointCandidateRaceAction.Wait
+                }
+
+                is EndpointCandidateRaceAction.Settle -> {
+                    settled.set(true)
+                    val winner = (next.result as? EndpointCandidateRaceResult.Won)?.candidate
+                    val endpoint = winner?.let { handles[it]?.takeVerifiedEndpoint() }
+                    handles.values.forEach { handle -> handle.cancelAndRelease() }
+                    val result = state.withWinnerEndpoint(endpoint)
+                    logResult(result, clock() - startedAt)
+                    return result
+                }
+
+                EndpointCandidateRaceAction.Wait -> {
+                    var settledAction: EndpointCandidateRaceAction? = null
+                    while (launchQueue.isNotEmpty()) {
+                        val candidate = launchQueue.removeFirst()
                         val handle =
                             runCatching {
                                 starter.start(candidate) { outcome ->
                                     if (!settled.get()) inbox.offer(outcome)
                                 }
                             }.getOrNull()
-                        if (handle == null) {
-                            launchAction = state.onOutcome(EndpointCandidateOutcome.Failed(candidate, "worker-start-failed"))
-                            break
+                        if (handle != null) {
+                            handles[candidate] = handle
+                            continue
                         }
-                        handles[candidate] = handle
+                        when (val failedAction = state.onOutcome(EndpointCandidateOutcome.Failed(candidate, "worker-start-failed"))) {
+                            is EndpointCandidateRaceAction.Launch -> launchQueue.addAll(failedAction.candidates)
+                            is EndpointCandidateRaceAction.Settle -> {
+                                settledAction = failedAction
+                                break
+                            }
+                            EndpointCandidateRaceAction.Wait,
+                            EndpointCandidateRaceAction.Ignore,
+                            -> Unit
+                        }
                     }
-                    action = launchAction ?: EndpointCandidateRaceAction.Wait
-                }
-
-                is EndpointCandidateRaceAction.Settle -> {
-                    settled.set(true)
-                    val winner = (next.result as? EndpointCandidateRaceResult.Won)?.candidate
-                    val channel = winner?.let { handles[it]?.takeVerifiedChannel() }
-                    handles.forEach { (candidate, handle) ->
-                        if (candidate != winner || channel == null) handle.cancelAndRelease()
+                    if (settledAction != null) {
+                        action = settledAction
+                        continue
                     }
-                    val result = state.withWinnerChannel(channel)
-                    logResult(result, clock() - startedAt)
-                    return result
-                }
-
-                EndpointCandidateRaceAction.Wait -> {
                     if (isCancelled()) {
                         action = state.onCancelled("cancelled")
                         continue

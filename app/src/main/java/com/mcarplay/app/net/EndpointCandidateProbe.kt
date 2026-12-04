@@ -1,6 +1,7 @@
 package com.mcarplay.app.net
 
 import com.mcarplay.app.airplay.BinaryPlist
+import com.mcarplay.app.compat.InfoRequest
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
@@ -9,18 +10,20 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 
 /**
- * 候选身份探测：在已绑定的车机网络上建立一条独立 TCP，只发一次无副作用的
- * `GET /info`（空 bplist），把候选自报身份与本轮车机端点身份做比较。
+ * 候选身份探测：在已绑定的车机网络上建立一条**一次性** TCP，只发一次无副作用的
+ * `GET/POST /info`（空 bplist），把候选自报身份与本轮车机端点身份做比较，随后
+ * 无条件关闭该 socket。
  *
  * 这里绝不执行 pair-setup/pair-verify 或 SETUP/RECORD：有副作用的握手只允许在
- * 胜出的唯一控制通道上进行。探测失败的 socket 立即关闭；验证通过的 socket
- * 由 [EndpointCandidateProbeAttempt.takeVerifiedChannel] 移交给竞速运行时。
+ * 胜者地址上**重新建立**的全新控制 socket 上进行。探测 socket 不参与配对，
+ * 因此不会给配对连接预发 `/info`，也不会推进控制连接的 CSeq。
  */
 internal class EndpointCandidateProbe(
     private val resolveAddress: (String) -> InetAddress,
     private val connectTimeoutMillis: Int = 1_000,
     private val readTimeoutMillis: Int = 800,
     private val userAgent: String = "AirPlay/566.25.21",
+    private val infoRequest: InfoRequest = InfoRequest.GET_EMPTY_PLIST,
     private val socketFactory: () -> Socket = { Socket() },
 ) {
     fun start(candidate: EndpointCandidate): EndpointCandidateProbeAttempt =
@@ -30,6 +33,7 @@ internal class EndpointCandidateProbe(
             connectTimeoutMillis = connectTimeoutMillis,
             readTimeoutMillis = readTimeoutMillis,
             userAgent = userAgent,
+            infoRequest = infoRequest,
             socketFactory = socketFactory,
         )
 
@@ -46,10 +50,11 @@ internal class EndpointCandidateProbeAttempt(
     private val connectTimeoutMillis: Int,
     private val readTimeoutMillis: Int,
     private val userAgent: String,
+    private val infoRequest: InfoRequest,
     private val socketFactory: () -> Socket,
 ) {
     private var socket: Socket? = null
-    private var address: InetAddress? = null
+    private var verifiedEndpoint: EndpointCandidateVerifiedEndpoint? = null
     private var taken = false
     private var cancelled = false
 
@@ -75,13 +80,11 @@ internal class EndpointCandidateProbeAttempt(
                 return EndpointCandidateOutcome.Failed(candidate, "cancelled")
             }
             socket = probe
-            address = resolved
         }
         return try {
             probe.tcpNoDelay = true
             probe.connect(InetSocketAddress(resolved, candidate.port), connectTimeoutMillis)
             if (synchronized(this) { cancelled }) {
-                release()
                 return EndpointCandidateOutcome.Failed(candidate, "cancelled")
             }
             probe.soTimeout = readTimeoutMillis
@@ -92,43 +95,51 @@ internal class EndpointCandidateProbeAttempt(
                     macAddress = identityText(info["macAddress"]),
                 )
             when (EndpointCandidateIdentity.verdict(candidate.expectedIdentity, observed)) {
-                EndpointCandidateIdentityVerdict.MATCH ->
-                    EndpointCandidateOutcome.Verified(candidate, observed.deviceId ?: observed.macAddress)
+                EndpointCandidateIdentityVerdict.MATCH -> {
+                    val endpoint = EndpointCandidateVerifiedEndpoint(candidate, resolved)
+                    synchronized(this) {
+                        if (!cancelled && !taken) {
+                            verifiedEndpoint = endpoint
+                        } else {
+                            return EndpointCandidateOutcome.Failed(candidate, "cancelled")
+                        }
+                    }
+                    EndpointCandidateOutcome.Verified(candidate, observed.deviceId ?: observed.macAddress, resolved)
+                }
 
-                EndpointCandidateIdentityVerdict.MISMATCH -> {
-                    release()
+                EndpointCandidateIdentityVerdict.MISMATCH ->
                     EndpointCandidateOutcome.Rejected(
                         candidate,
                         observed.deviceId ?: observed.macAddress,
                         "identity-mismatch",
                     )
-                }
 
-                EndpointCandidateIdentityVerdict.UNKNOWN -> {
-                    release()
-                    EndpointCandidateOutcome.Failed(candidate, "identity-unverifiable")
-                }
+                EndpointCandidateIdentityVerdict.UNKNOWN -> EndpointCandidateOutcome.Failed(candidate, "identity-unverifiable")
             }
         } catch (error: Exception) {
-            release()
             EndpointCandidateOutcome.Failed(candidate, failureReason(error))
+        } finally {
+            synchronized(this) {
+                if (socket === probe) socket = null
+            }
+            runCatching { probe.close() }
         }
     }
 
-    fun takeVerifiedChannel(): EndpointCandidateVerifiedChannel? =
+    fun takeVerifiedEndpoint(): EndpointCandidateVerifiedEndpoint? =
         synchronized(this) {
             if (taken) return null
-            val current = socket ?: return null
-            val resolved = address ?: return null
+            val endpoint = verifiedEndpoint ?: return null
             taken = true
-            socket = null
-            EndpointCandidateVerifiedChannel(candidate, current, resolved)
+            verifiedEndpoint = null
+            endpoint
         }
 
     fun release() {
         synchronized(this) {
             if (taken) return
             cancelled = true
+            verifiedEndpoint = null
             val current = socket
             socket = null
             runCatching { current?.close() }
@@ -137,8 +148,9 @@ internal class EndpointCandidateProbeAttempt(
 
     private fun requestInfo(probe: Socket): Map<*, *> {
         val payload = BinaryPlist.encode(linkedMapOf<String, Any?>())
+        val method = if (infoRequest == InfoRequest.POST_EMPTY_PLIST) "POST" else "GET"
         val head =
-            "GET /info RTSP/1.0\r\n" +
+            "$method /info RTSP/1.0\r\n" +
                 "CSeq: 1\r\n" +
                 "User-Agent: $userAgent\r\n" +
                 "Content-Type: application/x-apple-binary-plist\r\n" +
@@ -184,7 +196,8 @@ internal class EndpointCandidateProbeAttempt(
         if (separator < 0) throw IOException("no-rtsp-head")
         val headText = String(bytes, 0, separator, Charsets.ISO_8859_1)
         val statusLine = headText.lineSequence().firstOrNull().orEmpty()
-        if (!statusLine.contains("200")) throw IOException("info-status:${statusLine.take(24)}")
+        val statusCode = statusCode(statusLine)
+        if (statusCode != 200) throw IOException("info-status:$statusCode")
         val length =
             EndpointCandidateProbe.CONTENT_LENGTH_REGEX
                 .find(headText)
@@ -198,6 +211,12 @@ internal class EndpointCandidateProbeAttempt(
             val parsed = BinaryPlist.parseRecovered(body).value
             parsed as? Map<*, *> ?: throw IOException("info-not-dictionary")
         }.getOrElse { throw IOException("info-parse:${it.javaClass.simpleName}") }
+    }
+
+    private fun statusCode(statusLine: String): Int? {
+        val parts = statusLine.trim().split(Regex("\\s+"))
+        if (parts.size < 2 || !parts[0].startsWith("RTSP/")) return null
+        return parts[1].toIntOrNull()
     }
 
     private fun identityText(value: Any?): String? =
