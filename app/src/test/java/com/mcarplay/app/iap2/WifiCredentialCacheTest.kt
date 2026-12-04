@@ -218,7 +218,29 @@ class WifiCredentialCacheTest {
     }
 
     @Test
+    fun endpointHistoryIsGatedByExperimentAndClearedOnToggle() {
+        val cache = WifiCredentialCache()
+        val first = endpoint(deviceIdentifier = "device-uuid-a")
+        val second = endpoint(deviceIdentifier = "device-uuid-b")
+
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        cache.rememberBoundEndpoint("target-a", first)
+        assertNull("关闭时不得计算端点指纹", cache.endpointFingerprint(first))
+        assertFalse(cache.endpointChangedSinceBound("target-a", second))
+
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        cache.rememberBoundEndpoint("target-a", first)
+        assertTrue(cache.endpointChangedSinceBound("target-a", second))
+
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        assertFalse("运行时关闭后不得比较旧历史", cache.endpointChangedSinceBound("target-a", second))
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        assertFalse("重新开启必须已清除旧 lastBoundEndpoint", cache.endpointChangedSinceBound("target-a", second))
+    }
+
+    @Test
     fun boundEndpointFingerprintDetectsUuidChangesOnlyForSameBindingAndSsid() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
         val cache = WifiCredentialCache()
         val first = endpoint(deviceIdentifier = "device-uuid-a")
         val second = endpoint(deviceIdentifier = "device-uuid-b")

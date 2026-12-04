@@ -294,8 +294,11 @@ while live identity accepts both PSK and SAE association for target 3. A secure 
 with an empty passphrase returns no command and is downgraded to the existing
 KNOWN_SSID/manual path instead of being synthesized as `open`.
 
-The handoff/accessory path records the last successfully bound endpoint fingerprint from
-the endpoint device identifier/public key. A same-binding, same-SSID, same-security/channel,
+When the experiment is off, SessionController does not compute or pass endpointChanged,
+endpointFingerprint or the post-bind endpoint callback; the cache stores/comparses no
+last-bound endpoint history, so the legacy lookup, policy inputs and SSID cleanup remain
+byte-for-byte equivalent. When on, the handoff/accessory path records the last successfully
+bound endpoint fingerprint from the endpoint device identifier/public key. A same-binding, same-SSID, same-security/channel,
 same-credential endpoint with a different fingerprint is treated as a different receiver
 identity and must rejoin or ask; silent/specifier bound shortcuts also re-check the same
 last-bound identity. The endpoint fingerprint and the credential digest are salted
