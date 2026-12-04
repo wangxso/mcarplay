@@ -1,6 +1,7 @@
 package com.mcarplay.app.architecture
 
 import com.mcarplay.app.observedCtrlInviteAction
+import com.mcarplay.app.roundFor
 import com.mcarplay.app.session.SessionAction
 import com.mcarplay.app.session.SessionEvent
 import com.mcarplay.app.session.SessionIdentity
@@ -11,6 +12,7 @@ import com.mcarplay.app.session.SessionTransitionInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -171,6 +173,29 @@ class Phase4bShadowSourceContractTest {
             "stop guard must be checked before pending",
             helperSource.indexOf("disconnecting || cancelled") < helperSource.indexOf("pendingNowAvailable &&"),
         )
+        assertTrue(
+            "stop guard must be checked before hasClient branches",
+            helperSource.indexOf("disconnecting || cancelled") < helperSource.indexOf("!hasClient"),
+        )
+
+        // ended client + disconnecting：真实 stop 状态必须压过 reconnect/streaming。
+        val endedStopGuard =
+            observedCtrlInviteAction(
+                hasClient = true,
+                clientEnded = true,
+                streaming = true,
+                reconnectPolicyEnabled = true,
+                pendingNowAvailable = false,
+                cancelled = false,
+                disconnecting = true,
+                sessionStarting = false,
+            )
+        assertEquals(SessionAction.CHECK_EXISTING_STOP_GUARDS, endedStopGuard)
+        assertTrue(invite.contains("clientEnded = clientEnded"))
+        assertTrue(invite.contains("cancelled = connectCancelled"))
+        assertTrue(invite.contains("disconnecting = isDisconnecting()"))
+        assertTrue(invite.contains("SessionAction.RECONNECT_ENDED_SESSION -> scheduleInviteReconnect"))
+        assertTrue(invite.contains("SessionAction.CHECK_EXISTING_STOP_GUARDS -> Unit"))
 
         // 冻结事件与执行事实不同：必须输出 DIVERGED，不能用同一快照伪造 MATCHED。
         val identity = SessionIdentity(scope = Any(), client = Any(), generation = 1)
@@ -287,7 +312,8 @@ class Phase4bShadowSourceContractTest {
         val publish = functionBody(controller, "private fun publishShadowTelemetry(")
         assertTrue(firstFrame.contains("round = mediaShadowRound"))
         assertFalse(firstFrame.contains("backgroundTelemetry"))
-        assertTrue(controller.contains("val mediaShadowRound = connectionSession.shadowRound()"))
+        assertTrue(controller.contains("val mediaShadowRound = attemptShadowRound"))
+        assertFalse(controller.contains("val mediaShadowRound = connectionSession.shadowRound()"))
         // 独立有界单线程 FIFO；submit 失败释放 key，sink 异常在 worker 内隔离。
         assertTrue(controller.contains("ShadowTelemetryQueue(::appendLog)"))
         assertTrue(publish.contains("shadowTelemetryQueue.submit(line)"))
@@ -390,7 +416,10 @@ class Phase4bShadowSourceContractTest {
         assertTrue(invite.contains("streamingInviteShadowRound = inviteShadowRound"))
 
         val buffered = functionBody(controller, "private fun retryBufferedInvite(")
-        assertTrue(buffered.contains("lastCtrlInviteShadowRound"))
+        assertTrue(buffered.contains("val snapshot = ctrlInviteEvidence"))
+        assertTrue(buffered.contains("snapshot.evidence"))
+        assertTrue(buffered.contains("snapshot.roundFor(invite)"))
+        assertFalse(controller.contains("lastCtrlInviteShadowRound"))
 
         val wifi = functionBody(controller, "fun onWifiCredentials(")
         assertTrue(wifi.contains("shadowRound = pending.shadowRound"))
@@ -401,6 +430,58 @@ class Phase4bShadowSourceContractTest {
         assertTrue(wake.contains("shadowRound = pending.shadowRound"))
         assertTrue(wake.contains("credentialsRefreshed = pending.credentialsRefreshed"))
         assertTrue(functionBody(controller, "private fun onLateEndpoint(").contains("shadowRound = lateShadowRound"))
+    }
+
+    @Test
+    fun bufferedInviteSnapshotKeepsEvidenceAndRoundTogether() {
+        val inviteA = com.mcarplay.app.CtrlInviteEvidence<Any>(1L, "target", "local", null)
+        val inviteB = com.mcarplay.app.CtrlInviteEvidence<Any>(2L, "target", "local", null)
+        val snapshot = com.mcarplay.app.CtrlInviteSnapshot(inviteA, 7L)
+        assertEquals(7L, snapshot.roundFor(inviteA))
+        assertNull(snapshot.roundFor(inviteB))
+        assertNull((null as com.mcarplay.app.CtrlInviteSnapshot<Any>?).roundFor(inviteA))
+    }
+
+    @Test
+    fun ctrlInvitePublishesOneSnapshotAndClearsStreamingReference() {
+        val invite = functionBody(controller, "private fun onCtrlInvite(")
+        val roundAt = invite.indexOf("val inviteShadowRound = connectionSession.shadowRound()")
+        val evidenceAt = invite.indexOf("CtrlInviteEvidence(")
+        assertTrue(roundAt in 0 until evidenceAt)
+        assertTrue(invite.contains("ctrlInviteEvidence = CtrlInviteSnapshot(invite, inviteShadowRound)"))
+        assertFalse(controller.contains("lastCtrlInviteShadowRound"))
+        assertTrue(invite.contains("if (streamingAtInvite && reconnectOnInvite)"))
+        assertTrue(
+            invite.indexOf("if (streamingAtInvite && reconnectOnInvite)") <
+                invite.indexOf("streamingInviteClient = client"),
+        )
+        assertTrue(functionBody(controller, "private fun reconnectEndedSessionOnInvite(").contains("clearStreamingInvite()"))
+        assertTrue(functionBody(controller, "private fun reconnectOnStreamingInvite(").contains("clearStreamingInvite(client)"))
+        assertTrue(functionBody(controller, "fun startConnection(").contains("clearStreamingInvite()"))
+        assertTrue(functionBody(controller, "fun disconnect(").contains("clearStreamingInvite()"))
+        val clear = functionBody(controller, "private fun clearStreamingInvite(")
+        assertTrue(clear.contains("streamingInviteClient = null"))
+        assertTrue(clear.contains("streamingInviteShadowRound = 0L"))
+    }
+
+    @Test
+    fun lateContinueAndAttemptRetryBlocksCarryTheirOwnRoundAndRefresh() {
+        val continueBody = functionBody(controller, "private fun continueOnInvitedWifi(")
+        val lateStart = continueBody.indexOf("if (late != null)")
+        val lateEnd = continueBody.indexOf("transferred = true", lateStart)
+        val lateBlock = continueBody.substring(lateStart, lateEnd)
+        assertTrue(lateBlock.contains("shadowRound = late.shadowRound"))
+        assertTrue(lateBlock.contains("credentialsRefreshed = late.credentialsRefreshed"))
+        val syntheticStart = continueBody.indexOf("handoffEndpoint,")
+        val syntheticBlock = continueBody.substring(syntheticStart, continueBody.indexOf("transferred = true", syntheticStart))
+        assertTrue(syntheticBlock.contains("shadowRound = late?.shadowRound ?: pending.shadowRound"))
+
+        val attemptEnd = functionBody(controller, "fun startPreparedAttempt(facts: AttemptRunFacts)")
+        val retryStart = attemptEnd.indexOf("if (pending != null && scope.isActive)")
+        val retryEnd = attemptEnd.indexOf("explicitStartScreenClaimRetries.finish", retryStart)
+        val retryBlock = attemptEnd.substring(retryStart, retryEnd)
+        assertTrue(retryBlock.contains("shadowRound = pending.shadowRound"))
+        assertTrue(retryBlock.contains("credentialsRefreshed = pending.credentialsRefreshed"))
     }
 
     @Test
@@ -572,6 +653,11 @@ class Phase4bShadowSourceContractTest {
                 ),
                 TestContract(
                     "ctrlInviteStopGuardWinsOverPendingWhenDisconnecting",
+                    listOf("INVITE_STOP_GUARD"),
+                    listOf("CHECK_EXISTING_STOP_GUARDS"),
+                ),
+                TestContract(
+                    "ctrlInviteEndedClientDuringDisconnectStillHitsStopGuard",
                     listOf("INVITE_STOP_GUARD"),
                     listOf("CHECK_EXISTING_STOP_GUARDS"),
                 ),

@@ -694,6 +694,32 @@ class SessionTransitionMatrixTest {
         assertEquals(SessionPhase.ESTABLISHING, result.nextPhase)
     }
 
+    @Test
+    fun ctrlInviteEndedClientDuringDisconnectStillHitsStopGuard() {
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 82)
+        val result =
+            transition(
+                input(
+                    phase = SessionPhase.STREAMING,
+                    identity = identity,
+                    event =
+                        SessionEvent.CtrlInvite(
+                            identity = identity,
+                            cancelled = false,
+                            disconnecting = true,
+                            sessionStarting = false,
+                            hasPendingEndpoint = false,
+                            hasClient = true,
+                            clientEnded = true,
+                            streaming = true,
+                            reconnectPolicyEnabled = true,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.INVITE_STOP_GUARD, result.branch)
+        assertEquals(setOf(SessionAction.CHECK_EXISTING_STOP_GUARDS), result.actions)
+    }
+
     private fun input(
         phase: SessionPhase = SessionPhase.ESTABLISHING,
         identity: SessionIdentity = SessionIdentity(),

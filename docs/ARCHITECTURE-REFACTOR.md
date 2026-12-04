@@ -626,8 +626,10 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
   `teardownCoordination.deferStartIfStopping` 返回 true 的入口上观察，已从纯矩阵变为真实入口可达。ctrl 邀请的事件构造
   保留冻结快照，但执行分支重新读取 `pendingNow`，`START_INVITED_WIFI_HANDOFF`（B-9）只在实际 `pendingNow != null` 时启动，
   observed action 也从 `pendingNow` 推导；快照与执行事实不同时输出 `DIVERGED`，不会用同一快照伪造 `MATCHED`。
-  stop guard 优先于 pending：`disconnecting || cancelled` 时 observed 动作固定为 `CHECK_EXISTING_STOP_GUARDS`，真实执行
-  也不会启动 `continueOnInvitedWifi`，不会仅以 `DIVERGED` 掩盖一次继续启动。
+  stop guard 在 `hasClient`/`clientEnded` 分支之前检查：`disconnecting || cancelled` 时 observed 动作固定为
+  `CHECK_EXISTING_STOP_GUARDS`；ended/active client 分支传入真实 `connectCancelled` 与 `isDisconnecting()`，不会提交
+  reconnect 或 streaming 动作，也不会仅以 `DIVERGED` 掩盖一次继续启动。ctrl 邀请的 evidence 与出生 round 作为单个
+  `@Volatile CtrlInviteSnapshot` 发布，`retryBufferedInvite` 从同一快照同时取两者，避免 evidence/round 分开读取。
 - `onCarPlayEndpoint` 保留原 Boolean 执行返回值，但在每个早退现场记录真实结果：handoff `RETAINED` 记录
   `QUEUE_ENDPOINT_FOR_HANDOFF`（QUEUE）；context 缺失、自动重连熔断、交接 `REJECTED`、获取后 ownership 丢失分别记录
   各自 `IGNORE_*`/`REJECT_ENDPOINT`；成功路径在生产入口记录 `ACCEPT_ENDPOINT`。迟到路径此前已调用
@@ -637,12 +639,15 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
   `shadowRound`/`credentialsRefreshed` 存进 `PendingCarPlayEndpoint`，wake、0x5703 晚到、ctrl 邀请迟到 0x4301、交接失败
   与手动入网迟到等回放都沿用出生事实；空 SSID 与 `INVITED_WIFI_LABEL` 不产生 refresh。
 - 媒体首帧回调中的 telemetry 不在热路径同步写文件：line 的去重/128 cap 仍同步决定，随后投递到上述有界单线程 FIFO；
-  `onFirstVideoFrame` 携带媒体计划时捕获的 round token。监听器抛异常被 worker 隔离，不影响首帧、媒体启动或 #197 USB
-  `onMediaStarted`；每条 telemetry 仍走 `appendLog` 的既有写路径。
+  `onFirstVideoFrame` 使用 `startPreparedAttempt` 在 attempt 创建时冻结的 `attemptShadowRound`，不读当前
+  `connectionSession.shadowRound()`。旧 attempt 在新 `beginRound` 后进入 plan 时，首帧仍带旧 round 且不能覆盖新轮 coverage。
+  监听器抛异常被 worker 隔离，不影响首帧、媒体启动或 #197 USB `onMediaStarted`；每条 telemetry 仍走 `appendLog` 的既有写路径。
 - `disconnect()` 先冻结 phase/identity/alreadyStopping，**在观察之前** `beginShadowRound()`，再执行 `blockNewHandoffs()`、
   置 `connectCancelled`、`sessionCancelSignal.cancel()`、`terminalDisconnect()` 等关键入口，最后用 FIFO telemetry 观察；
   慢 I/O 或抛异常的监听器不能改变 teardown 顺序。`isDisconnecting()` 在 `continueOnInvitedWifi` 入口和
-  `watchForPendingStartSession` 循环中同样检查，teardown 后的旧 watch/pending 不能取得 handoff。
+  `watchForPendingStartSession` 循环中同样检查，teardown 后的旧 watch/pending 不能取得 handoff。推流邀请只在实际
+  `streamingAtInvite && reconnectOnInvite` 时保存 `(client, round)`，并在 `retireSession`、新轮 start、disconnect 时清空，
+  不长期强引用旧 AirPlayClient。
 - `AttemptEnded` 使用本轮自己的 `scope`/`attemptClient`，不再读收尾时的 `currentClient`；`attemptClient` 在本轮
   `prepare` 成功时记录，`connectionGeneration` 在**收尾时**从该 client 读取，表示结束事件时点的代次（MediaReady 使用的
   `mediaConnectionGeneration` 才在媒体计划时冻结）。attempt 的 shadow round 在 `onCarPlayEndpoint` 创建时冻结，收尾时
@@ -666,8 +671,9 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 **生产行为不变，仅有 shadow 观测差异。** `disconnect()` 在 `disconnectCompletion` 置位前已经调用
 `handoffOwnership.blockNewHandoffs()`，因此 `disconnecting=true` 时 `continueOnInvitedWifi` 的
 `handoffOwnership.begin(...)` 必然返回 false，基线也不会真正启动第二轮。ctrl 邀请 stop guard 优先于 pending 是
-defense-in-depth：它让 observed action 直接记为 `CHECK_EXISTING_STOP_GUARDS`，并避免无意义地提交 Bg 任务，但并非已验证的
-生产行为 delta；`observable_behavior_changes: 0` 仍成立。L3 第 4 条（邀请与断开竞争）仍用于验证该窗口的设备行为，而不是
+defense-in-depth：它让 observed action 直接记为 `CHECK_EXISTING_STOP_GUARDS`，并避免无意义地提交 Bg 任务或进入
+ScreenOwnership 的延迟重连策略；下游 `reconnectEndedSessionOnInvite`/`reconnectOnStreamingInvite` 的
+`isDisconnecting()`/round 检查本就会拒绝新尝试，因此并非已验证的生产行为 delta；`observable_behavior_changes: 0` 仍成立。L3 第 4 条（邀请与断开竞争）仍用于验证该窗口的设备行为，而不是
 为已知 delta 背书。其余接收端策略、握手、字节序、心跳、媒体时序与 #197 Remote USB cleanup tail 未改变。
 
 ##### 同一候选的 L3 待验路径（设备/台架）
