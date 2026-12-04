@@ -19,9 +19,15 @@ internal data class SessionIdentity(
             (generation == null || other.generation == null || generation == other.generation)
 
     fun matchesMediaRound(other: SessionIdentity): Boolean =
-        scope != null && other.scope != null && scope === other.scope &&
-            client != null && other.client != null && client === other.client &&
-            generation != null && other.generation != null && generation == other.generation
+        scope != null &&
+            other.scope != null &&
+            scope === other.scope &&
+            client != null &&
+            other.client != null &&
+            client === other.client &&
+            generation != null &&
+            other.generation != null &&
+            generation == other.generation
 }
 
 /** Frozen facts from one existing decision site. A shadow event is never an imperative command. */
@@ -56,6 +62,11 @@ internal sealed interface SessionEvent {
         val teardownPending: Boolean,
     ) : SessionEvent
 
+    /**
+     * [identity] is frozen from the round that is ending (its own scope/client/generation), not from whatever client
+     * the controller happens to hold now. [identityComplete] is false when the round never produced an AirPlay client;
+     * such an event can only be attributed by scope, and the transition keeps the scope check as the hard gate.
+     */
     data class AttemptEnded(
         override val identity: SessionIdentity,
         val outcome: AttemptOutcome,
@@ -63,6 +74,7 @@ internal sealed interface SessionEvent {
         val cancelled: Boolean,
         val recovered: Boolean,
         val pendingEndpoint: Boolean,
+        val identityComplete: Boolean = true,
     ) : SessionEvent
 
     data class CtrlInvite(

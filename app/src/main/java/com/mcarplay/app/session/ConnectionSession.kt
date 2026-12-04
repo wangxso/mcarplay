@@ -24,12 +24,18 @@ internal class ConnectionSession(
     val latestShadowObservation: SessionShadowObservation?
         get() = shadow.latestObservation
 
+    /** UNOBSERVED until the first decision site records a comparison. */
+    fun shadowCoverage(): SessionShadowCoverage = shadow.coverage()
+
     /** Shadow comparison is returned as data; callers keep the live side-effect path authoritative. */
     fun observeShadow(
         input: SessionTransitionInput,
         observedPhase: SessionPhase,
         observedActions: Set<SessionAction>,
     ): SessionShadowObservation = shadow.observe(input, observedPhase, observedActions)
+
+    /** Bounded, identifier-free telemetry; null when the same comparison already produced a line. */
+    fun shadowTelemetry(observation: SessionShadowObservation): String? = shadow.telemetry(observation)
 
     fun activateAttempt(
         input: AttemptInput,

@@ -602,9 +602,37 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
   `DisconnectTail` USB cleanup，Remote USB 行为由原测试与 remote USB 门禁覆盖。
 - 首帧观察从屏幕计划创建时冻结 scope/client/generation 并与当前身份对照；若旧身份的 `onFirstVideoFrame` 到达，shadow
   预测忽略，现有回调路径仍报告 `MARK_MEDIA_READY` 并执行原副作用，所以会保留 mismatch。候选不新增回调过滤；需由独立复审确认此时序是否可达或应另行立项。
+- 观察结果经现有日志面输出 `SHADOW: coverage=... event=... branch=... predictedPhase/Actions=... observedPhase/Actions=...`。
+  行内只有事件类名、phase 与动作枚举，不含接收端地址、SSID、凭据或会话对象；去重按对照元组进行，进程内上限 128 行，
+  重复的同一分歧只写一次。`coverage` 区分 `UNOBSERVED`（尚未有对照）、`MATCHED` 与 `DIVERGED`。
+- 观察侧在真实执行分支内取值：启动的 `START_SESSION`/`PRESERVE_RUNNING_SESSION` 由实际分支记录，邀请的
+  `START_INVITED_WIFI_HANDOFF`（B-9）等动作在对应 `client == null` 分支真正调用后记录；`START_DEFERRED` 在
+  `teardownCoordination.deferStartIfStopping` 返回 true 的入口上观察，已从纯矩阵变为真实入口可达。迟到端点接受路径
+  只由 `onCarPlayEndpoint` 成功返回后记录一次，被拒分支由 `onCarPlayEndpoint` 自身早退记录，避免同一端点重复观察。
+- `AttemptEnded` 使用本轮自己的 `scope`/`attemptClient`/`connectionGeneration`（在媒体计划阶段冻结），不再读收尾时的
+  `currentClient`；重连后的旧轮结束只能归到老轮。本轮从未产出 client 时 `identityComplete=false`，纯转换显式按
+  scope 硬门归属，不会把缺失身份误判成当前轮的陈旧事件。
+- 八类事件（启动、端点、链路关闭、轮次结束、ctrl 邀请、媒体就绪、断开、Activity 重建）的异常分支在
+  `SessionTransitionMatrixTest` 中逐条具名命中动作；B-9 `INVITE_START_WIFI_HANDOFF` 与 `START_DEFERRED` 均有覆盖。
+- Activity 重建仍依赖进程级 `SessionController` 单例；白名单内的 `SessionController`/`ConnectionSession` 没有现成的
+  Activity 生命周期回调可复用，`ActivityRecreated` 只进入纯矩阵。**未覆盖说明**：若要现场上报，最小改动是在
+  `MainActivity.onCreate`（白名单外）调用一个白名单内的 `SessionController.observeActivityRecreated()`；该改动需另开任务
+  并补 Activity 重建的 L1/L2 测试，本候选不擅自越界。现场可用日志中的 `SHADOW:` 行是否出现来判断该事件未被观测。
 - #199 只明确记录了 DiPlay 0.2.22 合成接收端的冷启动、蓝牙 iAP2 识别/认证、Wi-Fi 入网、AirPlay SETUP/RECORD、
   持续视频、HID 触控、拆会话和重连。该记录没有触发本矩阵的异常分支；本阶段按任务约束未操控真实设备。
-- Activity 重建继续依赖进程级 `SessionController` 单例；`ActivityRecreated` 仅进入纯矩阵，不从 Activity 增加新接线。
+
+##### 同一候选的 L3 待验路径（设备/台架）
+
+以下场景已由纯矩阵与观察接线覆盖，但尚未在本候选取得真机/台架 L3 证据，合入前需按序补验并回填日期与环境：
+
+1. BT 失联前（SETUP 后、Wi-Fi 交接前）断开：只取消本轮 owner 并释放交接，下一次 0x4301/邀请可重新接手。
+2. BT 失联后（Wi-Fi 交接已 detached）断开：保留 Wi-Fi 会话，继续本轮 RECORD/推流。
+3. 取消入网：用户断开后晚到 0x4301 不得复活会话，日志应出现 `ENDPOINT_CANCELLED` 且无 `START_SESSION`。
+4. 邀请与断开竞争：ctrl 邀请与终态 `disconnect()` 交错时只走既有 stop guard，不启动第二轮。
+5. 配对失败补投：配对失败后暂存的 0x4301 只补投一次，`ATTEMPT_END_REPLAY_PENDING` 后不得重复消费。
+6. 旧首帧：重连后旧 client 的 `onFirstVideoFrame` 到达时，日志出现 `MEDIA_READY_STALE` 分歧（预测 IGNORE、实际 MARK），
+   现有副作用顺序不变。
+7. 重连：新旧 `scope`/`client`/generation 并存时，旧轮 `AttemptEnded` 只归老轮，不结束当前轮。
 
 ### Phase 5：拆 `AirPlayClient`（可选）
 

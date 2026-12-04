@@ -161,10 +161,14 @@ internal fun transition(input: SessionTransitionInput): SessionTransition {
                     )
             }
 
-        is SessionEvent.AttemptEnded ->
+        is SessionEvent.AttemptEnded -> {
+            // Scope identity is the hard ownership gate. Client/generation can only add evidence when the ending round
+            // actually produced a client; a missing client must not turn a scope-only match into a false stale result.
+            val scopeMatchesCurrent = event.identity.sameScope(input.currentIdentity)
+            val knownPartsDiffer =
+                event.identityComplete && !event.identity.matchesKnownParts(input.currentIdentity)
             when {
-                !event.identity.sameScope(input.currentIdentity) ||
-                    !event.identity.matchesKnownParts(input.currentIdentity) ->
+                !scopeMatchesCurrent || knownPartsDiffer ->
                     result(phase, SessionAction.IGNORE_OLD_ATTEMPT_END, SessionTransitionBranch.ATTEMPT_END_OLD_SCOPE)
 
                 event.outcome == AttemptOutcome.PAIRING_FAILED &&
@@ -188,6 +192,7 @@ internal fun transition(input: SessionTransitionInput): SessionTransition {
                 else ->
                     result(phase, SessionAction.FINISH_CURRENT_ATTEMPT, SessionTransitionBranch.ATTEMPT_END_FINISH)
             }
+        }
 
         is SessionEvent.CtrlInvite ->
             when {
