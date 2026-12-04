@@ -620,7 +620,10 @@ internal class ProjectionMediaOutput(
 
     override fun onEnded(reason: String) = onEnded.invoke(reason)
 
-    override fun onReturnToCar() = onReturnToCar.invoke()
+    override fun onReturnToCar() {
+        if (!isCurrent()) return
+        onReturnToCar.invoke()
+    }
 }
 
 /** 主屏流重建结果：成功 / 因轮次或绑定失效而放弃 / 真正失败。 */

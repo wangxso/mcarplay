@@ -105,6 +105,8 @@ class StreamPipelineProjectionContractTest {
             session.handleAudio(audioPcmFrame())
 
             assertTrue("publishOutput 前音频仍须进入 nativeBridge", packets.await(3, TimeUnit.SECONDS))
+            assertEquals("Format 必须被真实桥接受", 1L, bridge.acceptedFormats)
+            assertTrue("PCM 必须被真实桥接受", bridge.acceptedPcm > 0L)
             assertNull("输出未发布时不得伪造本轮输出", pipeline.currentOutput())
             assertTrue("未发布窗口不应产生时间线音频", ports.media.isEmpty())
 
@@ -171,6 +173,8 @@ class StreamPipelineProjectionContractTest {
 
             assertTrue("恢复窗口必须真正执行到 output==null 分支", fedDuringWindow)
             assertTrue("恢复窗口音频仍须进入 nativeBridge", packets.await(3, TimeUnit.SECONDS))
+            assertEquals("恢复窗口 Format 必须被真实桥接受", 1L, bridge.acceptedFormats)
+            assertTrue("恢复窗口 PCM 必须被真实桥接受", bridge.acceptedPcm > 0L)
             assertEquals("恢复窗口 MEDIA_STOP/Ended 必须到达 nativeBridge", 1L, bridge.acceptedMediaStops)
             assertTrue("恢复窗口不应把音频塞进旧轮时间线", ports.media.isEmpty())
             assertFalse("恢复窗口返回车机仍须交还主屏", client.modes.phoneOwnsScreen)
@@ -194,12 +198,16 @@ class StreamPipelineProjectionContractTest {
         ports.bridge = bridge
         try {
             bridge.stop()
-            audioSender.stopExternalSource()
+            assertFalse("桥梁 stop 后 worker 必须有界退出", bridge.isWorkerAlive)
 
+            // Keep the AudioSender object alive; the bridge-level accepted counters are the
+            // fail-able fact for Format/PCM, and acceptedMediaStops for Ended.
             session.handleAudio(audioInitFrame())
             session.handleAudio(audioPcmFrame())
             session.handleAudio(audioFrame(CarLifeChannel.MEDIA, CarLifeProtocol.MEDIA_STOP, ByteArray(0)))
 
+            assertEquals("桥梁停止后不得再接受 Format", 0L, bridge.acceptedFormats)
+            assertEquals("桥梁停止后不得再接受 PCM", 0L, bridge.acceptedPcm)
             assertEquals("桥梁停止后不得再接受 MEDIA_STOP/Ended", 0L, bridge.acceptedMediaStops)
             assertFalse("桥梁停止后不得再发出 PCM 包", packets.await(300, TimeUnit.MILLISECONDS))
             assertTrue("output 未发布时格式/PCM/停止事件仍不得伪造 timeline", ports.media.isEmpty())

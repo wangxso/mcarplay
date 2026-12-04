@@ -479,6 +479,7 @@ class EndToEndVirtualCarPlayTest {
                 // screen to the car and VideoSender must pause until a new IDR after recovery.
                 val packetsBeforePause = rtspReceiver.receivedScreenPackets.size
                 val opcode0BeforePause = rtspReceiver.receivedScreenPackets.count { it.opcode == 0 }
+                val configsBeforePause = rtspReceiver.receivedScreenPackets.count { it.opcode == 1 }
                 streamPipeline.currentOutput()!!.onReturnToCar()
                 assertFalse("返回车机必须交还主屏", airPlay.modes.phoneOwnsScreen)
                 assertTrue(airPlay.modes.screenNeedsRebuild)
@@ -488,19 +489,35 @@ class EndToEndVirtualCarPlayTest {
 
                 airPlay.modes.onUserRequestedUi(takeAudio = false)
                 assertTrue("用户重进 CarPlay 后主屏必须归还手机", airPlay.modes.phoneOwnsScreen)
-                pushPipelineVideo(round1, firstTimestamp = 5)
+                val packetsBeforeResumeProbe = rtspReceiver.receivedScreenPackets.size
+                val configsBeforeResumeProbe = rtspReceiver.receivedScreenPackets.count { it.opcode == 1 }
+                pushPipelineInterFrame(round1, firstTimestamp = 5)
+                val pFrameLeaked =
+                    awaitCondition(400L) {
+                        rtspReceiver.receivedScreenPackets.size > packetsBeforeResumeProbe ||
+                            rtspReceiver.receivedScreenPackets.count { it.opcode == 1 } > configsBeforeResumeProbe
+                    }
+                assertFalse("P 帧不得在恢复 IDR 前放行", pFrameLeaked)
+                pushPipelineVideo(round1, firstTimestamp = 7)
                 assertTrue("归还主屏后必须从新 IDR 恢复", awaitCondition(2_000L) { false in hooks.suspended })
                 assertTrue(
                     "恢复后必须重新出画",
                     rtspReceiver.awaitScreenPackets(minCount = packetsBeforePause + 1, timeoutMs = 4_000L),
                 )
                 assertTrue(
-                    "恢复后必须出现新的 opcode=0 可见视频帧（新 IDR），不能只看到 VideoConfig",
+                    "恢复后必须重发 VideoConfig 并出现新的 opcode=0 可见视频帧（新 IDR）",
                     awaitCondition(4_000L) {
-                        rtspReceiver.receivedScreenPackets
-                            .drop(packetsBeforePause)
-                            .any { it.opcode == 0 }
+                        val resumed = rtspReceiver.receivedScreenPackets.drop(packetsBeforePause)
+                        resumed.any { it.opcode == 1 } && resumed.any { it.opcode == 0 }
                     },
+                )
+                val resumedPackets = rtspReceiver.receivedScreenPackets.drop(packetsBeforePause)
+                val configIndex = resumedPackets.indexOfFirst { it.opcode == 1 }
+                val resumedFrameIndex = resumedPackets.indexOfFirst { it.opcode == 0 }
+                assertTrue("恢复时必须先发 VideoConfig 再放行新 IDR", configIndex >= 0 && resumedFrameIndex > configIndex)
+                assertTrue(
+                    "恢复后 VideoConfig 计数必须增长（P 帧恢复不应通过）",
+                    rtspReceiver.receivedScreenPackets.count { it.opcode == 1 } > configsBeforePause,
                 )
                 assertTrue(
                     "恢复后可见视频帧计数必须增长",
@@ -522,6 +539,7 @@ class EndToEndVirtualCarPlayTest {
                 retirePipelineRound(streamPipeline, round1Sender, round1Audio, round1Bridge)
                 assertFalse("RoundRetirement 必须停止 round1 sender", round1Sender.isRunning)
                 assertTrue("RoundRetirement 必须停止 round1 AudioSender", awaitCondition(2_000L) { !round1Audio.isRunning })
+                assertTrue("RoundRetirement 必须让 round1 bridge worker 退出", awaitCondition(2_000L) { !round1Bridge.isWorkerAlive })
                 assertNull(streamPipeline.currentOutput())
                 assertNull(streamPipeline.currentFormalSession())
                 assertNull(controls.currentSource())
@@ -599,6 +617,7 @@ class EndToEndVirtualCarPlayTest {
                 retirePipelineRound(streamPipeline, round2Sender, round2Audio, round2Bridge)
                 assertFalse("RoundRetirement 必须停止 round2 sender", round2Sender.isRunning)
                 assertTrue("RoundRetirement 必须停止 round2 AudioSender", awaitCondition(2_000L) { !round2Audio.isRunning })
+                assertTrue("RoundRetirement 必须让 round2 bridge worker 退出", awaitCondition(2_000L) { !round2Bridge.isWorkerAlive })
                 assertNull(streamPipeline.currentOutput())
                 assertNull(streamPipeline.currentFormalSession())
                 assertNull(controls.currentSource())
@@ -760,6 +779,26 @@ class EndToEndVirtualCarPlayTest {
             Thread.sleep(10L)
         }
         return condition()
+    }
+
+    private fun pipelineVideoFrame(
+        timestamp: Int,
+        payload: ByteArray,
+    ): CarLifeFrame =
+        CarLifeFrame(
+            channel = CarLifeChannel.VIDEO.port,
+            kind = CarLifeProtocol.VIDEO_FRAME,
+            timestamp = timestamp,
+            reserved = 0,
+            payload = payload,
+        )
+
+    private fun pushPipelineInterFrame(
+        session: CarLifeSession,
+        firstTimestamp: Int,
+    ) {
+        session.handleVideo(pipelineVideoFrame(firstTimestamp, StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.slice)))
+        session.handleVideo(pipelineVideoFrame(firstTimestamp + 1, StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.slice)))
     }
 
     private fun pushPipelineVideo(

@@ -115,6 +115,7 @@ class StreamPipelineProjectionLifecycleTest {
         )
         assertFalse("RoundRetirement 必须停止本轮 sender", sender1.isRunning)
         assertTrue("桥的发送端必须随取消停止", stopped1.await(3, TimeUnit.SECONDS))
+        assertFalse("RoundRetirement 必须让 bridge worker 退出", bridge1.isWorkerAlive)
         val stopsAfterRetire = bridge1.acceptedMediaStops
         bridge1.submit(CarLifeChannel.MEDIA, CarLifeAudioEvent.Stop(CarLifeProtocol.MEDIA_STOP))
         assertEquals("RoundRetirement 停止后的桥不得再接受事件", stopsAfterRetire, bridge1.acceptedMediaStops)
@@ -154,6 +155,7 @@ class StreamPipelineProjectionLifecycleTest {
 
         bridge2.stop()
         assertTrue(stopped2.await(3, TimeUnit.SECONDS))
+        assertFalse("显式停止必须让 bridge worker 退出", bridge2.isWorkerAlive)
         pipeline.stopFormal()
         sender2.stop()
     }

@@ -16,6 +16,7 @@ class StreamPipelineProjectionOutputTest {
     private val timeline = RecordingTimeline()
     private val audio = ArrayList<Pair<CarLifeChannel, CarLifeAudioEvent>>()
     private val ends = ArrayList<String>()
+    private var returnToCarCalls = 0
     private val video = RecordingVideoSink()
 
     private fun output(current: () -> Boolean = { true }): ProjectionMediaOutput =
@@ -26,6 +27,7 @@ class StreamPipelineProjectionOutputTest {
             log = {},
             audio = { channel, event -> audio += channel to event },
             onEnded = { ends += it },
+            onReturnToCar = { returnToCarCalls++ },
             isCurrent = current,
         )
 
@@ -152,6 +154,22 @@ class StreamPipelineProjectionOutputTest {
         assertEquals("late video from an ended round must be isolated", 1, video.frames.size)
         assertTrue("late audio from an ended round must be isolated", audio.isEmpty())
         assertEquals(listOf("source_closed"), ends)
+    }
+
+    @Test
+    fun staleRoundDropsLateReturnToCar() {
+        var current = true
+        val output = output(current = { current })
+
+        output.onReturnToCar()
+        assertEquals("当前轮返回车机必须上抛", 1, returnToCarCalls)
+
+        current = false
+        output.onReturnToCar()
+        output.onEnded("source_closed")
+
+        assertEquals("旧轮迟到的返回车机不得改变全局模式", 1, returnToCarCalls)
+        assertEquals("旧轮结束仍须上抛给租约持有者", listOf("source_closed"), ends)
     }
 
     @Test

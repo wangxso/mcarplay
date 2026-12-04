@@ -632,25 +632,29 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   1. `9ad6aa3`：`ProjectionSource`/`ProjectionOutput`/`SourceAudioEvent` 契约与 CarWith/模拟源接入；
   2. `d2264e3`：生产与模拟源共享 `ProjectionMediaOutput`，引入当前输出/源绑定；
   3. `c4268be`：P1 未发布/恢复窗口音频与返回车机回退、P2 亚秒 PTS 与共享消费引用保留；
-  4. `046f264`：控制面要帧/触控/硬键/夜间/Siri 迁移到当前 source，并把初始夜间改为 claim 后应用；
+  4. `046f264`：控制面要帧/触控/硬键/夜间/Siri 迁移到当前 source，把初始夜间改为 claim 后应用，
+     并包含 `CarLifeAudioBridge.acceptedMediaStops` 观测与 `StreamPipelineProjectionLifecycleTest`；
   5. `2f5074b`：仅四行控制面测试断言（初始夜间 helper 契约），不改生产逻辑；
   6. `0531e98`：`applyClaimNightMode`/`sendMediaStartIfCurrent` helper、整链 E2E 与控制面测试；
   7. `93edeac`：仅文档；
   8. `a6ea03f`：整链 E2E 生产分支、控制面源码顺序测试与授权记录；
   9. `3d5eac8`：仅 `#201` 哈希文档；
   10. `4222b6c`：仅回滚范围文档；
-  11. 本轮复审提交：E2E 恢复出画/桥路径测试与回滚命令文档（最终 SHA 见 PR 正文）。
-  完整线性回滚已用临时 worktree dry-run 验证可执行且回到 `21b29b6` 树：
-  `git revert --no-commit $(git rev-list 21b29b6..HEAD)`，然后
-  `git commit -m "Revert #205 candidate chain"`。若候选最终以 GitHub merge commit 合并，用
-  `git revert -m 1 <merge_sha>`；若以 squash 合并，用 `git revert <squash_sha>`。
+  11. 本轮复审提交：E2E VideoConfig/新 IDR/桥 worker/onReturnToCar 守卫与回滚命令文档
+     （固定 SHA 见 PR #222 头部与本轮 worker 报告）。
+  固定 SHA 回滚（本 PR 未集成线性候选实测）：将 `<candidate_sha>` 替换为 PR #222 头部 SHA：
+  `git revert --no-commit $(git rev-list 21b29b6..<candidate_sha>)`，然后
+  `git commit -m "Revert #205 candidate chain"`。**不要**在 rebase/merge 后用
+  `21b29b6..HEAD` 或分支名做范围，否则会把 #201/dev 等无关提交一起撤掉；集成后必须改用
+  `git revert -m 1 <merge_sha>`（merge）或 `git revert <squash_sha>`（squash）。
   当前链上**不要**直接 `git revert 2f5074b`、`git revert 046f264` 或 `git revert c4268be`：
   后续测试/文档已改同一文件，dry-run 分别在控制面测试、SessionController/文档、StreamPipeline/
-  契约测试/文档产生冲突。已验证的后缀回滚命令（`git rev-list` 输出新到旧，逐个 revert）：
-  `git revert --no-commit $(git rev-list 2f5074b^..HEAD)`（回到 `046f264`，保留控制面）；
-  `git revert --no-commit $(git rev-list 046f264^..HEAD)`（回到 `c4268be`，保留 P1/PTS）；
-  `git revert --no-commit $(git rev-list c4268be^..HEAD)`（回到 `d2264e3`，重新引入 P1/PTS）；
-  同理 `d2264e3^..HEAD` 回到 `9ad6aa3`，`9ad6aa3^..HEAD` 回到 `21b29b6`。
+  契约测试/文档产生冲突。已在固定候选 SHA 上验证的后缀回滚命令（`git rev-list` 输出新到旧）：
+  `git revert --no-commit $(git rev-list 2f5074b^..<candidate_sha>)`（回到 `046f264`，保留控制面）；
+  `git revert --no-commit $(git rev-list 046f264^..<candidate_sha>)`（回到 `c4268be`，保留 P1/PTS）；
+  `git revert --no-commit $(git rev-list c4268be^..<candidate_sha>)`（回到 `d2264e3`，重新引入
+  P1/PTS）；同理 `d2264e3^..<candidate_sha>` 回到 `9ad6aa3`，`9ad6aa3^..<candidate_sha>`
+  回到 `21b29b6`。集成后同样改用 merge/squash 回退，不要用分支范围。
   只撤前五笔而保留 `0531e98` 会让测试引用已删除的 `ProjectionSource`/`currentFormalSource`/
   helper 而无法编译；完整回滚必须包含 `0531e98` 及后续测试/文档提交，或对 squash 后的提交
   整体回退。单撤 `2f5074b` 只想移除四行断言时，因后续测试文件改动已冲突，需手工反打该四行
@@ -662,9 +666,11 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
 - 状态：离线 E2E、JVM 集成、单元与控制面测试已完成；
   `EndToEndVirtualCarPlayTest.endToEndStreamPipelineClaimReconnectCancelWithVirtualReceiver`
   已从 `claim` 经 `publishOutput`、真实消费/发送端和虚拟接收端覆盖首帧、PCM、控制面、
-  回原车暂停/新 IDR 恢复、重连、旧轮隔离与取消清理。该 E2E 的“恢复”是 `VideoSender`
-  的 `ScreenOutputGate` 暂停后等新 IDR 恢复，**不是** AirPlay 主屏流 re-SETUP/RECORD 或
-  `installRecovery`；后两者仍由 `StreamPipelineScreenTest`/独立恢复测试和 L3 覆盖。该 E2E
+  回原车暂停/VideoConfig+新 IDR 恢复、重连、旧轮隔离与取消清理。恢复前先注入 P 帧并断言
+  其不得放行；恢复后断言先重发 opcode=1 VideoConfig、再出现新的 opcode=0 帧，避免“先漏 P
+  帧”也通过。该 E2E 的“恢复”是 `VideoSender` 的 `ScreenOutputGate` 暂停后等新 IDR 恢复，
+  **不是** AirPlay 主屏流 re-SETUP/RECORD 或 `installRecovery`；后两者仍由
+  `StreamPipelineScreenTest`/独立恢复测试和 L3 覆盖。该 E2E
   是 pipeline 级证据：使用真实 client modes 的 `phoneOwnsScreen`，但 sender plan、
   `RoundSlots`/`RoundActions` 为测试装配；逐轮新建 `AudioSender`/`CarLifeAudioBridge` 并验证
   初始化/退役，旧轮音频在新轮 pacer 停止后对虚拟接收端包数做负向断言。所有等待均为有界
