@@ -19,7 +19,12 @@ class CarLifeAudioBridge(
 ) {
     private val queue = LinkedBlockingQueue<Pair<CarLifeChannel, CarLifeAudioEvent>>(QUEUE_LIMIT)
     private val running = AtomicBoolean(false)
-    private var thread: Thread? = null
+
+    @Volatile
+    private var workerThread: Thread? = null
+
+    /** 工作线程是否仍存活；stop() join 超时后仍为 true，供生命周期测试失败。 */
+    internal val isWorkerAlive: Boolean get() = workerThread?.isAlive == true
     private var accepted = 0L
     private var dropped = 0L
 
@@ -37,6 +42,15 @@ class CarLifeAudioBridge(
      */
     @Volatile
     internal var acceptedMediaStops: Long = 0L
+        private set
+
+    /** 已接受的 Format/PCM 事件数；与 acceptedMediaStops 一起覆盖停止后拒绝 Format/PCM/Ended。 */
+    @Volatile
+    internal var acceptedFormats: Long = 0L
+        private set
+
+    @Volatile
+    internal var acceptedPcm: Long = 0L
         private set
 
     fun start() {
@@ -62,12 +76,13 @@ class CarLifeAudioBridge(
                     } finally {
                         mixer.reset()
                         sender.stopExternalSource()
+                        workerThread = null
                     }
                 },
                 "carlife-audio-bridge",
             )
         worker.isDaemon = true
-        thread = worker
+        workerThread = worker
         worker.start()
     }
 
@@ -95,7 +110,11 @@ class CarLifeAudioBridge(
             dropped++
             queue.offer(channel to event)
         }
-        if (channel == CarLifeChannel.MEDIA && event is CarLifeAudioEvent.Stop) acceptedMediaStops++
+        when (event) {
+            is CarLifeAudioEvent.Init -> acceptedFormats++
+            is CarLifeAudioEvent.Pcm -> acceptedPcm++
+            is CarLifeAudioEvent.Stop -> if (channel == CarLifeChannel.MEDIA) acceptedMediaStops++
+        }
     }
 
     private val converters = mutableMapOf<CarLifeChannel, PcmResampler>()
@@ -180,16 +199,22 @@ class CarLifeAudioBridge(
         if (pcm.isNotEmpty()) sender.submitExternalPcm(pcm)
     }
 
+    /** 幂等停止；最多等待 [WORKER_STOP_JOIN_MILLIS] 让 worker 退出，超时保持 isWorkerAlive=true。 */
     fun stop() {
-        if (!running.compareAndSet(true, false)) return
-        thread?.interrupt()
-        thread = null
+        running.set(false)
         queue.clear()
+        val worker = workerThread
+        if (worker != null && worker !== Thread.currentThread()) {
+            worker.interrupt()
+            worker.join(WORKER_STOP_JOIN_MILLIS)
+        }
+        if (workerThread?.isAlive != true) workerThread = null
     }
 
     private companion object {
         const val QUEUE_LIMIT = 64
         const val POLL_MILLIS = 20L
         const val LOG_EVERY = 2_000L
+        const val WORKER_STOP_JOIN_MILLIS = 1_000L
     }
 }
