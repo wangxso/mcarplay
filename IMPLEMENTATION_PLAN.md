@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-03。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-04。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -82,6 +82,14 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 阶段状态变化时先更新 #164，再同步本文件与架构文档；不得各自维护一套矛盾的 Phase 状态。
 
 ## 实施记录（倒序）
+
+- **12 月 4 日 standard / remote-debug 双包蓝牙争抢保护（离线通过，待双包实车复测）：**
+  艾瑞泽 8 回连时，standard `0.1.7` 与 remote-debug `0.1.8-rd-debug` 同时注册相同 iAP2/CarPlay UUID；
+  回连被仍选择 `vivo Pad Air` 的调试实例接收并按非目标设备关闭，正式版因此一直停在蓝牙阶段。
+  新增仅回环可见的跨包租约：正式版优先，调试版先占用时由正式版通知其停止监听并接管；正式版占用期间，
+  调试版不注册 SDP 且停止主动连接。旧版调试包不含租约协议，升级前仍需手动退出。
+  standard JVM 2,318 项、remote bridge 25 项以及 `spotlessCheck`、`lintStandardDebug`、
+  `assembleStandardDebug` 全部通过；未重装双包做实车验收。详见 `docs/CARWITH-ENTRY-FINDINGS.md`。
 
 - **12 月 2 日奇瑞蓝牙首次识别排查（固件静态核对，待同车抓包）：** iOS 26.0 的 CarPlay Gateway 分支追加 `2d8d2466…`，
   手机侧现有 SDP 已注册该能力 UUID 和 `…cafe`。抓包摘要现在标识 WiAP 角色、Classic EIR 中的 `0xFC94` 和 SDP PnP 厂商字段，

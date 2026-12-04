@@ -1,5 +1,20 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-04：standard 与 remote-debug 双包争抢 iAP2 回连
+
+- **来源：** 小米 17 Pro Max / Android 17，CarWith `4.0.23-20261016`、小米 CarLife `8.8.5`；
+  standard `0.1.7` 与 remote-debug `0.1.8-rd-debug` 同时安装并运行。用户确认目标是奇瑞艾瑞泽 8。
+- **现象：** standard 已选择 `Cloudrive-020934`，但车机回连被 remote-debug 实例按“非目标设备”关闭。
+  remote-debug 的持久目标仍是 `vivo Pad Air`。同一时刻 standard 只看到 ACL 建立和断开，没有收到入站
+  iAP2 socket，因此时间线始终没有 `BT_LINK`。Android 蓝牙历史记录到 RFCOMM server 建立后数毫秒即关闭。
+- **对照：** 早先单实例运行时的日志同样出现手机主动拨号 `READ_FAILED`，但车机随后回连并由唯一监听接受，
+  说明该车型的预期路径本来就是等待车机反向建立 iAP2；缺少 `…caff` 缓存不是本次根因。
+- **对应修改（待实车复测）：** 两个 flavor 共用一个仅监听 IPv4 回环地址的互斥端口。正式版优先级更高；
+  调试版先占用时，正式版启动会通知调试版停止蓝牙监听并接管。调试版在正式版占用期间不注册 iAP2/CarPlay
+  SDP，并停止主动连接，避免继续制造 ACL churn。旧版 remote-debug 不包含该协议，仍需先退出或升级。
+- **验证边界：** standard 2,318 项、remote bridge 25 项 JVM 测试及完整 Gradle 门禁通过，覆盖回环互斥、
+  抢占与失败关闭路径；未在手机上重装两包做实车验收，不能据此声明艾瑞泽 8 的端到端问题已关闭。
+
 ## 2026-12-03：奥迪 3810 连接后黑屏，初始主屏归属与 G2 泛化
 
 - **环境与报告：** 脱敏报告 9d31df1c，mcarplay 0.1.7；手机为 Xiaomi（型号已脱敏）、Android 17 / SDK 37；CarWith 4.0.23-20261016 (104000023)、小米 CarLife 8.8.5 (274)。iAP2 身份自报 AUDI 3810 / DELPHI。报告未提供 HyperOS 版本、车机固件和连接步骤；用户反馈连接后黑屏。
