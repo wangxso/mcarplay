@@ -58,7 +58,7 @@ const NAMED_PEER = /(?<![A-Za-z0-9_])(name|服务消失|发现服务|目标设�
 const ANGLE_NAME = /「([^」]+)」/g;
 const WIRE_DUMP = /(?:RAW\s+(?:rx|tx)|wireHex|bodyHex|原始体|原始帧|hex\s*=|0x4301.*(?:参数|组参数))/i;
 const NET_ID_LIST = /(?<![A-Za-z0-9_])(netId)\s*[:=：]\s*[0-9]+(?:\s*[,，]\s*[0-9]+)*/gi;
-const ENDPOINT_IDENTITY = /(?:device(?:Identifier)?|publicKey|endpointFingerprint|endpointUuid)\s*[:=：]/i;
+const ENDPOINT_IDENTITY = /(?:device(?:Identifier)?|publicKey|endpointFingerprint|endpointUuid|endpointId|endpointIdentifier)\s*[:=：]/i;
 const ENDPOINT_UUID = /(?<![A-Za-z0-9_])(uuid|endpointId|endpointIdentifier)\s*[:=：]\s*[^\s,;；）}]+/gi;
 /** Fixed values the app advertises itself (the `_carplay-ctrl` TXT `name=sender`); they identify no one. */
 const APP_CONSTANTS = new Set(['sender']);

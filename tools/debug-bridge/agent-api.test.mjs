@@ -111,6 +111,8 @@ test('hides endpoint device UUIDs and netId lists without touching HID/SDP UUID 
   assert.ok(endpoint.includes('device=<redacted>'));
   assert.ok(endpoint.includes('publicKey=<redacted>'));
   assert.ok(endpoint.includes('uuid=<redacted>'));
+  const singleId = redact(`endpointId=${uuid} endpointIdentifier=${uuid}`);
+  assert.equal(singleId.includes(uuid), false);
   const hid = redact('BT-DIAG event=SDP_REGISTER service=CARPLAY uuid=2d8d2466-e14d-451c-88bc-7301abea291a outcome=OK');
   assert.ok(hid.includes('uuid=2d8d2466-e14d-451c-88bc-7301abea291a'));
   const netIds = redact('WIFI: saved netId=3,8,9; netId：10，11');

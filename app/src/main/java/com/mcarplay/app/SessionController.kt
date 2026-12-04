@@ -5197,6 +5197,22 @@ object SessionController {
         return attemptRunner.joinWifi(attempt, ::startPreparedAttempt)
     }
 
+    /**
+     * P1 的可执行选择 seam：实验开走严格端点查询，关走旧 lookup，非 KNOWN_SSID 不查缓存。
+     * 由 [dispatchJoinHandoff] 生产调用，测试用 fake lambda 固定 source/flag/stale 语义。
+     */
+    internal fun resolveHandoffCacheLookup(
+        experimentEnabled: Boolean,
+        sourceKind: WifiCredentialSource,
+        legacyLookup: () -> Iap2SenderSession.WifiConfiguration?,
+        endpointLookup: () -> WifiCredentialLookup,
+    ): WifiCredentialLookup =
+        if (sourceKind == WifiCredentialSource.KNOWN_SSID) {
+            if (experimentEnabled) endpointLookup() else WifiCredentialLookup(legacyLookup(), stale = false)
+        } else {
+            WifiCredentialLookup(null, stale = false)
+        }
+
     private fun dispatchJoinHandoff(
         attempt: Attempt,
         onResult: (Boolean) -> Unit,
@@ -5214,23 +5230,17 @@ object SessionController {
             }
         // 实验关闭保留原 lookup 调用（源码契约与旧行为）；开启时改用严格端点查询：
         // UUID/公钥、security、channel 或凭据摘要变化会显式返回 stale，不让旧密码进入 JOIN_CACHED。
-        val legacyCachedWifi =
-            if (sourceKind == WifiCredentialSource.KNOWN_SSID && !CompatibilityPrefs.credentialIdentityRuntime) {
-                wifiCredentialCache.lookup(targetBinding, endpoint.ssid)
-            } else {
-                null
-            }
         val cachedLookup =
-            if (sourceKind == WifiCredentialSource.KNOWN_SSID) {
-                if (CompatibilityPrefs.credentialIdentityRuntime) {
-                    wifiCredentialCache.lookupEndpointState(targetBinding, endpoint)
-                } else {
-                    WifiCredentialLookup(legacyCachedWifi, stale = false)
-                }
-            } else {
-                WifiCredentialLookup(null, stale = false)
-            }
+            resolveHandoffCacheLookup(
+                experimentEnabled = CompatibilityPrefs.credentialIdentityRuntime,
+                sourceKind = sourceKind,
+                legacyLookup = { wifiCredentialCache.lookup(targetBinding, endpoint.ssid) },
+                endpointLookup = { wifiCredentialCache.lookupEndpointState(targetBinding, endpoint) },
+            )
 
+        val endpointChanged = wifiCredentialCache.endpointChangedSinceBound(targetBinding, endpoint)
+        val endpointFingerprint = wifiCredentialCache.endpointFingerprint(endpoint)
+        val recordBoundEndpoint: () -> Unit = { wifiCredentialCache.rememberBoundEndpoint(targetBinding, endpoint) }
         val accessoryWifiConfig = endpoint.accessoryWifiOrNull()?.copy(observation = endpoint.observation)
         return carWifiJoiner.dispatchHandoff(
             CarWifiHandoffRequest(
@@ -5247,6 +5257,9 @@ object SessionController {
                 cachedWifi = cachedLookup.configuration,
                 staleCachedCredentials = cachedLookup.stale,
                 targetBinding = targetBinding,
+                endpointChanged = endpointChanged,
+                endpointFingerprint = endpointFingerprint,
+                onBound = recordBoundEndpoint,
                 verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork,
                 requireCurrentBinding = attempt.input.requireCurrentBinding,
                 pendingEndpoint = pendingEndpointPort(endpoint, source),

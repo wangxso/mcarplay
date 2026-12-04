@@ -218,6 +218,37 @@ class WifiCredentialCacheTest {
     }
 
     @Test
+    fun boundEndpointFingerprintDetectsUuidChangesOnlyForSameBindingAndSsid() {
+        val cache = WifiCredentialCache()
+        val first = endpoint(deviceIdentifier = "device-uuid-a")
+        val second = endpoint(deviceIdentifier = "device-uuid-b")
+        cache.rememberBoundEndpoint("target-a", first)
+        assertFalse(cache.endpointChangedSinceBound("target-a", first))
+        assertTrue("同 binding/SSID 换 UUID 必须视为端点身份变化", cache.endpointChangedSinceBound("target-a", second))
+        assertFalse("另一 binding 不参与比较", cache.endpointChangedSinceBound("target-b", second))
+        assertFalse(
+            "不同 SSID 不参与比较",
+            cache.endpointChangedSinceBound("target-a", second.copy(ssid = "Other_AP")),
+        )
+        assertFalse(
+            "无端点指纹时不猜",
+            cache.endpointChangedSinceBound("target-a", second.copy(deviceIdentifier = null, publicKey = null)),
+        )
+    }
+
+    @Test
+    fun lookupAndCacheToStringNeverExposePassphrase() {
+        val lookup = WifiCredentialLookup(wifi, stale = false)
+        assertFalse(lookup.toString().contains(wifi.passphrase))
+        assertTrue(lookup.toString().contains("hit=true"))
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        assertTrue(cache.remember("target-a", wifi))
+        val identity = requireNotNull(cache.identity("target-a", wifi.ssid))
+        assertFalse(identity.toString().contains(wifi.passphrase))
+    }
+
+    @Test
     fun endpointLookupStateMarksStaleOnlyForSameBindingAndSsidConflict() {
         CompatibilityPrefs.credentialIdentityRuntime = true
         val cache = WifiCredentialCache()
