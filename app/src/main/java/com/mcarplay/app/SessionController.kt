@@ -5419,6 +5419,40 @@ object SessionController {
      * P1 的可执行选择 seam：实验开走严格端点查询，关走旧 lookup，非 KNOWN_SSID 不查缓存。
      * 由 [dispatchJoinHandoff] 生产调用，测试用 fake lambda 固定 source/flag/stale 语义。
      */
+
+    /** 可注入的 identity 输入 seam；生产 request 与测试共用。 */
+    internal data class HandoffIdentityInputs(
+        val endpointChanged: Boolean,
+        val endpointFingerprint: String?,
+        val targetSecurityType: Int?,
+        val targetChannel: Int?,
+        val experimental: Boolean,
+    )
+
+    internal fun resolveHandoffIdentityInputs(
+        cache: WifiCredentialCache,
+        experimentEnabled: Boolean,
+        targetBinding: String?,
+        endpoint: Iap2SenderSession.CarPlayEndpoint,
+    ): HandoffIdentityInputs {
+        val endpointChanged =
+            experimentEnabled && cache.endpointChangedSinceBound(targetBinding, endpoint)
+        val endpointFingerprint = if (experimentEnabled) cache.endpointFingerprint(endpoint) else null
+        val targetSecurityType =
+            if (experimentEnabled) {
+                (endpoint.accessoryWifiOrNull()?.securityType ?: endpoint.securityType.takeIf { it in 1..4 })
+            } else {
+                null
+            }
+        return HandoffIdentityInputs(
+            endpointChanged = endpointChanged,
+            endpointFingerprint = endpointFingerprint,
+            targetSecurityType = targetSecurityType,
+            targetChannel = if (experimentEnabled) endpoint.channel.takeIf { it in 1..233 } else null,
+            experimental = experimentEnabled,
+        )
+    }
+
     internal fun resolveHandoffCacheLookup(
         experimentEnabled: Boolean,
         sourceKind: WifiCredentialSource,
@@ -5457,12 +5491,17 @@ object SessionController {
             )
 
         val experimentalIdentity = CompatibilityPrefs.credentialIdentityRuntime
-        val endpointChanged =
-            experimentalIdentity && wifiCredentialCache.endpointChangedSinceBound(targetBinding, endpoint)
-        val endpointFingerprint = if (experimentalIdentity) wifiCredentialCache.endpointFingerprint(endpoint) else null
-        val targetSecurityType =
-            (endpoint.accessoryWifiOrNull()?.securityType ?: endpoint.securityType.takeIf { it in 1..4 })
-        val targetChannel = endpoint.channel.takeIf { it in 1..233 }
+        val identityInputs =
+            resolveHandoffIdentityInputs(
+                cache = wifiCredentialCache,
+                experimentEnabled = experimentalIdentity,
+                targetBinding = targetBinding,
+                endpoint = endpoint,
+            )
+        val endpointChanged = identityInputs.endpointChanged
+        val endpointFingerprint = identityInputs.endpointFingerprint
+        val targetSecurityType = identityInputs.targetSecurityType
+        val targetChannel = identityInputs.targetChannel
         val recordBoundEndpoint: (() -> Unit)? =
             if (experimentalIdentity) {
                 ({ wifiCredentialCache.rememberBoundEndpoint(targetBinding, endpoint) })

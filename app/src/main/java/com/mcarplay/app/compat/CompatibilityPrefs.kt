@@ -47,7 +47,15 @@ object CompatibilityPrefs {
      */
     @Volatile
     var credentialIdentityRuntime: Boolean = CREDENTIAL_IDENTITY_DEFAULT
-        internal set
+        internal set(value) {
+            field = value
+            credentialIdentityRevision++
+        }
+
+    /** 单调递增的运行时开关版本；供进程内组件在关闭/开启切换时丢弃旧历史。 */
+    @Volatile
+    internal var credentialIdentityRevision: Long = 0L
+        private set
 
     fun loadRuntime(context: Context) {
         cheryDisableBluetoothRuntime = cheryDisableBluetooth(context)
