@@ -6,6 +6,7 @@ import com.mcarplay.app.audio.AudioCodec
 import com.mcarplay.app.audio.AudioProfile
 import com.mcarplay.app.audio.AudioSender
 import com.mcarplay.app.audio.AudioTuning
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.InfoRequest
 import com.mcarplay.app.compat.ReceiverCapabilities
 import com.mcarplay.app.compat.ReceiverCompatibility
@@ -16,6 +17,16 @@ import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.net.EndpointCandidate
+import com.mcarplay.app.net.EndpointCandidateBindingGuard
+import com.mcarplay.app.net.EndpointCandidateOutcome
+import com.mcarplay.app.net.EndpointCandidateProbe
+import com.mcarplay.app.net.EndpointCandidateRace
+import com.mcarplay.app.net.EndpointCandidateRaceHandle
+import com.mcarplay.app.net.EndpointCandidateRacePolicy
+import com.mcarplay.app.net.EndpointCandidateRaceResult
+import com.mcarplay.app.net.EndpointCandidateReport
+import com.mcarplay.app.net.EndpointCandidateVerifiedChannel
 import com.mcarplay.app.net.EndpointHosts
 import com.mcarplay.app.net.TcpLiveness
 import com.mcarplay.app.net.WifiMacResolver
@@ -145,6 +156,11 @@ class AirPlayClient(
     private var socket: Socket? = null
     private var cSeq = 0
     private val attemptedFallbackPorts = HashSet<String>()
+
+    /** C2-2 实验：同一车机候选竞速；无 Context 或开关关闭时保持原单路径。 */
+    private val candidateRaceEnabled: Boolean by lazy {
+        context != null && CompatibilityPrefs.endpointCandidateRace(context)
+    }
 
     /** 非 null = 本轮 SETUP/屏幕/RECORD/TEARDOWN 共用的绝对会话 URI（仅手动 MB_E-P 预设）。 */
     @Volatile
@@ -2500,6 +2516,9 @@ class AirPlayClient(
         /** 等车机打开 AirPlay 窗口的总时长（用户在车机上点手机图标的等待窗口）。 */
         private const val PAIRING_WINDOW_MILLIS = 120_000L
 
+        /** 候选竞速总预算：只覆盖并行 socket + 身份探测，配对握手仍在胜者上单独执行。 */
+        private const val ENDPOINT_CANDIDATE_RACE_BUDGET_MS = 2_000L
+
         /** 配对重试期间调用 [retryTick] 的间隔（次）：每轮回 2s，10 次 ≈ 每 20s 重新公告一次。 */
         private const val RETRY_TICK_ATTEMPTS = 10
 
@@ -3348,6 +3367,17 @@ class AirPlayClient(
 
     // ---- RTSP 请求 ----
 
+    private sealed interface CandidateRaceOutcome {
+        data object Connected : CandidateRaceOutcome
+
+        data object Abort : CandidateRaceOutcome
+
+        data class Fallback(
+            val excludedHosts: Set<String>,
+            val reason: String,
+        ) : CandidateRaceOutcome
+    }
+
     private fun ensureConnected(timeoutMillis: Int = 5_000): Boolean {
         if (socket?.isConnected == true && socket?.isClosed == false) return true
         val connectEpoch = synchronized(this) { if (closingConnections != 0) return false else connectionEpoch }
@@ -3364,6 +3394,182 @@ class AirPlayClient(
             log("AIRPLAY: 端口未知（${target.airPlayPort}），无法连接")
             return false
         }
+        var excludedHosts = emptySet<String>()
+        if (candidateRaceEnabled) {
+            when (val raced = raceEndpointCandidates(target, timeoutMillis, generation, connectEpoch)) {
+                CandidateRaceOutcome.Connected -> return true
+                CandidateRaceOutcome.Abort -> return false
+                is CandidateRaceOutcome.Fallback -> excludedHosts = raced.excludedHosts
+            }
+        }
+        val remaining =
+            if (excludedHosts.isEmpty()) {
+                candidates
+            } else {
+                candidates.filterNot { host ->
+                    excludedHosts.any { excluded ->
+                        EndpointHosts.stripScope(excluded).equals(EndpointHosts.stripScope(host), ignoreCase = true)
+                    }
+                }
+            }
+        if (remaining.isEmpty()) {
+            log("AIRPLAY: 候选竞速未选出通道，且没有可恢复的单路径候选（排除=$excludedHosts）")
+            return false
+        }
+        return connectCandidates(target, remaining, timeoutMillis, generation, connectEpoch)
+    }
+
+    private fun raceEndpointCandidates(
+        target: Iap2SenderSession.CarPlayEndpoint,
+        timeoutMillis: Int,
+        generation: Int,
+        connectEpoch: Long,
+    ): CandidateRaceOutcome {
+        val guard = EndpointCandidateBindingGuard.open(context)
+        val plan = EndpointCandidateRacePolicy.plan(target, enabled = true, scopeForLinkLocal = { guard?.scopeInterface })
+        plan.skipped.forEach { skip -> log("AIRPLAY: 候选竞速跳过 ${skip.host}（${skip.reason}）") }
+        val scopeExclusions = plan.skipped.map { it.host }.toSet()
+        if (guard == null) {
+            log("AIRPLAY: 候选竞速实验已开启，但当前进程没有可核对的 Wi-Fi 绑定——保持原单路径逻辑")
+            return CandidateRaceOutcome.Fallback(scopeExclusions, "binding-unavailable")
+        }
+        return try {
+            if (!plan.raceable) {
+                log("AIRPLAY: 候选竞速不可用（${plan.blockedReason ?: "no-candidate"}）——保持原单路径逻辑")
+                return CandidateRaceOutcome.Fallback(scopeExclusions, plan.blockedReason ?: "not-raceable")
+            }
+            log(
+                "AIRPLAY: 候选竞速开始（${plan.candidates.joinToString("、") { it.label }}），" +
+                    "预算 ${ENDPOINT_CANDIDATE_RACE_BUDGET_MS}ms",
+            )
+            val result =
+                EndpointCandidateRace(clock = SystemClock::uptimeMillis, log = { line -> log(line) }).run(
+                    candidates = plan.candidates,
+                    budgetMillis = ENDPOINT_CANDIDATE_RACE_BUDGET_MS,
+                    isCancelled = {
+                        cancelled ||
+                            generation != endpointGeneration ||
+                            connectEpoch != connectionEpoch ||
+                            closingConnections != 0
+                    },
+                    isBindingValid = { guard.isCurrent() },
+                    starter = { candidate, report -> startCandidateProbe(candidate, timeoutMillis, report) },
+                )
+            when (result) {
+                is EndpointCandidateRaceResult.Won -> {
+                    val channel = result.channel
+                    if (channel == null) {
+                        log("AIRPLAY: 候选竞速胜者的 socket 已失效——恢复原单路径")
+                        CandidateRaceOutcome.Fallback(scopeExclusions, "winner-missing")
+                    } else if (publishVerifiedCandidate(channel, generation, connectEpoch)) {
+                        CandidateRaceOutcome.Connected
+                    } else {
+                        CandidateRaceOutcome.Abort
+                    }
+                }
+
+                is EndpointCandidateRaceResult.NoWinner -> {
+                    val excluded =
+                        result.attempts
+                            .mapNotNull { attempt ->
+                                when (attempt) {
+                                    is EndpointCandidateOutcome.Rejected -> attempt.candidate.host
+                                    is EndpointCandidateOutcome.Failed ->
+                                        attempt.candidate.host.takeIf { attempt.reason == "link-local-scope-missing" }
+                                    is EndpointCandidateOutcome.Verified -> null
+                                }
+                            }.toSet() + scopeExclusions
+                    CandidateRaceOutcome.Fallback(excluded, result.reason)
+                }
+
+                is EndpointCandidateRaceResult.Cancelled -> CandidateRaceOutcome.Abort
+            }
+        } finally {
+            guard.close()
+        }
+    }
+
+    private fun startCandidateProbe(
+        candidate: EndpointCandidate,
+        timeoutMillis: Int,
+        report: EndpointCandidateReport,
+    ): EndpointCandidateRaceHandle {
+        val attempt =
+            EndpointCandidateProbe(
+                resolveAddress = ::resolveAddress,
+                connectTimeoutMillis = minOf(800, timeoutMillis.coerceAtLeast(250)),
+                readTimeoutMillis = 700,
+                userAgent = "AirPlay/$SENDER_SOURCE_VERSION",
+            ).start(candidate)
+        val thread =
+            Thread(
+                {
+                    val outcome = attempt.connectAndVerify()
+                    report.report(outcome)
+                },
+                "endpoint-candidate-${candidate.host.substringBefore('%')}",
+            )
+        thread.isDaemon = true
+        thread.start()
+        return object : EndpointCandidateRaceHandle {
+            override fun cancelAndRelease() = attempt.release()
+
+            override fun takeVerifiedChannel(): EndpointCandidateVerifiedChannel? = attempt.takeVerifiedChannel()
+        }
+    }
+
+    private fun publishVerifiedCandidate(
+        channel: EndpointCandidateVerifiedChannel,
+        generation: Int,
+        connectEpoch: Long,
+    ): Boolean {
+        val newSocket = channel.socket
+        val published =
+            try {
+                newSocket.soTimeout = 0
+                TcpLiveness.configure(newSocket, "控制通道", log)
+                synchronized(this) {
+                    if (cancelled ||
+                        generation != endpointGeneration ||
+                        connectEpoch != connectionEpoch ||
+                        closingConnections != 0
+                    ) {
+                        false
+                    } else {
+                        socket = newSocket
+                        activeAddress = channel.address
+                        activeHost = addressLiteral(channel.address)
+                        initialSetupWritten.set(false)
+                        sessionStopping = false
+                        livenessMonitor.resetForNewConnection()
+                        livenessMonitor.recordTcpConnected()
+                        synchronized(livenessLogLock) {
+                            lastLoggedLivenessKey = LivenessLogKey()
+                        }
+                        true
+                    }
+                }
+            } catch (_: IOException) {
+                false
+            }
+        if (!published) {
+            runCatching { newSocket.close() }
+            return false
+        }
+        logLivenessTransitionIfChanged()
+        startLivenessSampler(connectEpoch)
+        log("AIRPLAY: TCP 已连通 $activeHost:${channel.candidate.port}（本机 ${newSocket.localAddress.hostAddress}，候选竞速胜出）")
+        milestone(ConnectionMilestone.AIRPLAY_CONNECTED, "port=advertised")
+        return true
+    }
+
+    private fun connectCandidates(
+        target: Iap2SenderSession.CarPlayEndpoint,
+        candidates: List<String>,
+        timeoutMillis: Int,
+        generation: Int,
+        connectEpoch: Long,
+    ): Boolean {
         val failures = ArrayList<String>(candidates.size)
         for (host in candidates) {
             val address =

@@ -32,6 +32,17 @@ object EndpointHosts {
     /** 去掉 `%wlan0` / `%3` 这类 scope 后缀。 */
     fun stripScope(host: String): String = host.substringBefore('%')
 
+    /** 地址文本是否自带非空 scope（`fe80::1%wlan0` / `fe80::1%3`）。 */
+    fun hasExplicitScope(host: String): Boolean = host.substringAfter('%', "").isNotBlank()
+
+    /**
+     * 链路本地 IPv6 但缺少实际 scope。
+     *
+     * 这类地址不能靠猜测其它接口补 scope：Java 会把它发到错误链路，或报
+     * `Network is unreachable`。候选竞速计划必须按当前实际绑定网络补 scope 或直接跳过。
+     */
+    fun isLinkLocalWithoutScope(host: String): Boolean = isLinkLocalIpv6(host) && !hasExplicitScope(host)
+
     /**
      * 接收端是否给出了可尝试的地址（IPv4 或 IPv6 都算）。
      * 供「端点是否自足」「是否需要 mDNS 补全」判断，勿再写 `contains('.')`。
