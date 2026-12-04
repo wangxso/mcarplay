@@ -6,6 +6,7 @@ import com.mcarplay.app.media.SourceAudioChannel
 import com.mcarplay.app.media.SourceAudioEvent
 import com.mcarplay.app.video.ExternalVideoFrame
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,6 +55,68 @@ class StreamPipelineProjectionOutputTest {
         assertEquals(1, output.gate.joins)
         assertEquals(1, timeline.frames)
         assertEquals(listOf("CARWITH_VIDEO_FORMAT 1280x720"), timeline.notes)
+    }
+
+    @Test
+    fun subSecondPtsSurvivesSharedConsumptionWithoutRepackingFrame() {
+        val output = output()
+        val idrFrame =
+            ExternalVideoFrame(
+                data =
+                    StreamPipelineTestSupport.annexB(
+                        StreamPipelineTestSupport.sps720,
+                        StreamPipelineTestSupport.pps,
+                        StreamPipelineTestSupport.idr,
+                    ),
+                keyFrame = true,
+                timestampUs = 16_667,
+                sps = StreamPipelineTestSupport.sps720,
+                pps = StreamPipelineTestSupport.pps,
+            )
+
+        output.onVideoFrame(idrFrame)
+
+        assertSame("已接入后不得为消费重复包装 ExternalVideoFrame", idrFrame, video.frames.single())
+        assertEquals(16_667L, video.frames.single().timestampUs)
+
+        val interFrame =
+            ExternalVideoFrame(
+                data = StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.slice),
+                keyFrame = false,
+                timestampUs = 50_000,
+                sps = StreamPipelineTestSupport.sps720,
+                pps = StreamPipelineTestSupport.pps,
+            )
+        output.onVideoFrame(interFrame)
+
+        assertSame("非 IDR 帧同样保留原对象与 PTS", interFrame, video.frames.last())
+        assertEquals(listOf(16_667L, 50_000L), video.frames.map { it.timestampUs })
+        assertEquals("每个被接收的访问单元都必须计入节拍", 2, timeline.frames)
+    }
+
+    @Test
+    fun parameterSetInjectionKeepsSubSecondPtsAndCachedReferences() {
+        val output = output()
+        val sps = StreamPipelineTestSupport.sps720
+        val pps = StreamPipelineTestSupport.pps
+        val frame =
+            ExternalVideoFrame(
+                data = StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.idr),
+                keyFrame = true,
+                timestampUs = 16_667,
+                sps = sps,
+                pps = pps,
+            )
+
+        output.onVideoFrame(frame)
+
+        val submitted = video.frames.single()
+        assertNotSame("补参数集只允许复制 data", frame.data, submitted.data)
+        assertSame("SPS 必须保留缓存引用", sps, submitted.sps)
+        assertSame("PPS 必须保留缓存引用", pps, submitted.pps)
+        assertEquals("补参数集不得改写微秒 PTS", 16_667L, submitted.timestampUs)
+        assertEquals(1, output.gate.joins)
+        assertEquals(1, timeline.frames)
     }
 
     @Test

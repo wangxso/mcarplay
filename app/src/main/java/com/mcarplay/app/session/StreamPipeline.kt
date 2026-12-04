@@ -350,8 +350,9 @@ internal class StreamPipeline(
                 }
 
                 override fun onAudioEvent(event: SourceAudioEvent) {
-                    if (formal !== session) return
-                    output?.onAudioEvent(event)
+                    // 复用既有源身份检查和 nativeBridge 回退：publishOutput 前或恢复窗口
+                    // （installRecovery 暂时清空 output）音频不得因 output==null 丢失。
+                    handleSourceAudioEvent(session, event)
                 }
 
                 override fun onEnded(reason: String) {
@@ -360,8 +361,8 @@ internal class StreamPipeline(
                 }
 
                 override fun onReturnToCar() {
-                    if (formal !== session) return
-                    output?.onReturnToCar()
+                    // 返回车机是源控制面事件，与屏幕输出是否已发布无关；沿用基线直接路由。
+                    handleReturnToCar(session)
                 }
             },
         )
@@ -511,8 +512,10 @@ internal fun interface ProjectionAudioSink {
 /**
  * 生产投影消费路径：IDR 门控、时间线、尺寸协商、视频提交与音频桥。
  *
- * 真实 CarWith 的 [CarLifeOutput] 与模拟源 E2E 都构造本类；[isCurrent] 让旧轮迟到帧/音频
- * 在消费端被隔离，而 [onEnded] 始终上抛，由持有者按源租约决定是否停发送端。
+ * 真实 CarWith 的 [CarLifeOutput] 与模拟源 E2E 都构造本类。旧轮隔离在
+ * [CarWithProjectionSource] 的 `formal === session` 绑定处只做一次，本类不再重复身份检查；
+ * [isCurrent] 仅供直接消费模拟源的 E2E/单测按轮模拟，生产路径保持默认实现。
+ * [onEnded] 始终上抛，由持有者按源租约决定是否停发送端。
  */
 internal class ProjectionMediaOutput(
     val attempt: String,
@@ -528,9 +531,12 @@ internal class ProjectionMediaOutput(
 
     override fun onVideoFrame(frame: ExternalVideoFrame) {
         if (!isCurrent()) return
+        // 门控只关心访问单元边界/参数集；不要用秒级 CarLife 时间戳回写 ExternalVideoFrame，
+        // 否则模拟源的亚秒 PTS 会被截断。gate 未补齐参数集时直接复用原帧（含 data/SPS/PPS
+        // 引用与微秒 PTS）；仅补参数集时才复制 data。
         val unit =
             CarLifeVideoAccessUnit(
-                timestamp = frame.timestampUs / 1_000_000L,
+                timestamp = 0,
                 data = frame.data,
                 keyFrame = frame.keyFrame,
                 sps = frame.sps,
@@ -551,7 +557,8 @@ internal class ProjectionMediaOutput(
             video.setVideoDimensions(dimensions.first, dimensions.second)
             log("CARLIFE: 实际视频尺寸 ${dimensions.first}x${dimensions.second}")
         }
-        if (!video.submit(admitted.toExternalVideoFrame())) gate.reset()
+        val submitted = if (admitted.data === frame.data) frame else frame.copy(data = admitted.data)
+        if (!video.submit(submitted)) gate.reset()
     }
 
     override fun onAudioEvent(event: SourceAudioEvent) {
