@@ -178,6 +178,8 @@ class AirPlayClient(
     internal var endpointCandidateRaceClockOverride: (() -> Long)? = null
     internal var endpointCandidateRaceBudgetMillisOverride: Long? = null
     internal var endpointCandidateLegacyConnectOverride: ((List<String>) -> Boolean)? = null
+    internal var endpointCandidateRaceResultOverride: EndpointCandidateRaceResult? = null
+    internal var endpointCandidateAdoptOutcomeOverride: AdoptOutcome? = null
 
     private val candidateRaceEnabled: Boolean
         get() = endpointCandidateRaceEnabledOverride ?: candidateRacePref
@@ -569,6 +571,7 @@ class AirPlayClient(
                 observation = newEndpoint.observation ?: old.observation,
                 advertisedFeatures = newEndpoint.advertisedFeatures ?: old.advertisedFeatures,
                 sourceVersion = newEndpoint.sourceVersion ?: old.sourceVersion,
+                peerAddress = newEndpoint.peerAddress ?: old.peerAddress,
                 receiverSignals =
                     if (newEndpoint.receiverSignals == ReceiverProfile.Signals()) old.receiverSignals else newEndpoint.receiverSignals,
             )
@@ -3562,6 +3565,9 @@ class AirPlayClient(
             return CandidateRaceOutcome.Fallback(emptySet(), "binding-unavailable")
         }
         return try {
+            endpointCandidateRaceResultOverride?.let { override ->
+                return handleRaceResult(override, guard, timeoutMillis, generation, connectEpoch)
+            }
             val plan = EndpointCandidateRacePolicy.plan(target, enabled = true, scopeForLinkLocal = { guard.scopeInterface })
             plan.skipped.forEach { skip -> log("AIRPLAY: 候选竞速跳过 ${skip.host}（${skip.reason}）") }
             if (!plan.raceable) {
@@ -3587,35 +3593,44 @@ class AirPlayClient(
                     isBindingValid = { guard.isCurrent() },
                     starter = { candidate, report -> startCandidateProbe(candidate, timeoutMillis, report) },
                 )
-            when (result) {
-                is EndpointCandidateRaceResult.Won -> {
-                    val verified = result.endpoint
-                    if (verified == null) {
-                        log("AIRPLAY: 候选竞速胜者地址已失效——恢复旧单路径")
-                        CandidateRaceOutcome.Fallback(result.confirmedWrongHosts(), "winner-missing")
-                    } else {
-                        when (adoptVerifiedEndpoint(verified, guard, timeoutMillis, generation, connectEpoch)) {
-                            AdoptOutcome.Adopted -> CandidateRaceOutcome.Connected
-                            AdoptOutcome.BindingLost ->
-                                CandidateRaceOutcome.Fallback(result.confirmedWrongHosts(), "binding-lost")
-                            AdoptOutcome.ConnectFailed ->
-                                CandidateRaceOutcome.Fallback(result.confirmedWrongHosts(), "winner-connect-failed")
-                            AdoptOutcome.Aborted -> CandidateRaceOutcome.Abort
-                        }
-                    }
-                }
-
-                is EndpointCandidateRaceResult.NoWinner ->
-                    CandidateRaceOutcome.Fallback(result.confirmedWrongHosts(), result.reason)
-
-                is EndpointCandidateRaceResult.Cancelled -> CandidateRaceOutcome.Abort
-            }
+            handleRaceResult(result, guard, timeoutMillis, generation, connectEpoch)
         } finally {
             guard.close()
         }
     }
 
-    private enum class AdoptOutcome { Adopted, Aborted, BindingLost, ConnectFailed }
+    internal enum class AdoptOutcome { Adopted, Aborted, BindingLost, ConnectFailed }
+
+    private fun handleRaceResult(
+        result: EndpointCandidateRaceResult,
+        guard: EndpointCandidateBindingGuard,
+        timeoutMillis: Int,
+        generation: Int,
+        connectEpoch: Long,
+    ): CandidateRaceOutcome =
+        when (result) {
+            is EndpointCandidateRaceResult.Won -> {
+                val verified = result.endpoint
+                if (verified == null) {
+                    log("AIRPLAY: 候选竞速胜者地址已失效——恢复旧单路径")
+                    CandidateRaceOutcome.Fallback(result.confirmedWrongHosts(), "winner-missing")
+                } else {
+                    when (adoptVerifiedEndpoint(verified, guard, timeoutMillis, generation, connectEpoch)) {
+                        AdoptOutcome.Adopted -> CandidateRaceOutcome.Connected
+                        AdoptOutcome.BindingLost ->
+                            CandidateRaceOutcome.Fallback(result.confirmedWrongHosts(), "binding-lost")
+                        AdoptOutcome.ConnectFailed ->
+                            CandidateRaceOutcome.Fallback(result.confirmedWrongHosts(), "winner-connect-failed")
+                        AdoptOutcome.Aborted -> CandidateRaceOutcome.Abort
+                    }
+                }
+            }
+
+            is EndpointCandidateRaceResult.NoWinner ->
+                CandidateRaceOutcome.Fallback(result.confirmedWrongHosts(), result.reason)
+
+            is EndpointCandidateRaceResult.Cancelled -> CandidateRaceOutcome.Abort
+        }
 
     private fun startCandidateProbe(
         candidate: EndpointCandidate,
@@ -3648,6 +3663,11 @@ class AirPlayClient(
         }
     }
 
+    /**
+     * probe 身份只在一次性连接上验证；这里新建控制连接前只复核 Wi-Fi 绑定，不复核身份。
+     * 若接收端在 probe 与 adopt 之间重启或 IP 被重新分配，仍有身份 TOCTOU；协议没有
+     * 无副作用二次身份复核，因此该窗口列入 L3 必测，实验保持默认关闭。
+     */
     private fun adoptVerifiedEndpoint(
         verified: EndpointCandidateVerifiedEndpoint,
         guard: EndpointCandidateBindingGuard,
@@ -3655,6 +3675,7 @@ class AirPlayClient(
         generation: Int,
         connectEpoch: Long,
     ): AdoptOutcome {
+        endpointCandidateAdoptOutcomeOverride?.let { return it }
         if (cancelled || generation != endpointGeneration || connectEpoch != connectionEpoch) {
             return AdoptOutcome.Aborted
         }

@@ -13,9 +13,13 @@ internal data class EndpointCandidate(
     val host: String,
     val port: Int,
     val expectedIdentity: String,
+    val identitySource: EndpointCandidateIdentitySource,
 ) {
     val label: String get() = "$host:$port"
 }
+
+/** 期望身份来自哪个命名空间；只有 Wi-Fi/AirPlay 身份才允许用来排除候选。 */
+internal enum class EndpointCandidateIdentitySource { WIFI, TRANSPORT, UNKNOWN }
 
 /** 被候选计划排除的地址及原因（scope 无法核对、身份不可比或实验关闭）。 */
 internal data class EndpointCandidateSkip(
@@ -56,12 +60,22 @@ internal object EndpointCandidateRacePolicy {
         val expected = endpoint.deviceIdentifier?.trim()?.takeIf { it.isNotEmpty() }
         val expectedMac = EndpointCandidateIdentity.canonicalMac(expected)
         val transportMac = EndpointCandidateIdentity.canonicalMac(endpoint.peerAddress)
+        val identitySource =
+            when {
+                expected == null || expectedMac == null -> EndpointCandidateIdentitySource.UNKNOWN
+                EndpointCandidateIdentity.isPlaceholderMac(expectedMac) -> EndpointCandidateIdentitySource.UNKNOWN
+                transportMac == null -> EndpointCandidateIdentitySource.UNKNOWN
+                transportMac == expectedMac -> EndpointCandidateIdentitySource.TRANSPORT
+                else -> EndpointCandidateIdentitySource.WIFI
+            }
         val identityBlocked =
             when {
                 expected == null -> "identity-unavailable"
-                expectedMac == null -> "identity-unverifiable"
-                EndpointCandidateIdentity.isPlaceholderMac(expectedMac) -> "identity-unverifiable"
-                transportMac != null && transportMac == expectedMac -> "identity-transport"
+                identitySource == EndpointCandidateIdentitySource.UNKNOWN && expectedMac == null -> "identity-unverifiable"
+                identitySource == EndpointCandidateIdentitySource.UNKNOWN &&
+                    EndpointCandidateIdentity.isPlaceholderMac(requireNotNull(expectedMac)) -> "identity-unverifiable"
+                identitySource == EndpointCandidateIdentitySource.UNKNOWN -> "identity-source-unknown"
+                identitySource == EndpointCandidateIdentitySource.TRANSPORT -> "identity-transport"
                 else -> null
             }
         val hosts = ArrayList<String>()
@@ -98,7 +112,12 @@ internal object EndpointCandidateRacePolicy {
         val candidates =
             if (blockedReason == null) {
                 hosts.map { host ->
-                    EndpointCandidate(host = host, port = port, expectedIdentity = requireNotNull(expected))
+                    EndpointCandidate(
+                        host = host,
+                        port = port,
+                        expectedIdentity = requireNotNull(expected),
+                        identitySource = identitySource,
+                    )
                 }
             } else {
                 emptyList()
@@ -130,9 +149,9 @@ internal object EndpointCandidateIdentity {
     fun verdict(
         expected: String?,
         observed: EndpointCandidateObservedIdentity,
-        expectedIsTransportAddress: Boolean = false,
+        source: EndpointCandidateIdentitySource,
     ): EndpointCandidateIdentityVerdict {
-        if (expectedIsTransportAddress) return EndpointCandidateIdentityVerdict.UNKNOWN
+        if (source != EndpointCandidateIdentitySource.WIFI) return EndpointCandidateIdentityVerdict.UNKNOWN
         val expectedMac = canonicalMac(expected) ?: return EndpointCandidateIdentityVerdict.UNKNOWN
         if (isPlaceholderMac(expectedMac)) return EndpointCandidateIdentityVerdict.UNKNOWN
         val observedMacs =

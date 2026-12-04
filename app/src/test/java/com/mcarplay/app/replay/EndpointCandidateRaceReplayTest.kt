@@ -1,6 +1,7 @@
 package com.mcarplay.app.replay
 
 import com.mcarplay.app.net.EndpointCandidate
+import com.mcarplay.app.net.EndpointCandidateIdentitySource
 import com.mcarplay.app.net.EndpointCandidateOutcome
 import com.mcarplay.app.net.EndpointCandidateRace
 import com.mcarplay.app.net.EndpointCandidateRaceAction
@@ -332,5 +333,10 @@ class EndpointCandidateRaceReplayTest {
     private fun address(): InetAddress = InetAddress.getLoopbackAddress()
 
     private fun candidate(host: String): EndpointCandidate =
-        EndpointCandidate(host = host, port = 7000, expectedIdentity = "AA:BB:CC:DD:EE:FF")
+        EndpointCandidate(
+            host = host,
+            port = 7000,
+            expectedIdentity = "AA:BB:CC:DD:EE:FF",
+            identitySource = EndpointCandidateIdentitySource.WIFI,
+        )
 }

@@ -424,7 +424,7 @@ class EndpointResolverTest {
                 sendIds = setOf(0x5703),
             )
 
-        // 1) late 元数据为 null、signals 全空：全部回退到 fallback；observation/peerAddress 仍取自 late
+        // 1) late 元数据为 null、signals 全空：全部回退到 fallback；observation 取自 late，peerAddress 保留 fallback
         val allNullLate =
             endpoint(
                 publicKey = null,
@@ -473,7 +473,7 @@ class EndpointResolverTest {
         assertEquals(0L, mergedKeepLate.advertisedFeatures)
         assertEquals(partialSignals, mergedKeepLate.receiverSignals)
         assertSame(obsLate, mergedKeepLate.observation)
-        assertNull(mergedKeepLate.peerAddress)
+        assertEquals("AA:BB:CC:DD:EE:02", mergedKeepLate.peerAddress)
     }
 
     @Test

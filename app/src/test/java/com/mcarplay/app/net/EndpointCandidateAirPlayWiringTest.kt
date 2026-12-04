@@ -86,6 +86,104 @@ class EndpointCandidateAirPlayWiringTest {
     }
 
     @Test
+    fun endpointUpdatePreservesExistingPeerAddressWhenReplacementOmitsIt() {
+        val client = client(port = 7000, guardFactory = { _ -> null })
+        client.updateEndpoint(endpoint(listOf("10.0.0.2"), peerAddress = null), "test")
+        assertEquals("11:22:33:44:55:66", client.currentEndpoint.peerAddress)
+    }
+
+    @Test
+    fun winnerMissingWiringKeepsOnlyConfirmedWrongHostsOutOfLegacyFallback() {
+        assertWonFallback(adoptOutcome = null, withEndpoint = false)
+    }
+
+    @Test
+    fun winnerConnectFailedWiringKeepsOnlyConfirmedWrongHostsOutOfLegacyFallback() {
+        assertWonFallback(adoptOutcome = AirPlayClient.AdoptOutcome.ConnectFailed, withEndpoint = true)
+    }
+
+    @Test
+    fun winnerBindingLostWiringKeepsOnlyConfirmedWrongHostsOutOfLegacyFallback() {
+        assertWonFallback(adoptOutcome = AirPlayClient.AdoptOutcome.BindingLost, withEndpoint = true)
+    }
+
+    private fun assertWonFallback(
+        adoptOutcome: AirPlayClient.AdoptOutcome?,
+        withEndpoint: Boolean,
+    ) {
+        val wrong = candidate("10.0.0.2")
+        val failed = candidate("10.0.0.3")
+        val verified = candidate("10.0.0.4")
+        val legacyLists = ArrayList<List<String>>()
+        val client = client(port = 7000, guardFactory = { _ -> wifiGuard() })
+        client.endpointCandidateRaceEnabledOverride = true
+        client.endpointCandidateLegacyConnectOverride = { candidates ->
+            legacyLists += candidates
+            true
+        }
+        client.updateEndpoint(
+            endpoint(listOf(wrong.host, failed.host, verified.host), port = 7000),
+            "test",
+        )
+        client.endpointCandidateRaceResultOverride =
+            EndpointCandidateRaceResult.Won(
+                candidate = verified,
+                endpoint = if (withEndpoint) EndpointCandidateVerifiedEndpoint(verified, InetAddress.getLoopbackAddress()) else null,
+                elapsedMillis = 10,
+                attempts =
+                    listOf(
+                        EndpointCandidateOutcome.Rejected(wrong, "11:22:33:44:55:66", "identity-mismatch"),
+                        EndpointCandidateOutcome.Failed(failed, "timeout"),
+                        EndpointCandidateOutcome.Verified(verified, "AA:BB:CC:DD:EE:FF", InetAddress.getLoopbackAddress()),
+                    ),
+            )
+        client.endpointCandidateAdoptOutcomeOverride = adoptOutcome
+
+        assertTrue(client.ensureConnectedForTest(1_000))
+        assertEquals(listOf(failed.host, verified.host), legacyLists.single())
+    }
+
+    private fun candidate(host: String): EndpointCandidate =
+        EndpointCandidate(
+            host = host,
+            port = 7000,
+            expectedIdentity = "AA:BB:CC:DD:EE:FF",
+            identitySource = EndpointCandidateIdentitySource.WIFI,
+        )
+
+    @Test
+    fun secondAdoptOnSameClientContinuesCSeqInsteadOfResettingToOne() {
+        MultiAirPlayServer(identity = "AA:BB:CC:DD:EE:FF").use { server ->
+            val client = client(server.port(), guardFactory = { _ -> wifiGuard() })
+            client.endpointCandidateRaceEnabledOverride = true
+            client.endpointCandidateRaceClockOverride = System::currentTimeMillis
+            assertTrue(client.ensureConnectedForTest(1_000))
+            client.loadInfoWithDiagnostics()
+            assertEquals(
+                1,
+                server
+                    .lastRecord()
+                    .requests
+                    .single()
+                    .cseq,
+            )
+
+            client.close()
+            assertTrue(client.ensureConnectedForTest(1_000))
+            client.loadInfoWithDiagnostics()
+            assertEquals(
+                2,
+                server
+                    .lastRecord()
+                    .requests
+                    .single()
+                    .cseq,
+            )
+            client.close()
+        }
+    }
+
+    @Test
     fun guardUnavailableAndIpv6OnlyLinkLocalFallsBackToFullOriginalCandidates() {
         val legacyLists = ArrayList<List<String>>()
         val client = client(port = 7000, guardFactory = { _ -> null })
@@ -220,6 +318,7 @@ class EndpointCandidateAirPlayWiringTest {
     private fun endpoint(
         addresses: List<String>,
         port: Int = 7000,
+        peerAddress: String? = "11:22:33:44:55:66",
     ): CarPlayEndpoint =
         CarPlayEndpoint(
             ssid = "car",
@@ -231,6 +330,7 @@ class EndpointCandidateAirPlayWiringTest {
             publicKey = null,
             sourceVersion = null,
             ipAddresses = addresses,
+            peerAddress = peerAddress,
         )
 
     private class CountingBindingSource(
@@ -291,6 +391,8 @@ class EndpointCandidateAirPlayWiringTest {
             records.firstOrNull { record -> record.requests.any(predicate) }
 
         fun recordsWith(predicate: (ConnectionRecord) -> Boolean): List<ConnectionRecord> = records.filter(predicate)
+
+        fun lastRecord(): ConnectionRecord = records.last()
 
         fun awaitRequest(
             timeoutMillis: Long = 3_000,
