@@ -1,0 +1,172 @@
+package com.mcarplay.app.session
+
+import com.mcarplay.app.carlife.CarLifeAudioEvent
+import com.mcarplay.app.carlife.CarLifeChannel
+import com.mcarplay.app.media.SourceAudioChannel
+import com.mcarplay.app.media.SourceAudioEvent
+import com.mcarplay.app.video.ExternalVideoFrame
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** S1（Issue #205）：生产消费路径的共享回调、轮次隔离与零拷贝断言。 */
+class StreamPipelineProjectionOutputTest {
+    private val timeline = RecordingTimeline()
+    private val audio = ArrayList<Pair<CarLifeChannel, CarLifeAudioEvent>>()
+    private val ends = ArrayList<String>()
+    private val video = RecordingVideoSink()
+
+    private fun output(current: () -> Boolean = { true }): ProjectionMediaOutput =
+        ProjectionMediaOutput(
+            attempt = "round",
+            video = video,
+            timeline = timeline,
+            log = {},
+            audio = { channel, event -> audio += channel to event },
+            onEnded = { ends += it },
+            isCurrent = current,
+        )
+
+    @Test
+    fun videoFrameKeepsReferencesAndJoinsOnlyOnIdr() {
+        val output = output()
+        video.newSize = true
+        val sps = StreamPipelineTestSupport.sps720
+        val pps = StreamPipelineTestSupport.pps
+        val data = StreamPipelineTestSupport.annexB(sps, pps, StreamPipelineTestSupport.idr)
+
+        output.onVideoFrame(
+            ExternalVideoFrame(
+                data = StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.slice),
+                keyFrame = false,
+                timestampUs = 0,
+            ),
+        )
+        assertTrue("P frame before IDR must be dropped", video.frames.isEmpty())
+
+        output.onVideoFrame(ExternalVideoFrame(data = data, keyFrame = true, timestampUs = 33_333, sps = sps, pps = pps))
+
+        val submitted = video.frames.single()
+        assertSame("data must not be copied", data, submitted.data)
+        assertSame("SPS must not be copied", sps, submitted.sps)
+        assertSame("PPS must not be copied", pps, submitted.pps)
+        assertEquals(1, output.gate.joins)
+        assertEquals(1, timeline.frames)
+        assertEquals(listOf("CARWITH_VIDEO_FORMAT 1280x720"), timeline.notes)
+    }
+
+    @Test
+    fun pcmKeepsPayloadReferenceThroughAudioCallback() {
+        val output = output()
+        val pcm = byteArrayOf(4, 5, 6, 7)
+
+        output.onAudioEvent(SourceAudioEvent.Format(SourceAudioChannel.MEDIA, 48_000, 2, 16))
+        output.onAudioEvent(SourceAudioEvent.Pcm(SourceAudioChannel.MEDIA, pcm, 48_000, 2))
+
+        assertEquals(
+            listOf("CARWITH_AUDIO_FORMAT channel=MEDIA rate=48000 channels=2 bits=16"),
+            timeline.notes,
+        )
+        assertEquals(listOf(4), timeline.mediaBytes)
+        val received = audio.last().second as CarLifeAudioEvent.Pcm
+        assertSame("PCM payload must not be copied", pcm, received.littleEndian)
+    }
+
+    @Test
+    fun endedRoundDropsLateMediaButStillReportsEnd() {
+        var current = true
+        val output = output(current = { current })
+
+        output.onVideoFrame(idrFrame(1L))
+        assertEquals(1, video.frames.size)
+
+        current = false
+        output.onVideoFrame(idrFrame(2L))
+        output.onAudioEvent(SourceAudioEvent.Pcm(SourceAudioChannel.MEDIA, byteArrayOf(1), 48_000, 2))
+        output.onEnded("source_closed")
+
+        assertEquals("late video from an ended round must be isolated", 1, video.frames.size)
+        assertTrue("late audio from an ended round must be isolated", audio.isEmpty())
+        assertEquals(listOf("source_closed"), ends)
+    }
+
+    @Test
+    fun failedSubmitResetsGateUntilNextIdr() {
+        val output = output()
+        video.accept = false
+
+        output.onVideoFrame(idrFrame(1L))
+        assertEquals(1, output.gate.joins)
+
+        video.accept = true
+        output.onVideoFrame(
+            ExternalVideoFrame(StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.slice), keyFrame = false, timestampUs = 1),
+        )
+        assertTrue(video.frames.isEmpty())
+
+        output.onVideoFrame(idrFrame(2L))
+        assertEquals(2, output.gate.joins)
+        assertEquals(1, video.frames.size)
+    }
+
+    private fun idrFrame(timestampUs: Long): ExternalVideoFrame =
+        ExternalVideoFrame(
+            data =
+                StreamPipelineTestSupport.annexB(
+                    StreamPipelineTestSupport.sps720,
+                    StreamPipelineTestSupport.pps,
+                    StreamPipelineTestSupport.idr,
+                ),
+            keyFrame = true,
+            timestampUs = timestampUs,
+            sps = StreamPipelineTestSupport.sps720,
+            pps = StreamPipelineTestSupport.pps,
+        )
+
+    private class RecordingVideoSink : ProjectionVideoSink {
+        val frames = ArrayList<ExternalVideoFrame>()
+        var accept = true
+        var newSize = false
+
+        override fun isNewSourceSize(
+            width: Int,
+            height: Int,
+        ): Boolean = newSize
+
+        override fun setVideoDimensions(
+            width: Int,
+            height: Int,
+        ) = Unit
+
+        override fun submit(frame: ExternalVideoFrame): Boolean {
+            if (accept) frames += frame
+            return accept
+        }
+    }
+
+    private class RecordingTimeline : ProjectionTimelinePort {
+        var frames = 0
+        val notes = ArrayList<String>()
+        val mediaBytes = ArrayList<Int>()
+
+        override fun sourceFrame(attempt: String) {
+            frames++
+        }
+
+        override fun note(
+            attempt: String,
+            note: String,
+        ) {
+            notes += note
+        }
+
+        override fun media(
+            attempt: String,
+            video: Boolean,
+            bytes: Int,
+        ) {
+            mediaBytes += bytes
+        }
+    }
+}
