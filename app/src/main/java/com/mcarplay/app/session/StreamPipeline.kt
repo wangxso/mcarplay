@@ -39,8 +39,11 @@ import com.mcarplay.app.video.VideoSender
  *  - B-18：旧 CarLife 源的迟到 `onEnded` 只记「未接入推流的旧会话结束」并释放它自己的租约，
  *    绝不停止新一轮的发送端。
  *
- * 事件处理拆成 [handleAccessUnit] / [handleEnded] / [handleAudioEvent] / [handleReturnToCar]
- * 仅供 JVM 单测直接驱动；生产路径由 [newFormalSession] 的构造回调调用同一实现。
+ * 生产视频走 [newFormalSession] 为 [CarWithProjectionSource] 附着的 ProjectionOutput 绑定层
+ * （`output?.onVideoFrame`），不经过 [handleAccessUnit]；生产音频经 [handleSourceAudioEvent]
+ * 路由并在 output 未发布/恢复窗口回退 nativeBridge，结束与返回车机经 [handleEnded] /
+ * [handleReturnToCar]。[handleAccessUnit] 等 internal handler 供 JVM 单测直接驱动，生产绑定层
+ * 调用同一实现。
  */
 internal class StreamPipeline(
     private val ports: CarLifeStreamPorts,

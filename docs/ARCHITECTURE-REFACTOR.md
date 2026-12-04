@@ -604,9 +604,11 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
 - `SimulatedCarWithMediaSource` 同样实现契约，并接入既有虚拟接收端 E2E；两者共用
   `session/ProjectionMediaOutput` 的 IDR 门控、时间线、视频尺寸协商、音频桥与 `onEnded` 上抛。
   模拟源 E2E 直接消费该输出，覆盖画面、音频、触控、IDR 与源中止后的旧输出隔离，但不经过
-  `StreamPipeline` 的源租约；重连/取消由 `StreamPipelineProjectionLifecycleTest` 驱动真实
-  `RoundRetirement`（stopSender/stopAudio/stopBridge/stopFormalCarLife）和真实 `CarLifeSession`
-  入口，断言旧源迟到回调不停新 sender、不串音，取消后 sender/桥/租约清理与再次 claim。
+  `StreamPipeline` 的源租约；重连/取消由 `StreamPipelineProjectionLifecycleTest` 用测试装配的
+  `RoundSlots`/`RoundActions` 驱动真实 `RoundRetirement`（stopSender/stopAudio/stopBridge/
+  stopFormalCarLife）和真实 `CarLifeSession` 入口，断言旧源迟到回调不停新 sender、不串音，
+  取消后 sender/桥/租约清理与再次 claim；生产 `SessionController.roundRetirement` 的槽位/动作
+  装配不在这条测试内。
 - 生产未发布/恢复窗口：`CarWithProjectionSource` 的适配输出在 `publishOutput` 前或
   `installRecovery` 清空 `output` 期间，音频仍经 `handleSourceAudioEvent` 回退到 nativeBridge
   （含 MEDIA_STOP/Ended 的 `acceptedMediaStops` 复核），返回车机仍直接走当前会话路由
@@ -620,17 +622,25 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   的触控、硬键、夜间初始/变更（含 HARD_KEY_MEDIA_START、Siri/导航键）都经
   `StreamPipeline.currentFormalSource()` 的当前 `ProjectionSource`；停止/重连后 provider 解析
   不到旧源，命令仍同步返回。`StreamPipelineProjectionControlPlaneTest` 覆盖要帧恰好一次、
-  触控、硬键、夜间初始/变更与旧源隔离。握手、字节序、心跳、媒体时序和接收端策略未改。
-- 回滚边界：候选链为 `9ad6aa3 → d2264e3 → c4268be → 本轮`。单 revert 本轮或 `c4268be` 只会
-  回到仍有 P1/PTS 回归的旧候选，不是整项回滚；整项回滚须撤回整个候选链或对 squash 提交整体
-  回退。若只撤回生产 CarWith 接线而保留模拟源，必须保留 `media/*`、`SimulatedCarWithMediaSource`
-  与共享消费测试资产作为独立边界，且不得称为 #205 完整回滚。
-- 状态：离线 E2E、JVM 集成、单元与控制面测试已完成；同一候选的 L3 首帧、音画同步、触控、
-  原车恢复、取消清理待实车复核。`StreamPipeline` claim/publish/release 尚无虚拟接收端整链
-  E2E，控制面迁移也未经实车验证；L3 前不得据此宣称实车支持。
-- #201 集成：本候选相对 `21b29b6` 的 `SessionController` 差异是控制面源路由；若 #201（R4b
-  shadow）先合入，rebase 时保留其 `observeSessionShadow` 观察点，只把旧 CarLifeSession 控制
-  调用替换为 `projectionControls`/当前 source，不改握手、字节序、心跳和媒体时序。
+  触控、硬键、初始夜间 claim、Siri/VR 适配、HARD_KEY_MEDIA_START 当前源守卫与旧源隔离。
+  初始夜间与 MEDIA_START 有生产 helper 行为测试；Siri/VR 由 `AttemptEventWiring` 行为测试
+  覆盖，SessionController 的 source 适配绑定由源码契约断言兜底。握手、字节序、心跳、
+  媒体时序和接收端策略未改。
+- 回滚边界：候选链为 `9ad6aa3 → d2264e3 → c4268be → 046f264 → 2f5074b`；本轮复审提交只改
+  文档与测试证据。单撤 `2f5074b` 只撤回初始夜间模式接线，单撤 `046f264` 只撤回控制面源路由，
+  两者都保留 `c4268be` 的 P1/PTS 修复，不会重新引入旧回归；只有撤回 `c4268be` 或整条候选链
+  才会重新引入 P1/PTS 回归，因此整项回滚必须撤回整链或对 squash 提交整体回退。若只撤回生产
+  CarWith 接线而保留模拟源，必须保留 `media/*`、`SimulatedCarWithMediaSource` 与共享消费测试
+  资产作为独立边界，且不得称为 #205 完整回滚。
+- 状态：离线 E2E、JVM 集成、单元与控制面测试已完成；
+  `EndToEndVirtualCarPlayTest.endToEndStreamPipelineClaimReconnectCancelWithVirtualReceiver`
+  已从 `claim` 经 `publishOutput`、真实消费/发送端和虚拟接收端覆盖首帧、PCM、控制面、
+  重连、旧轮隔离与取消清理。同一候选的 L3 首帧、音画同步、触控、原车恢复、取消清理仍待
+  实车复核，控制面迁移也未经实车验证；L3 前不得据此宣称实车支持。
+- #201 集成：本候选相对 `21b29b6` 的 `SessionController` 差异是控制面源路由；若 #201
+  （`f31b558`，R4b shadow）先合入，rebase 时保留其 `observeSessionShadow` 观察点，只把旧
+  CarLifeSession 控制调用替换为 `projectionControls`/当前 source，不改握手、字节序、心跳和
+  媒体时序。实测代码自动合并，仅本文档需人工保留双方 Phase S1/4b 章节与修订记录。
 
 ### Phase 5：拆 `AirPlayClient`（可选）
 
@@ -818,6 +828,8 @@ CarWith：<版本>    小米 CarLife：<版本>
   补 StreamPipeline 真会话重连/取消租约回归，并区分虚拟接收端 E2E、JVM 集成与 L3 未覆盖范围。
 - 控制面从旧 CarLifeSession 直连迁移到当前 ProjectionSource（要帧、触控、硬键、日夜与
   HARD_KEY_MEDIA_START），补当前源/旧源隔离测试；整项回滚按完整候选链撤回，模拟源可保留为独立边界。
+- 补 StreamPipeline claim/publishOutput 起点的虚拟接收端整链 E2E（首帧、PCM、控制面、重连、
+  旧轮隔离、取消清理），修正回滚链与 RoundRetirement 措辞；L3 仍待同一候选实车证据。
 
 **2026-12-02 第二次修订**（基线对齐 `dev` @ `d7fc19d`）：
 
