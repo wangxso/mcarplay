@@ -168,7 +168,9 @@ internal class WifiNetworkIdentityDigest private constructor(
 internal data class WifiCredentialLookup(
     val configuration: Iap2SenderSession.WifiConfiguration?,
     val stale: Boolean,
-)
+) {
+    override fun toString(): String = "WifiCredentialLookup(hit=${configuration != null}, stale=$stale)"
+}
 
 /** 一次缓存条目替换中观察到的字段变化；只保留枚举，不含任何原始值。 */
 internal data class WifiIdentityRotation(
@@ -183,6 +185,7 @@ internal fun wifiNetworkIdentity(
     targetBinding: String?,
     configuration: Iap2SenderSession.WifiConfiguration,
     digest: WifiNetworkIdentityDigest,
+    endpointFingerprint: String? = null,
 ): WifiNetworkIdentity? {
     if (configuration.ssid.isBlank() || configuration.securityType !in 0..4) return null
     if (configuration.securityType != 0 && configuration.passphrase.isEmpty()) return null
@@ -197,7 +200,7 @@ internal fun wifiNetworkIdentity(
                 configuration.securityType,
                 configuration.passphrase,
             ),
-        endpointFingerprint = null,
+        endpointFingerprint = endpointFingerprint,
     )
 }
 
@@ -217,17 +220,29 @@ internal class WifiCredentialCache(
     private data class Entry(
         val targetBinding: String,
         val configuration: Iap2SenderSession.WifiConfiguration,
-    )
+    ) {
+        override fun toString(): String = "Entry(targetBinding=$targetBinding, ssidLength=${configuration.ssid.length})"
+    }
 
     private data class IdentifiedEntry(
         val identity: WifiNetworkIdentity,
         val configuration: Iap2SenderSession.WifiConfiguration,
+    ) {
+        override fun toString(): String =
+            "IdentifiedEntry(identity=$identity, ssidLength=${configuration.ssid.length}, security=${configuration.securityType})"
+    }
+
+    private data class BoundEndpoint(
+        val binding: String,
+        val ssid: String,
+        val fingerprint: String,
     )
 
     private var entry: Entry? = null
     private var identifiedEntry: IdentifiedEntry? = null
     private var rotation: WifiIdentityRotation? = null
     private var identityMode: Boolean = CompatibilityPrefs.credentialIdentityRuntime
+    private var lastBoundEndpoint: BoundEndpoint? = null
 
     @Synchronized
     fun remember(
@@ -322,6 +337,37 @@ internal class WifiCredentialCache(
         targetBinding: String?,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
     ): Iap2SenderSession.WifiConfiguration? = lookupEndpointState(targetBinding, endpoint).configuration
+
+    /** 端点 deviceIdentifier/publicKey 的加盐指纹；无端点字段返回 null。 */
+    @Synchronized
+    fun endpointFingerprint(endpoint: Iap2SenderSession.CarPlayEndpoint): String? =
+        digest.endpointFingerprint(endpoint.deviceIdentifier, endpoint.publicKey)
+
+    /** 记录最近一次成功交接的端点指纹；用于同一 binding/SSID 的接收端身份变化检测。 */
+    @Synchronized
+    fun rememberBoundEndpoint(
+        targetBinding: String?,
+        endpoint: Iap2SenderSession.CarPlayEndpoint,
+    ) {
+        val binding = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (endpoint.ssid.isBlank()) return
+        val fingerprint = endpointFingerprint(endpoint) ?: return
+        lastBoundEndpoint = BoundEndpoint(binding, endpoint.ssid, fingerprint)
+    }
+
+    /** 同 binding+SSID 但端点指纹变化；任一侧未知时返回 false（无历史不猜）。 */
+    @Synchronized
+    fun endpointChangedSinceBound(
+        targetBinding: String?,
+        endpoint: Iap2SenderSession.CarPlayEndpoint,
+    ): Boolean {
+        val binding = targetBinding?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (endpoint.ssid.isBlank()) return false
+        val fingerprint = endpointFingerprint(endpoint) ?: return false
+        val last = lastBoundEndpoint ?: return false
+        if (last.binding != binding || last.ssid != endpoint.ssid) return false
+        return !MessageDigest.isEqual(last.fingerprint.toByteArray(Charsets.US_ASCII), fingerprint.toByteArray(Charsets.US_ASCII))
+    }
 
     /** 当前缓存身份；仅测试/诊断读取，不含凭据原文。 */
     @Synchronized

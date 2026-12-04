@@ -110,7 +110,8 @@ class DiagnosticRedactor(
         private val pem = Regex("-----BEGIN [A-Z ]*KEY-----.*?-----END [A-Z ]*KEY-----", RegexOption.DOT_MATCHES_ALL)
         private val authorization = Regex("(?i)authorization\\s*[:=]\\s*(?:Bearer|Basic)\\s+[^\\s]+")
         private val netIdList = Regex("(?i)(?<![A-Za-z0-9_])(netId)\\s*[:=：]\\s*[0-9]+(?:\\s*[,，]\\s*[0-9]+)*")
-        private val endpointIdentity = Regex("(?i)(?:device(?:Identifier)?|publicKey|endpointFingerprint|endpointUuid)\\s*[:=：]")
+        private val endpointIdentity =
+            Regex("(?i)(?:device(?:Identifier)?|publicKey|endpointFingerprint|endpointUuid|endpointId|endpointIdentifier)\\s*[:=：]")
         private val endpointUuid = Regex("(?i)(?<![A-Za-z0-9_])(uuid|endpointId|endpointIdentifier)\\s*[:=：]\\s*[^\\s,;；）}]+")
     }
 }

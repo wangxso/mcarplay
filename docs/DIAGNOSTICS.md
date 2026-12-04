@@ -294,9 +294,21 @@ while live identity accepts both PSK and SAE association for target 3. A secure 
 with an empty passphrase returns no command and is downgraded to the existing
 KNOWN_SSID/manual path instead of being synthesized as `open`.
 
-Toggling `compat_credential_identity` at runtime clears both the legacy and identified
-cache representations on the next cache access, so a stale entry from the other mode is
-never reused. The documented rollback still prefers a restart.
+The handoff/accessory path records the last successfully bound endpoint fingerprint from
+the endpoint device identifier/public key. A same-binding, same-SSID, same-security/channel,
+same-credential endpoint with a different fingerprint is treated as a different receiver
+identity and must rejoin or ask; silent/specifier bound shortcuts also re-check the same
+last-bound identity. The endpoint fingerprint and the credential digest are salted
+per-process values and are never persisted or logged.
+
+When there is no binding history (fresh process or first connection), the experiment does
+not silently bind a same-named live network based only on SSID. It can ask the user to
+confirm the current network or rejoin/limited-bind through the normal safe path, but it must
+not implicitly mix another receiver's network. Toggling `compat_credential_identity` at
+runtime clears both the legacy and identified cache representations on the next cache
+access, so a stale entry from the other mode is never reused; a deep-fallback network whose
+old SSID-level cleanup was armed before the switch is intentionally left to the owned-netId
+path/restart boundary. The documented rollback still prefers a restart.
 
 Rollback: turn `compat_credential_identity` off (or call
 `CompatibilityPrefs.setCredentialIdentity(context, false)`) and restart the app. The legacy

@@ -103,6 +103,9 @@ class DiagnosticRedactorTest {
         assertTrue(safe.contains("publicKey=<redacted>"))
         assertTrue(safe.contains("uuid=<redacted>"))
 
+        val singleId = DiagnosticRedactor().redact("endpointId=$uuid endpointIdentifier=$uuid")
+        assertFalse(singleId.contains(uuid))
+
         val hid =
             DiagnosticRedactor().redact(
                 "BT-DIAG event=SDP_REGISTER service=CARPLAY uuid=2d8d2466-e14d-451c-88bc-7301abea291a outcome=OK",

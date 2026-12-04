@@ -92,7 +92,7 @@ internal class WifiOwnedNetworks {
 
     /** 系统 security 与登记不符视为用户编辑/复用 netId：丢弃所有权，不自动删除。 */
     private fun Owned.securityUnchanged(present: List<SavedWifiNetwork>): Boolean =
-        present.any { it.netId == netId && it.security in security }
+        present.any { it.netId == netId && it.ssid == identity.ssid && it.security in security }
 
     @Synchronized
     fun forget(netId: Int) {

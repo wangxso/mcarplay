@@ -911,7 +911,7 @@ internal class WifiCarPlayConnector(
                 mhz == 2484 -> 14
                 mhz in 2412..2472 -> (mhz - 2407) / 5
                 mhz == 5935 -> 2
-                mhz in 5000..5895 -> (mhz - 5000) / 5
+                mhz in 5170..5895 -> (mhz - 5000) / 5
                 mhz in 5955..7115 -> (mhz - 5950) / 5
                 else -> null
             }

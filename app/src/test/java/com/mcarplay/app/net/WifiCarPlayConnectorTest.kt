@@ -37,6 +37,9 @@ class WifiCarPlayConnectorTest {
 
     @Test
     fun mapsWifiFrequencyToChannelFor24And5And6Ghz() {
+        assertEquals(null, WifiCarPlayConnector.channelForFrequency(5000))
+        assertEquals(null, WifiCarPlayConnector.channelForFrequency(5165))
+        assertEquals(34, WifiCarPlayConnector.channelForFrequency(5170))
         assertEquals(1, WifiCarPlayConnector.channelForFrequency(2412))
         assertEquals(13, WifiCarPlayConnector.channelForFrequency(2472))
         assertEquals(14, WifiCarPlayConnector.channelForFrequency(2484))
