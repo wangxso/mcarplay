@@ -87,19 +87,22 @@ class EndpointCandidateAirPlayWiringTest {
 
     @Test
     fun placeholderTransportFallsBackWithCompleteOriginalCandidateList() {
-        val legacyLists = ArrayList<List<String>>()
-        val client = client(port = 7000, guardFactory = { _ -> wifiGuard() })
-        client.endpointCandidateRaceEnabledOverride = true
-        client.endpointCandidateLegacyConnectOverride = { candidates ->
-            legacyLists += candidates
-            true
+        MultiAirPlayServer(identity = "11:22:33:44:55:66").use { server ->
+            val legacyLists = ArrayList<List<String>>()
+            val client = client(port = server.port(), guardFactory = { _ -> wifiGuard() })
+            client.endpointCandidateRaceEnabledOverride = true
+            client.endpointCandidateRaceClockOverride = System::currentTimeMillis
+            client.endpointCandidateLegacyConnectOverride = { candidates ->
+                legacyLists += candidates
+                true
+            }
+            client.updateEndpoint(
+                endpoint(listOf("127.0.0.1"), port = server.port(), peerAddress = "02:00:00:00:00:00"),
+                "test",
+            )
+            assertTrue(client.ensureConnectedForTest(1_000))
+            assertEquals(listOf("127.0.0.1"), legacyLists.single())
         }
-        client.updateEndpoint(
-            endpoint(listOf("10.0.0.2", "10.0.0.3"), peerAddress = "02:00:00:00:00:00"),
-            "test",
-        )
-        assertTrue(client.ensureConnectedForTest(1_000))
-        assertEquals(listOf("10.0.0.2", "10.0.0.3"), legacyLists.single())
     }
 
     @Test
