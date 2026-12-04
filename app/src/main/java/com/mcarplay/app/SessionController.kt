@@ -163,6 +163,23 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+/** Claim 成功后把本轮初始夜间模式经当前 source 应用；null 表示接收端未声明。 */
+internal fun applyClaimNightMode(
+    nightMode: Boolean?,
+    controls: ProjectionControlSurface,
+): Boolean = nightMode?.let(controls::setNightMode) ?: false
+
+/** 自动起播的 MEDIA_START 只能在 source 仍是当前轮时发送，旧轮 source 不得收到。 */
+internal fun sendMediaStartIfCurrent(
+    source: ProjectionSource,
+    currentSource: () -> ProjectionSource?,
+): Boolean =
+    if (currentSource() === source) {
+        source.sendHardKey(CarLifeProtocol.HARD_KEY_MEDIA_START)
+    } else {
+        false
+    }
+
 /**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
  *
@@ -432,8 +449,8 @@ object SessionController {
                     appendLog("AUTO-PLAY: CarWith 媒体已在播放，跳过")
                     return@run
                 }
-                // 1) 先发 CarWith「媒体开始」硬按键；只有 CarWith 媒体处于可恢复状态时才生效。
-                if (source.sendHardKey(CarLifeProtocol.HARD_KEY_MEDIA_START)) {
+                // 1) 先发 CarWith「媒体开始」硬按键；只有 source 仍是当前轮时才生效。
+                if (sendMediaStartIfCurrent(source) { projectionControls.currentSource() }) {
                     appendLog("AUTO-PLAY: 已发送 CarWith 媒体开始键，等待媒体 PCM")
                     if (awaitMediaPcm(source, bridge, 6_000L, scope)) {
                         appendLog("AUTO-PLAY: CarWith 媒体已起播（媒体开始键）")
@@ -5033,7 +5050,7 @@ object SessionController {
                                         val claimed = streamPipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, carLifeSession)
                                         if (claimed) {
                                             synchronized(receiverNightModeLock) {
-                                                receiverNightMode?.let { projectionControls.setNightMode(it) }
+                                                applyClaimNightMode(receiverNightMode, projectionControls)
                                             }
                                         }
                                         return claimed

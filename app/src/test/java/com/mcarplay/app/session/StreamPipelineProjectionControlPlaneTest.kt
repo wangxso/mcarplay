@@ -5,6 +5,7 @@ import android.net.Network
 import com.mcarplay.app.CtrlInviteEvidence
 import com.mcarplay.app.VideoEndCapture
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.applyClaimNightMode
 import com.mcarplay.app.architecture.SourceTree
 import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
@@ -15,6 +16,7 @@ import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.media.ProjectionOutput
 import com.mcarplay.app.media.ProjectionSource
+import com.mcarplay.app.sendMediaStartIfCurrent
 import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -146,14 +148,88 @@ class StreamPipelineProjectionControlPlaneTest {
     }
 
     @Test
+    fun claimNightModeAndMediaStartHelpersUseCurrentSourceOnly() {
+        val first = RecordingProjectionSource()
+        val second = RecordingProjectionSource()
+        var current: ProjectionSource? = first
+        val controls = ProjectionControlSurface { current }
+
+        assertTrue(applyClaimNightMode(true, controls))
+        assertFalse("未声明夜间模式时不得发送", applyClaimNightMode(null, controls))
+        assertEquals(listOf(true), first.nightModes)
+
+        current = second
+        assertTrue(applyClaimNightMode(false, controls))
+        assertEquals("初始夜间模式不得回写旧源", listOf(true), first.nightModes)
+        assertEquals(listOf(false), second.nightModes)
+
+        current = first
+        assertTrue(sendMediaStartIfCurrent(first) { current })
+        assertEquals(listOf(CarLifeProtocol.HARD_KEY_MEDIA_START), first.hardKeys)
+        current = second
+        assertFalse("轮次切换后不得向旧 source 发 MEDIA_START", sendMediaStartIfCurrent(first) { current })
+        assertEquals(1, first.hardKeys.size)
+        assertTrue(sendMediaStartIfCurrent(second) { current })
+        assertEquals(listOf(CarLifeProtocol.HARD_KEY_MEDIA_START), second.hardKeys)
+    }
+
+    @Test
+    fun siriRequestReachesSourceBackedCarLifeAdapter() {
+        val client = StreamPipelineTestSupport.client()
+        val source = RecordingProjectionSource()
+        var dispatch: ((Map<*, *>) -> Unit)? = null
+        try {
+            AttemptEventWiring { _, _, _, onCommand -> dispatch = onCommand }.wire(
+                scope = RealAttemptScope("siri-source", observation),
+                setup = setup(),
+                client = client,
+                sessionKey = null,
+                isStaleClient = { false },
+                counters = CountingEventCounters(),
+                nowUptimeMillis = { 1_000L },
+                useDashboard = false,
+                currentDashboard = { null },
+                currentCarLife = { sourceBackedCarLife(source) },
+                currentVideoSender = { null },
+                audioEnabled = { true },
+                audioStreamRunning = { true },
+                resolveScreenReturnRebuild = { it },
+                appendLog = { },
+                routeCarMediaKey = { _, _ -> },
+                routeCarNavigationKey = { },
+                enqueueModesAssert = { _, _, _, _ -> },
+                runBackground = { _, task -> task() },
+                retryAudioAfterClaimReturned = { },
+                onTouchSent = { },
+                onNightModeChanged = { },
+            )
+
+            requireNotNull(dispatch)(
+                mapOf("type" to "requestSiri", "params" to mapOf("siriAction" to 2)),
+            )
+            assertEquals(
+                "Siri 必须经 AttemptEventWiring -> source-backed CarLife 适配器 -> 当前 ProjectionSource",
+                listOf(CarLifeProtocol.HARD_KEY_VR_START),
+                source.hardKeys,
+            )
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
     fun controllerControlPlaneIsWiredToProjectionSource() {
         val controller = SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText()
         assertTrue("媒体/导航硬键必须走当前源门面", controller.contains("projectionControls.sendHardKey("))
         assertTrue("触摸适配器必须从当前源取当前轮句柄", controller.contains("projectionControls.currentSource()"))
-        assertTrue("夜间模式必须走当前源门面", controller.contains("projectionControls.setNightMode("))
+        assertTrue("夜间模式变更必须走当前 source 实例", controller.contains("carLife.setNightMode(nightMode)"))
         assertTrue(
-            "初始夜间模式必须在 claim 后经当前源应用",
-            controller.contains("receiverNightMode?.let { projectionControls.setNightMode(it) }"),
+            "初始夜间模式必须在 claim 后经当前源 helper 应用",
+            controller.contains("applyClaimNightMode(receiverNightMode, projectionControls)"),
+        )
+        assertTrue(
+            "HARD_KEY_MEDIA_START 必须经当前源 helper 发送",
+            controller.contains("sendMediaStartIfCurrent(source) { projectionControls.currentSource() }"),
         )
         assertTrue(
             "图传 keyframe 必须读 AttemptScreenPlanPort 的当前源",
@@ -167,6 +243,31 @@ class StreamPipelineProjectionControlPlaneTest {
             Regex("""currentCarLifeSession\?\.(sendHardKey|sendTouch|setNightMode)""").containsMatchIn(controller),
         )
         assertFalse("不得再直接用 session 方法引用写夜间模式", controller.contains("carLifeSession::setNightMode"))
+    }
+
+    private fun sourceBackedCarLife(source: ProjectionSource): AttemptEventCarLife =
+        object : AttemptEventCarLife {
+            override val videoWidth: Int
+                get() = source.displayWidth
+
+            override val videoHeight: Int
+                get() = source.displayHeight
+
+            override fun sendTouch(
+                x: Int,
+                y: Int,
+                down: Boolean,
+            ): Boolean = source.sendTouch(x, y, down)
+
+            override fun sendHardKey(keyCode: Int): Boolean = source.sendHardKey(keyCode)
+        }
+
+    private class CountingEventCounters : EventCommandRouter.EventCounters {
+        override var touchLogCount: Int = 0
+        override var consumerReleaseCount: Int = 0
+        override var iapEventMessageCount: Int = 0
+        override var forceKeyFrameCount: Int = 0
+        override var requestUiCount: Int = 0
     }
 
     private inner class RecordingProjectionSource : ProjectionSource {
