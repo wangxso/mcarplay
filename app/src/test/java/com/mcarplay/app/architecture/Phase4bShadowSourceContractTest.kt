@@ -191,9 +191,17 @@ class Phase4bShadowSourceContractTest {
                 sessionStarting = false,
             )
         assertEquals(SessionAction.CHECK_EXISTING_STOP_GUARDS, endedStopGuard)
-        assertTrue(invite.contains("clientEnded = clientEnded"))
-        assertTrue(invite.contains("cancelled = connectCancelled"))
-        assertTrue(invite.contains("disconnecting = isDisconnecting()"))
+        // 事件构造必须使用入口冻结的真实 stop 状态，不能硬编码 false。
+        assertTrue(invite.contains("cancelled = cancelledAtInvite"))
+        assertTrue(invite.contains("disconnecting = disconnectingAtInvite"))
+        // hasClient 分支单独取块：no-client 分支的同名字符串不能替代该断言。
+        val actionCalls = Regex("observedCtrlInviteAction\\(").findAll(invite).toList()
+        assertEquals(2, actionCalls.size)
+        val hasClientStart = actionCalls[1].range.first
+        val hasClientBlock = invite.substring(hasClientStart, invite.indexOf("when (action)", hasClientStart))
+        assertTrue(hasClientBlock.contains("clientEnded = clientEnded"))
+        assertTrue(hasClientBlock.contains("cancelled = connectCancelled"))
+        assertTrue(hasClientBlock.contains("disconnecting = isDisconnecting()"))
         assertTrue(invite.contains("SessionAction.RECONNECT_ENDED_SESSION -> scheduleInviteReconnect"))
         assertTrue(invite.contains("SessionAction.CHECK_EXISTING_STOP_GUARDS -> Unit"))
 
@@ -455,8 +463,17 @@ class Phase4bShadowSourceContractTest {
             invite.indexOf("if (streamingAtInvite && reconnectOnInvite)") <
                 invite.indexOf("streamingInviteClient = client"),
         )
-        assertTrue(functionBody(controller, "private fun reconnectEndedSessionOnInvite(").contains("clearStreamingInvite()"))
-        assertTrue(functionBody(controller, "private fun reconnectOnStreamingInvite(").contains("clearStreamingInvite(client)"))
+        val endedReconnect = functionBody(controller, "private fun reconnectEndedSessionOnInvite(")
+        assertTrue(endedReconnect.contains("clearStreamingInvite()"))
+        assertTrue(endedReconnect.indexOf("clearStreamingInvite()") < endedReconnect.indexOf("retireSession()"))
+        val streamingReconnect = functionBody(controller, "private fun reconnectOnStreamingInvite(")
+        assertTrue(streamingReconnect.contains("clearStreamingInvite(client)"))
+        assertTrue(streamingReconnect.indexOf("clearStreamingInvite(client)") < streamingReconnect.indexOf("retireSession()"))
+        // 通用退役路径也必须清空，覆盖正常退役、失败、重连和取消。
+        assertTrue(functionBody(controller, "override fun clearEndedScreen()").contains("clearStreamingInvite()"))
+        val retireRound = functionBody(controller, "override fun retireRound()")
+        assertTrue(retireRound.contains("clearStreamingInvite()"))
+        assertTrue(retireRound.indexOf("clearStreamingInvite()") < retireRound.indexOf("retireSession()"))
         assertTrue(functionBody(controller, "fun startConnection(").contains("clearStreamingInvite()"))
         assertTrue(functionBody(controller, "fun disconnect(").contains("clearStreamingInvite()"))
         val clear = functionBody(controller, "private fun clearStreamingInvite(")

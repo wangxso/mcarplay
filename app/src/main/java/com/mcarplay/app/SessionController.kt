@@ -2461,6 +2461,8 @@ object SessionController {
 
                 override fun clearEndedScreen() {
                     endedScreen = null
+                    // 所有 retireSession/retireRound 路径统一清空延迟推流邀请引用，不只依赖重连入口。
+                    clearStreamingInvite()
                 }
 
                 override fun clearRecovery() {
@@ -5159,6 +5161,7 @@ object SessionController {
                         }
 
                         override fun retireRound() {
+                            clearStreamingInvite()
                             retireSession()
                         }
 
