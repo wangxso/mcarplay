@@ -21,14 +21,20 @@ object WifiConnectCommand {
     fun quote(raw: String): String = "'" + raw.replace("'", "'\\''") + "'"
 
     /**
-     * 完整命令行。`passphrase` 为空（或 [securityType] 为 0=NONE）时按开放热点处理。
+     * 完整命令行。仅 [securityType]=0=NONE 且密码为空时按开放热点处理；
+     * 安全类型但空密码返回 null，调用方不得合成开放热点。
+     *
+     * iAP2 securityType=3 是 WPA3 Transition。AOSP 的 `connect-network` 只有 wpa2/wpa3
+     * 两种 PSK 配置，过渡 AP 接受 WPA2-PSK，因此这里下发 wpa2；关联后可能是 PSK 也可能是
+     * SAE，live identity 对 target=3 同时接受 PSK 与 SAE，避免误判为另一张网络。
      */
     fun build(
         ssid: String,
         passphrase: String,
         securityType: Int,
-    ): String {
-        val open = passphrase.isEmpty() || securityType == 0
+    ): String? {
+        if (securityType != 0 && passphrase.isEmpty()) return null
+        val open = securityType == 0
         val security =
             when {
                 open -> "open"

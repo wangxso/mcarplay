@@ -12,8 +12,11 @@ import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.iap2.WifiBindingMatch
 import com.mcarplay.app.iap2.WifiCredentialCache
 import com.mcarplay.app.iap2.WifiCredentialSource
+import com.mcarplay.app.iap2.WifiHandoffAction
+import com.mcarplay.app.iap2.WifiHandoffPolicy
 import com.mcarplay.app.iap2.WifiIdentityChange
 import com.mcarplay.app.iap2.rememberEndpoint
 import com.mcarplay.app.net.EndpointResolver
@@ -585,9 +588,9 @@ class EndToEndVirtualCarPlayTest {
             assertFalse(first.passphrase == second.passphrase)
 
             val cache = WifiCredentialCache()
-            assertTrue(cache.rememberEndpoint("binding-same", first))
-            val firstIdentity = requireNotNull(cache.identity("binding-same", first.ssid))
-            assertEquals(first.passphrase, requireNotNull(cache.lookup("binding-same", first.ssid)).passphrase)
+            assertTrue(cache.rememberEndpoint("binding-one", first))
+            val firstIdentity = requireNotNull(cache.identity("binding-one", first.ssid))
+            assertEquals(first.passphrase, requireNotNull(cache.lookup("binding-one", first.ssid)).passphrase)
 
             val roundTwoKnownSsid =
                 second.copy(
@@ -596,26 +599,54 @@ class EndToEndVirtualCarPlayTest {
                     securityType = 0,
                     wifiCredentialSource = WifiCredentialSource.KNOWN_SSID,
                 )
-            assertNull(
-                "同名同绑定但端点 UUID 已变化：不得把旧密码交给仅 SSID 的交接",
-                cache.lookupEndpoint("binding-same", roundTwoKnownSsid),
+            val sameBindingLookup = cache.lookupEndpointState("binding-one", roundTwoKnownSsid)
+            assertNull("同名同绑定但端点 UUID 已变化：不得把旧密码交给仅 SSID 的交接", sameBindingLookup.configuration)
+            assertTrue("必须先显式标记 stale", sameBindingLookup.stale)
+            assertEquals(
+                "stale 缓存不得进入 JOIN_CACHED",
+                WifiHandoffAction.ASK_JOIN_KNOWN,
+                WifiHandoffPolicy.decide(
+                    source = WifiCredentialSource.KNOWN_SSID,
+                    targetCurrent = true,
+                    liveSsidMatches = false,
+                    liveWifiPresent = true,
+                    freshInvite = false,
+                    cachedCredentials = sameBindingLookup.configuration != null,
+                    staleCachedCredentials = sameBindingLookup.stale,
+                    bindingMatch = WifiBindingMatch.MATCH,
+                ),
             )
-            assertNull("另一台车机的绑定不得命中该缓存", cache.lookup("binding-other", first.ssid))
 
-            assertTrue(cache.rememberEndpoint("binding-same", second))
-            val secondIdentity = requireNotNull(cache.identity("binding-same", second.ssid))
+            val differentBindingLookup = cache.lookupEndpointState("binding-two", roundTwoKnownSsid)
+            assertNull("另一台车机的绑定不得命中该缓存", differentBindingLookup.configuration)
+            assertFalse(differentBindingLookup.stale)
+            assertEquals(
+                "不同 binding 不得静默绑定同名网络",
+                WifiHandoffAction.ASK_JOIN_KNOWN,
+                WifiHandoffPolicy.decide(
+                    source = WifiCredentialSource.KNOWN_SSID,
+                    targetCurrent = true,
+                    liveSsidMatches = true,
+                    liveWifiPresent = true,
+                    freshInvite = false,
+                    cachedCredentials = differentBindingLookup.configuration != null,
+                    staleCachedCredentials = differentBindingLookup.stale,
+                    bindingMatch = WifiBindingMatch.DIFFERENT,
+                ),
+            )
+
+            // 第二轮真实端点使用不同 binding：旧 binding 的缓存条目必须被替换/不可见，不能跨车复用。
+            assertTrue(cache.rememberEndpoint("binding-two", second))
+            val secondIdentity = requireNotNull(cache.identity("binding-two", second.ssid))
             assertFalse("同名换凭据必须重新识别网络身份", firstIdentity.sameNetworkAs(secondIdentity))
-            assertTrue(
-                WifiIdentityChange.CREDENTIAL in secondIdentity.changesFrom(firstIdentity),
-            )
-            assertTrue(
-                WifiIdentityChange.ENDPOINT in secondIdentity.changesFrom(firstIdentity),
-            )
-            val cached = requireNotNull(cache.lookup("binding-same", second.ssid))
+            assertTrue(WifiIdentityChange.CREDENTIAL in secondIdentity.changesFrom(firstIdentity))
+            assertTrue(WifiIdentityChange.ENDPOINT in secondIdentity.changesFrom(firstIdentity))
+            assertNull(cache.lookup("binding-one", first.ssid))
+            val cached = requireNotNull(cache.lookup("binding-two", second.ssid))
             assertEquals(second.passphrase, cached.passphrase)
             assertEquals(second.channel, cached.channel)
             assertEquals(second.securityType, cached.securityType)
-            assertEquals(second.accessoryWifiOrNull(), cache.lookupEndpoint("binding-same", second))
+            assertEquals(second.accessoryWifiOrNull(), cache.lookupEndpoint("binding-two", second))
             assertFalse(firstIdentity.toString().contains(first.passphrase))
         } finally {
             CompatibilityPrefs.credentialIdentityRuntime = false

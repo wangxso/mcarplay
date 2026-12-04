@@ -895,7 +895,8 @@ internal class WifiCarPlayConnector(
                 WifiInfo.SECURITY_TYPE_OPEN -> setOf(0)
                 WifiInfo.SECURITY_TYPE_WEP -> setOf(1)
                 WifiInfo.SECURITY_TYPE_PSK -> setOf(2, 3)
-                WifiInfo.SECURITY_TYPE_SAE -> setOf(4)
+                // 过渡 AP（target 3）可能以 SAE 关联；SAE-only（target 4）仍只接受 SAE。
+                WifiInfo.SECURITY_TYPE_SAE -> setOf(3, 4)
                 else -> emptySet()
             }
 

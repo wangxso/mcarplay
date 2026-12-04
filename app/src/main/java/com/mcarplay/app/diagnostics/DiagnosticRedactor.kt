@@ -34,6 +34,10 @@ class DiagnosticRedactor(
                     ?.let { "$it] [wire payload omitted]" } ?: "[wire payload omitted]"
             }
             line = authorization.replace(line, "Authorization=<redacted>")
+            line = netIdList.replace(line) { "${it.groupValues[1]}=<redacted>" }
+            if (endpointIdentity.containsMatchIn(line)) {
+                line = endpointUuid.replace(line) { "${it.groupValues[1]}=<redacted>" }
+            }
             line = secret.replace(line) { "${it.groupValues[1]}=<redacted>" }
             line = quotedNetwork.replace(line) { "${it.groupValues[1]}=${name(it.groupValues[2])}" }
             line = bareNetwork.replace(line) { "${it.groupValues[1]}=${name(it.groupValues[2])}" }
@@ -83,6 +87,7 @@ class DiagnosticRedactor(
                     "deviceI[Dd]|androidI[Dd]|serial(?:Number)?|pairingId|pairingIdentifier|identifier|authKey|userId|imei|imsi|" +
                     "cuid|nonce|signature|binding|receiverBinding|bindingId|targetBinding|wifiBinding|" +
                     "networkIdentity|credentialDigest|credentialFingerprint|identityKey|endpointFingerprint|ownedNetwork|netId|" +
+                    "device(?:Identifier)?|endpointUuid|receiverUuid|deviceUuid|" +
                     "capabilityDigest|environmentDigest|密码|密钥|配对码)" +
                     "[\\\"']?\\s*[:=：]\\s*(?:\\\"[^\\\"]*\\\"|'[^']*'|[^\\s,;；）}]+)",
             )
@@ -104,5 +109,8 @@ class DiagnosticRedactor(
         private val url = Regex("(?i)https?://[^\\s]+")
         private val pem = Regex("-----BEGIN [A-Z ]*KEY-----.*?-----END [A-Z ]*KEY-----", RegexOption.DOT_MATCHES_ALL)
         private val authorization = Regex("(?i)authorization\\s*[:=]\\s*(?:Bearer|Basic)\\s+[^\\s]+")
+        private val netIdList = Regex("(?i)(?<![A-Za-z0-9_])(netId)\\s*[:=：]\\s*[0-9]+(?:\\s*[,，]\\s*[0-9]+)*")
+        private val endpointIdentity = Regex("(?i)(?:device(?:Identifier)?|publicKey|endpointFingerprint|endpointUuid)\\s*[:=：]")
+        private val endpointUuid = Regex("(?i)(?<![A-Za-z0-9_])(uuid|endpointId|endpointIdentifier)\\s*[:=：]\\s*[^\\s,;；）}]+")
     }
 }

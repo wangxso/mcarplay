@@ -84,6 +84,7 @@ import com.mcarplay.app.i18n.AppLanguage
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.WifiCredentialCache
+import com.mcarplay.app.iap2.WifiCredentialLookup
 import com.mcarplay.app.iap2.WifiCredentialSource
 import com.mcarplay.app.iap2.rememberEndpoint
 import com.mcarplay.app.input.HidCalibrationResult
@@ -2650,6 +2651,7 @@ object SessionController {
                     wifi = wifi,
                     cancelled = ::cancelled,
                     canPrompt = ::canPrompt,
+                    targetBinding = wifiCacheBinding(wifi.observation),
                 ) { joined -> join.complete(joined) }
                 pendingStartSessionEndpoint.get()?.takeIf { observation != null && it.endpoint.observation == observation }
             }
@@ -2759,9 +2761,10 @@ object SessionController {
         wifi: Iap2SenderSession.WifiConfiguration,
         cancelled: () -> Boolean,
         canPrompt: () -> Boolean,
+        targetBinding: String?,
         onResult: (Boolean) -> Unit,
     ) {
-        carWifiJoiner.autoJoinCarWifi(wifi, cancelled, canPrompt, onResult)
+        carWifiJoiner.autoJoinCarWifi(wifi, cancelled, canPrompt, targetBinding, onResult)
     }
 
     /** 端点先于 0x5703 到达（或上一轮换网失败）时的入网入口，遵循「互联网网络」偏好。 */
@@ -2799,6 +2802,12 @@ object SessionController {
 
     /** 会话终态清理 shell 兜底存的系统网络（[disconnect] 与推流 onEnded 共用）。 */
     private fun cleanupShellFallbackNetwork() {
+        if (carWifiJoiner.usesOwnedNetworkCleanup()) {
+            // C2-3 实验：只按本进程登记的 netId 清理，不再按 SSID 删除。
+            shellFallbackCleanupSsid = null
+            Bg.run("wifi-owned-cleanup") { carWifiJoiner.cleanupOwnedNetworksAtSessionEnd() }
+            return
+        }
         val ssid = shellFallbackCleanupSsid ?: return
         shellFallbackCleanupSsid = null
         Bg.run("wifi-fallback-cleanup") {
@@ -5421,11 +5430,23 @@ object SessionController {
                 endpoint.wifiCredentialSource == WifiCredentialSource.CURRENT_NETWORK -> WifiCredentialSource.CURRENT_NETWORK
                 else -> WifiCredentialSource.NONE
             }
-        val cachedWifi =
-            if (sourceKind == WifiCredentialSource.KNOWN_SSID) {
+        // 实验关闭保留原 lookup 调用（源码契约与旧行为）；开启时改用严格端点查询：
+        // UUID/公钥、security、channel 或凭据摘要变化会显式返回 stale，不让旧密码进入 JOIN_CACHED。
+        val legacyCachedWifi =
+            if (sourceKind == WifiCredentialSource.KNOWN_SSID && !CompatibilityPrefs.credentialIdentityRuntime) {
                 wifiCredentialCache.lookup(targetBinding, endpoint.ssid)
             } else {
                 null
+            }
+        val cachedLookup =
+            if (sourceKind == WifiCredentialSource.KNOWN_SSID) {
+                if (CompatibilityPrefs.credentialIdentityRuntime) {
+                    wifiCredentialCache.lookupEndpointState(targetBinding, endpoint)
+                } else {
+                    WifiCredentialLookup(legacyCachedWifi, stale = false)
+                }
+            } else {
+                WifiCredentialLookup(null, stale = false)
             }
 
         val accessoryWifiConfig = endpoint.accessoryWifiOrNull()?.copy(observation = endpoint.observation)
@@ -5441,7 +5462,9 @@ object SessionController {
                     },
                 ssid = endpoint.ssid,
                 accessoryWifi = accessoryWifiConfig,
-                cachedWifi = cachedWifi,
+                cachedWifi = cachedLookup.configuration,
+                staleCachedCredentials = cachedLookup.stale,
+                targetBinding = targetBinding,
                 verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork,
                 requireCurrentBinding = attempt.input.requireCurrentBinding,
                 pendingEndpoint = pendingEndpointPort(endpoint, source),

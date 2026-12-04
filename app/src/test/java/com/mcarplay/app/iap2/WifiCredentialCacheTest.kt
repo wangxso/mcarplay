@@ -218,6 +218,48 @@ class WifiCredentialCacheTest {
     }
 
     @Test
+    fun endpointLookupStateMarksStaleOnlyForSameBindingAndSsidConflict() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        val first = endpoint(deviceIdentifier = "device-uuid-a")
+        assertTrue(cache.rememberEndpoint("target-a", first))
+        assertEquals(first.accessoryWifiOrNull(), cache.lookupEndpointState("target-a", first).configuration)
+        assertFalse(cache.lookupEndpointState("target-a", first).stale)
+
+        val rotated = endpoint(deviceIdentifier = "device-uuid-b")
+        val stale = cache.lookupEndpointState("target-a", rotated)
+        assertNull("同 binding+SSID 但端点 UUID 变化不得返回旧密码", stale.configuration)
+        assertTrue("必须显式标记 stale，供 policy 拒绝 JOIN_CACHED", stale.stale)
+
+        val otherCar = cache.lookupEndpointState("target-b", rotated)
+        assertNull(otherCar.configuration)
+        assertFalse("另一台车机不是 stale，不能影响本车机决策", otherCar.stale)
+
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        val off = cache.lookupEndpointState("target-a", rotated)
+        assertNull("运行时切到关闭必须清空身份缓存，不能返回旧密码", off.configuration)
+        assertFalse(off.stale)
+
+        // 从关闭状态启动的旧路径仍逐行等价。
+        val legacy = WifiCredentialCache()
+        assertTrue(legacy.remember("target-a", wifi))
+        assertEquals(wifi, legacy.lookupEndpointState("target-a", rotated).configuration)
+        assertFalse(legacy.lookupEndpointState("target-a", rotated).stale)
+    }
+
+    @Test
+    fun sixGhzChannelsAbove196RemainComparableIdentities() {
+        val digest = WifiNetworkIdentityDigest.forTest(ByteArray(32) { 3 })
+        val channel197 = wifiNetworkIdentity("car-a", wifi.copy(channel = 197), digest)!!
+        val channel233 = wifiNetworkIdentity("car-a", wifi.copy(channel = 233), digest)!!
+        val channel196 = wifiNetworkIdentity("car-a", wifi.copy(channel = 196), digest)!!
+        assertFalse(channel197.sameNetworkAs(channel196))
+        assertFalse(channel233.sameNetworkAs(channel197))
+        assertEquals(233, channel233.channel)
+        assertNull(wifiNetworkIdentity("car-a", wifi.copy(channel = 234), digest)?.channel)
+    }
+
+    @Test
     fun lookupEndpointRejectsSecurityAndChannelChanges() {
         CompatibilityPrefs.credentialIdentityRuntime = true
         val cache = WifiCredentialCache()

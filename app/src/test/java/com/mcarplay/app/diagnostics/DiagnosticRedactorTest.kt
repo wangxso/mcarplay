@@ -92,6 +92,33 @@ class DiagnosticRedactorTest {
     }
 
     @Test
+    fun hidesEndpointDeviceUuidOnlyInEndpointIdentityLines() {
+        val uuid = "123e4567-e89b-12d3-a456-426614174000"
+        val safe =
+            DiagnosticRedactor().redact(
+                "iap2 rx=0x4301 device=$uuid publicKey=public-key-material uuid=$uuid",
+            )
+        listOf(uuid, "public-key-material").forEach { assertFalse("端点身份不得泄漏：$it", safe.contains(it)) }
+        assertTrue(safe.contains("device=<redacted>"))
+        assertTrue(safe.contains("publicKey=<redacted>"))
+        assertTrue(safe.contains("uuid=<redacted>"))
+
+        val hid =
+            DiagnosticRedactor().redact(
+                "BT-DIAG event=SDP_REGISTER service=CARPLAY uuid=2d8d2466-e14d-451c-88bc-7301abea291a outcome=OK",
+            )
+        assertTrue("HID/SDP UUID 噪音不能被误删", hid.contains("uuid=2d8d2466-e14d-451c-88bc-7301abea291a"))
+    }
+
+    @Test
+    fun hidesNetIdListsEntirely() {
+        val safe = DiagnosticRedactor().redact("WIFI: 系统里已保存热点 netId=3,8,9；netId：10，11")
+        assertFalse(safe.contains("3,8,9"))
+        assertFalse(safe.contains("10，11"))
+        assertEquals(2, Regex("netId=<redacted>").findAll(safe).count())
+    }
+
+    @Test
     fun removesBearerCredentialsAndPemBlocks() {
         val pem = "-----BEGIN " + "PRIVATE KEY-----\nprivate-base64-material\n-----END PRIVATE KEY-----"
         val safe = DiagnosticRedactor().redact("Authorization: Bearer special-access-token\n$pem")

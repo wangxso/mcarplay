@@ -256,27 +256,56 @@ the experiment only rejects cached credentials when a known endpoint/identity fi
 conflicts. It does not invent a password, an open network or a security type.
 
 When the experiment is on and Shizuku is available, `cmd wifi list-networks` snapshots
-before and after an App `connect-network` command identify newly created netIds. Only
-those netIds are registered as App-owned for this process. Before the next join for the
-same SSID and the same receiver binding, a different identity forgets only registered
-netIds; unknown or different bindings are never cross-cleaned, and a user-saved same-SSID
-network is never removed automatically. Without Shizuku, list/forget is skipped and the
+before and after an App `connect-network` command identify newly created netIds. A netId
+is registered only when the command succeeded, the same SSID was absent before, exactly
+one new matching netId appeared after, every new security row matches the current target,
+and the receiver binding is known. Multiple new rows, an existing user-saved same-SSID
+network, incomplete reads, unknown/different bindings and failed commands never create
+ownership. A same-SSID row present before the command is treated as user-owned or an
+in-place edit, so its ownership is dropped rather than updated; a changed system security
+string for a registered netId also drops ownership without deleting it. Before the next
+join for the same SSID and binding, a different identity
+forgets only registered netIds; a user-saved same-SSID network is never removed
+automatically. At session end the same process-lifetime registry can forget only its own
+deep-fallback-created netIds; silent/legacy join configurations remain because saving them
+is their intended behavior. The registry is not persisted: after a process restart, or once the configuration
+is gone, ownership is unknown and no network is removed. An App-created network can
+therefore remain after a restart until the user removes it or a later in-process identity
+rotation handles it; this is the deliberate safe residual boundary. Without Shizuku, list/forget is skipped and the
 cache/manual-join hints still work. The ownership registry ends with the process, so a
 restart cleanly falls back to "do not delete". The legacy deep-fallback SSID cleanup is
 not armed in this mode.
 
 Diagnostics may mention that an identity changed, but not the binding, SSID, digest,
-fingerprint, netId, passphrase or raw key material. If such a field ever reaches a log,
-`DiagnosticRedactor` treats `networkIdentity`, `credentialDigest`,
-`credentialFingerprint`, `identityKey`, `endpointFingerprint`, `targetBinding`,
-`wifiBinding`, `ownedNetwork` and `netId` as secrets.
+fingerprint, netId, passphrase or raw key material. New identity logs use fixed phrases
+and do not append the raw SSID. If such a field ever reaches a log, `DiagnosticRedactor`
+treats `networkIdentity`, `credentialDigest`, `credentialFingerprint`, `identityKey`,
+`endpointFingerprint`, `targetBinding`, `wifiBinding`, `ownedNetwork`, `netId` (including
+comma-separated lists), `device`, `deviceIdentifier` and endpoint UUID keys as secrets.
+A `uuid=` value is redacted only on an endpoint-identity line (one that also carries
+`device`, `deviceIdentifier`, `publicKey` or `endpointFingerprint`), so HID/SDP service
+UUIDs remain visible as protocol noise. APK/signing fingerprints are retained.
+
+Channel identity accepts the iAP2/CarPlay range 1..233, including 6 GHz channels above
+196. The live probe maps 5955..7115 MHz to those channels; a channel that cannot be mapped
+stays unknown and never causes a deletion. iAP2 security type 3 is WPA3 Transition: the
+silent command uses the AOSP `wpa2` keyword because a transition AP accepts WPA2-PSK,
+while live identity accepts both PSK and SAE association for target 3. A secure network
+with an empty passphrase returns no command and is downgraded to the existing
+KNOWN_SSID/manual path instead of being synthesized as `open`.
+
+Toggling `compat_credential_identity` at runtime clears both the legacy and identified
+cache representations on the next cache access, so a stale entry from the other mode is
+never reused. The documented rollback still prefers a restart.
 
 Rollback: turn `compat_credential_identity` off (or call
 `CompatibilityPrefs.setCredentialIdentity(context, false)`) and restart the app. The legacy
 handoff path returns, and the in-memory identities, ownership registry and digests from
 the experiment are dropped. Existing JVM replay and virtual-receiver coverage does not
-establish a real vehicle or receiver result; L3 same-SSID rotation, cancellation, reconnect
-and WPA3 Transition/SAE testing is still required before any default-on decision.
+establish a real vehicle or receiver result; L3 same-SSID rotation, receiver-binding switch,
+cancellation during list/forget/probe, reconnect/process restart, WPA3 Transition/SAE,
+no-Shizuku, user-saved same-SSID preservation and probe TOCTOU testing is still required
+before any default-on decision.
 
 ### Unredacted remote/debug export
 
