@@ -20,6 +20,7 @@ import com.mcarplay.app.iap2.WifiHandoffPolicy
 import com.mcarplay.app.iap2.WifiIdentityChange
 import com.mcarplay.app.iap2.rememberEndpoint
 import com.mcarplay.app.net.EndpointResolver
+import com.mcarplay.app.net.syntheticWifiFixture
 import com.mcarplay.app.session.AttemptScope
 import com.mcarplay.app.session.EventCommandRouter
 import com.mcarplay.app.transport.Iap2LinkChannel
@@ -302,12 +303,14 @@ class EndToEndVirtualCarPlayTest {
 
     @Test
     fun endToEndWifiCredentialRotationAndMidStreamDropRecovery() {
+        val oldFixture = syntheticWifiFixture("old")
+        val newFixture = syntheticWifiFixture("new")
         val clock = VirtualClock(0L)
         val injector = FaultInjector(clock)
         val baseConfig =
             VirtualIap2Receiver.Config(
                 wifiSsid = "CarWifi-Old",
-                wifiPassphrase = "OldPassword123",
+                wifiPassphrase = oldFixture,
                 wifiChannel = 149,
             )
 
@@ -346,7 +349,7 @@ class EndToEndVirtualCarPlayTest {
                     baseConfig,
                     FaultRule.CredentialRotation(
                         newSsid = "CarWifi-Rotated",
-                        newPassphrase = "RotatedSecret456",
+                        newPassphrase = newFixture,
                         newChannel = 36,
                     ),
                 )
@@ -359,14 +362,14 @@ class EndToEndVirtualCarPlayTest {
                 try {
                     val ep2 = Iap2SenderSession(ch2, log = {}).run(timeoutMillis = 10_000L)
                     assertEquals("CarWifi-Rotated", ep2.ssid)
-                    assertEquals("RotatedSecret456", ep2.passphrase)
+                    assertEquals(newFixture, ep2.passphrase)
                     assertEquals(36, ep2.channel)
 
                     val client = requireNotNull(retainedClient)
                     val merged = EndpointResolver.preferEndpoint(late = ep2, fallback = client.currentEndpoint)
                     assertTrue("Existing client must absorb rotated endpoint", client.updateEndpoint(merged, "credential_rotation"))
                     assertEquals("CarWifi-Rotated", client.currentEndpoint.ssid)
-                    assertEquals("RotatedSecret456", client.currentEndpoint.passphrase)
+                    assertEquals(newFixture, client.currentEndpoint.passphrase)
                     assertEquals(36, client.currentEndpoint.channel)
                     assertEquals(rtspRound2.port, client.currentEndpoint.airPlayPort)
 
@@ -383,7 +386,7 @@ class EndToEndVirtualCarPlayTest {
                             meta = mapOf("ssid" to ep2.ssid, "passphrase" to ep2.passphrase),
                         )
                     val jsonl = redacted.toJsonl()
-                    listOf("OldPassword123", "RotatedSecret456", "CarWifi-Old", "CarWifi-Rotated").forEach { secret ->
+                    listOf(oldFixture, newFixture, "CarWifi-Old", "CarWifi-Rotated").forEach { secret ->
                         assertFalse("Leaked rotated credential: $secret", jsonl.contains(secret))
                     }
                 } finally {
@@ -582,8 +585,10 @@ class EndToEndVirtualCarPlayTest {
     fun credentialRotationReplaySameSsidNewBindingIdentityMustNotReuseStalePassword() {
         CompatibilityPrefs.credentialIdentityRuntime = true
         try {
-            val first = runIap2CredentialRound(passphrase = "RoundOnePass", channel = 36, security = 2, device = "uuid-one")
-            val second = runIap2CredentialRound(passphrase = "RoundTwoPass", channel = 149, security = 3, device = "uuid-two")
+            val first =
+                runIap2CredentialRound(passphrase = syntheticWifiFixture("round-one"), channel = 36, security = 2, device = "uuid-one")
+            val second =
+                runIap2CredentialRound(passphrase = syntheticWifiFixture("round-two"), channel = 149, security = 3, device = "uuid-two")
             assertEquals("同名热点必须来自同一轮的同一 SSID", first.ssid, second.ssid)
             assertFalse(first.passphrase == second.passphrase)
 

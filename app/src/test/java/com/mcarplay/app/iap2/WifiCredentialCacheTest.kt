@@ -1,6 +1,7 @@
 package com.mcarplay.app.iap2
 
 import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.net.syntheticWifiFixture
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,7 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WifiCredentialCacheTest {
-    private val wifi = Iap2SenderSession.WifiConfiguration("Car_AP", "secret", 36, 2)
+    private val wifi = Iap2SenderSession.WifiConfiguration("Car_AP", syntheticWifiFixture("default"), 36, 2)
 
     @After
     fun resetCredentialIdentityExperiment() {
@@ -75,7 +76,7 @@ class WifiCredentialCacheTest {
         val endpoint =
             Iap2SenderSession.CarPlayEndpoint(
                 ssid = "Car_AP",
-                passphrase = "secret",
+                passphrase = syntheticWifiFixture("default"),
                 channel = 36,
                 securityType = 2,
                 airPlayPort = 7000,
@@ -115,8 +116,8 @@ class WifiCredentialCacheTest {
     fun identityRotationChangesCredentialSecurityAndChannelForSameBindingAndSsid() {
         CompatibilityPrefs.credentialIdentityRuntime = true
         val cache = WifiCredentialCache()
-        val first = wifi.copy(passphrase = "old-secret", channel = 36, securityType = 2)
-        val second = wifi.copy(passphrase = "new-secret", channel = 149, securityType = 3)
+        val first = wifi.copy(passphrase = syntheticWifiFixture("old"), channel = 36, securityType = 2)
+        val second = wifi.copy(passphrase = syntheticWifiFixture("new"), channel = 149, securityType = 3)
 
         assertTrue(cache.remember("target-a", first))
         val before = requireNotNull(cache.identity("target-a", "Car_AP"))
@@ -176,24 +177,25 @@ class WifiCredentialCacheTest {
 
     @Test
     fun digestIsDomainSeparatedSaltedAndNeverCarriesThePassphrase() {
+        val digestFixture = syntheticWifiFixture("digest")
         val first = WifiNetworkIdentityDigest.forTest(ByteArray(32) { 1 })
         val second = WifiNetworkIdentityDigest.forTest(ByteArray(32) { 2 })
-        val digest = first.credentialDigest("Car_AP", 2, "secret-passphrase")
+        val digest = first.credentialDigest("Car_AP", 2, digestFixture)
 
-        assertEquals(digest, first.credentialDigest("Car_AP", 2, "secret-passphrase"))
-        assertNotEquals(digest, second.credentialDigest("Car_AP", 2, "secret-passphrase"))
+        assertEquals(digest, first.credentialDigest("Car_AP", 2, digestFixture))
+        assertNotEquals(digest, second.credentialDigest("Car_AP", 2, digestFixture))
         assertNotEquals(
             "SSID、安全类型和密码都必须参与域分隔摘要",
             digest,
-            first.credentialDigest("Car_AP", 3, "secret-passphrase"),
+            first.credentialDigest("Car_AP", 3, digestFixture),
         )
         assertNotEquals(
             "凭据摘要与端点指纹必须使用不同域",
             digest,
-            first.endpointFingerprint("secret-passphrase", null),
+            first.endpointFingerprint(digestFixture, null),
         )
         assertNull(first.endpointFingerprint(null, null))
-        assertFalse(digest.contains("secret-passphrase"))
+        assertFalse(digest.contains(digestFixture))
         val identity =
             WifiNetworkIdentity(
                 targetBinding = "target-a",
@@ -203,7 +205,7 @@ class WifiCredentialCacheTest {
                 credentialDigest = digest,
                 endpointFingerprint = first.endpointFingerprint("device-uuid-a", null),
             )
-        assertFalse(identity.toString().contains("secret-passphrase"))
+        assertFalse(identity.toString().contains(digestFixture))
         assertFalse(identity.toString().contains(digest))
     }
 
@@ -211,7 +213,7 @@ class WifiCredentialCacheTest {
     fun wpa3TransitionAndSaeRemainCacheableWhileSecureEmptyPasswordsDoNot() {
         for (security in listOf(3, 4)) {
             val cache = WifiCredentialCache()
-            val wpa3 = wifi.copy(passphrase = "wpa3-secret", securityType = security)
+            val wpa3 = wifi.copy(passphrase = syntheticWifiFixture("wpa3"), securityType = security)
             assertTrue("安全类型 $security 必须保留", cache.remember("target-a", wpa3))
             assertEquals(wpa3, cache.lookup("target-a", "Car_AP"))
             assertFalse(cache.remember("target-a", wpa3.copy(passphrase = "")))
@@ -346,7 +348,7 @@ class WifiCredentialCacheTest {
     ): Iap2SenderSession.CarPlayEndpoint =
         Iap2SenderSession.CarPlayEndpoint(
             ssid = "Car_AP",
-            passphrase = "secret",
+            passphrase = syntheticWifiFixture("default"),
             channel = chan,
             securityType = security,
             airPlayPort = 7000,
