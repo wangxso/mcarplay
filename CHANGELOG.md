@@ -5,10 +5,10 @@ Test releases are experimental and do not establish real-vehicle compatibility.
 
 ## [v0.1.8] - 2026-12-05
 
-> Release candidate collecting changes since `v0.1.7` from the current `dev` line and the
+> Stable release collecting changes since `v0.1.7` from the current `dev` line and the
 > `main`-only AirPlay hardening. It includes a remote-flavor wired CarPlay bench experiment;
 > the standard flavor excludes its experimental entry and root USB gadget implementation.
-> Existing DiPlay evidence is from an earlier smoke candidate, not this final candidate SHA.
+> Existing DiPlay evidence is from an earlier smoke candidate, not this release artifact.
 > One Chery Arrizo 8 pairing-reset run is recorded below; it does not establish broader vehicle,
 > display, audio-output or touch compatibility. On 2026-12-05, the owner reported that the
 > standard signed candidate passed real-vehicle acceptance. No per-item results, device model,
