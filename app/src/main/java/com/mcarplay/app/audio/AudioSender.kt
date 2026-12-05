@@ -679,7 +679,7 @@ class AudioSender(
         val frameBytes = framePcmBytes
         val pcm = ByteArray(frameBytes)
         var guidance = navigationAudio.get()
-        val navigationMixer = guidance?.let { NavigationAudioMixer(sampleRate, checkNotNull(navigationDucking)) }
+        val navigationMixer = navigationDucking?.let { NavigationAudioMixer(sampleRate, it) }
         val health = NavigationCaptureHealth(android.os.SystemClock.elapsedRealtime())
         var duckingLogged = false
         // 诊断抽样节拍：PCM 约 125 包/s（每 20s 一次）；AAC 约 47 帧/s
@@ -718,15 +718,17 @@ class AudioSender(
                 }
                 if (read < frameBytes) continue // 残包（缓冲尾部）：丢弃，等下一个整包
                 readFailures = 0
-                if (guidance != null && navigationMixer != null) {
-                    val mapPcm = guidance.poll()
-                    if (health.shouldRestoreGenericCapture(mapPcm, android.os.SystemClock.elapsedRealtime(), guidance.playbackState)) {
-                        log("AUDIO: 地图独立采集未观察到非零样本，撤销地图排除并恢复普通播放捕获")
-                        recorder = restoreGenericCapture(projection, recorder) ?: break
-                        guidance = null
-                        continue
+                if (navigationMixer != null) {
+                    val mapPcm = guidance?.poll()
+                    if (guidance != null) {
+                        if (health.shouldRestoreGenericCapture(mapPcm, android.os.SystemClock.elapsedRealtime(), guidance.playbackState)) {
+                            log("AUDIO: 地图独立采集未观察到非零样本，撤销地图排除并恢复普通播放捕获")
+                            recorder = restoreGenericCapture(projection, recorder) ?: break
+                            guidance = null
+                            continue
+                        }
+                        if (health.verified && guidance.probeEnabled) guidance.probeEnabled = false
                     }
-                    if (health.verified && guidance.probeEnabled) guidance.probeEnabled = false
                     navigationMixer.mix(pcm, mapPcm, navigationDuckDb, musicAttenuationDb)
                     val ducking = navigationMixer.ducking
                     if (ducking != duckingLogged) {
