@@ -195,6 +195,22 @@ class VirtualIap2LinkTest {
         assertTrue(h.eventSent.isEmpty())
     }
 
+    @Test
+    fun passiveReceiverMarkerTriggersWithoutAnUnsolicitedDetect() {
+        val h = Harness()
+        var linkStarts = 0
+        h.link.onControlLinkStarted = { linkStarts++ }
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.EVENT_LINK)
+        h.link.prepareForReceiverMarkers()
+        assertTrue("passive preparation must not send POST /command", h.controlSent.isEmpty())
+        assertTrue(h.eventSent.isEmpty())
+
+        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        assertTrue("the receiver's first marker must trigger the control-channel handshake", h.controlSent.isNotEmpty())
+        assertTrue("all negotiation bytes must stay on the control channel", h.eventSent.isEmpty())
+        assertEquals(1, linkStarts)
+    }
+
     /**
      * Honda HFT（2026-10-20 实测）：车机在事件通道上 1Hz 反复发 marker，说明它卡在
      * 探测态、在等**我们**的会话表。连着第 2 个 marker 起必须升级为「marker + 本表

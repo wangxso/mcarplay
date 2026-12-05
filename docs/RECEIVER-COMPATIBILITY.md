@@ -81,10 +81,17 @@ RECORD 超时或被拒后，本条连接结束，下次连接重新启动。
 | WinPlay，型号 WinPlay、制造商 Roylyl、EA `io.github.roylyl.winplay`、固件 `1.2.4` 或 `1.2.5` | 由 features 决定；SETUP 前检查真实蓝牙身份 | RECORD 和网络 iAP 认证完成后，首帧前也可保留网络会话 | 禁止借用 DiPlay 的断蓝牙重试；占位 deviceID 直接给出明确日志；CarWith `0x18052` 的 `DISABLE_RESOLUTION_OPTION=1` 属所有接收端共用的尺寸协商，不按接收端开关（见「媒体能力与记忆」） |
 | DiPlay，固定名称、EA `com.shilapi.xcertplay`、自报固件 `0.1.0` | 由 features 与配对应答决定 | bring-up 期间保留蓝牙；视频运行后由网络通道判断会话结束 | 仅该已识别软件画像允许原有断蓝牙恢复；403、未连通 RTSP、已配对成功仍禁止该恢复 |
 | DELPHI/AUDI 且双消息清单稀疏的既有 MIB3 画像 | 由 features 与配对应答决定 | 保留原有链路协商与资源重申；不主动断蓝牙重试 | 链路代际沿用现有证据判据；不能从该画像推断车型已支持 |
+| CarLetter，`manufacturer=CarLetter` 且 AirPlay `srcvers=475.8.2`（issue #223 的 MRKOO 后装盒） | 由 features 与配对应答决定 | 不改变通用保留/停止规则 | G3：跳过 type-130；控制通道只被动等待车机 marker，不先发 classic MIB3 detect（后者已是所有未核验 EVENT_LINK 的 G0 默认）。仅匹配厂商与栈版本，近似版本、改名和未知厂商不套用。被动路径尚未在目标设备验证 |
 | 明确未声明 HomeKit 配对能力的旧接收端 | `et=NONE` 起步；SETUP 不接受时仍可尝试加密升级 | 不主动执行软件接收端的危险恢复 | 使用原有明文事件与 AES-CTR 屏幕流路径 |
 | 未知接收端、缺失信息或未核对的软件固件 | 优先探测配对；普通失败不降级明文 | bring-up 期间保留保守停止语义，视频运行时保护网络流 | 不套用其他接收端的断蓝牙例外，不共享 unknown 兼容记忆 |
 
 所有接收端只要视频发送端正在运行，单个蓝牙 ACL/RFCOMM 断开都不能直接清理网络媒体。`CarPlayService` 的 ACL 自动收尾与 `SessionController.onSenderLinkClosed()` 的 RFCOMM 关闭共用相同决策。未启动视频、也未完成已知软件接收端网络交接时，仍按原路径取消失败轮次。
+
+### 事件通道 iAP2 探测
+
+屏幕流 SETUP 成功后，classic MIB3 和手动奔驰 MB_E 预设仍主动经控制通道发送一次 classic MIB3 detect；其余接收端只等待车机自己在事件通道发 marker。第一枚 marker 立即回应，主动 detect 后继续用两枚 marker 阈值过滤探测重复。
+
+这是 G0 公共修复：旧实现把所有加密、非 type-130 会话都当成 MIB3，先发一条 `POST /command`。issue #223 的 CarLetter 接收端在发出该未请求命令的轮次里，未收到首帧便复位所有 socket 和模块；但报告没有隔离 detect、type-130 与其它会话步骤的因果，不能断言该命令是唯一或直接原因。新默认改为“不替未核验接收端发起探测”，Honda HFT 的被动 marker 升级路径保留，因此不需要把“未声明主动探测”误写成“不支持事件链路”。目标设备在所有已记录轮次里都没有从事件通道发过 marker，所以“只等 marker 即可恢复”仍是待实机验证的假设。
 
 WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP 认证完成，仅 TCP 接通、配对成功或创建发送器均不足以证明。视频已启动但 CarWith 首帧尚未到达也受媒体路径保护；后续失败由已有 CarLife、媒体与 TCP 存活检查收尾。
 
@@ -114,6 +121,7 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 - WinPlay V1.2.4 的[身份声明](https://github.com/Roylyl/WinPlay/blob/V1.2.4/src/engine/iap.ts#L46-L51)、[设备过滤](https://github.com/Roylyl/WinPlay/blob/V1.2.4/src/engine/run.ts#L64)、[网络认证后释放蓝牙](https://github.com/Roylyl/WinPlay/blob/V1.2.4/src/engine/run.ts#L81-L93)，以及 2026-10-27 用户关闭自动连接后的对照，见 `CARWITH-ENTRY-FINDINGS.md`。
 - DiPlay v0.2.21 的[识别配置](https://github.com/shihabal3amri/DiPlay/blob/v0.2.21/common/src/main/java/com/shilapi/xcertplay/CarPlayHostActivity.kt#L194-L206)自报固件 `0.1.0`，实际型号与制造商可配置。该字段不能代表应用发行版本；规则编号因此使用 wire-0.1.0，不把所有 DiPlay 发布版本标为已验证。
 - MIB3、旧协议、HFT 的现有判据来自仓库协议记录与回放。当前 CarWith 桥接版本的实车覆盖仍须按 `AGENTS.md` 补齐独立设备证据。
+- CarLetter 475.8.2 的 G3 来自 issue #223：Xiaomi 18 Pro Max / HyperOS 4.0.31.0 / Android 17 / mcarplay 0.1.7；接收端 `/info` 为 `manufacturer=CarLetter`、`model=CarPlay`、`sourceVersion=475.8.2`，显示 `1200×1672@60`。Generic 轮的 detect 在 10:10:07.611 发出，CSeq=9 `POST /command` 与 CSeq=11 type-130 SETUP 随后在 10:10:07.923 因控制通道关闭而失败；手动 CHERY 轮跳过 type-130，detect 后约 299 ms 控制通道仍关闭。所有已记录轮次的 `EVENT: 本轮车机命令统计` 均为空，`videoFrames` 始终为 0，因此既不能断言 detect 是唯一原因，也尚未证明被动等待 marker 能救活该设备。type-130 未做独立 A/B，故例外只收窄到已核验厂商与栈版本，并等待同设备单变量复测确认两项都必需；不据此声明该车机已兼容。
 
 新增例外时，先补脱敏事实、版本范围和失败阶段，再在唯一策略文件登记并加入跨接收端回归。至少检查：未知身份、改名、版本变化、403、普通超时、首帧前后、旧回调、切换目标和记忆隔离。禁止在 Activity、Service 或音视频协议循环里新增零散品牌判断。
 
@@ -128,3 +136,4 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 2026-11-25：`preferVehicleResolution` 改为所有接收端自动开启，`0x18052` 是否声明 `DISABLE_RESOLUTION_OPTION=1` 及请求尺寸统一由 `CarWithVideoNegotiation` 按 `/info displays[0]` 几何决定（含 2560×1200 等超过 1920 长边的精确请求）。仅离线验证：standard 单测 1746 个、remote bridge 单测 25 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；未做超 1920 实车复测，车机实际采纳尺寸仍以 `0x10008`/SPS 为准。
 2026-11-28：新增默认关闭的用户实验开关 `compat.transcode-on-geometry-mismatch`（「实验：源画面尺寸不符时直接转码」，手动「通用」预设显式关闭）。仅离线验证：standard 单测 1977 个、remote bridge 单测 25 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；未做实车复测。
 2026-11-28：根据奇瑞 `1280×720`/`1920×720` 报告，新增 HID 描述符逻辑坐标范围映射与源画面明显更宽时自动转码。仅离线验证：standard 单测 2005 个、remote bridge 单测 25 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；未做实车复测。
+2026-12-05：issue #223 将事件通道控制探测改为“只对已核验画像主动 detect，其余等待车机 marker”，并登记 CarLetter 475.8.2 的 type-130 G3 例外。仅离线验证：standard 单测 2333 个、remote 单测 114 个，均 0 失败 / 0 跳过，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过；独立 Claude reviewer 复核后无 P0–P2。未做 MRKOO 实车复测，报告轮次内未产生 marker，被动恢复路径仍待验证。

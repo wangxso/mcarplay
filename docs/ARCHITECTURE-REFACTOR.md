@@ -596,7 +596,7 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 ### Phase 5：拆 `AirPlayClient`（可选）
 
 `AirPlayClient` 保留为门面，内部拆出：`RtspConnection`（`ensureConnected`/`request`/`readLoop`/`dispatchResponse`/解析）、
-`PairingFlow`（`runPairing`/`runAuthSetup`/`retryWithPairing`）、`InfoProbe`、`IapTunnel`（`IapTunnelClient`/`runIapTunnel`/`armMib3VirtualLink`）、
+`PairingFlow`（`runPairing`/`runAuthSetup`/`retryWithPairing`）、`InfoProbe`、`IapTunnel`（`IapTunnelClient`/`runIapTunnel`/`prepareVirtualIapLinkAfterScreenSetup`）、
 `AudioNegotiation`（`runAudioStream`/`audioCandidates`/`probeAndFixVolume`）、`ScreenStreamControl`（`runScreenStream`/`teardownScreenStream`/`record`）。
 现有 `AirPlay*Test` 是这一步的主要护栏。是否做，视 Phase 4 之后的维护情况再定。
 

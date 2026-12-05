@@ -630,7 +630,7 @@ object SessionController {
             watchdog = {
                 currentClient?.let { client ->
                     Mib3LinkWatchdog(
-                        armed = client.mib3LinkArmed,
+                        armed = client.controlIapLinkArmed,
                         controlSessionDone = client.mib3ControlSessionDone,
                     )
                 }

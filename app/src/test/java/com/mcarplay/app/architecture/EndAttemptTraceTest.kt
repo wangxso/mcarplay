@@ -1084,7 +1084,7 @@ class EndAttemptTraceTest {
         requireOrder(teardownBlock, "profile = audioChannelState.profile", "currentClient?.let { client ->", "身份状态先于动态 client 守卫")
         requireContains(teardownBlock, "currentClient?.let { client ->", "看门狗必须读取动态当前 client")
         requireOrder(teardownBlock, "currentClient?.let { client ->", "Mib3LinkWatchdog(", "动态 client 先构造看门狗")
-        requireContains(teardownBlock, "armed = client.mib3LinkArmed", "MIB3 布防状态必须透传")
+        requireContains(teardownBlock, "armed = client.controlIapLinkArmed", "控制链路状态必须透传")
         requireContains(teardownBlock, "controlSessionDone = client.mib3ControlSessionDone", "MIB3 控制会话状态必须透传")
     }
 
