@@ -1,32 +1,56 @@
 package com.mcarplay.app.replay
 
+import android.app.Application
+import com.mcarplay.app.RoundActions
+import com.mcarplay.app.RoundRetirement
+import com.mcarplay.app.RoundSlots
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayCrypto
 import com.mcarplay.app.airplay.ModeArbiter
+import com.mcarplay.app.airplay.StreamFrameCipher
 import com.mcarplay.app.audio.AudioCodec
+import com.mcarplay.app.audio.AudioDuckingConfig
 import com.mcarplay.app.audio.AudioSender
+import com.mcarplay.app.audio.CarLifeAudioBridge
+import com.mcarplay.app.carlife.CarLifeChannel
+import com.mcarplay.app.carlife.CarLifeFrame
+import com.mcarplay.app.carlife.CarLifeProtocol
+import com.mcarplay.app.carlife.CarLifeSession
+import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.media.ProjectionOutput
 import com.mcarplay.app.net.EndpointResolver
 import com.mcarplay.app.session.AttemptScope
 import com.mcarplay.app.session.EventCommandRouter
+import com.mcarplay.app.session.FakeStreamPorts
+import com.mcarplay.app.session.ProjectionControlSurface
+import com.mcarplay.app.session.ProjectionMediaOutput
+import com.mcarplay.app.session.ProjectionTimelinePort
+import com.mcarplay.app.session.ScreenSenderHooks
+import com.mcarplay.app.session.ScreenSenderPlan
+import com.mcarplay.app.session.StreamPipeline
+import com.mcarplay.app.session.StreamPipelineTestSupport
+import com.mcarplay.app.session.asProjectionVideoSink
 import com.mcarplay.app.transport.Iap2LinkChannel
-import com.mcarplay.app.video.ExternalVideoFrame
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * TI-7: Automated end-to-end tests connecting [SimulatedCarWithMediaSource], [VirtualIap2Receiver],
@@ -62,6 +86,7 @@ class EndToEndVirtualCarPlayTest {
             var client: AirPlayClient? = null
             var videoSender: VideoSender? = null
             var audioSender: AudioSender? = null
+            var bridge: CarLifeAudioBridge? = null
             val scope = TestAttemptScope()
             try {
                 val session = Iap2SenderSession(channel, log = {}, bluetoothMac = "5C:40:71:A4:0A:90")
@@ -80,16 +105,6 @@ class EndToEndVirtualCarPlayTest {
                 assertEquals(rtspReceiver.screenDataPort, screen!!.dataPort)
 
                 val mediaSource = SimulatedCarWithMediaSource(setup.displayWidth, setup.displayHeight)
-                val rawSps =
-                    SimulatedCarWithMediaSource.ANNEX_B_SPS.copyOfRange(
-                        4,
-                        SimulatedCarWithMediaSource.ANNEX_B_SPS.size,
-                    )
-                val rawPps =
-                    SimulatedCarWithMediaSource.ANNEX_B_PPS.copyOfRange(
-                        4,
-                        SimulatedCarWithMediaSource.ANNEX_B_PPS.size,
-                    )
 
                 // 1. Production VideoSender (128B headers + avcC config + encrypted frames)
                 val senderVideo =
@@ -100,27 +115,64 @@ class EndToEndVirtualCarPlayTest {
                         width = setup.displayWidth,
                         height = setup.displayHeight,
                         log = {},
-                        externalVideoSource =
-                            object : ExternalVideoSource {
-                                override fun requestKeyFrame(): Boolean = true
-                            },
+                        // S1：接收端要帧走统一 ProjectionSource 控制面
+                        externalVideoSource = mediaSource,
                         uptimeMs = { System.nanoTime() / 1_000_000L },
                     ).also { videoSender = it }
                 assertTrue(senderVideo.start {})
-                repeat(3) { idx ->
-                    val au = mediaSource.nextVideoAccessUnit()
-                    assertTrue(
-                        senderVideo.submitExternalFrame(
-                            ExternalVideoFrame(
-                                data = au,
-                                keyFrame = idx == 0,
-                                timestampUs = idx * 33_333L,
-                                sps = rawSps,
-                                pps = rawPps,
-                            ),
-                        ),
+
+                // 2. Production AudioSender (RTP header + ChaCha20-Poly1305 sealed big-endian PCM + 8B nonce)
+                val audioKey = ByteArray(32) { (it + 1).toByte() }
+                val senderAudio =
+                    AudioSender(
+                        host = "127.0.0.1",
+                        dataPort = rtspReceiver.audioDataPort,
+                        streamKey = audioKey,
+                        log = {},
+                        context = null,
+                        sampleRate = 48_000,
+                        codec = AudioCodec.PCM,
+                        streamType = 100L,
+                    ).also { audioSender = it }
+                assertTrue(senderAudio.startExternalSource())
+                val audioBridge = CarLifeAudioBridge(senderAudio, 48_000, AudioDuckingConfig(), {}).also { bridge = it }
+                audioBridge.start()
+
+                val timeline = RecordingProjectionTimeline()
+                val endedReasons = CopyOnWriteArrayList<String>()
+                var roundCurrent = true
+                // S1：模拟源与真实 CarWith 共用同一生产 ProjectionMediaOutput（门控/时间线/音频桥）。
+                val projectionOutput =
+                    ProjectionMediaOutput(
+                        attempt = "e2e-round-1",
+                        video = senderVideo.asProjectionVideoSink(),
+                        timeline = timeline,
+                        log = {},
+                        audio = { channel, event -> audioBridge.submit(channel, event) },
+                        onEnded = { reason ->
+                            endedReasons += reason
+                            roundCurrent = false
+                            senderVideo.stop()
+                        },
+                        isCurrent = { roundCurrent },
                     )
-                }
+                assertTrue(mediaSource.attach(projectionOutput))
+                assertTrue("Same output attach must be idempotent", mediaSource.attach(projectionOutput))
+                assertFalse(
+                    "Attach with a different output must fail",
+                    mediaSource.attach(
+                        object : ProjectionOutput {
+                            override fun onVideoFrame(frame: com.mcarplay.app.video.ExternalVideoFrame) = Unit
+
+                            override fun onAudioEvent(event: com.mcarplay.app.media.SourceAudioEvent) = Unit
+
+                            override fun onEnded(reason: String) = Unit
+                        },
+                    ),
+                )
+                repeat(3) { assertTrue(mediaSource.emitNextVideoFrame()) }
+                repeat(3) { assertTrue(mediaSource.emitNextAudioFrame()) }
+
                 assertTrue(
                     "Virtual receiver must receive VideoConfig (opcode=1) and 3 encrypted video frames (opcode=0)",
                     rtspReceiver.awaitScreenPackets(minCount = 4, timeoutMs = 4_000L),
@@ -139,24 +191,12 @@ class EndToEndVirtualCarPlayTest {
                 val videoFrames = screenPackets.filter { it.opcode == 0 }
                 assertTrue("Expected at least 3 opcode=0 video frames, got ${videoFrames.size}", videoFrames.size >= 3)
                 assertTrue(videoFrames.all { it.header.size == 128 && it.body.isNotEmpty() })
-
-                // 2. Production AudioSender (RTP header + ChaCha20-Poly1305 sealed big-endian PCM + 8B nonce)
-                val audioKey = ByteArray(32) { (it + 1).toByte() }
-                val senderAudio =
-                    AudioSender(
-                        host = "127.0.0.1",
-                        dataPort = rtspReceiver.audioDataPort,
-                        streamKey = audioKey,
-                        log = {},
-                        context = null,
-                        sampleRate = 48_000,
-                        codec = AudioCodec.PCM,
-                        streamType = 100L,
-                    ).also { audioSender = it }
-                assertTrue(senderAudio.startExternalSource())
-                repeat(3) {
-                    senderAudio.submitExternalPcm(mediaSource.nextAudioPcmFrame())
-                }
+                assertTrue("VideoSender must route receiver key-frame requests to the source", senderVideo.requestKeyFrame())
+                assertEquals("Request must arrive through VideoSender -> ExternalVideoSource", 1, mediaSource.keyFrameRequests)
+                assertTrue("Contract night-mode surface must reach the simulated source", mediaSource.setNightMode(true))
+                assertEquals(listOf(true), mediaSource.nightModesRecorded)
+                assertEquals(3, timeline.sourceFrames.get())
+                assertEquals("Audio timeline must observe the same PCM path", listOf(3_840, 3_840, 3_840), timeline.media.toList())
                 assertTrue(
                     "Virtual receiver must observe encrypted RTP audio packets over UDP",
                     rtspReceiver.awaitAudioPackets(minCount = 2, timeoutMs = 4_000L),
@@ -190,9 +230,10 @@ class EndToEndVirtualCarPlayTest {
                             y: Int,
                             down: Boolean,
                         ): Boolean {
+                            val accepted = mediaSource.sendTouch(x, y, down)
                             deliveredTouches += RecordedTouch(x, y, down)
                             touchesLatch.countDown()
-                            return true
+                            return accepted
                         }
                     }
                 val router =
@@ -273,16 +314,67 @@ class EndToEndVirtualCarPlayTest {
                 assertTrue("Production EventCommandRouter must dispatch DOWN and UP touches", touchesLatch.await(3, TimeUnit.SECONDS))
                 assertEquals(listOf(true, false), deliveredTouches.map { it.down })
                 assertTrue(deliveredTouches.all { it.x in 638..642 && it.y in 358..362 })
+                assertEquals(
+                    "ProjectionSource must receive the same DOWN/UP taps",
+                    listOf(SimulatedCarWithMediaSource.ACTION_DOWN, SimulatedCarWithMediaSource.ACTION_UP),
+                    mediaSource.touchEventsRecorded.map { it.action },
+                )
 
                 client.startFeedbackLoop()
                 assertNotNull(rtspReceiver.awaitRequest(3_000L) { it.method == "POST" && it.path.endsWith("/feedback") })
 
+                // 源中止：生产 onEnded 停旧发送端；旧源仍附着时迟到帧被 isCurrent 隔离。
+                assertTrue(mediaSource.emitEnded("e2e_source_aborted"))
+                assertEquals(listOf("e2e_source_aborted"), endedReasons)
+                assertFalse("onEnded must stop the round-1 sender", senderVideo.isRunning)
+                val round1Packets = rtspReceiver.receivedScreenPackets.size
+                assertTrue("Ended round still owns its old output reference", mediaSource.emitNextVideoFrame())
+                assertTrue(mediaSource.emitNextAudioFrame())
+                assertEquals("Ended round must not emit more screen packets", round1Packets, rtspReceiver.receivedScreenPackets.size)
+
+                // 重连：新源绑定新生产输出与同一虚拟接收端端口，旧轮不干扰新轮。
+                val reconnectSource = SimulatedCarWithMediaSource(setup.displayWidth, setup.displayHeight)
+                val reconnectSender =
+                    VideoSender(
+                        host = "127.0.0.1",
+                        dataPort = screen.dataPort,
+                        frameCipher = screen.cipher,
+                        width = setup.displayWidth,
+                        height = setup.displayHeight,
+                        log = {},
+                        externalVideoSource = reconnectSource,
+                        uptimeMs = { System.nanoTime() / 1_000_000L },
+                    ).also { videoSender = it }
+                assertTrue(reconnectSender.start {})
+                val reconnectOutput =
+                    ProjectionMediaOutput(
+                        attempt = "e2e-round-2",
+                        video = reconnectSender.asProjectionVideoSink(),
+                        timeline = RecordingProjectionTimeline(),
+                        log = {},
+                        audio = { channel, event -> audioBridge.submit(channel, event) },
+                        onEnded = { reconnectSender.stop() },
+                    )
+                assertTrue(reconnectSource.attach(reconnectOutput))
+                repeat(2) { assertTrue(reconnectSource.emitNextVideoFrame()) }
+                assertTrue(
+                    "Reconnected round must deliver a fresh VideoConfig and IDR",
+                    rtspReceiver.awaitScreenPackets(minCount = round1Packets + 3, timeoutMs = 4_000L),
+                )
+                assertFalse("Stopped round-1 sender must stay stopped after reconnect", senderVideo.isRunning)
+                assertEquals(2, rtspReceiver.receivedScreenPackets.drop(round1Packets).count { it.opcode == 0 })
+                reconnectSource.detach()
+
+                mediaSource.detach()
+                assertFalse("Detached source must not emit into the old output", mediaSource.emitNextVideoFrame())
+                audioBridge.stop()
                 audioSender?.stopExternalSource()
                 videoSender?.stop()
                 client.beginOrderlyStop()
                 assertTrue(client.stopLikeIphone())
             } finally {
                 scope.cancel(DiagnosticCode.USER_STOP)
+                runCatching { bridge?.stop() }
                 runCatching { audioSender?.stopExternalSource() }
                 runCatching { videoSender?.stop() }
                 client?.close()
@@ -290,6 +382,561 @@ class EndToEndVirtualCarPlayTest {
                 iap2Receiver.close()
             }
         }
+    }
+
+    /**
+     * S1 #205 test_asset: CarWith + simulated media through the real [StreamPipeline] lease,
+     * published production [ProjectionMediaOutput], [VideoSender], [AudioSender] and virtual
+     * AirPlay receiver. This is the pipeline-level variant of the simulated-source E2E:
+     * claim -> publishOutput -> virtual first frame/PCM -> return-to-car pause/resume ->
+     * RoundRetirement reconnect -> stale callback isolation -> cancel/release/reclaim.
+     *
+     * Production [com.mcarplay.app.session.AttemptScreenPlanFactory] policy, SessionController
+     * orchestration and L3 device behavior remain covered separately (or pending L3).
+     */
+    @Test
+    fun endToEndStreamPipelineClaimReconnectCancelWithVirtualReceiver() {
+        VirtualAirPlayRtspReceiver().use { rtspReceiver ->
+            val iap2Receiver =
+                VirtualIap2Receiver(
+                    VirtualIap2Receiver.Config(
+                        airPlayIp = "127.0.0.1",
+                        airPlayPort = rtspReceiver.port,
+                        wifiSsid = "E2EPipeline-5G",
+                        wifiPassphrase = "E2EPipelinePass1",
+                    ),
+                )
+            val channel = Iap2LinkChannel(iap2Receiver.stream, name = "e2e-pipeline-iap2", role = Iap2LinkChannel.Role.INITIATOR)
+            var client: AirPlayClient? = null
+            var pipeline: StreamPipeline? = null
+            var sender1: VideoSender? = null
+            var sender2: VideoSender? = null
+            var audio1: AudioSender? = null
+            var audio2: AudioSender? = null
+            var bridge1: CarLifeAudioBridge? = null
+            var bridge2: CarLifeAudioBridge? = null
+            try {
+                val endpoint = Iap2SenderSession(channel, log = {}, bluetoothMac = "5C:40:71:A4:0A:90").run(timeoutMillis = 10_000L)
+                val airPlay = AirPlayClient(endpoint, log = {}).also { client = it }
+                assertTrue(airPlay.reconnect())
+                val setup = airPlay.runSetup()!!
+                assertEquals(1280, setup.displayWidth)
+                assertEquals(720, setup.displayHeight)
+                assertTrue(airPlay.record())
+                val screen = airPlay.runScreenStream(null, setup.displayUuid)
+                assertNotNull(screen)
+
+                val ports = FakeStreamPorts().apply { this.client = airPlay }
+                val streamPipeline = StreamPipeline(ports).also { pipeline = it }
+                val hooks = PipelineScreenHooks()
+                val plan =
+                    ScreenSenderPlan(
+                        host = "127.0.0.1",
+                        width = 1280,
+                        height = 720,
+                        targetFps = 30,
+                        keepAliveWithStats = false,
+                        receiverMaxFps = 30,
+                        externalVideoSource =
+                            object : ExternalVideoSource {
+                                override fun requestKeyFrame(): Boolean = true
+                            },
+                        phoneOwnsScreen = { airPlay.modes.phoneOwnsScreen },
+                        hooks = hooks,
+                    )
+
+                // Round 1: claim -> publishOutput through the production sender factory.
+                val round1 = streamPipeline.newFormalSession(Application())
+                assertTrue(streamPipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, round1))
+                val round1Sender = streamPipeline.newScreenSender(plan, screen!!).also { sender1 = it }
+                streamPipeline.sender = round1Sender
+                streamPipeline.publishOutput("e2e-pipeline-round-1", round1Sender)
+                assertTrue(round1Sender.openDataPort())
+                assertTrue(round1Sender.start {})
+                assertSame(round1Sender, streamPipeline.outputSender())
+
+                val audioKey1 = ByteArray(32) { (it + 1).toByte() }
+                val round1Audio = startPipelineAudio(rtspReceiver.audioDataPort, audioKey1).also { audio1 = it }
+                val round1Bridge = startPipelineBridge(round1Audio).also { bridge1 = it }
+                ports.bridge = round1Bridge
+
+                val controls = ProjectionControlSurface { streamPipeline.currentFormalSource() }
+                val round1Source = controls.currentSource()
+                assertNotNull("claim 后控制面必须解析到当前 ProjectionSource", round1Source)
+
+                // First real frame while the phone owns the screen.
+                assertTrue("首帧前主屏必须归手机", airPlay.modes.phoneOwnsScreen)
+                pushPipelineVideo(round1, firstTimestamp = 1)
+                assertTrue("虚拟接收端必须收到 VideoConfig 与首帧", rtspReceiver.awaitScreenPackets(minCount = 2, timeoutMs = 4_000L))
+                val firstPackets = rtspReceiver.receivedScreenPackets
+                assertEquals(1, firstPackets.first().opcode)
+                assertTrue("必须实际发出 opcode=0 视频帧", firstPackets.any { it.opcode == 0 && it.header.size == 128 })
+                assertTrue(
+                    "VideoSender 首帧观察器必须被触发",
+                    awaitCondition(2_000L) { hooks.videoFrames.get() > 0 },
+                )
+
+                // Return-to-car through the published output: the real mode arbiter hands the
+                // screen to the car and VideoSender must pause until a new IDR after recovery.
+                val packetsBeforePause = rtspReceiver.receivedScreenPackets.size
+                val opcode0BeforePause = rtspReceiver.receivedScreenPackets.count { it.opcode == 0 }
+                val configsBeforePause = rtspReceiver.receivedScreenPackets.count { it.opcode == 1 }
+                val mediaPacketsBeforePause = mediaPacketCount(rtspReceiver)
+                streamPipeline.currentOutput()!!.onReturnToCar()
+                assertFalse("返回车机必须交还主屏", airPlay.modes.phoneOwnsScreen)
+                assertTrue(airPlay.modes.screenNeedsRebuild)
+                pushPipelineVideo(round1, firstTimestamp = 3)
+                assertTrue("返回车机后必须暂停屏幕输出", awaitCondition(2_000L) { true in hooks.suspended })
+                assertEquals("暂停期间不得再写视频/配置包（keepalive 不计）", mediaPacketsBeforePause, mediaPacketCount(rtspReceiver))
+
+                airPlay.modes.onUserRequestedUi(takeAudio = false)
+                assertTrue("用户重进 CarPlay 后主屏必须归还手机", airPlay.modes.phoneOwnsScreen)
+                val mediaPacketsBeforeResumeProbe = mediaPacketCount(rtspReceiver)
+                val configsBeforeResumeProbe = rtspReceiver.receivedScreenPackets.count { it.opcode == 1 }
+                pushPipelineInterFrame(round1, firstTimestamp = 5)
+                val pFrameLeaked =
+                    awaitCondition(400L) {
+                        mediaPacketCount(rtspReceiver) > mediaPacketsBeforeResumeProbe ||
+                            rtspReceiver.receivedScreenPackets.count { it.opcode == 1 } > configsBeforeResumeProbe
+                    }
+                assertFalse("P 帧不得在恢复 IDR 前放行", pFrameLeaked)
+                pushPipelineVideo(round1, firstTimestamp = 7)
+                assertTrue("归还主屏后必须从新 IDR 恢复", awaitCondition(2_000L) { false in hooks.suspended })
+                assertTrue(
+                    "恢复后必须重新出画",
+                    rtspReceiver.awaitScreenPackets(minCount = packetsBeforePause + 1, timeoutMs = 4_000L),
+                )
+                assertTrue(
+                    "恢复后必须重发 VideoConfig 并出现新的 opcode=0 可见视频帧（新 IDR）",
+                    awaitCondition(4_000L) {
+                        val resumed = rtspReceiver.receivedScreenPackets.drop(packetsBeforePause)
+                        resumed.any { it.opcode == 1 } && resumed.any { it.opcode == 0 }
+                    },
+                )
+                val resumedMedia =
+                    rtspReceiver.receivedScreenPackets
+                        .drop(packetsBeforePause)
+                        .filter { it.opcode == 0 || it.opcode == 1 }
+                val configIndex = resumedMedia.indexOfFirst { it.opcode == 1 }
+                val resumedFrameIndex = resumedMedia.indexOfFirst { it.opcode == 0 }
+                assertTrue("恢复时必须先发 VideoConfig 再放行新 IDR", configIndex >= 0 && resumedFrameIndex > configIndex)
+                assertTrue(
+                    "恢复后 VideoConfig 计数必须增长（P 帧恢复不应通过）",
+                    rtspReceiver.receivedScreenPackets.count { it.opcode == 1 } > configsBeforePause,
+                )
+                assertTrue(
+                    "恢复后可见视频帧计数必须增长",
+                    rtspReceiver.receivedScreenPackets.count { it.opcode == 0 } > opcode0BeforePause,
+                )
+                assertTrue(
+                    "config 与首个恢复视频帧之间不得夹入其它 opcode=0",
+                    resumedMedia.subList(configIndex + 1, resumedFrameIndex).none { it.opcode == 0 },
+                )
+                val allOpcode0 = rtspReceiver.receivedScreenPackets.filter { it.opcode == 0 }
+                assertTrue("恢复首帧必须已到达虚拟接收端", allOpcode0.size > opcode0BeforePause)
+                val resumedPlaintext =
+                    decryptOpcode0Frames(rtspReceiver.receivedScreenPackets, screen.cipher)[opcode0BeforePause]
+                assertTrue(
+                    "恢复后首个 opcode=0 必须是含 IDR（NAL type 5）的访问单元",
+                    5 in nalTypes(resumedPlaintext),
+                )
+
+                val audioPacketsBefore = rtspReceiver.receivedAudioPackets.size
+                pushPipelineAudio(round1, pcmFrames = 3)
+                assertTrue("虚拟接收端必须收到 RTP 音频", rtspReceiver.awaitAudioPackets(minCount = audioPacketsBefore + 2, timeoutMs = 4_000L))
+                val round1AudioPackets = rtspReceiver.receivedAudioPackets.drop(audioPacketsBefore)
+                assertTrue("RTP 音频包结构必须与生产 AudioSender 一致", round1AudioPackets.all { it.size == 12 + AudioSender.PACKET_BYTES + 16 + 8 })
+                assertTrue(
+                    "PCM 必须经过 CarLifeAudioBridge/混音后以非静音负载发出",
+                    round1AudioPackets.any { packet -> decryptAudioPacket(packet, audioKey1).any { it != 0.toByte() } },
+                )
+
+                // Retire round 1 through the real RoundRetirement; sender/audio/bridge/source
+                // must all be torn down before the reconnect.
+                retirePipelineRound(streamPipeline, round1Sender, round1Audio, round1Bridge)
+                assertFalse("RoundRetirement 必须停止 round1 sender", round1Sender.isRunning)
+                assertTrue("RoundRetirement 必须停止 round1 AudioSender", awaitCondition(2_000L) { !round1Audio.isRunning })
+                assertTrue("RoundRetirement 必须让 round1 bridge worker 退出", awaitCondition(2_000L) { !round1Bridge.isWorkerAlive })
+                assertNull(streamPipeline.currentOutput())
+                assertNull(streamPipeline.currentFormalSession())
+                assertNull(controls.currentSource())
+
+                // Round 2: new sender and new AudioSender/bridge (fresh audio init/retire).
+                val round2 = streamPipeline.newFormalSession(Application())
+                assertTrue("重连必须能重新 claim 租约", streamPipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, round2))
+                val round2Sender = streamPipeline.newScreenSender(plan, screen).also { sender2 = it }
+                streamPipeline.sender = round2Sender
+                streamPipeline.publishOutput("e2e-pipeline-round-2", round2Sender)
+                assertTrue(round2Sender.openDataPort())
+                assertTrue(round2Sender.start {})
+                val audioKey2 = ByteArray(32) { (it + 33).toByte() }
+                val round2Audio = startPipelineAudio(rtspReceiver.audioDataPort, audioKey2).also { audio2 = it }
+                val round2Bridge = startPipelineBridge(round2Audio).also { bridge2 = it }
+                ports.bridge = round2Bridge
+                val round2Source = controls.currentSource()
+                assertNotNull(round2Source)
+                assertNotSame("重连后控制面必须切到新 source", round1Source, round2Source)
+                assertSame(round2Sender, streamPipeline.outputSender())
+
+                pushPipelineVideo(round2, firstTimestamp = 1)
+                assertTrue(
+                    "重连后必须重新出画",
+                    rtspReceiver.awaitScreenPackets(minCount = rtspReceiver.receivedScreenPackets.size + 1, timeoutMs = 4_000L),
+                )
+                val round2Output = streamPipeline.currentOutput()!!
+                val joinsBefore = round2Output.gate.joins
+                val framesBefore = ports.sourceFrames
+
+                val audio2Before = rtspReceiver.receivedAudioPackets.size
+                pushPipelineAudio(round2, pcmFrames = 2)
+                assertTrue("新轮音频必须重新 INIT 并进入虚拟接收端", rtspReceiver.awaitAudioPackets(minCount = audio2Before + 1, timeoutMs = 4_000L))
+                val round2AudioPackets = rtspReceiver.receivedAudioPackets.drop(audio2Before)
+                assertTrue(
+                    "新轮 PCM 必须使用新 AudioSender/桥后仍非静音",
+                    round2AudioPackets.any { packet -> decryptAudioPacket(packet, audioKey2).any { it != 0.toByte() } },
+                )
+
+                val mediaBefore = ports.media.toList()
+                val packetsBeforeStale = rtspReceiver.receivedScreenPackets.size
+                pushPipelineVideo(round1, firstTimestamp = 3)
+                failCarLifeSession(round1, "旧轮迟到结束")
+                assertEquals("旧轮视频不得进入新轮门控", joinsBefore, round2Output.gate.joins)
+                assertEquals("旧轮视频不得占用新轮时间线", framesBefore, ports.sourceFrames)
+                assertEquals("旧轮音频不得进入新轮时间线", mediaBefore, ports.media.toList())
+                assertEquals("旧轮迟到帧不得再写虚拟接收端", packetsBeforeStale, rtspReceiver.receivedScreenPackets.size)
+                assertTrue("旧轮结束不得停新 sender", round2Sender.isRunning)
+                assertSame("新轮租约不得被旧轮结束释放", round2, streamPipeline.currentFormalSession())
+                assertSame("新轮输出必须仍指向新 sender", round2Sender, streamPipeline.currentOutput()!!.sender)
+
+                // New round media continues after old video/end callbacks.
+                val round2AudioAfterStale = rtspReceiver.receivedAudioPackets.size
+                pushPipelineAudio(round2, pcmFrames = 1)
+                assertTrue("新轮音频必须继续进入虚拟接收端", rtspReceiver.awaitAudioPackets(minCount = round2AudioAfterStale + 1, timeoutMs = 4_000L))
+                val mediaAfterRound2Audio = ports.media.toList()
+
+                // The external pacer intentionally fills silence after the first real frame;
+                // stop only this round's AudioSender so the stale-audio negative check is not
+                // masked by background silence packets. The bridge stays running to expose any
+                // source-binding leak through the timeline assertion.
+                round2Audio.stopExternalSource()
+                assertTrue("新轮 AudioSender 必须可退役", awaitCondition(2_000L) { !round2Audio.isRunning })
+                val audioSettled = awaitSettledAudioCount(rtspReceiver)
+                pushPipelineAudio(round1, pcmFrames = 1)
+                val staleAudioLeak =
+                    awaitCondition(400L) {
+                        rtspReceiver.receivedAudioPackets.size > audioSettled
+                    }
+                assertFalse("旧轮迟到音频不得再写虚拟接收端", staleAudioLeak)
+                assertEquals("旧轮迟到音频不得进入新轮时间线", mediaAfterRound2Audio, ports.media.toList())
+                assertEquals("旧轮迟到音频不得再写虚拟接收端（计数）", audioSettled, rtspReceiver.receivedAudioPackets.size)
+
+                // Cancel cleanup through RoundRetirement; same pipeline can reclaim/release.
+                retirePipelineRound(streamPipeline, round2Sender, round2Audio, round2Bridge)
+                assertFalse("RoundRetirement 必须停止 round2 sender", round2Sender.isRunning)
+                assertTrue("RoundRetirement 必须停止 round2 AudioSender", awaitCondition(2_000L) { !round2Audio.isRunning })
+                assertTrue("RoundRetirement 必须让 round2 bridge worker 退出", awaitCondition(2_000L) { !round2Bridge.isWorkerAlive })
+                assertNull(streamPipeline.currentOutput())
+                assertNull(streamPipeline.currentFormalSession())
+                assertNull(controls.currentSource())
+                val round3 = streamPipeline.newFormalSession(Application())
+                assertTrue("取消清理后必须能再次 claim", streamPipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, round3))
+                assertNotNull("取消清理后控制面必须能解析新 source", streamPipeline.currentFormalSource())
+                assertTrue("release 必须释放取消后重新申请的租约", streamPipeline.release(round3))
+                assertNull(streamPipeline.currentFormalSession())
+                assertNull(streamPipeline.currentFormalSource())
+                round3.stop()
+            } finally {
+                runCatching { bridge1?.stop() }
+                runCatching { bridge2?.stop() }
+                runCatching { audio1?.stopExternalSource() }
+                runCatching { audio2?.stopExternalSource() }
+                runCatching { sender1?.stop() }
+                runCatching { sender2?.stop() }
+                runCatching { pipeline?.stopFormal() }
+                client?.close()
+                channel.close()
+                iap2Receiver.close()
+            }
+        }
+    }
+
+    private class PipelineScreenHooks : ScreenSenderHooks {
+        val suspended = CopyOnWriteArrayList<Boolean>()
+        val videoFrames = AtomicInteger()
+        val configs = CopyOnWriteArrayList<Pair<Int, Int>>()
+        val ended = CopyOnWriteArrayList<VideoSender>()
+
+        override fun onScreenOutputSuspended(suspended: Boolean) {
+            this.suspended += suspended
+        }
+
+        override fun newVideoFrameObserver(): (Int) -> Unit = { videoFrames.incrementAndGet() }
+
+        override fun newVideoConfigObserver(): ((Int, Int) -> Unit)? = { width, height -> configs += width to height }
+
+        override fun onEnded(sender: VideoSender) {
+            ended += sender
+        }
+    }
+
+    private fun startPipelineAudio(
+        dataPort: Int,
+        key: ByteArray,
+    ): AudioSender {
+        val sender =
+            AudioSender(
+                host = "127.0.0.1",
+                dataPort = dataPort,
+                streamKey = key,
+                log = {},
+                context = null,
+                sampleRate = 48_000,
+                codec = AudioCodec.PCM,
+                streamType = 100L,
+            )
+        assertTrue(sender.startExternalSource())
+        return sender
+    }
+
+    private fun startPipelineBridge(audio: AudioSender): CarLifeAudioBridge {
+        val bridge = CarLifeAudioBridge(audio, 48_000, AudioDuckingConfig(), {})
+        bridge.start()
+        return bridge
+    }
+
+    private fun retirePipelineRound(
+        pipeline: StreamPipeline,
+        sender: VideoSender,
+        audio: AudioSender,
+        bridge: CarLifeAudioBridge,
+    ) {
+        val slots =
+            object : RoundSlots<AirPlayClient, VideoSender, AudioSender, CarLifeAudioBridge, Any> {
+                override var client: AirPlayClient? = null
+                override var sender: VideoSender? = sender
+                override var audio: AudioSender? = audio
+                override var bridge: CarLifeAudioBridge? = bridge
+                override val context: Any? = null
+
+                override fun clearRecovery() {
+                    pipeline.clearRecovery()
+                }
+
+                override fun clearSharedSecret() = Unit
+
+                override fun clearAudioHost() = Unit
+
+                override fun markCancelled(client: AirPlayClient) = Unit
+
+                override fun setSessionInactive() = Unit
+            }
+        val actions =
+            object : RoundActions<AirPlayClient, VideoSender, AudioSender, CarLifeAudioBridge, Any> {
+                override fun beginClient(client: AirPlayClient) = Unit
+
+                override fun stopAutoPlayWatch() = Unit
+
+                override fun stopSender(sender: VideoSender) {
+                    sender.stop()
+                }
+
+                override fun quiesceSender(sender: VideoSender) {
+                    sender.quiesceForOrderlyStop()
+                }
+
+                override fun releaseWifiLock() = Unit
+
+                override fun stopScreenMonitor(context: Any) = Unit
+
+                override fun setDimmerInactive() = Unit
+
+                override fun restorePhoneScreen(sleepIfCarSide: Boolean) = Unit
+
+                override fun stopAudio(audio: AudioSender) {
+                    audio.stop()
+                }
+
+                override fun stopBridge(bridge: CarLifeAudioBridge) {
+                    bridge.stop()
+                }
+
+                override fun stopFormalCarLife() {
+                    pipeline.stopFormal()
+                }
+
+                override fun closeClient(client: AirPlayClient) = Unit
+            }
+        RoundRetirement(slots, actions).retire(closeClient = false, preserveScreenSocket = false)
+    }
+
+    private fun awaitSettledAudioCount(receiver: VirtualAirPlayRtspReceiver): Int {
+        var last = -1
+        var stableSince = System.currentTimeMillis()
+        val deadline = System.currentTimeMillis() + 2_000L
+        while (System.currentTimeMillis() < deadline) {
+            val now = receiver.receivedAudioPackets.size
+            if (now != last) {
+                last = now
+                stableSince = System.currentTimeMillis()
+            } else if (System.currentTimeMillis() - stableSince >= 100L) {
+                return now
+            }
+            Thread.sleep(10L)
+        }
+        return receiver.receivedAudioPackets.size
+    }
+
+    private fun mediaPacketCount(receiver: VirtualAirPlayRtspReceiver): Int =
+        receiver.receivedScreenPackets.count { it.opcode == 0 || it.opcode == 1 }
+
+    private fun decryptOpcode0Frames(
+        packets: List<VirtualAirPlayRtspReceiver.ScreenPacket>,
+        cipher: StreamFrameCipher,
+    ): List<ByteArray> {
+        val frames = packets.filter { it.opcode == 0 }
+        return when (cipher) {
+            is StreamFrameCipher.ChaCha ->
+                frames.mapIndexed { index, packet ->
+                    AirPlayCrypto.chachaOpen(
+                        key = cipher.key,
+                        nonce = AirPlayCrypto.nonce64(index.toLong()),
+                        ciphertextAndTag = packet.body,
+                        aad = packet.header,
+                    )
+                }
+            is StreamFrameCipher.AesCtr -> {
+                val stream = AirPlayCrypto.Aes128CtrStream(cipher.key, cipher.iv)
+                frames.map { packet -> packet.body.copyOf().also(stream::applyKeystream) }
+            }
+        }
+    }
+
+    private fun nalTypes(lengthPrefixed: ByteArray): List<Int> {
+        val types = mutableListOf<Int>()
+        var offset = 0
+        while (offset + 5 <= lengthPrefixed.size) {
+            val length =
+                ((lengthPrefixed[offset].toInt() and 0xFF) shl 24) or
+                    ((lengthPrefixed[offset + 1].toInt() and 0xFF) shl 16) or
+                    ((lengthPrefixed[offset + 2].toInt() and 0xFF) shl 8) or
+                    (lengthPrefixed[offset + 3].toInt() and 0xFF)
+            offset += 4
+            if (length <= 0 || offset + length > lengthPrefixed.size) break
+            types += lengthPrefixed[offset].toInt() and 0x1F
+            offset += length
+        }
+        return types
+    }
+
+    private fun awaitCondition(
+        timeoutMs: Long,
+        condition: () -> Boolean,
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return true
+            Thread.sleep(10L)
+        }
+        return condition()
+    }
+
+    private fun pipelineVideoFrame(
+        timestamp: Int,
+        payload: ByteArray,
+    ): CarLifeFrame =
+        CarLifeFrame(
+            channel = CarLifeChannel.VIDEO.port,
+            kind = CarLifeProtocol.VIDEO_FRAME,
+            timestamp = timestamp,
+            reserved = 0,
+            payload = payload,
+        )
+
+    private fun pushPipelineInterFrame(
+        session: CarLifeSession,
+        firstTimestamp: Int,
+    ) {
+        session.handleVideo(pipelineVideoFrame(firstTimestamp, StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.slice)))
+        session.handleVideo(pipelineVideoFrame(firstTimestamp + 1, StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.slice)))
+    }
+
+    private fun pushPipelineVideo(
+        session: CarLifeSession,
+        firstTimestamp: Int,
+    ) {
+        session.handleVideo(
+            CarLifeFrame(
+                channel = CarLifeChannel.VIDEO.port,
+                kind = CarLifeProtocol.VIDEO_FRAME,
+                timestamp = firstTimestamp,
+                reserved = 0,
+                payload =
+                    StreamPipelineTestSupport.annexB(
+                        StreamPipelineTestSupport.sps720,
+                        StreamPipelineTestSupport.pps,
+                        StreamPipelineTestSupport.idr,
+                    ),
+            ),
+        )
+        // Advancing the timestamp flushes the last NAL, matching the real video socket.
+        session.handleVideo(
+            CarLifeFrame(
+                channel = CarLifeChannel.VIDEO.port,
+                kind = CarLifeProtocol.VIDEO_FRAME,
+                timestamp = firstTimestamp + 1,
+                reserved = 0,
+                payload = StreamPipelineTestSupport.annexB(StreamPipelineTestSupport.slice),
+            ),
+        )
+    }
+
+    private fun pushPipelineAudio(
+        session: CarLifeSession,
+        pcmFrames: Int,
+    ) {
+        session.handleAudio(
+            CarLifeFrame(
+                channel = CarLifeChannel.MEDIA.port,
+                kind = CarLifeProtocol.MEDIA_INIT,
+                timestamp = 0,
+                reserved = 0,
+                payload = CarLifeProtocol.pbInt(1, 48_000) + CarLifeProtocol.pbInt(2, 2) + CarLifeProtocol.pbInt(3, 16),
+            ),
+        )
+        repeat(pcmFrames) {
+            session.handleAudio(
+                CarLifeFrame(
+                    channel = CarLifeChannel.MEDIA.port,
+                    kind = CarLifeProtocol.MEDIA_DATA,
+                    timestamp = 0,
+                    reserved = 0,
+                    payload = ByteArray(3_840) { 1 },
+                ),
+            )
+        }
+    }
+
+    private fun failCarLifeSession(
+        session: CarLifeSession,
+        reason: String,
+    ) {
+        val method = CarLifeSession::class.java.getDeclaredMethod("fail", String::class.java, Exception::class.java)
+        method.isAccessible = true
+        method.invoke(session, reason, null)
+    }
+
+    private fun decryptAudioPacket(
+        packet: ByteArray,
+        key: ByteArray,
+    ): ByteArray {
+        val nonce = ByteArray(12).also { packet.copyInto(it, destinationOffset = 4, startIndex = packet.size - 8) }
+        val aad = packet.copyOfRange(4, 12)
+        return AirPlayCrypto.chachaOpen(
+            key = key,
+            nonce = nonce,
+            ciphertextAndTag = packet.copyOfRange(12, packet.size - 8),
+            aad = aad,
+        )
     }
 
     @Test
@@ -464,6 +1111,33 @@ class EndToEndVirtualCarPlayTest {
         val transcript = replay.buildTranscript("fault_injection_e2e")
         val jsonl = transcript.toJsonl()
         assertEquals(jsonl, ProtocolTranscript.fromJsonl(jsonl).toJsonl())
+    }
+
+    private class RecordingProjectionTimeline : ProjectionTimelinePort {
+        val sourceFrames =
+            java.util.concurrent.atomic
+                .AtomicInteger()
+        val notes = CopyOnWriteArrayList<String>()
+        val media = CopyOnWriteArrayList<Int>()
+
+        override fun sourceFrame(attempt: String) {
+            sourceFrames.incrementAndGet()
+        }
+
+        override fun note(
+            attempt: String,
+            note: String,
+        ) {
+            notes += note
+        }
+
+        override fun media(
+            attempt: String,
+            video: Boolean,
+            bytes: Int,
+        ) {
+            media += bytes
+        }
     }
 
     private data class RecordedTouch(
