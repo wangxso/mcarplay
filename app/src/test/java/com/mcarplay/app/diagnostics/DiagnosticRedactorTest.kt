@@ -1,5 +1,6 @@
 package com.mcarplay.app.diagnostics
 
+import com.mcarplay.app.net.syntheticWifiFixture
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -64,27 +65,78 @@ class DiagnosticRedactorTest {
 
     @Test
     fun hidesCredentialsAndShortSessionKeys() {
+        val pskFixture = syntheticWifiFixture("psk")
+        val passwordFixture = syntheticWifiFixture("password") + " words"
         val safe =
             DiagnosticRedactor().redact(
-                "psk=VerySecret123 password=\"two words\" readKey=0123456789abcdef writeKey=fedcba9876543210 nonce=challenge",
+                "psk=$pskFixture password=\"$passwordFixture\" readKey=0123456789abcdef writeKey=fedcba9876543210 nonce=challenge",
             )
-        listOf("VerySecret123", "two words", "0123456789abcdef", "fedcba9876543210", "challenge").forEach {
+        listOf(pskFixture, passwordFixture, "0123456789abcdef", "fedcba9876543210", "challenge").forEach {
             assertFalse(safe.contains(it))
         }
         assertTrue(safe.contains("psk=<redacted>"))
     }
 
     @Test
+    fun hidesCredentialIdentityFieldsDigestsAndNetworkIds() {
+        val digest = "ab".repeat(32)
+        val safe =
+            DiagnosticRedactor().redact(
+                "networkIdentity=identity-value credentialDigest=$digest identityKey=key-value " +
+                    "endpointFingerprint=$digest targetBinding=peer-value netId=42 passphrase=Sup3rSecret",
+            )
+        listOf("identity-value", "key-value", "peer-value", "42", digest, "Sup3rSecret").forEach {
+            assertFalse("身份字段不得出现在脱敏报告：$it", safe.contains(it))
+        }
+        assertTrue(safe.contains("networkIdentity=<redacted>"))
+        assertTrue(safe.contains("credentialDigest=<redacted>"))
+        assertTrue(safe.contains("endpointFingerprint=<redacted>"))
+        assertTrue(safe.contains("netId=<redacted>"))
+    }
+
+    @Test
+    fun hidesEndpointDeviceUuidOnlyInEndpointIdentityLines() {
+        val uuid = "123e4567-e89b-12d3-a456-426614174000"
+        val safe =
+            DiagnosticRedactor().redact(
+                "iap2 rx=0x4301 device=$uuid publicKey=public-key-material uuid=$uuid",
+            )
+        listOf(uuid, "public-key-material").forEach { assertFalse("端点身份不得泄漏：$it", safe.contains(it)) }
+        assertTrue(safe.contains("device=<redacted>"))
+        assertTrue(safe.contains("publicKey=<redacted>"))
+        assertTrue(safe.contains("uuid=<redacted>"))
+
+        val singleId = DiagnosticRedactor().redact("endpointId=$uuid endpointIdentifier=$uuid")
+        assertFalse(singleId.contains(uuid))
+
+        val hid =
+            DiagnosticRedactor().redact(
+                "BT-DIAG event=SDP_REGISTER service=CARPLAY uuid=2d8d2466-e14d-451c-88bc-7301abea291a outcome=OK",
+            )
+        assertTrue("HID/SDP UUID 噪音不能被误删", hid.contains("uuid=2d8d2466-e14d-451c-88bc-7301abea291a"))
+    }
+
+    @Test
+    fun hidesNetIdListsEntirely() {
+        val safe = DiagnosticRedactor().redact("WIFI: 系统里已保存热点 netId=3,8,9；netId：10，11")
+        assertFalse(safe.contains("3,8,9"))
+        assertFalse(safe.contains("10，11"))
+        assertEquals(2, Regex("netId=<redacted>").findAll(safe).count())
+    }
+
+    @Test
     fun removesBearerCredentialsAndPemBlocks() {
+        val tokenFixture = syntheticWifiFixture("bearer")
         val pem = "-----BEGIN " + "PRIVATE KEY-----\nprivate-base64-material\n-----END PRIVATE KEY-----"
-        val safe = DiagnosticRedactor().redact("Authorization: Bearer special-access-token\n$pem")
-        assertFalse(safe.contains("special-access-token"))
+        val safe = DiagnosticRedactor().redact("Authorization: Bearer $tokenFixture\n$pem")
+        assertFalse(safe.contains(tokenFixture))
         assertFalse(safe.contains("private-base64-material"))
     }
 
     @Test
     fun omitsWireDumpsThatCouldContainHexEncodedCredentials() {
-        val safe = DiagnosticRedactor().redact("[12:34:56.000] RAW tx: 70617373776f7264\nbodyHex=deadbeef\n0x4301 原始体=secret")
+        val rawFixture = syntheticWifiFixture("raw")
+        val safe = DiagnosticRedactor().redact("[12:34:56.000] RAW tx: 70617373776f7264\nbodyHex=deadbeef\n0x4301 原始体=$rawFixture")
         assertFalse(safe.contains("70617373776f7264"))
         assertFalse(safe.contains("deadbeef"))
         assertTrue(safe.contains("[12:34:56.000] [wire payload omitted]"))

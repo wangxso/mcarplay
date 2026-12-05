@@ -13,18 +13,20 @@ import org.junit.Test
 class WifiConnectCommandTest {
     @Test
     fun quotesSsidAndPassphraseWithSpaces() {
+        val spacedFixture = syntheticWifiFixture("spaces") + " word"
         assertEquals(
-            "cmd wifi connect-network 'DIRECT-BMW 12345' wpa2 'p@ss word'",
-            WifiConnectCommand.build("DIRECT-BMW 12345", "p@ss word", 2),
+            "cmd wifi connect-network 'DIRECT-BMW 12345' wpa2 '$spacedFixture'",
+            WifiConnectCommand.build("DIRECT-BMW 12345", spacedFixture, 2),
         )
     }
 
     @Test
     fun escapesSingleQuotes() {
-        // POSIX 写法：'pa'\''ss' —— 关闭引号、转义单引号、重开引号
+        // POSIX 写法：先关闭引号、转义单引号、再重开引号。
+        val quotedPrefix = syntheticWifiFixture("quote")
         assertEquals(
-            "cmd wifi connect-network 'a b' wpa2 'pa'\\''ss'",
-            WifiConnectCommand.build("a b", "pa'ss", 2),
+            "cmd wifi connect-network 'a b' wpa2 '$quotedPrefix'\\''suffix'",
+            WifiConnectCommand.build("a b", quotedPrefix + "'suffix", 2),
         )
     }
 
@@ -37,40 +39,44 @@ class WifiConnectCommandTest {
     }
 
     @Test
-    fun emptyPassphraseFallsBackToOpen() {
-        // 参数自相矛盾（给了 WPA2 却没密码）时不生成半条命令，按开放热点试
-        assertEquals(
-            "cmd wifi connect-network 'DIRECT-BMW' open",
-            WifiConnectCommand.build("DIRECT-BMW", "", 2),
-        )
+    fun secureEmptyPassphraseDoesNotSynthesizeOpen() {
+        // 安全类型但没密码是矛盾输入：返回 null，调用方不得把安全网络当开放热点。
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW", "", 2))
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW", "", 3))
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW", "", 4))
     }
 
     @Test
     fun wpa3OnlyUsesWpa3Keyword() {
+        val wpa3Fixture = syntheticWifiFixture("wpa3")
         assertEquals(
-            "cmd wifi connect-network 'DIRECT-BMW' wpa3 'secret123'",
-            WifiConnectCommand.build("DIRECT-BMW", "secret123", 4),
+            "cmd wifi connect-network 'DIRECT-BMW' wpa3 '$wpa3Fixture'",
+            WifiConnectCommand.build("DIRECT-BMW", wpa3Fixture, 4),
         )
     }
 
     @Test
     fun wpa3TransitionAndWepFallBackToWpa2() {
-        // 过渡模式 AP 同时接受 WPA2；WEP 没有关键字，同样按 wpa2 试一次
+        // iAP2 3=Transition：AOSP 只有 wpa2/wpa3 两种 PSK 配置，过渡 AP 接受 WPA2-PSK；
+        // live identity 对 target=3 同时接受 PSK 与 SAE 关联，不把它误判成换网络。
+        // WEP 没有关键字，同样按 wpa2 试一次。
+        val transitionFixture = syntheticWifiFixture("transition")
         assertEquals(
-            "cmd wifi connect-network 'DIRECT-BMW' wpa2 'secret123'",
-            WifiConnectCommand.build("DIRECT-BMW", "secret123", 3),
+            "cmd wifi connect-network 'DIRECT-BMW' wpa2 '$transitionFixture'",
+            WifiConnectCommand.build("DIRECT-BMW", transitionFixture, 3),
         )
         assertEquals(
-            "cmd wifi connect-network 'DIRECT-BMW' wpa2 'secret123'",
-            WifiConnectCommand.build("DIRECT-BMW", "secret123", 1),
+            "cmd wifi connect-network 'DIRECT-BMW' wpa2 '$transitionFixture'",
+            WifiConnectCommand.build("DIRECT-BMW", transitionFixture, 1),
         )
     }
 
     @Test
     fun keepsNonAsciiSsidIntact() {
+        val nonAsciiFixture = "密码 " + syntheticWifiFixture("non-ascii")
         assertEquals(
-            "cmd wifi connect-network '车机 热点' wpa2 '密码 1234'",
-            WifiConnectCommand.build("车机 热点", "密码 1234", 2),
+            "cmd wifi connect-network '车机 热点' wpa2 '$nonAsciiFixture'",
+            WifiConnectCommand.build("车机 热点", nonAsciiFixture, 2),
         )
     }
 }
