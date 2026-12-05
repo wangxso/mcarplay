@@ -16,6 +16,11 @@ internal class PhoneSdpListener<T : Closeable>(
     val isRunning: Boolean
         @Synchronized get() = records != null
 
+    data class RecoveryState(
+        val requestToken: Long?,
+        val running: Boolean,
+    )
+
     @Synchronized
     fun isCurrent(expected: T): Boolean = records === expected
 
@@ -59,6 +64,10 @@ internal class PhoneSdpListener<T : Closeable>(
         recoveryAttempts++
         return openIfNeeded()
     }
+
+    /** Atomic snapshot used to decide whether this recovery task still owns the lease. */
+    @Synchronized
+    fun recoveryState(): RecoveryState = RecoveryState(requestToken = generation.takeIf { requested }, running = records != null)
 
     @Synchronized
     fun stop() {

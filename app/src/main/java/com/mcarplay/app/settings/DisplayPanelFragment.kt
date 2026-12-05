@@ -6,6 +6,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.SeekBar
 import android.widget.TextView
+import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.audio.AudioDuckingPrefs
@@ -86,6 +87,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         fun applyAutoConnect(enabled: Boolean) {
             if (enabled == autoConnectEnabled) return
             autoConnectEnabled = enabled
+            if (!enabled) SessionController.onAutoConnectDisabled()
             AutoConnectPrefs.setEnabled(ctx, enabled)
             refreshAutoConnect(enabled)
             hostToast(getString(if (enabled) R.string.sf_auto_connect_on else R.string.sf_auto_connect_off))
@@ -153,6 +155,20 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         ) { enabled ->
             CompatibilityPrefs.setTranscodeOnGeometryMismatch(ctx, enabled)
             hostToast(getString(if (enabled) R.string.sf_transcode_mismatch_on else R.string.sf_transcode_mismatch_off))
+        }
+
+        val wiredUsbSection = view.findViewById<View>(R.id.experimentalWiredUsbSection)
+        if (BuildConfig.FLAVOR == "remote") {
+            bindToggle(
+                view.findViewById(R.id.btnWiredUsbOn),
+                view.findViewById(R.id.btnWiredUsbOff),
+                CompatibilityPrefs.experimentalWiredUsb(ctx),
+            ) { enabled ->
+                CompatibilityPrefs.setExperimentalWiredUsb(ctx, enabled)
+                hostToast(getString(if (enabled) R.string.sf_wired_usb_on else R.string.sf_wired_usb_off))
+            }
+        } else {
+            wiredUsbSection.visibility = View.GONE
         }
 
         // 帕萨特「回主界面再进」实验策略：四选一，默认关；仅主页「车型适配」选了大众时才执行

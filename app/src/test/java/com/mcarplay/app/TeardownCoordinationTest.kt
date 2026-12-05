@@ -126,6 +126,7 @@ class TeardownCoordinationTest {
             fixture.deferStartIfStopping(
                 retry = fixture.retryingCallback(),
                 logTimeout = fixture.recordingTimeout(),
+                onAbandoned = { fixture.events.record(Phase.ABANDONED, "A") },
             )
             assertEquals(1, fixture.events.count(Phase.GENERATION_READ))
 
@@ -139,6 +140,7 @@ class TeardownCoordinationTest {
 
             assertEquals(0, fixture.events.count(Phase.RETRY))
             assertEquals(0, fixture.events.count(Phase.TIMEOUT_LOG))
+            assertEquals(1, fixture.events.count(Phase.ABANDONED, "A"))
         }
     }
 
@@ -152,6 +154,7 @@ class TeardownCoordinationTest {
             fixture.deferStartIfStopping(
                 retry = fixture.retryingCallback(),
                 logTimeout = fixture.recordingTimeout(),
+                onAbandoned = { fixture.events.record(Phase.ABANDONED, "A") },
             )
 
             val waiter = fixture.startWorker { fixture.tasks.removeFirst().body() }
@@ -165,6 +168,7 @@ class TeardownCoordinationTest {
 
             assertEquals(0, fixture.events.count(Phase.RETRY))
             assertEquals(0, fixture.events.count(Phase.TIMEOUT_LOG))
+            assertEquals(1, fixture.events.count(Phase.ABANDONED, "A"))
         }
     }
 
@@ -617,7 +621,8 @@ private class Fixture {
     fun deferStartIfStopping(
         retry: () -> Unit,
         logTimeout: () -> Unit,
-    ): Boolean = synchronized(monitor) { coordination.deferStartIfStopping(retry, logTimeout) }
+        onAbandoned: () -> Unit = {},
+    ): Boolean = synchronized(monitor) { coordination.deferStartIfStopping(retry, logTimeout, onAbandoned) }
 
     fun retryingCallback(identity: String = "A"): () -> Unit =
         {
@@ -974,6 +979,7 @@ private data class Event(
 )
 
 private enum class Phase {
+    ABANDONED,
     ALLOW,
     AWAIT_CALL,
     AWAIT_FALSE,

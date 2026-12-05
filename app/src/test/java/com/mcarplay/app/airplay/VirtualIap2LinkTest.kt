@@ -2,9 +2,12 @@ package com.mcarplay.app.airplay
 
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
+import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.MfiLengthMemory
 import com.mcarplay.app.iap2.ReceiverProfile
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -54,7 +57,9 @@ private fun resetLinkFrame(): ByteArray {
 }
 
 class VirtualIap2LinkTest {
-    private class Harness {
+    private class Harness(
+        notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
+    ) {
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
         val eventSent = ArrayList<ByteArray>()
@@ -74,6 +79,7 @@ class VirtualIap2LinkTest {
                 // 关闭节拍线程：测试内确定性驱动（无重传干扰）
                 alive = { false },
                 nowMillis = { clock },
+                notificationIdempotence = notificationIdempotence,
             )
         var clock = 0L
         var now = 1L
@@ -151,6 +157,23 @@ class VirtualIap2LinkTest {
                         .first()
                         .value.size
                 }
+    }
+
+    @Test
+    fun wirelessUnavailableIsQueuedOncePerReadyTunnelWithExperimentEnabled() {
+        for ((h, expectedCount) in listOf(Harness() to 2, Harness(true) to 1, Harness(true) to 1)) {
+            assertFalse(h.link.announceWirelessUnavailable())
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            assertTrue(h.link.announceWirelessUnavailable())
+            assertTrue(h.link.announceWirelessUnavailable())
+            val updates = h.controlFrames().filter { it.second == 0x4E0D }
+            assertEquals(expectedCount, updates.size)
+            updates.forEach { (raw, _) ->
+                assertArrayEquals(byteArrayOf(0x40, 0x40, 0, 11, 0x4E, 0x0D, 0, 5, 0, 0, 0), raw)
+            }
+        }
     }
 
     @Test
@@ -253,7 +276,12 @@ class VirtualIap2LinkTest {
         // 0x1D01 → 0x1D02 + 0xAA00
         assertEquals(
             listOf(0x1D02, 0xAA00),
-            h.carSends(0x1D01, Iap2Csm.string(0, "Audi_MMI_3315") + Iap2Csm.string(1, "AUDI 5163")),
+            h.carSends(
+                0x1D01,
+                Iap2Csm.string(0, "ConfigCapableCar") +
+                    Iap2Csm.param(6, byteArrayOf(0x57, 0x03)) +
+                    Iap2Csm.param(7, byteArrayOf(0x57, 0x02)),
+            ),
         )
 
         // 0xAA06（auth serial）→ 再发 0xAA00
@@ -275,7 +303,7 @@ class VirtualIap2LinkTest {
             listOf(0xAA05, 0x4E0C, 0x5702, 0xA100, 0x4E0A, 0x4E0B, 0x4E09, 0xFFFA, 0xFFF0),
             h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96))),
         )
-        // HyperCar 0.1.0.588 的认证后问候里，0x5702 是空体；0x5703 只作链路 ACK。
+        // 0x5702 是空体。
         assertEquals(6, h.lastRawFrameOf(0x5702)!!.size)
         assertEquals(1, authenticated)
 
@@ -284,6 +312,28 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(0x4158), h.carSends(0x4157))
         assertEquals(listOf(0x4155), h.carSends(0x4154))
         assertEquals(listOf(0x4171), h.carSends(0x4170))
+    }
+
+    @Test
+    fun wifiConfigurationRequestRequiresBothTunnelDeclarations() {
+        val sends = Iap2Csm.param(6, byteArrayOf(0x57, 0x03))
+        val receives = Iap2Csm.param(7, byteArrayOf(0x57, 0x02))
+        val otherMessages = Iap2Csm.param(6, byteArrayOf(0x41, 0x54)) + Iap2Csm.param(7, byteArrayOf(0x41, 0x55))
+
+        for (capabilities in listOf(ByteArray(0), sends, receives, otherMessages)) {
+            val h = Harness()
+            h.link.setGeneration(ReceiverProfile.LinkGeneration.EVENT_LINK)
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            h.carSends(0x1D01, Iap2Csm.string(0, "HeadUnit-1") + capabilities)
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+
+            assertEquals(
+                listOf(0xAA05, 0x4E0C, 0xA100, 0x4E0A, 0x4E0B, 0x4E09, 0xFFFA, 0xFFF0),
+                h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96))),
+            )
+        }
     }
 
     @Test
@@ -450,6 +500,33 @@ class VirtualIap2LinkTest {
         val body = byteArrayOf(0x00, 0x06, 0x00, 0x00, 0x00, 0x03, 0x00, 0x05, 0x00, 0x01, 0x04)
         val report = VirtualIap2Link.hidReportFromParams(Iap2Csm.parseParams(body))
         assertEquals(listOf<Byte>(0x04), report?.toList())
+    }
+
+    @Test
+    fun anonymousReceiverProbesMfiWithoutWritingUnknownMemory() {
+        MfiLengthMemory.recordSuccess(null, "unknown", 32)
+        MfiLengthMemory.recordSuccess(null, "tunnel", 32)
+        MfiLengthMemory.recordSuccess(null, "", 32)
+
+        val h = Harness()
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        // Empty 0x1D01 (no name/model/manufacturer): must still challenge from baseline 20B -> 32B -> 0xAA05
+        h.carSends(0x1D01)
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        assertEquals(listOf(20), h.challengeLengths())
+
+        h.clock += 7_000
+        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        assertEquals(listOf(20, 32), h.challengeLengths())
+
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        assertTrue(h.controlFrames().any { it.second == 0xAA05 })
+        assertEquals(MfiLengthMemory.Entry(), MfiLengthMemory.load(null, "unknown"))
+        assertEquals(MfiLengthMemory.Entry(), MfiLengthMemory.load(null, "tunnel"))
+        assertEquals(MfiLengthMemory.Entry(), MfiLengthMemory.load(null, ""))
     }
 
     @Test

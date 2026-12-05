@@ -11,7 +11,7 @@ import org.junit.Test
 class MediaPortOrderingTest {
     @Test
     fun screenDataPortIsConnectedBeforeTheOptionalIapTunnel() {
-        val code = SourceTree.scan("SessionController.kt").code
+        val code = SourceTree.scan("session/AttemptMediaStartup.kt").code
         val screen = code.indexOf("val screen = client.runScreenStream")
         val dataPort = code.indexOf("sessionVideoSender.openDataPort()", screen)
         val tunnel = code.indexOf("client.runIapTunnel(sessionKey)", screen)
@@ -30,7 +30,7 @@ class MediaPortOrderingTest {
      */
     @Test
     fun mbuxAlignmentRepeatsModesAndSkipsHidBeforeScreenSetup() {
-        val code = SourceTree.scan("SessionController.kt").code
+        val code = SourceTree.scan("session/AttemptMediaStartup.kt").code
         val anchor = code.indexOf("val screenPolicy = client.receiverCompatibility()")
         val screen = code.indexOf("val screen = client.runScreenStream", anchor)
         val firstModes = code.indexOf("client.assertModes(acknowledgeInitialScreenClaim = true)", anchor)

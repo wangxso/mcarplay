@@ -6,7 +6,8 @@
     <string name="main_cleanup_residual">清理残留屏</string>
     <string name="main_hero_idle_hint">与车机蓝牙完成配对后，点击下方按钮发起无线连接</string>
     <string name="main_hero_auto_paused">自动重连已暂停</string>
-    <string name="main_hero_auto_paused_hint">车机连续 %1$d 次在出画前断开，%2$d 秒内不再自动重连；先在车机上重试或重新配对，再点下方按钮手动连接</string>
+    <string name="main_hero_auto_paused_hint">车机连续 %1$d 次在出画前断开，%2$d 秒内不再自动重连；请按下方步骤处理后手动连接</string>
+    <string name="main_reconnect_guidance">目标车机反复在出画前断开？\n1. 在手机和该车机上删除原有配对，然后重新配对。\n2. 确认没有另一台手机、另一个 mcarplay 实例或其他 CarPlay/蓝牙连接占用该车机。\n3. 完成后点「启动连接」手动重试。</string>
     <string name="main_hero_stats_sample" formatted="false">分辨率 100% · 30/30 fps</string>
     <string name="cd_action">操作</string>
     <string name="main_cta_start">启动连接</string>
@@ -101,4 +102,14 @@
     <string name="main_internet_default_offline">当前默认网络未验证可上网，仍可使用离线地图。</string>
     <string name="main_internet_car_using_cellular">已选择车机网络，但系统目前仍用手机流量上网。</string>
     <string name="main_internet_car_other_route">已选择车机网络，但系统目前用其他网络上网。</string>
+    <string name="main_wired_title">USB 有线连接（实验 · 需 Root）</string>
+    <string name="main_wired_desc">经 USB 数据线直连接收端；需要 Root，未经实车验证</string>
+    <string name="lay_wired_usb">实验：USB 有线连接（需 Root）</string>
+    <string name="lay_wired_usb_desc">开启后主界面出现入口。需要 Root：临时切换为 NCM + FunctionFS USB 设备，停止或退出后自动恢复；不写 Type-C 角色节点，没有任何实车兼容性证据。</string>
+    <string name="sf_wired_usb_on">已开启实验性 USB 有线入口</string>
+    <string name="sf_wired_usb_off">已关闭实验性 USB 有线入口</string>
+    <string name="wired_title">USB 有线 CarPlay（实验）</string>
+    <string name="wired_risk_banner">实验功能，需要 Root。会临时把手机 USB 切换为 iPhone 兼容的 NCM 复合设备，音视频经 USB NCM 上的 AirPlay 传输；失败或停止会回滚并恢复 Android USB。仅台架验证，不代表任何实车兼容。</string>
+    <string name="wired_confirm_title">启动实验性 USB 有线连接？</string>
+    <string name="wired_confirm_message">将申请 Root 权限并临时切换 USB 设备（断开或退出后自动恢复）。</string>
 </resources>

@@ -61,6 +61,15 @@ class NavigationAudioMixTest {
     }
 
     @Test
+    fun baseAttenuationAppliesWhenNavigationCaptureIsUnavailable() {
+        val media = stereo(10_000, -10_000)
+        mixer.mix(media, null, config.duckDb, musicAttenuationDb = -20f)
+
+        assertFalse(mixer.ducking)
+        assertArrayEquals(stereo(1_000, -1_000), media)
+    }
+
+    @Test
     fun loudGuidanceKeepsHeadroomAndSignedPcmDoesNotWrap() {
         val media = stereo(10_000, -10_000)
         mixer.mix(media, stereo(25_000, -25_000), config.duckDb)

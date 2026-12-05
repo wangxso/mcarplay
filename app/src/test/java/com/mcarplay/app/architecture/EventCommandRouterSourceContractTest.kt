@@ -20,23 +20,36 @@ class EventCommandRouterSourceContractTest {
         SourceTree.mainKotlinFiles.getValue("session/EventCommandRouter.kt").readText()
     }
 
+    private val wiringSource: String by lazy {
+        SourceTree.mainKotlinFiles.getValue("session/AttemptEventWiring.kt").readText()
+    }
+
     private val routerStructure: RouterStructure by lazy { RouterStructure(routerSource) }
 
-    private val registration: String by lazy {
-        val start = controller.indexOf("val eventCommandRouter =")
-        check(start >= 0) { "找不到每通道 EventCommandRouter 构造" }
-        val channel = controller.indexOf("client.connectEventChannel(sessionKey, setup)", start)
-        check(channel > start) { "找不到 EventCommandRouter 注册" }
-        val end = controller.indexOf("\n                            // 像 iPhone", channel)
-        check(end > channel) { "找不到事件注册后的 Controller 边界" }
+    private val controllerWiring: String by lazy {
+        val start = controller.indexOf("attemptEventWiring.wire(")
+        check(start >= 0) { "找不到 Controller 对 AttemptEventWiring.wire 的委托" }
+        val end = controller.indexOf("override fun onRecordUnconfirmed(", start)
+        check(end > start) { "找不到事件注册后的 Controller 边界" }
         controller.substring(start, end)
     }
+
+    private val registration: String by lazy { wiringSource + "\n" + controllerWiring }
 
     @Test
     fun routerHasExactlyTheKnownCommandBranches() {
         assertEquals(
-            "事件路由只允许六个已知 opcode 与最外层 else",
-            listOf("hidSendReport", "requestSiri", "iAPSendMessage", "forceKeyFrame", "changeModes", "requestUI", "else"),
+            "事件路由只允许七个已知 opcode 与最外层 else",
+            listOf(
+                "hidSendReport",
+                "requestSiri",
+                "iAPSendMessage",
+                "setNightMode",
+                "forceKeyFrame",
+                "changeModes",
+                "requestUI",
+                "else",
+            ),
             routerStructure.labels,
         )
         assertEquals("最外层 else 必须只有一个且最后出现", 1, routerStructure.labels.count { it == "else" })
@@ -75,8 +88,10 @@ class EventCommandRouterSourceContractTest {
         assertTrue("默认导航处理仍调用旧全局 helper", allRouterCode.contains("HidNavigation.handle("))
         assertTrue("默认触摸格式仍调用旧 helper", allRouterCode.contains("TouchReports.formatFromDescriptor("))
         assertTrue("默认触摸解析仍调用旧 helper", allRouterCode.contains("TouchReports.parse("))
-        assertTrue("Controller 媒体出口仍接旧方法", registration.contains("routeCarMediaKey(keyCode, label)"))
-        assertTrue("Controller 导航出口仍接旧方法", registration.contains("routeCarNavigationKey(keyCode)"))
+        assertTrue("Controller 媒体出口仍接旧方法", controllerWiring.contains("routeCarMediaKey = ::routeCarMediaKey"))
+        assertTrue("Controller 导航出口仍接旧方法", controllerWiring.contains("routeCarNavigationKey = ::routeCarNavigationKey"))
+        assertTrue("Controller 媒体出口仍接旧方法", wiringSource.contains("routeCarMediaKey(keyCode, label)"))
+        assertTrue("Controller 导航出口仍接旧方法", wiringSource.contains("routeCarNavigationKey(keyCode)"))
         assertTrue("Controller 语音出口仍接 Siri 键回调", registration.contains("onSiriButtonPressed()"))
         assertTrue("触摸目标必须捕获 formal CarLife", registration.contains("currentCarLifeSession?.let"))
         assertTrue("触摸必须发往捕获实例", registration.contains("carLife.sendTouch(x, y, down)"))
@@ -95,6 +110,18 @@ class EventCommandRouterSourceContractTest {
     }
 
     @Test
+    fun setNightModeAcceptsReceiverShapesAndUsesTheNarrowPort() {
+        val code = routerStructure.branchCode("setNightMode")
+        val raw = routerStructure.branch("setNightMode")
+        assertTrue("必须接受顶层 nightMode", raw.contains("command[\"nightMode\"]"))
+        assertTrue("必须接受 params.nightMode", raw.contains("command[\"params\"]") && raw.contains("get(\"nightMode\")"))
+        assertTrue("无法解析时必须记录诊断", raw.contains("EVENT: setNightMode 未解析出 nightMode 字段"))
+        assertTrue("有效值必须走专用窄端口", code.contains("output.onNightModeChanged(night)"))
+        assertTrue("Controller 必须把模式接到当前 CarLife 会话", registration.contains("carLife.setNightMode(nightMode)"))
+        assertTrue("Controller 必须保留未建会话时的等待诊断", registration.contains("等待 CarWith 会话"))
+    }
+
+    @Test
     fun forceKeyFrameRequestsTheVideoSenderKeyFrame() {
         val code = routerStructure.branchCode("forceKeyFrame")
         assertTrue("关键帧请求必须落到视频发送端", code.contains("sender?.requestKeyFrame()"))
@@ -103,7 +130,8 @@ class EventCommandRouterSourceContractTest {
             "关键帧日志必须限流",
             code.contains("counters.forceKeyFrameCount <= 3 || counters.forceKeyFrameCount % 20 == 0"),
         )
-        assertTrue("Controller 当场读取全局 videoSender", registration.contains("videoSender?.let"))
+        assertTrue("Controller 当场读取全局 videoSender", controllerWiring.contains("currentVideoSender = { videoSender }"))
+        assertTrue("事件装配当场活读 videoSender", wiringSource.contains("currentVideoSender()?.let"))
         assertTrue("Controller 包装请求仍使用默认 receiver 参数", registration.contains("sender.requestKeyFrame()"))
         assertTrue("sender 的 gap getter 保持活读", registration.contains("sender.lastReceiverRequestIdrGapMs"))
         assertTrue("sender 的透传 getter 保持活读", registration.contains("sender.isExternalPassthrough"))
@@ -219,6 +247,7 @@ class EventCommandRouterSourceContractTest {
                 "hidSendReport",
                 "requestSiri",
                 "iAPSendMessage",
+                "setNightMode",
                 "forceKeyFrame",
                 "changeModes",
                 "requestUI",

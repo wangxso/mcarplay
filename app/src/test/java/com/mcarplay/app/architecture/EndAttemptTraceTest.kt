@@ -11,8 +11,12 @@ import org.junit.Test
  * 这是源码快照断言，不是 JVM 行为测试；真实设备时序仍需台架/实车证据。
  */
 class EndAttemptTraceTest {
+    private val controllerRaw: String by lazy {
+        SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText()
+    }
+
     private val controller: String by lazy {
-        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("SessionController.kt").readText()).code
+        KotlinSource.scan(controllerRaw).code
     }
 
     private val videoSenderSource: String by lazy {
@@ -43,12 +47,26 @@ class EndAttemptTraceTest {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/StreamPipeline.kt").readText()).code
     }
 
+    private val planFactory: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptScreenPlanFactory.kt").readText()).code
+    }
+
+    private val mediaStartup: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptMediaStartup.kt").readText()).code
+    }
+
+    private val runner: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val mainActivity: String by lazy {
         SourceTree.scan("MainActivity.kt").code
     }
 
     /** 去注释/字符串后的指定函数，包含签名和函数体，避免日志文案或注释里的关键词污染断言。 */
     private fun scFunction(name: String): String = normalize(function(controller, name))
+
+    private fun runnerFunction(name: String): String = normalize(function(runner, name))
 
     private fun scFunctionLast(name: String): String {
         val marker = "fun $name("
@@ -488,8 +506,13 @@ class EndAttemptTraceTest {
         requireContains(startBody, "teardownCoordination.deferStartIfStopping(", "start 等待必须接入 TeardownCoordination")
         requireContains(
             lambdaBody(startBody, "retryOriginalEntry"),
-            "startConnection(context, automatic, automaticPeerAddress)",
+            "startConnection(",
             "等待端重入原 startConnection",
+        )
+        requireContains(
+            lambdaBody(startBody, "retryOriginalEntry"),
+            "onDeferredStartAbandoned = onDeferredStartAbandoned",
+            "延迟重试必须保留收尾回调",
         )
         requireContains(
             lambdaBody(startBody, "logTimeout"),
@@ -539,7 +562,7 @@ class EndAttemptTraceTest {
         assertFalse("SessionController 不得直接清 AutoReconnectGuard", controller.contains("AutoReconnectGuard.clear("))
         requireContains(
             lambdaBody(body, "retryOriginalEntry"),
-            "startConnection(context, automatic, automaticPeerAddress)",
+            "startConnection(",
             "等待任务重入原入口",
         )
         requireContains(
@@ -573,7 +596,17 @@ class EndAttemptTraceTest {
     fun heroTickQueriesActiveReconnectThroughFacade() {
         val body = mainFunction("tickHero")
 
-        requireContains(body, "SessionController.activeReconnectBlock(this)", "首页 active block 必须经 SC facade")
+        requireContains(body, "reconnectGuidanceBlock(", "首页引导必须经可测策略")
+        requireContains(body, "heroIdle = s == HeroState.IDLE", "引导必须跟随首页状态")
+        requireContains(body, "residualPending = pendingResidualDisplays != null", "残留屏提示优先")
+        requireContains(body, "startupCheckRunning = startupCheckRunning", "启动检查提示优先")
+        requireContains(body, "selectedAddress = selected?.address", "引导必须跟随当前目标接收端")
+        requireContains(body, "SessionController.activeReconnectBlock(this, targetAddress)", "首页目标熔断必须经 SC facade")
+        requireContains(
+            body,
+            "reconnectGuidance.visibility = if (reconnectBlock != null) View.VISIBLE else View.GONE",
+            "目标熔断必须驱动引导卡可见性",
+        )
         assertFalse("MainActivity 不得直接读 AutoReconnectGuard.activeBlock", body.contains("AutoReconnectGuard.activeBlock("))
         assertFalse("MainActivity 不得直接读 AutoReconnectGuard", mainActivity.contains("AutoReconnectGuard."))
     }
@@ -660,17 +693,38 @@ class EndAttemptTraceTest {
         requireOrder(pipeline, "fun newScreenSender(", "plan.hooks.onEnded(created)", "回调挂在 newScreenSender")
         requireContains(pipeline, "internal interface ScreenSenderHooks", "发送端回调必须经窄端口注入")
         requireContains(controller, "VideoEndedHandling(", "onEnded 收尾 helper 已接入")
-        val callback = normalize(function(controller, "onEnded"))
-        requireContains(callback, "videoEndedHandling.handle(", "onEnded 直接委托 helper")
+        val callback = normalize(function(planFactory, "onEnded"))
+        requireContains(callback, "port.handleVideoEnded(", "onEnded 直接委托 port")
         requireContains(callback, "override val senderIdentity: () -> VideoSender = { sender }", "延迟读取真实 sender 身份")
-        requireContains(callback, "override val carLifeBinding: () -> CarLifeSession? = { carLife }", "延迟读取真实 CarLife 绑定")
+        requireContains(callback, "override val carLifeBinding: () -> CarLifeSession? = { port.carLife() }", "延迟读取真实 CarLife 绑定")
         requireContains(
             callback,
             "override val mediaObservation: () -> Any? = { client.currentEndpoint.observation }",
             "延迟读取当前端点观测",
         )
-        requireContains(callback, "override val attempt: String = diagnosticAttempt", "透传诊断 attempt")
-        requireContains(callback, "override val peerAddress: String? = peerAddress", "透传对端地址")
+        requireContains(callback, "override val attempt: String = attempt.diagnosticAttempt", "透传诊断 attempt")
+        requireContains(callback, "override val peerAddress: String? = attempt.input.peerAddress", "透传对端地址")
+        val normalizedController = normalize(controller)
+        requireContains(
+            normalizedController,
+            "override fun carLife(): CarLifeSession? = carLife()",
+            "Controller 端口活读本轮 CarLife 绑定",
+        )
+        requireContains(
+            normalizedController,
+            "override fun handleVideoEnded(capture: VideoEndCapture<VideoSender, CarLifeSession>) {",
+            "Controller 端口包含视频结束收尾",
+        )
+        requireContains(
+            normalizedController,
+            "videoEndedHandling.handle(capture)",
+            "Controller 端口把 VideoEndCapture 转发给 helper",
+        )
+        requireContains(
+            normalizedController,
+            "finishUsbMediaBench(usb, DiagnosticCode.VIDEO_CLOSED)",
+            "USB 会话在视频结束后释放 root 资源",
+        )
         val adapter = constructorCall(controller, "VideoEndedHandling")
         requireContains(
             adapter,
@@ -925,14 +979,19 @@ class EndAttemptTraceTest {
         requireContains(disconnect, "retireSession(closeClient = false, preserveScreenSocket = true)", "disconnect 使用 false,true")
         val reconnect = scFunction("reconnectOnStreamingInvite")
         requireOrder(reconnect, "streamingDiagnosticAttempt = null", "retireSession()", "invite 默认参数")
-        val startBody = scFunction("startConnection")
         val endpointBody = scFunction("onCarPlayEndpoint")
-        val pairingScope = lambdaAfter(endpointBody, "var inviteRetryScheduled = false Bg.run(\"\")")
-        requireOrder(pairingScope, "if (scope.isCurrent) retireSession()", "BtSessionGate.sessionActive = true", "pair-start 默认参数")
-        requireOrder(pairingScope, "if (scope.isCurrent) retireSession()", "appendLog(\"\")", "pair-cancel 默认参数")
-        requireOrder(pairingScope, "if (scope.isCurrent) retireSession()", "releaseHandoff()", "pair-hack 默认参数")
-        val recordScope = lambdaAfter(endpointBody, "if (!client.record())")
-        requireContains(recordScope, "failMediaStartup(DiagnosticCode.SETUP_FAILED)", "record 失败委托 failMediaStartup")
+        val pairingScope = runnerFunction("pair")
+        requireOrder(
+            pairingScope,
+            "if (scope.isCurrent) lifecycle.retireRound()",
+            "lifecycle.setBtSessionActive(true)",
+            "pair-start 默认参数",
+        )
+        requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-cancel 默认参数")
+        requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-hack 默认参数")
+        val recordScope = lambdaAfter(mediaStartup, "if (!client.record())")
+        requireContains(recordScope, "port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)", "record 失败委托 port.failMediaStartup")
+        requireContains(normalize(controller), "failMediaStartup(code, detail)", "Controller 端口转发 failMediaStartup")
     }
 
     @Test
@@ -948,20 +1007,26 @@ class EndAttemptTraceTest {
 
     @Test
     fun pairingRetireHackDetachesWithoutEaOrLoopStop() {
-        val body = scFunction("onCarPlayEndpoint")
-        val scope = lambdaAfter(body, "if (fallbackAfterFirstRound.useBtRetireHack)")
-        requireOrder(scope, "detachActiveBtSessions(eaStopReason = null)", "client = newClient()", "detach 后重建 client")
-        requireOrder(scope, "client = newClient()", "!scope.isActive", "重建后检查 scope")
-        requireOrder(scope, "!scope.isActive", "client.close()", "scope 失效才关闭")
-        requireOrder(scope, "client.close()", "currentClient = client", "关闭后再接管引用")
-        requireOrder(scope, "currentClient = client", "drainPendingEndpoint(client)", "接管后补投端点")
-        requireOrder(scope, "drainPendingEndpoint(client)", "keys = client.runPairing()", "补投后再配对")
-        requireOrder(scope, "keys = client.runPairing()", "!scope.isActive", "配对后再检查 scope")
-        requireOrder(scope, "!scope.isActive", "releaseHandoff()", "失效才释放 handoff")
-        requireContains(scope, "detachActiveBtSessions(eaStopReason = null)", "配对退役 reason 为空")
-        assertFalse("配对退役不应发 EA", scope.contains("detachActiveBtSessions(eaStopReason = \""))
+        val scope = runnerFunction("pair")
+        val fallback = lambdaAfter(scope, "if (fallbackAfterFirstRound.useBtRetireHack)")
+        requireOrder(fallback, "session.retireBluetoothForPairingRetry()", "client = clients.create(", "detach 后重建 client")
+        requireOrder(fallback, "client = clients.create(", "!scope.isActive", "重建后检查 scope")
+        requireOrder(fallback, "!scope.isActive", "clients.close(client)", "scope 失效才关闭")
+        val firstCancellation = lambdaAfter(fallback, "if (!scope.isActive)")
+        requireContains(firstCancellation, "clients.close(client)", "失效轮次必须关闭重建 client")
+        requireContains(firstCancellation, "return null", "失效轮次必须在发布前返回")
+        requireOrder(fallback, "if (!scope.isActive) {", "clients.close(client)", "重建 client 先检查取消")
+        requireOrder(fallback, "clients.close(client)", "return null", "失效轮次返回前先关闭重建 client")
+        requireOrder(fallback, "return null", "session.publishClient(attempt, client)", "重建 client 的取消出口必须早于发布")
+        requireOrder(fallback, "clients.close(client)", "session.publishClient(attempt, client)", "关闭后再接管引用")
+        requireOrder(fallback, "session.publishClient(attempt, client)", "network.drainPending(client)", "接管后补投端点")
+        requireOrder(fallback, "network.drainPending(client)", "keys = clients.runPairing(client)", "补投后再配对")
+        requireOrder(fallback, "keys = clients.runPairing(client)", "!scope.isActive", "配对后再检查 scope")
+        requireOrder(fallback, "!scope.isActive", "lifecycle.releaseHandoff(attempt)", "失效才释放 handoff")
+        requireContains(fallback, "session.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
+        assertFalse("配对线程不得绕过具名请求", fallback.contains("detachActiveBtSessions(eaStopReason = null)"))
         listOf("bluetoothServer?.stop()", "bluetoothClient?.stop()").forEach { needle ->
-            assertFalse("配对退役不应停 $needle", scope.contains(needle))
+            assertFalse("配对退役不应停 $needle", fallback.contains(needle))
         }
     }
 
@@ -974,11 +1039,11 @@ class EndAttemptTraceTest {
         requireOrder(
             body,
             "pendingStartSessionEndpoint.compareAndSet(pending, null)",
-            "detachActiveBtSessions(eaStopReason =",
+            "connectionSession.dropBluetoothAfterEndpointTimeout()",
             "CAS 成功才拆链",
         )
-        requireContains(body, "detachActiveBtSessions(eaStopReason =", "空端点等待超时 detach")
-        assertFalse("空端点等待不应使用配对退役 reason", body.contains("detachActiveBtSessions(eaStopReason = null)"))
+        requireContains(body, "connectionSession.dropBluetoothAfterEndpointTimeout()", "空端点等待超时使用具名请求")
+        assertFalse("空端点等待不得绕过具名请求", body.contains("detachActiveBtSessions(eaStopReason ="))
     }
 
     @Test
@@ -988,14 +1053,22 @@ class EndAttemptTraceTest {
         assertTrue("disconnect 的 BT detach 必须携带非 null reason 表达式", detachCall.contains("snapshot.reason.name"))
         assertTrue("disconnect 的 BT detach 不得使用配对退役 reason", !detachCall.contains("eaStopReason = null"))
         requireContains(
-            controller,
+            controllerRaw,
             "override fun detachBt(reason: String) = detachActiveBtSessions(eaStopReason = reason)",
             "reason 透传给 BT 拆链",
         )
         val watchBody = scFunction("watchForPendingStartSession")
-        val timeoutCall = watchBody.substringAfter("detachActiveBtSessions(", "missing")
-        assertTrue("空端点等待超时必须携带非 null reason 表达式", timeoutCall.contains("eaStopReason = \""))
-        assertFalse("空端点等待不应使用配对退役 reason", watchBody.contains("detachActiveBtSessions(eaStopReason = null)"))
+        requireContains(watchBody, "connectionSession.dropBluetoothAfterEndpointTimeout()", "空端点等待超时使用具名请求")
+        assertTrue(
+            "超时适配器固定非 null reason",
+            normalize(controllerRaw).contains(
+                normalize(
+                    "override fun dropBluetoothAfterEndpointTimeout() = " +
+                        "this@SessionController.detachActiveBtSessions(eaStopReason = \"空端点等待超时\")",
+                ),
+            ),
+        )
+        assertFalse("空端点等待不得绕过具名请求", watchBody.contains("detachActiveBtSessions(eaStopReason ="))
     }
 
     @Test

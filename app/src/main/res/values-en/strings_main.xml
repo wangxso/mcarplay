@@ -6,7 +6,8 @@
     <string name="main_cleanup_residual">Clean up leftover displays</string>
     <string name="main_hero_idle_hint">After pairing with the head unit over Bluetooth, tap the button below to connect wirelessly</string>
     <string name="main_hero_auto_paused">Auto-connect paused</string>
-    <string name="main_hero_auto_paused_hint">The head unit dropped %1$d sessions before video started. Auto-connect is paused for %2$d s; retry or re-pair on the head unit, then tap the button below</string>
+    <string name="main_hero_auto_paused_hint">The head unit dropped %1$d sessions before video started. Auto-connect is paused for %2$d s; follow the steps below before connecting manually</string>
+    <string name="main_reconnect_guidance">Is the intended head unit repeatedly stopping before video?\n1. Remove the existing pairing on both the phone and that head unit, then pair again.\n2. Make sure no other phone, another mcarplay instance, or another CarPlay/Bluetooth connection is holding that receiver.\n3. Tap Connect to retry manually.</string>
     <string name="main_hero_stats_sample" formatted="false">Resolution 100% · 30/30 fps</string>
     <string name="cd_action">Action</string>
     <string name="main_cta_start">Connect</string>
@@ -101,4 +102,14 @@
     <string name="main_internet_default_offline">The default network has no verified Internet yet. Offline maps still work.</string>
     <string name="main_internet_car_using_cellular">Car network preferred, but Android still uses mobile data.</string>
     <string name="main_internet_car_other_route">Car network preferred, but Android is using a different network.</string>
+    <string name="main_wired_title">USB wired CarPlay (Experimental · Root)</string>
+    <string name="main_wired_desc">Connects to the receiver over a USB cable; needs Root and is unverified on real vehicles</string>
+    <string name="lay_wired_usb">Experimental: USB wired connection (Root)</string>
+    <string name="lay_wired_usb_desc">Shows an entry on the home screen when on. Needs Root: temporarily switches USB to an NCM + FunctionFS device and restores it on stop or exit; never writes Type-C role nodes and has no real-vehicle evidence.</string>
+    <string name="sf_wired_usb_on">Experimental USB wired entry enabled</string>
+    <string name="sf_wired_usb_off">Experimental USB wired entry disabled</string>
+    <string name="wired_title">USB wired CarPlay (Experimental)</string>
+    <string name="wired_risk_banner">Experimental and needs Root. Temporarily switches the phone USB to an iPhone-compatible NCM composite device; media travels over AirPlay on USB NCM. Failure or stop rolls back and restores Android USB. Bench-verified only, not a vehicle compatibility claim.</string>
+    <string name="wired_confirm_title">Start experimental USB wired connection?</string>
+    <string name="wired_confirm_message">This requests Root and temporarily switches the USB device (restored on disconnect or exit).</string>
 </resources>

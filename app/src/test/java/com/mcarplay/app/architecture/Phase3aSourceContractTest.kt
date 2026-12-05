@@ -10,8 +10,8 @@ import org.junit.Test
  *  1. `RealAttemptScope`、`DualCheckAttemptScope`、`AttemptRegistry` 不反向引用控制器/UI/WiFi 锁/车型词；
  *  2. `RoundRetirement` 与 `SessionController.retireSession` 严禁取消或取代当前活跃轮次（防 L3572 配对自杀）；
  *  3. 全量引擎包生产源码不得引用 `AttemptScope` 或 `AttemptCancelled`；
- *  4. `SessionController` 的 7 处 `AttemptRegistry` 接线点与 `DualCheckAttemptScope` 构造按序落位；
- *  5. `DualCheckAttemptScope` 保持 `SESSION: SCOPE_MISMATCH` 固定诊断模板。
+ *  4. `SessionController` 的 7 处 `AttemptRegistry` 接线点按序落位；Phase 3c 起真实 scope 直接成为权威；
+ *  5. 保留的 `DualCheckAttemptScope` 继续守护历史 `SESSION: SCOPE_MISMATCH` 模板。
  */
 class Phase3aSourceContractTest {
     private val controllerRaw: String by lazy {
@@ -19,6 +19,10 @@ class Phase3aSourceContractTest {
     }
 
     private val controllerCode: String by lazy { KotlinSource.scan(controllerRaw).code }
+
+    private val runnerCode: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
 
     private val roundRetirementCode: String by lazy {
         KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("RoundRetirement.kt").readText()).code
@@ -205,22 +209,17 @@ class Phase3aSourceContractTest {
         requireOrder(
             onEndpoint,
             "val realScope = RealAttemptScope(",
-            "attemptRegistry.activate(realScope)",
-            "val scope: AttemptScope = DualCheckAttemptScope(",
-            "legacy = LegacyAttemptScope(",
-            "real = realScope,",
-            "onMismatch = ::appendLog,",
-            "attemptRegistry.detachIfActive(realScope)",
+            "val attempt = connectionSession.activateAttempt(",
+            "realScope,",
+            "val scope: AttemptScope = realScope",
+            "connectionSession.detachEmptyEndpointAttempt(attempt)",
             "releaseHandoff()",
-            "currentClient = client",
-            "attemptRegistry.bindClient(client, realScope)",
-            "currentClient = client",
-            "attemptRegistry.bindClient(client, realScope)",
         )
+        val pair = functionBody(runnerCode, "private fun pair(")
         assertEquals(
-            "onCarPlayEndpoint 必须在两处 currentClient = client 后绑定 client",
+            "AttemptRunner.pair 必须保留两次 client 发布委托",
             2,
-            Regex("""attemptRegistry\.bindClient\(client,\s*realScope\)""").findAll(onEndpoint).count(),
+            Regex("""session\.publishClient\(attempt,\s*client\)""").findAll(pair).count(),
         )
     }
 

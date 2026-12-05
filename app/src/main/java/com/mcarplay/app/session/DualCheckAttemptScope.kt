@@ -8,6 +8,9 @@ import java.util.concurrent.CountDownLatch
 /**
  * Phase 3a 并行双判包装器：权威返回值始终取自 [legacy]，同步对照 [real] 并在出现分歧时去重记录诊断日志。
  *
+ * Phase 3c 起生产接线已删除（`RealAttemptScope` 直接成为权威）；本类保留为历史等价性 oracle 与
+ * 回滚参考，不再被编排层引用。删除类留到 Phase 4 清理。
+ *
  * 零行为变化保证：[isCurrent] 与 [isActive] 永远返回 [legacy] 的求值结果；生命周期动作由 [real] 执行。
  *
  * 双判覆盖全部入口：`checkActive`、`own`、`await`、`sleep` 在执行前同样比较两侧 `isActive`，

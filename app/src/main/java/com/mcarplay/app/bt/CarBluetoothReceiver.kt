@@ -7,7 +7,14 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
+import com.mcarplay.app.diagnostics.AutoConnectTraceResult
+import com.mcarplay.app.diagnostics.AutoConnectTraceStage
+import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.service.CarPlayService
+import com.mcarplay.app.shizuku.Shell
+import com.mcarplay.app.shizuku.ShizukuGate
+import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
 
 /**
@@ -53,6 +60,10 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         }
         // ACL 状态无论是否开启自动连接都要记：出站探测据此在车机离线后停下（见 OutboundProbePolicy）
         BtAclTracker.record(address, action == BluetoothDevice.ACTION_ACL_CONNECTED, SystemClock.elapsedRealtime())
+        if (action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+            // 真实重连必须能立即重新触发；去重窗口只覆盖没有断开的重复 CONNECTED 广播。
+            AutoConnectRequests.onAclDisconnected(address)
+        }
         val autoConnectEnabled = AutoConnectPrefs.enabled(app)
         if (action == BluetoothDevice.ACTION_ACL_CONNECTED && !autoConnectEnabled) return
         val name = runCatching { device.name }.getOrNull()
@@ -86,20 +97,22 @@ class CarBluetoothReceiver : BroadcastReceiver() {
                     return
                 }
                 DebugFileLog.append(app, "AUTO: 车机蓝牙已连上 ${name ?: "?"}（$address）——自动拉起会话")
-                runCatching {
-                    context.startForegroundService(
-                        Intent(context, CarPlayService::class.java)
-                            .setAction(CarPlayService.ACTION_AUTO_START_SESSION)
-                            // 未选定目标车机（自动模式）时，熔断仍按这条 ACL 的对端地址隔离。
-                            .putExtra(CarPlayService.EXTRA_PEER_ADDRESS, address),
+                val request = AutoConnectRequests.onAclConnected(address, SystemClock.elapsedRealtime())
+                if (request == null) {
+                    ConnectionDiagnostics.autoConnect(
+                        stage = AutoConnectTraceStage.ACL_TRIGGER,
+                        result = AutoConnectTraceResult.DUPLICATE,
+                        requestId = null,
                     )
-                }.onFailure { error ->
-                    DebugFileLog.append(
-                        app,
-                        "AUTO: 自动启动被系统拦截（${error.javaClass.simpleName}: ${error.message}）" +
-                            "——请授予「显示在其他应用上层」后重试，或手动打开 App 连接一次",
-                    )
+                    DebugFileLog.append(app, "AUTO: 忽略重复的 ACL 拉起（$address）")
+                    return
                 }
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.ACL_TRIGGER,
+                    result = AutoConnectTraceResult.ACCEPTED,
+                    requestId = request.id,
+                )
+                startAutoSession(context, app, address, request.id)
             }
             AclBroadcastAction.AUTO_STOP -> {
                 DebugFileLog.append(app, "AUTO: 车机蓝牙已断开 ${name ?: "?"}（$address）——检查是否需要结束会话")
@@ -114,6 +127,89 @@ class CarBluetoothReceiver : BroadcastReceiver() {
                 }
             }
         }
+    }
+
+    /**
+     * 广播回调受 10 秒限制。权限补授和 `startForegroundService` 放后台，同时用
+     * [goAsync] 保持进程；任何一步被取消后都不再启动服务。
+     */
+    private fun startAutoSession(
+        context: Context,
+        app: Context,
+        address: String,
+        requestId: Long,
+    ) {
+        val pendingResult = goAsync()
+        Bg.run("auto-connect-foreground") {
+            try {
+                if (!AutoConnectPrefs.enabled(app) || !AutoConnectRequests.isCurrent(requestId, address)) {
+                    ConnectionDiagnostics.autoConnect(
+                        stage = AutoConnectTraceStage.CANCEL,
+                        result = AutoConnectTraceResult.CANCELLED,
+                        requestId = requestId,
+                        detail = "before_service_start",
+                    )
+                    return@run
+                }
+                val overlayGranted = ensureOverlayPermission(app)
+                if (!AutoConnectPrefs.enabled(app) || !AutoConnectRequests.isCurrent(requestId, address)) {
+                    ConnectionDiagnostics.autoConnect(
+                        stage = AutoConnectTraceStage.CANCEL,
+                        result = AutoConnectTraceResult.CANCELLED,
+                        requestId = requestId,
+                        detail = "after_permission_check",
+                    )
+                    return@run
+                }
+                runCatching {
+                    context.startForegroundService(
+                        Intent(context, CarPlayService::class.java)
+                            .setAction(CarPlayService.ACTION_AUTO_START_SESSION)
+                            // 未选定目标车机（自动模式）时，熔断仍按这条 ACL 的对端地址隔离。
+                            .putExtra(CarPlayService.EXTRA_PEER_ADDRESS, address)
+                            .putExtra(CarPlayService.EXTRA_AUTO_REQUEST_ID, requestId),
+                    )
+                }.onSuccess {
+                    ConnectionDiagnostics.autoConnect(
+                        stage = AutoConnectTraceStage.FOREGROUND_SERVICE,
+                        result = AutoConnectTraceResult.REQUESTED,
+                        requestId = requestId,
+                        detail = "overlay=${if (overlayGranted) "granted" else "missing"}",
+                    )
+                }.onFailure { error ->
+                    ConnectionDiagnostics.autoConnect(
+                        stage = AutoConnectTraceStage.FOREGROUND_SERVICE,
+                        result = AutoConnectTraceResult.FAILED,
+                        requestId = requestId,
+                        detail = error.javaClass.simpleName,
+                    )
+                    DebugFileLog.append(
+                        app,
+                        "AUTO: 自动启动被系统拦截（${error.javaClass.simpleName}: ${error.message}）" +
+                            "——请授予「显示在其他应用上层」后重试，或手动打开 App 连接一次",
+                    )
+                }
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    /**
+     * Android 12+ 允许后台启动前台服务的悬浮窗豁免。车子点火时用户通常不在 App 内，
+     * 所以若已有 Shizuku，就在真正启动服务前补授该 appop；没有 Shizuku 时仍尝试启动，
+     * 由系统或后续诊断给出明确结果。
+     */
+    private fun ensureOverlayPermission(app: Context): Boolean {
+        if (Settings.canDrawOverlays(app)) return true
+        if (ShizukuGate.state(app) != ShizukuGate.State.READY) return false
+        val result = Shell.exec("appops set ${app.packageName} SYSTEM_ALERT_WINDOW allow", 3_000L)
+        val granted = Settings.canDrawOverlays(app)
+        DebugFileLog.append(
+            app,
+            "AUTO: 后台启动前补授「显示在其他应用上层」ok=${result.ok} granted=$granted",
+        )
+        return granted
     }
 
     private fun deviceOf(intent: Intent): BluetoothDevice? =

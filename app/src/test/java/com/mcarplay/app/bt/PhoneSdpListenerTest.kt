@@ -107,6 +107,14 @@ class PhoneSdpListenerTest {
         listener.start()
         listener.adapterUnavailable()
         assertFalse(listener.recover(oldToken))
+        val replacementState = listener.recoveryState()
+        assertFalse(
+            BluetoothListenerRecoveryPolicy.shouldReleaseLease(
+                attemptToken = oldToken,
+                currentRequestToken = replacementState.requestToken,
+                listenerRunning = replacementState.running,
+            ),
+        )
         assertTrue(listener.recover(listener.recoveryToken()!!))
         assertEquals(3, opened.size)
     }
@@ -183,6 +191,9 @@ class PhoneSdpListenerTest {
         }
         assertEquals(4, attempts)
         assertNull(registration.recoveryToken())
+        val exhaustedState = registration.recoveryState()
+        assertEquals(token, exhaustedState.requestToken)
+        assertFalse(exhaustedState.running)
         assertFalse(registration.recover(token))
         assertEquals(4, attempts)
         registration.adapterUnavailable()

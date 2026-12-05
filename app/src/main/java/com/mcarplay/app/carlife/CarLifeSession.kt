@@ -65,6 +65,15 @@ class CarLifeSession(
     private val seenAudioKinds = java.util.Collections.synchronizedSet(mutableSetOf<Pair<CarLifeChannel, Int>>())
     private val unparsedAudio = java.util.concurrent.ConcurrentHashMap<CarLifeChannel, Long>()
     private val touchState = CarLifeTouchState()
+    private val carWithTheme = CarWithThemeSupport.inspect(application)
+    private val carWithThemeSupported = CarWithThemeSupport.supports(carWithTheme.versionCode)
+    private val unsupportedThemeLogged = AtomicBoolean(false)
+    private val nightModeRelay =
+        CarLifeNightModeRelay(
+            ready = { stateMachine.state == CarLifeStateMachine.State.VIDEO_RUNNING },
+            send = { night -> sendCommand(CarLifeProtocol.HU_THEME_CHANGE, CarLifeProtocol.themeChangePayload(night)) },
+            log = log,
+        )
 
     @Volatile
     private var endReported = false
@@ -221,6 +230,22 @@ class CarLifeSession(
             CarLifeProtocol.VIDEO_ENCODER_RESET,
             ByteArray(0),
         )
+    }
+
+    /**
+     * 把接收端当前日夜模式同步给 CarWith。发送可能推迟到 VIDEO_RUNNING；重复值不会重复写。
+     * 返回 false 只表示当前 CarWith 明确不支持该广播，不代表接收端信号无效。
+     */
+    fun setNightMode(night: Boolean): Boolean {
+        if (carWithThemeSupported == false) {
+            if (unsupportedThemeLogged.compareAndSet(false, true)) {
+                val version = carWithTheme.versionName ?: carWithTheme.versionCode?.toString() ?: "未知版本"
+                log("CARLIFE: CarWith $version 无日夜间主题入口，保持原状")
+            }
+            return false
+        }
+        nightModeRelay.observe(night)
+        return true
     }
 
     fun videoInfo(): String = "${videoWidth}x$videoHeight"
@@ -429,6 +454,7 @@ class CarLifeSession(
                         "，CarWith 实际返回 ${format.width}x${format.height}@${format.fps}——$outcome",
                 )
             }
+            nightModeRelay.onVideoReady()
         }
     }
 

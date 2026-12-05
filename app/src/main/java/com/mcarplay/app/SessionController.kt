@@ -4,8 +4,10 @@ import android.content.Context
 import android.net.Network
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.Surface
 import androidx.annotation.StringRes
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.AirPlayNightMode
 import com.mcarplay.app.airplay.DisplaySurfaceReport
 import com.mcarplay.app.airplay.ExplicitStartClaimRetryTracker
 import com.mcarplay.app.airplay.ExplicitStartScreenClaim
@@ -39,10 +41,13 @@ import com.mcarplay.app.audio.AudioTuning
 import com.mcarplay.app.audio.CarLifeAudioBridge
 import com.mcarplay.app.audio.Mib3LinkWatchdog
 import com.mcarplay.app.bt.AutoConnectPrefs
+import com.mcarplay.app.bt.AutoConnectRequests
 import com.mcarplay.app.bt.AutoReconnectGuard
 import com.mcarplay.app.bt.BluetoothDiagnostics
+import com.mcarplay.app.bt.BluetoothListenerStartPolicy
 import com.mcarplay.app.bt.BtProfiles
 import com.mcarplay.app.bt.BtSessionGate
+import com.mcarplay.app.bt.DashboardA2dpGuard
 import com.mcarplay.app.bt.Iap2BluetoothClient
 import com.mcarplay.app.bt.Iap2BluetoothServer
 import com.mcarplay.app.bt.TargetDevicePrefs
@@ -52,7 +57,6 @@ import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
-import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
@@ -60,15 +64,15 @@ import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.compat.ScreenReturnPolicy
 import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.compat.VehiclePresetRuntime
+import com.mcarplay.app.diagnostics.AutoConnectTraceResult
+import com.mcarplay.app.diagnostics.AutoConnectTraceStage
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.diagnostics.ConnectionStage
-import com.mcarplay.app.diagnostics.ConnectionStagePolicy
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.DiagnosticRedactor
 import com.mcarplay.app.diagnostics.StreamEnvironment
 import com.mcarplay.app.i18n.AppLanguage
-import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.WifiCredentialCache
@@ -100,35 +104,59 @@ import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ScreenLockMonitor
 import com.mcarplay.app.service.ScreenPowerController
 import com.mcarplay.app.service.StreamingWifiLock
+import com.mcarplay.app.session.Attempt
+import com.mcarplay.app.session.AttemptClientPort
+import com.mcarplay.app.session.AttemptEventCarLife
+import com.mcarplay.app.session.AttemptEventDashboard
+import com.mcarplay.app.session.AttemptEventWiring
+import com.mcarplay.app.session.AttemptInput
+import com.mcarplay.app.session.AttemptJoinPort
+import com.mcarplay.app.session.AttemptLifecyclePort
+import com.mcarplay.app.session.AttemptMediaStartup
+import com.mcarplay.app.session.AttemptMediaStartupPort
+import com.mcarplay.app.session.AttemptNetworkPort
+import com.mcarplay.app.session.AttemptOutput
 import com.mcarplay.app.session.AttemptRegistry
+import com.mcarplay.app.session.AttemptRunFacts
+import com.mcarplay.app.session.AttemptRunner
 import com.mcarplay.app.session.AttemptScope
+import com.mcarplay.app.session.AttemptScreenPlanFactory
+import com.mcarplay.app.session.AttemptScreenPlanPort
+import com.mcarplay.app.session.BluetoothDetachRequests
+import com.mcarplay.app.session.BuiltScreenPlan
 import com.mcarplay.app.session.CarLifeStreamPorts
-import com.mcarplay.app.session.DualCheckAttemptScope
+import com.mcarplay.app.session.ConnectionSession
+import com.mcarplay.app.session.CurrentClientSlot
+import com.mcarplay.app.session.DashboardScreenRecovery
 import com.mcarplay.app.session.EventCommandRouter
-import com.mcarplay.app.session.LegacyAttemptScope
 import com.mcarplay.app.session.LegacySessionUiPort
+import com.mcarplay.app.session.PairingPreferences
+import com.mcarplay.app.session.PreparedAttempt
 import com.mcarplay.app.session.RealAttemptScope
 import com.mcarplay.app.session.ScreenRecoveryPort
 import com.mcarplay.app.session.ScreenRecoveryResult
-import com.mcarplay.app.session.ScreenSenderHooks
 import com.mcarplay.app.session.ScreenSenderPlan
 import com.mcarplay.app.session.SessionCancelSignal
 import com.mcarplay.app.session.SessionLog
 import com.mcarplay.app.session.SessionUiPort
 import com.mcarplay.app.session.StreamPipeline
-import com.mcarplay.app.session.attemptHandoffCancelled
+import com.mcarplay.app.settings.DashboardMaps
 import com.mcarplay.app.settings.DisplayPrefs
 import com.mcarplay.app.settings.InternetNetwork
 import com.mcarplay.app.settings.InternetNetworkPolicy
 import com.mcarplay.app.settings.InternetNetworkPrefs
 import com.mcarplay.app.settings.MediaPrefs
 import com.mcarplay.app.settings.ProjectionInternetStatus
+import com.mcarplay.app.settings.VideoSource
+import com.mcarplay.app.settings.VideoSourcePrefs
+import com.mcarplay.app.shizuku.CarInputClient
 import com.mcarplay.app.shizuku.Shell
 import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.ui.ScreenDimmer
+import com.mcarplay.app.ui.car.DashboardProjection
+import com.mcarplay.app.usb.UsbMediaEndpoint
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
-import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -493,6 +521,7 @@ object SessionController {
     }
 
     private fun routeCarNavigationKey(keyCode: Int) {
+        if (dashboardProjection.get()?.key(keyCode) == true) return
         val name = HidNavigation.nameOf(keyCode)
         val hardKey = CarLifeProtocol.navigationHardKeyFor(keyCode)
         if (hardKey == null) {
@@ -655,11 +684,48 @@ object SessionController {
     @Volatile
     var currentClient: AirPlayClient? = null
 
+    private val currentClientSlot =
+        object : CurrentClientSlot {
+            override var current: AirPlayClient?
+                get() = currentClient
+                set(value) {
+                    currentClient = value
+                }
+        }
+
     /** Phase 2g：正式 CarLife 源、租约、输出去向、发送端槽与主屏流重建的编排组件。 */
     private val streamPipeline = createStreamPipeline()
 
     private val currentCarLifeSession: CarLifeSession?
         get() = streamPipeline.currentFormalSession()
+
+    @Volatile
+    private var sessionVideoSource = VideoSource.CAR_WITH
+
+    private val dashboardProjection = AtomicReference<DashboardProjection?>()
+
+    internal fun dashboardFor(displayId: Int): DashboardProjection? = dashboardProjection.get()?.takeIf { it.ownsDisplay(displayId) }
+
+    internal fun dashboardDisplayIds(): Set<Int> = dashboardProjection.get()?.displayIds().orEmpty()
+
+    @Synchronized
+    internal fun returnDashboardToCar(source: DashboardProjection): Boolean {
+        val client = currentClient ?: return false
+        if (dashboardProjection.get() !== source || connectCancelled || !client.sessionActive) return false
+        val note = client.modes.onUserReturnedToCar()
+        enqueueModesAssert(client, "自绘 UI 返回车机（→ $note）", requestKeyFrame = false)
+        return true
+    }
+
+    @Synchronized
+    internal fun selectVideoSource(
+        context: Context,
+        source: VideoSource,
+    ): Boolean {
+        if (isSessionRunning() || sessionStarting.get() || isDisconnecting()) return false
+        VideoSourcePrefs.set(context, source)
+        return true
+    }
 
     private fun createStreamPipeline(): StreamPipeline =
         StreamPipeline(
@@ -813,6 +879,11 @@ object SessionController {
     @Volatile
     var audioEnabledForSession: Boolean = false
 
+    /** 接收端最近一次明确提供的日夜模式；新连接清空，避免把上一台车机的状态带到下一台。 */
+    @Volatile
+    private var receiverNightMode: Boolean? = null
+    private val receiverNightModeLock = Any()
+
     /**
      * 「开启声音（兼容档）」：候选里把非 media 档（compatibility 等）排前面。
      * 2026-10-19 Honda HFT 实测——media 档只声明 44.1k，该车机音频通路只吃得下 48k，
@@ -840,6 +911,22 @@ object SessionController {
 
     /** 维护当前活跃轮次与 client -> scope 绑定（Phase 3a 并行双判前置缝，零行为变化）。 */
     private val attemptRegistry = AttemptRegistry()
+
+    /** Phase 4a-1a：两个非终态 BT 拆链请求；终态 DisconnectLive 仍直接走原 helper。 */
+    private val bluetoothDetachRequests =
+        object : BluetoothDetachRequests {
+            override fun retireBluetoothForPairingRetry() = this@SessionController.detachActiveBtSessions(eaStopReason = null)
+
+            override fun dropBluetoothAfterEndpointTimeout() = this@SessionController.detachActiveBtSessions(eaStopReason = "空端点等待超时")
+        }
+
+    /** Phase 4a-1b：代理现有 scope、交接、client 槽与具名 BT 请求，不新增生命周期状态。 */
+    private val connectionSession = ConnectionSession(attemptRegistry, handoffOwnership, currentClientSlot, bluetoothDetachRequests)
+
+    /** Phase 4a-2b：单轮事件通道装配、屏幕发送计划工厂与媒体启动编排器。 */
+    private val attemptEventWiring = AttemptEventWiring()
+    private val attemptScreenPlanFactory = AttemptScreenPlanFactory(environmentSampleMs = ENVIRONMENT_SAMPLE_MS)
+    private val attemptMediaStartup = AttemptMediaStartup()
 
     /** 会话级（跨轮次）取消信号：只由终态 disconnect 置位，新一轮 startConnection 换发新代次。 */
     private val sessionCancelSignal = SessionCancelSignal()
@@ -953,6 +1040,20 @@ object SessionController {
      * 对象身份同时是等待任务的令牌：被替换或清空即表示该等待已失效。
      */
     private val pendingStartSessionEndpoint = AtomicReference<PendingCarPlayEndpoint?>(null)
+
+    /** USB NCM media session owned by the experimental wired entry. */
+    @Volatile
+    private var usbMediaEndpoint: UsbMediaEndpoint? = null
+
+    @Volatile
+    private var usbMediaCleanup: (() -> Unit)? = null
+
+    @Volatile
+    private var usbMediaStartedCallback: (() -> Unit)? = null
+
+    internal fun isUsbMediaBenchConnected(): Boolean = usbMediaEndpoint != null
+
+    internal fun hasUsbMediaCleanup(): Boolean = usbMediaCleanup != null
 
     /** 主界面最近一次被盖住的时刻（uptimeMillis）；null = 主界面在前台或尚未显示。 */
     @Volatile
@@ -1341,6 +1442,12 @@ object SessionController {
                         appendLog("IAPLINK: 本条蓝牙会话链路代际 → $g（随端点传递到 AirPlay）")
                     },
                     targetProvider = targetProvider,
+                    onPreempted = {
+                        appendLog("SESSION: 正式版 mcarplay 已接管蓝牙监听——当前调试实例停止连接，避免回连被错误目标拒绝")
+                        disconnect(context, DiagnosticCode.SUPERSEDED)
+                        ui.phase(t(R.string.sc_bt_listener_conflict))
+                        ui.hint { t(R.string.sc_bt_listener_conflict_hint) }
+                    },
                     diagnostics = bluetoothDiagnostics,
                 )
             bluetoothClient =
@@ -1412,6 +1519,98 @@ object SessionController {
             bluetoothServer?.isRunning == true ||
             bluetoothClient?.isRunning == true
 
+    /** Root has already prepared the NCM interface and route. This method starts only the shared media session. */
+    @Synchronized
+    internal fun startUsbMediaBench(
+        context: Context,
+        endpoint: UsbMediaEndpoint,
+        audioEnabled: Boolean = true,
+        cleanup: (() -> Unit)? = null,
+        onMediaStarted: (() -> Unit)? = null,
+    ) {
+        ensure(context)
+        check(!isSessionRunning() && !sessionStarting.get() && runningDiagnosticCarLifeSession == null) {
+            "请先停止现有连接或自检"
+        }
+        check(usbMediaEndpoint == null) { "USB 有线会话已在运行" }
+
+        wifiConnector?.release()
+        ctrlAdvertiser?.stop()
+        endpointBrowser?.stop()
+        val diagnosticAttempt = ConnectionDiagnostics.begin("usb_ncm_media_bench")
+        try {
+            ReceiverDetectionRuntime.connectionStarted(diagnosticAttempt)
+            CarPlayService.start(context)
+        } catch (error: Exception) {
+            ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.SETUP_FAILED, true, error.message.orEmpty())
+            ReceiverDetectionRuntime.stop(DiagnosticCode.SETUP_FAILED.name, cancelled = false)
+            throw error
+        }
+        usbMediaEndpoint = endpoint
+        usbMediaCleanup = cleanup
+        usbMediaStartedCallback = onMediaStarted
+        audioEnabledForSession = audioEnabled
+        appendLog(
+            "USB-BENCH: ${endpoint.interfaceName} scope=${endpoint.scopeId ?: "auto"} " +
+                "addresses=${endpoint.addresses} audio=$audioEnabled；仅为 USB NCM 台架媒体连接",
+        )
+        sessionStarting.set(true)
+
+        Bg.run("usb-media-ready") {
+            try {
+                val deadline = SystemClock.uptimeMillis() + 10_000L
+                while (usbMediaEndpoint === endpoint) {
+                    if (runCatching { endpoint.requireActiveInterface() }.isSuccess) {
+                        val admitted =
+                            synchronized(this) {
+                                if (usbMediaEndpoint !== endpoint) {
+                                    false
+                                } else {
+                                    sessionStarting.set(false)
+                                    onCarPlayEndpoint(
+                                        endpoint.receiver,
+                                        "USB NCM 实验入口",
+                                        usb = endpoint,
+                                        claimLease = null,
+                                    )
+                                }
+                            }
+                        if (!admitted && usbMediaEndpoint === endpoint) {
+                            disconnect(context, DiagnosticCode.SETUP_FAILED)
+                        }
+                        return@run
+                    }
+                    check(SystemClock.uptimeMillis() < deadline) { "USB 网卡未就绪" }
+                    Thread.sleep(200L)
+                }
+            } catch (error: Exception) {
+                synchronized(this) {
+                    if (usbMediaEndpoint === endpoint) {
+                        appendLog("USB-BENCH: ${error.message ?: error.javaClass.simpleName}")
+                        disconnect(context, DiagnosticCode.SETUP_FAILED)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Ends the experimental USB media session and restores the root-managed USB gadget. */
+    private fun finishUsbMediaBench(
+        endpoint: UsbMediaEndpoint,
+        reason: DiagnosticCode,
+    ) {
+        val context = appContext ?: return
+        Bg.run("usb-media-finish") {
+            synchronized(this) {
+                if (usbMediaEndpoint !== endpoint) return@run
+                appendLog("USB-BENCH: 会话结束（${reason.name}），正在恢复 Android USB")
+                disconnect(context, reason)
+            }
+        }
+    }
+
+    private fun finishUsbMediaJoinFailure(endpoint: UsbMediaEndpoint) = finishUsbMediaBench(endpoint, DiagnosticCode.WIFI_JOIN_FAILED)
+
     internal fun hasGenericReceiverIdentityWarning(selectedPeer: String?): Boolean =
         !connectCancelled &&
             (selectedPeer ?: activePeerAddress)?.equals(genericReceiverIdentityWarningPeer, ignoreCase = true) == true
@@ -1427,7 +1626,7 @@ object SessionController {
         val warning = identity != null && binding != null && CompatibilityPrefs.genericReceiverIdentityWarning(context, binding, identity)
         synchronized(this) {
             // 不让已取消或被替换的 SETUP 结果覆盖新一轮的提示。
-            if (connectCancelled || !realScope.isActive || attemptRegistry.activeScope() !== realScope) return
+            if (!realScope.isActive || attemptRegistry.activeScope() !== realScope) return
             genericReceiverIdentityWarningPeer = peerAddress.takeIf { warning }
         }
         if (warning) appendLog("AIRPLAY: 已识别的欧拉 03 返回 OEM MODEL / 0.0.1（车机界面可能无法切入）")
@@ -1524,28 +1723,83 @@ object SessionController {
         automatic: Boolean = false,
         /** 自动启动时可带的 ACL 对端地址；未选定目标车机时用它隔离熔断。 */
         automaticPeerAddress: String? = null,
-    ) {
-        if (automatic && AutoConnectPrefs.isManualStopCoolingDown(context)) {
-            appendLog("AUTO: 手动断开后的 30 秒冷却期——丢弃已排队的自动连接")
-            return
-        }
+        /** 延迟重试最终被取消/超时时通知调用方释放空闲服务；真正启动时不会调用。 */
+        onDeferredStartAbandoned: (() -> Unit)? = null,
+    ): Boolean {
         if (automatic) {
+            if (!AutoConnectPrefs.enabled(context)) {
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.SESSION_START,
+                    result = AutoConnectTraceResult.REJECTED,
+                    requestId = AutoConnectRequests.active()?.id,
+                    detail = "auto_connect_disabled",
+                )
+                appendLog("AUTO: 上车自动连接已关闭——丢弃已排队的自动连接")
+                return false
+            }
+            // 会话已建立时，ACL 回连可能只是同一轮的网络交接/重试。即使用户在会话期间
+            // 切换过开关，只要现在已重新开启，也不要用已作废的请求号拆掉现有监听。
+            if (!AutoConnectRequests.isActiveForPeer(automaticPeerAddress) && !isSessionRunning()) {
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.SESSION_START,
+                    result = AutoConnectTraceResult.REJECTED,
+                    requestId = null,
+                    detail = "request_cancelled",
+                )
+                appendLog("AUTO: 自动启动请求已取消——丢弃已排队的自动连接")
+                return false
+            }
+            if (AutoConnectPrefs.isManualStopCoolingDown(context)) {
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.SESSION_START,
+                    result = AutoConnectTraceResult.REJECTED,
+                    requestId = AutoConnectRequests.active()?.id,
+                    detail = "manual_stop_cooldown",
+                )
+                appendLog("AUTO: 手动断开后的 30 秒冷却期——丢弃已排队的自动连接")
+                return false
+            }
             val peer = automaticPeerAddress ?: TargetDevicePrefs.get(context)?.address
             reconnectAttribution.block(peer)?.let { block ->
                 appendLog(
                     "AUTO: 连续 ${block.failures} 次会话在出画前被车机断开——暂停自动重连 ${block.remainingSeconds} 秒" +
                         "（可在 App 内手动连接）",
                 )
-                return
+                return false
+            }
+        } else {
+            AutoConnectRequests.cancelAll()?.let { cancelled ->
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.CANCEL,
+                    result = AutoConnectTraceResult.CANCELLED,
+                    requestId = cancelled.id,
+                    detail = "manual_start",
+                )
+                appendLog("AUTO: 用户手动连接——取消待执行的自动启动")
             }
         }
         val waitingForTeardown =
             teardownCoordination.deferStartIfStopping(
-                retryOriginalEntry = { startConnection(context, automatic, automaticPeerAddress) },
-                logTimeout = { appendLog("SESSION: 上一轮链路清理尚未结束，本次连接不启动") },
+                retryOriginalEntry = {
+                    val started =
+                        startConnection(
+                            context = context,
+                            automatic = automatic,
+                            automaticPeerAddress = automaticPeerAddress,
+                            onDeferredStartAbandoned = onDeferredStartAbandoned,
+                        )
+                    if (automatic && !started) onDeferredStartAbandoned?.invoke()
+                },
+                logTimeout = {
+                    appendLog("SESSION: 上一轮链路清理尚未结束，本次连接不启动")
+                    if (automatic) onDeferredStartAbandoned?.invoke()
+                },
+                onAbandoned = {
+                    if (automatic) onDeferredStartAbandoned?.invoke()
+                },
             )
         if (waitingForTeardown) {
-            return
+            return true
         }
         if (!automatic) {
             AutoConnectPrefs.clearManualStop(context)
@@ -1555,16 +1809,35 @@ object SessionController {
         val alreadyRunning = isSessionRunning()
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
         if (!alreadyRunning) {
+            val selectedSource = VideoSourcePrefs.get(context)
+            if (selectedSource == VideoSource.DASHBOARD) {
+                if (ShizukuGate.state(context) != ShizukuGate.State.READY) {
+                    appendLog("DASHBOARD: Shizuku 尚未就绪")
+                    ui.hint { t(R.string.car_dashboard_unavailable) }
+                    return false
+                }
+                CarInputClient.ensure(context)
+            }
+            sessionVideoSource = selectedSource
             sessionInternetNetwork = InternetNetworkPrefs.get(context)
             // 新一轮从已知对端起步；手动连接不沿用上一台车机的地址，避免失败记到别人头上。
             val selected = TargetDevicePrefs.get(context)?.address
             activePeerAddress = if (automatic) automaticPeerAddress ?: selected else selected
+            synchronized(receiverNightModeLock) { receiverNightMode = null }
         }
         val diagnosticAttempt =
             ConnectionDiagnostics.timeline.bluetoothStarted(
                 if (automatic) "auto_start" else "user_start",
                 alreadyRunning,
             )
+        if (automatic && !alreadyRunning) {
+            ConnectionDiagnostics.autoConnect(
+                stage = AutoConnectTraceStage.SESSION_START,
+                result = AutoConnectTraceResult.STARTED,
+                requestId = AutoConnectRequests.active()?.id,
+                attempt = diagnosticAttempt,
+            )
+        }
         val ordinaryContinuation =
             automatic &&
                 automaticStartContinuesManualTrip(
@@ -1643,8 +1916,35 @@ object SessionController {
         Bg.run("ctrl-publish") { ctrlAdvertiser?.start() }
         // 真车路径：手机主动连车机（SDP …caff 配件服务）
         // 测试台路径：监听手机侧 iPhone UUID，等 DiPlay/xcertplay 回连
-        bluetoothClient?.start()
-        bluetoothServer?.start()
+        val listenerGeneration = bluetoothServer?.listenerGeneration()
+        Bg.run("bt-start") {
+            fun cancelled(): Boolean =
+                BluetoothListenerStartPolicy.shouldAbort(
+                    connectCancelled = synchronized(this@SessionController) { connectCancelled },
+                    preemptionInProgress = bluetoothServer?.isPreemptionInProgress() == true,
+                )
+
+            if (cancelled()) return@run
+            val listenerStart = bluetoothServer?.start(listenerGeneration)
+            if (cancelled()) {
+                bluetoothServer?.stop()
+                return@run
+            }
+            if (listenerStart == Iap2BluetoothServer.StartResult.STALE_START) return@run
+            if (listenerStart == Iap2BluetoothServer.StartResult.BLOCKED_BY_OTHER_INSTANCE) {
+                appendLog("SESSION: 检测到另一个 mcarplay 正在使用蓝牙监听——本实例停止，避免两个版本争抢车机回连")
+                bluetoothClient?.stop()
+                disconnect(context, DiagnosticCode.SUPERSEDED)
+                ui.phase(t(R.string.sc_bt_listener_conflict))
+                ui.hint { t(R.string.sc_bt_listener_conflict_hint) }
+                return@run
+            }
+            if (!cancelled()) bluetoothClient?.start()
+            if (cancelled()) {
+                bluetoothClient?.stop()
+                bluetoothServer?.stop()
+            }
+        }
         // 诊断（奥迪实测：手机与车机「蓝牙已连接」时车机不开放 CarPlay）：
         // 连之前把目标设备的蓝牙配置文件状态打出来，失败时一眼看出是不是这个原因。
         Bg.run("bt-profile-diag") {
@@ -1655,6 +1955,7 @@ object SessionController {
                     (connected.takeIf { it.isNotEmpty() }?.joinToString("/") ?: "未连接"),
             )
         }
+        return true
     }
 
     /**
@@ -1670,6 +1971,16 @@ object SessionController {
         reason: DiagnosticCode = DiagnosticCode.USER_STOP,
         preserveDetection: Boolean = false,
     ) {
+        if (reason == DiagnosticCode.USER_STOP) {
+            AutoConnectRequests.cancelAll()?.let { cancelled ->
+                ConnectionDiagnostics.autoConnect(
+                    stage = AutoConnectTraceStage.CANCEL,
+                    result = AutoConnectTraceResult.CANCELLED,
+                    requestId = cancelled.id,
+                    detail = "manual_stop",
+                )
+            }
+        }
         // 先原子关闭交接入口并释放所有权，再置取消标志；否则端点线程可能在
         // “看到 disconnectCompletion=null” 后重新 begin 并清掉 connectCancelled。
         handoffOwnership.blockNewHandoffs()
@@ -1694,6 +2005,7 @@ object SessionController {
         val retiringWifi = wifiConnector
         val retiringVideo = videoSender
         val hadProjection = CarPlayService.mediaProjection != null
+        val usbCleanup = usbMediaCleanup
         try {
             ConnectionDiagnostics.finishCurrent(reason, false)
             recordAutoReconnectOutcome(autoAttempt, reason)
@@ -1705,6 +2017,12 @@ object SessionController {
             attemptRegistry.supersedeAll()
             pendingEndpointUpdate.clear()
             pendingStartSessionEndpoint.set(null)
+            usbMediaEndpoint = null
+            usbMediaCleanup = null
+            usbMediaStartedCallback = null
+            // An interface waiter may still be polling. Release the shared start gate here so it
+            // exits without being able to reopen a session after this disconnect.
+            sessionStarting.set(false)
             retireSession(closeClient = false, preserveScreenSocket = true)
             BtSessionGate.sessionActive = true
             // BT 控制会话只在这里（用户终态）退役，socket close 让保活读循环立刻退出：
@@ -1725,6 +2043,7 @@ object SessionController {
                     stopCapturedVideo = { retiringVideo?.stop() },
                     releaseCapturedWifi = { retiringWifi?.release() },
                     completed = completed,
+                    cleanupUsbMedia = usbCleanup,
                 ),
                 disconnectLive,
             )
@@ -1736,6 +2055,23 @@ object SessionController {
             appendLog("已${endAction}并停止保活服务（常亮已恢复）；投屏授权已随服务停止失效，下次连接如需声音请重新申请")
         } else {
             appendLog("已${endAction}并停止保活服务（常亮已恢复）")
+        }
+    }
+
+    /**
+     * 设置面板关闭「上车自动连接」时调用：作废尚未进入会话的自动启动。
+     * 已建立的会话不在这里拆除，避免用户在设置页切换选项时直接中断正在使用的车机画面。
+     */
+    fun onAutoConnectDisabled() {
+        val cancelled = AutoConnectRequests.cancelAll()
+        ConnectionDiagnostics.autoConnect(
+            stage = AutoConnectTraceStage.CANCEL,
+            result = AutoConnectTraceResult.CANCELLED,
+            requestId = cancelled?.id,
+            detail = "auto_connect_disabled",
+        )
+        if (cancelled != null) {
+            appendLog("AUTO: 上车自动连接已关闭——取消待执行的自动启动")
         }
     }
 
@@ -1825,11 +2161,12 @@ object SessionController {
         address: String? = activePeerAddress,
     ): Boolean = reconnectAttribution.record(attempt, code, address)
 
-    /** 首页展示用薄 facade；Context 与墙钟都由调用方显式传入。 */
+    /** 首页展示用薄 facade；已知目标只查询该接收端，空地址才回退到任意活动熔断。 */
     internal fun activeReconnectBlock(
         context: Context,
+        targetAddress: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-    ): AutoReconnectGuard.Block? = reconnectAttribution.activeBlock(context, nowMs)
+    ): AutoReconnectGuard.Block? = reconnectAttribution.blockForTarget(context, targetAddress, nowMs)
 
     /** 手动清空自动重连熔断的薄 facade。 */
     internal fun clearReconnectGuard(context: Context) {
@@ -1845,13 +2182,15 @@ object SessionController {
             log = ::appendLog,
         )
 
-    /** 「导航时音乐音量」在会话中调整：交给正在运行的 CarWith 原生音频桥（没有则下次连接生效）。 */
+    /** 「导航时音乐音量」在会话中调整：交给当前音频源。 */
     fun applyDuckDb(duckDb: Int) {
         nativeAudioBridge?.setDuckDb(duckDb.toFloat())
+        audioSender?.setNavigationDuckDb(duckDb.toFloat())
     }
 
     fun applyMusicAttenuationDb(db: Int) {
         nativeAudioBridge?.setMusicAttenuationDb(db.toFloat())
+        audioSender?.setMusicAttenuationDb(db.toFloat())
     }
 
     /**
@@ -1943,6 +2282,10 @@ object SessionController {
 
                 override fun quiesceSender(sender: VideoSender) {
                     sender.quiesceForOrderlyStop()
+                }
+
+                override fun closeDashboard() {
+                    dashboardProjection.getAndSet(null)?.close()
                 }
 
                 override fun releaseWifiLock() {
@@ -2112,7 +2455,14 @@ object SessionController {
     /** 会话已建立且投影就绪、但音频尚未启动时，动态补启（投影授权晚于连接的场景）。 */
     @Synchronized
     fun maybeStartAudioNow(context: Context) {
-        audioChannelStarter.maybeStartAudioNow(context)
+        if (audioChannelStarter.maybeStartAudioNow(context)) {
+            val carLife = currentCarLifeSession ?: return
+            val scope = attemptRegistry.activeScope() ?: return
+            val ctx = appContext ?: return
+            if (!MediaPrefs.autoPlayOnConnect(ctx)) return
+            appendLog("AUTO-PLAY: 中途开启声音——等待音频桥就绪后补做自动起播")
+            armAutoPlayBehavior(carLife, scope)
+        }
     }
 
     /** 启动音频并在成功后补 RECORD；连接、动态补启和仲裁重试三条入口共用。 */
@@ -2665,6 +3015,11 @@ object SessionController {
 
                     override fun isStopping(client: AirPlayClient) = client.sessionStopping
 
+                    override fun onMediaActive(
+                        client: AirPlayClient,
+                        generation: Long,
+                    ) = client.recordMediaStreamActive(expectedEpoch = generation, clearSuspended = false)
+
                     override fun receiverIdentity(client: AirPlayClient) = client.receiverIdentity()
 
                     override fun candidates(
@@ -2700,7 +3055,8 @@ object SessionController {
                 object : AudioSourcePort<Context, android.media.projection.MediaProjection, AudioSender, CarLifeAudioBridge> {
                     override fun projection() = CarPlayService.mediaProjection
 
-                    override fun nativeAvailable(context: Context) = CarLifeLauncher.isAvailable(context)
+                    override fun nativeAvailable(context: Context) =
+                        sessionVideoSource == VideoSource.CAR_WITH && CarLifeLauncher.isAvailable(context)
 
                     override fun applicationContext(context: Context): Context = context.applicationContext
 
@@ -2711,8 +3067,11 @@ object SessionController {
                         context: Context,
                         log: (String) -> Unit,
                         onPacketSent: () -> Unit,
-                    ): AudioSender =
-                        AudioSender(
+                    ): AudioSender {
+                        val dashboard = sessionVideoSource == VideoSource.DASHBOARD
+                        val peer = currentClient?.currentEndpoint?.peerAddress ?: activePeerAddress
+                        val guard = peer?.takeIf { dashboard }?.let { DashboardA2dpGuard(context, it, log) }
+                        return AudioSender(
                             host = spec.host,
                             dataPort = spec.dataPort,
                             streamKey = spec.streamKey,
@@ -2724,7 +3083,12 @@ object SessionController {
                             adtsFrames = spec.adtsFrames,
                             controlPort = spec.controlPort,
                             onPacketSent = onPacketSent,
+                            mapAudioUids = if (dashboard) DashboardMaps.installedUids(context) else intArrayOf(),
+                            navigationDucking = if (dashboard) AudioDuckingPrefs.config(context) else null,
+                            onCaptureStarting = guard?.let { it::start },
+                            onStopped = guard?.let { it::close },
                         )
+                    }
 
                     override fun createBridge(
                         sender: AudioSender,
@@ -2846,7 +3210,7 @@ object SessionController {
         vararg args: Any,
     ): String = appContext?.let { AppLanguage.localized(it).getString(id, *args) }.orEmpty()
 
-    private fun audioBaselineAllowed(): Boolean = appContext?.let(CompatibilityPrefs::audioBaseline) == true
+    private fun audioBaselineAllowed(): Boolean = usbMediaEndpoint != null || appContext?.let(CompatibilityPrefs::audioBaseline) == true
 
     /** 该车机上「所有可能用到的档位键」——用于判断是否已全部试穿。 */
     private fun audioCandidateKeys(identity: String): Set<String> = audioChannelStarter.audioCandidateKeys(identity)
@@ -3189,7 +3553,7 @@ object SessionController {
                     ">>> [$source] 空端点等待 ${PENDING_START_SESSION_WAIT_MS / 60_000} 分钟超时——" +
                         "车机未下发 0x4301。拆掉保活链路让重连循环接管，请导出日志反馈",
                 )
-                detachActiveBtSessions(eaStopReason = "空端点等待超时")
+                connectionSession.dropBluetoothAfterEndpointTimeout()
             }
         }
     }
@@ -3511,11 +3875,11 @@ object SessionController {
             synchronized(this) {
                 val ssid = boundCarSsid ?: return
                 val ended = endedScreen ?: return
-                if (connectCancelled ||
+                val activeScope = attemptRegistry.scopeForClient(client)
+                if (activeScope?.isActive != true ||
                     currentClient !== client ||
                     ended.client !== client ||
                     ctrlInviteEvidence !== invite ||
-                    !ReceiverDetectionRuntime.isCurrent(endpoint.observation) ||
                     SystemClock.uptimeMillis() - invite.receivedAtMillis !in 0..CTRL_INVITE_FRESH_MS ||
                     wifiConnector?.currentNetwork != network
                 ) {
@@ -3540,11 +3904,11 @@ object SessionController {
 
     private fun reconnectOnStreamingInvite(client: AirPlayClient) {
         val endpoint = client.currentEndpoint
-        if (connectCancelled ||
+        val activeScope = attemptRegistry.scopeForClient(client)
+        if (activeScope?.isActive != true ||
             currentClient !== client ||
             sessionStarting.get() ||
-            videoSender?.isRunning != true ||
-            !ReceiverDetectionRuntime.isCurrent(endpoint.observation)
+            videoSender?.isRunning != true
         ) {
             appendLog("CTRL: 推流中邀请重连——会话已更替或结束，放弃")
             return
@@ -3636,41 +4000,64 @@ object SessionController {
         fallback: Iap2SenderSession.CarPlayEndpoint,
     ): Iap2SenderSession.CarPlayEndpoint = EndpointResolver.preferEndpoint(late, fallback)
 
-    /**
-     * 初始 SETUP（带重连重试）。
-     *
-     * 已配对路径：配对循环刚连通过，SETUP 一次即可（失败就是真失败，交给降级/收尾）。
-     * 明文会话路径：车机的 AirPlay 端口可能要到「用户点车机图标」后才开，
-     * catplay 同样是「收到邀请才连」；这里在 [INITIAL_SETUP_WINDOW_MS] 内每 2s
-     * 重连一次并重试 SETUP，避免端口晚开 1~2 秒就整轮失败。
-     */
-    private fun runInitialSetup(
-        client: AirPlayClient,
-        plainSession: Boolean,
-        noPairing: Boolean,
-        scope: AttemptScope,
-    ): AirPlayClient.SetupInfo? {
-        val first = client.runSetup()
-        if (first != null || !plainSession) return first
-        val deadline = android.os.SystemClock.uptimeMillis() + INITIAL_SETUP_WINDOW_MS
-        var attempt = 1
-        while (android.os.SystemClock.uptimeMillis() < deadline && !connectCancelled) {
-            attempt++
-            appendLog("AIRPLAY: 明文 SETUP 第 ${attempt - 1} 次未通过——2s 后重连重试（车机 AirPlay 端口可能尚未开放）")
-            if (!scope.sleep(2_000L)) return null
-            if (connectCancelled) return null
-            client.close()
-            if (!client.reconnect(2_000)) continue
-            val retried = client.runSetup()
-            if (retried != null) {
-                appendLog("AIRPLAY: ✓ 明文 SETUP 在第 $attempt 次尝试成功")
-                return retried
+    private fun createAttemptClient(
+        attempt: Attempt,
+        effectiveEndpoint: Iap2SenderSession.CarPlayEndpoint,
+        onMilestone: (ConnectionMilestone, String) -> Unit,
+        usb: UsbMediaEndpoint? = null,
+    ): AirPlayClient =
+        AirPlayClient(
+            effectiveEndpoint,
+            log = { line -> appendLog(line) },
+            context = attempt.input.context.applicationContext,
+            // 链路代际：蓝牙侧 0x1D01 画像已判定（CLASSIC_MIB3/EVENT_LINK），
+            // AirPlay 阶段的 MIB3 布防据此分派 marker 策略（2026-10-23 分代重构）
+            linkGeneration = ReceiverProfile.linkGenerationOf(effectiveEndpoint.receiverSignals),
+            endpointRefresher =
+                if (usb == null) {
+                    { current -> enrichEndpointFromBrowser(current, attempt.input.source) }
+                } else {
+                    null
+                },
+            initialInfoRequest = ReceiverDetectionRuntime.infoRequest(effectiveEndpoint.observation),
+            detecting = ReceiverDetectionRuntime.collecting(effectiveEndpoint.observation),
+            explicitStartScreenClaim = attempt.input.claimLease,
+            retryTick =
+                if (usb == null) {
+                    { attemptNumber ->
+                        // 配对重试期间车机仍可能没探测到 ctrl（Bonjour 漏掉首次公告）：
+                        // 周期性强制重播一次，并把 mDNS 现状写进日志。
+                        ctrlAdvertiser?.ensureForNetwork(
+                            attempt.input.endpoint.ssid,
+                            force = true,
+                            network = wifiConnector?.currentNetwork,
+                        )
+                        val invites = ctrlAdvertiser?.inviteCount ?: 0
+                        val found = endpointBrowser?.awaitEndpoint(0)
+                        appendLog(
+                            "AIRPLAY: 重试 #$attemptNumber —— 已重新公告 ctrl；" +
+                                "车机邀请=$invites 次，mDNS _airplay._tcp=" +
+                                (found?.let { "${it.host?.hostAddress}:${it.port}" } ?: "未发现"),
+                        )
+                    }
+                } else {
+                    null
+                },
+        ).also { created ->
+            created.onControlChannelClosed = { retryBufferedInvite(created) }
+            created.onMilestone = onMilestone
+            // 车机媒体键（iAP2 0x6802 通路）：方向盘/面板的上一曲、下一曲。
+            // 放在这里而不是调用点，保证重连重建 client 时也挂得上。
+            created.onMediaKey = { keyCode -> routeCarMediaKey(keyCode, "iAP2 0x6802") }
+            // 旋钮/四向拨杆（iAP2 0x6802 通路）：转发 CarWith 硬按键。
+            created.onNavKey = { keyCode -> routeCarNavigationKey(keyCode) }
+            // MIB3 控制会话完成 → modesChanged 资源重申 burst（082446 定谳：
+            // 只在会话早期声明过一次的话，第二控制会话把车机资源仲裁重置，
+            // 车机全程健康却永不切 CarPlay 画面）。
+            created.onTunnelControlSessionComplete = {
+                scheduleModesReclaim(created)
             }
-            // 端口开了但 SETUP 仍被拒：TXT 判断可能错了，交给调用方的加密升级路径
-            if (!noPairing) return null
         }
-        return null
-    }
 
     /** BT 会话交接点：拿到 0x5703/0x4301 后两条路径流程一致——绑 WiFi → AirPlay 配对 → SETUP → 推流。 */
     private fun onCarPlayEndpoint(
@@ -3680,6 +4067,7 @@ object SessionController {
         verifiedCurrentNetwork: Network? = null,
         requireCurrentBinding: Boolean = false,
         claimLease: ExplicitStartScreenClaim.Lease? = claimLeaseForEndpoint(endpoint.observation),
+        usb: UsbMediaEndpoint? = null,
     ): Boolean {
         val explicitStartScreenClaimLease = claimLease
 
@@ -3699,16 +4087,23 @@ object SessionController {
         }
 
         // 熔断按实际发起本轮的控制链路对端隔离；未选定目标车机时也不会误拦其它车机。
-        val peerAddress = endpoint.peerAddress ?: TargetDevicePrefs.get(context)?.address
+        val peerAddress =
+            if (usb == null) {
+                endpoint.peerAddress ?: TargetDevicePrefs.get(context)?.address
+            } else {
+                null
+            }
 
         // 入口在构造 attempt scope 之前直查检测归属：过期端点不得触碰交接互斥。
-        if (!ReceiverDetectionRuntime.isCurrent(endpoint.observation)) {
-            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-            rejectPreAcquired()
-            return false
+        if (usb == null) {
+            if (!ReceiverDetectionRuntime.isCurrent(endpoint.observation)) {
+                explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
+                rejectPreAcquired()
+                return false
+            }
         }
         // 自动重连熔断中：车机回连的端点也忽略。手动连接会先清空熔断，不受影响。
-        if (reconnectAttribution.block(peerAddress) != null) {
+        if (usb == null && reconnectAttribution.block(peerAddress) != null) {
             appendLog(">>> [$source] 自动重连已暂停——忽略车机回连端点（手动连接可解除）")
             explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
             rejectPreAcquired()
@@ -3778,31 +4173,37 @@ object SessionController {
         activePeerAddress = peerAddress
 
         ReceiverDetectionRuntime.attach(endpoint.observation, diagnosticAttempt)
-        // Phase 3a 并行双判：权威返回值仍取自 LegacyAttemptScope，同步对照 RealAttemptScope 仅记分歧日志。
+        // Phase 3c：RealAttemptScope 直接成为轮次归属权威；检测 epoch/session 通过守卫活读折入 scope。
         val realScope =
             RealAttemptScope(
                 id = diagnosticAttempt,
                 observation = endpoint.observation,
+                isObservationCurrent = {
+                    if (usb == null) {
+                        ReceiverDetectionRuntime.isCurrent(endpoint.observation)
+                    } else {
+                        usbMediaEndpoint === usb
+                    }
+                },
             )
-        attemptRegistry.activate(realScope)
+        val attempt =
+            connectionSession.activateAttempt(
+                AttemptInput(
+                    context = context,
+                    endpoint = endpoint,
+                    source = source,
+                    peerAddress = peerAddress,
+                    verifiedCurrentNetwork = verifiedCurrentNetwork,
+                    requireCurrentBinding = requireCurrentBinding,
+                    claimLease = explicitStartScreenClaimLease,
+                ),
+                realScope,
+            )
         synchronized(this) {
             if (attemptRegistry.activeScope() === realScope) genericReceiverIdentityWarningPeer = null
         }
-        val scope: AttemptScope =
-            DualCheckAttemptScope(
-                legacy =
-                    LegacyAttemptScope(
-                        id = diagnosticAttempt,
-                        observation = endpoint.observation,
-                        cancelled = { connectCancelled },
-                        owns = { ReceiverDetectionRuntime.isCurrent(it) },
-                    ),
-                real = realScope,
-                onMismatch = ::appendLog,
-            )
+        val scope: AttemptScope = realScope
 
-        // 交接归属是独立于 isCurrent/isActive 的第二层判据，不能折进 scope。
-        fun handoffCancelled(): Boolean = attemptHandoffCancelled(scope) { handoffOwnership.owns(endpoint.observation) }
         ConnectionDiagnostics.timeline.note(
             diagnosticAttempt,
             "RECEIVER srcvers=${endpoint.sourceVersion} features=${endpoint.advertisedFeatures}",
@@ -3835,7 +4236,7 @@ object SessionController {
                     "检测到手机已连 WiFi 时会询问是否按车机热点继续",
             )
             ui.phase(t(R.string.sc_waiting_4301))
-            attemptRegistry.detachIfActive(realScope)
+            connectionSession.detachEmptyEndpointAttempt(attempt)
             releaseHandoff()
             watchForPendingStartSession(pending, source)
             return true
@@ -3911,929 +4312,209 @@ object SessionController {
             code: DiagnosticCode?,
             retry: Boolean = true,
         ): Boolean =
-            recoverWifiHandoffFailure(
-                recordFailure = {
-                    recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress) ||
-                        (retry && scope.isActive && reconnectAttribution.block(peerAddress) != null)
-                },
-                retryBluetooth = { retry && scope.isActive && retryAfterWifiHandoff(endpoint.observation, diagnosticAttempt) },
-                stop = {
-                    appContext?.let { app ->
-                        Bg.run("auto-reconnect-trip") { disconnect(app, code ?: DiagnosticCode.CONNECTION_INCOMPLETE) }
-                    }
-                },
-            )
-
-        // 先绑网络再解析端点：mDNS 组播跟随 bindProcessToNetwork 的网络，解析放前面
-        // 只会拿到旧网络的结果（此前靠 resolveEndpointHost 内部重试掩盖，白等数秒）。
-        // 绑定完成后再并行做三件事：ctrl 广播针对新网络重注册、后台发现 _airplay._tcp、
-        // 等车机 ctrl 邀请（车机已发现我们的权威信号）。
-        val continueWithNetwork: (Boolean) -> Unit = proceed@{ bound ->
-            if (!bound || handoffCancelled()) {
-                ConnectionDiagnostics.timeline.abandon(diagnosticAttempt, !scope.isActive, DiagnosticCode.WIFI_JOIN_FAILED)
-                val joinCode = ConnectionDiagnostics.timeline.snapshot()?.code
-                if (scope.isActive) {
-                    ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))
-                    appendLog(">>> [$source] 手机当前不在该热点——请到 设置>WLAN 加入 \"${endpoint.ssid}\" 后断开重连")
-                } else {
-                    appendLog(">>> [$source] 网络交接已被取消或蓝牙链路失效——结束本轮入网阶段")
-                }
-                if (recoverHandoff(joinCode)) {
-                    releaseHandoff()
-                    return@proceed
-                }
-                val late = completePendingOrRelease(endpoint, ::releaseHandoff)
-                if (late != null) {
-                    appendLog(">>> [$source] 网络交接失败时收到完整 0x4301——接替本轮连接")
-                    onCarPlayEndpoint(
-                        late.endpoint,
-                        "$source/交接失败晚到0x4301",
-                        ownershipPreAcquired = true,
-                        claimLease = late.claimLease,
-                    )
-                } else if (!explicitStartScreenClaim.isBluetoothRetryDeferred(explicitStartScreenClaimLease)) {
-                    explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-                }
-                return@proceed
+            if (usb != null) {
+                false
+            } else {
+                recoverWifiHandoffFailure(
+                    recordFailure = {
+                        recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress) ||
+                            (retry && scope.isActive && reconnectAttribution.block(peerAddress) != null)
+                    },
+                    retryBluetooth = { retry && scope.isActive && retryAfterWifiHandoff(endpoint.observation, diagnosticAttempt) },
+                    stop = {
+                        appContext?.let { app ->
+                            Bg.run("auto-reconnect-trip") { disconnect(app, code ?: DiagnosticCode.CONNECTION_INCOMPLETE) }
+                        }
+                    },
+                )
             }
-            ConnectionDiagnostics.timeline.milestone(diagnosticAttempt, ConnectionMilestone.WIFI_JOINED)
-            ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.DISCOVERY)
-            // 网络绑定完成：ctrl 广播重新注册（落到车机所在网络），同时开始后台 mDNS 发现。
-            // 两者都发生在等邀请期间，不额外占用时间。
-            if (!wifiHandoffGuard.runIfActive(::handoffCancelled) {
-                    ctrlAdvertiser?.ensureForNetwork(endpoint.ssid, force = true, network = wifiConnector?.currentNetwork)
-                    endpointBrowser?.restart()
-                }
-            ) {
-                releaseHandoff()
-                if (!explicitStartScreenClaim.isBluetoothRetryDeferred(explicitStartScreenClaimLease)) {
-                    explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-                }
-                return@proceed
+
+        fun reportJoinFailure() {
+            if (scope.isActive) {
+                ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))
+                appendLog(">>> [$source] 手机当前不在该热点——请到 设置>WLAN 加入 \"${endpoint.ssid}\" 后断开重连")
+            } else {
+                appendLog(">>> [$source] 网络交接已被取消或蓝牙链路失效——结束本轮入网阶段")
             }
-            // 0x4301 自带完整地址+端口 = 接收端已明确告知「连这里」，无需等邀请
-            // （DiPlay 测试台路径：本轮直接配对，省掉固定等待）。
-            // IPv6 也算地址：奥迪 4xxx 的 0x4301 常只给 fe80::（旧判据只看 IPv4，
-            // 会把这类端点当成「不完整」，白等 ctrl 邀请再退回网关兜底）。
-            val endpointSelfContained =
-                endpoint.airPlayPort > 0 && EndpointHosts.hasUsable(endpoint.ipAddresses)
-            val airPlayConnected = AtomicBoolean(false)
-            var inviteRetryScheduled = false
-            Bg.run("airplay-pairing") {
-                try {
-                    if (!scope.isActive) {
-                        appendLog("AIRPLAY: 用户已取消——中止配对")
-                        releaseHandoff()
-                        return@run
-                    }
-                    val endpointReady =
-                        if (endpointSelfContained) {
-                            appendLog(
-                                "AIRPLAY: 0x4301 端点完整（${endpoint.ipAddresses.firstOrNull()}:${endpoint.airPlayPort}）" +
-                                    "——直接配对，不等 ctrl 邀请",
-                            )
-                            true
-                        } else {
-                            // 等 ctrl 邀请（catplay CarPlayCtrlServer：邀请=车机已发现手机且
-                            // AirPlay 窗口已开，收到即刻连接）。此前是「固定睡 1.6s 赌它已到」，
-                            // 快的时候白等、慢的时候不够；改为事件驱动。
-                            awaitCtrlInvite(endpoint, CTRL_INVITE_WAIT_MS, ::handoffCancelled) { ms ->
-                                // 端口只暴露中性 sleeper；轮次取消返回 false 时用中断让解析器立即停下。
-                                if (!scope.sleep(ms)) throw InterruptedException("attempt cancelled")
-                            }
-                        }
-                    // 端点解析放在邀请之后：车机的 `_airplay._tcp` 常在受邀后才上线，
-                    // 且这一步最长 3s——必须在后台线程做，不能占住网络回调线程。
-                    val detachedWithoutInvite = !endpointReady && handoffOwnership.wifiDetached(endpoint.observation)
-                    var effectiveEndpoint = resolveEndpointHost(endpoint, source, allowGatewayFallback = !detachedWithoutInvite)
-                    // 交接流程起步期间车机补发的 0x4301（比 mDNS 合成更权威）在此并入。
-                    pendingEndpointUpdate.takeIf { it.endpoint.observation === endpoint.observation }?.let { late ->
-                        effectiveEndpoint = preferEndpoint(late.endpoint, effectiveEndpoint)
-                        appendLog(
-                            "AIRPLAY: 并入交接期间晚到的 0x4301 端点 → " +
-                                "${effectiveEndpoint.ipAddresses.firstOrNull()}:${effectiveEndpoint.airPlayPort}",
-                        )
-                        if (late.claimLease !== explicitStartScreenClaimLease) {
-                            explicitStartScreenClaim.cancel(late.claimLease)
-                        }
-                    }
-                    if (detachedWithoutInvite &&
-                        (
-                            effectiveEndpoint.portIsFallback ||
-                                effectiveEndpoint.airPlayPort <= 0 ||
-                                !EndpointHosts.hasUsable(effectiveEndpoint.ipAddresses)
-                        )
-                    ) {
-                        return@run
-                    }
-                    if (effectiveEndpoint.airPlayPort > 0 && EndpointHosts.hasUsable(effectiveEndpoint.ipAddresses)) {
-                        ConnectionDiagnostics.timeline.milestone(
-                            diagnosticAttempt,
-                            ConnectionMilestone.RECEIVER_RESOLVED,
-                            if (effectiveEndpoint.portIsFallback) "port=fallback" else "port=advertised",
-                        )
-                    }
-                    if (!scope.isActive) {
-                        appendLog("AIRPLAY: 用户已取消——中止配对")
-                        releaseHandoff()
-                        return@run
-                    }
+        }
 
-                    fun newClient() =
-                        AirPlayClient(
-                            effectiveEndpoint,
-                            log = { line -> appendLog(line) },
-                            context = context.applicationContext,
-                            // 链路代际：蓝牙侧 0x1D01 画像已判定（CLASSIC_MIB3/EVENT_LINK），
-                            // AirPlay 阶段的 MIB3 布防据此分派 marker 策略（2026-10-23 分代重构）
-                            linkGeneration = ReceiverProfile.linkGenerationOf(effectiveEndpoint.receiverSignals),
-                            endpointRefresher = { current -> enrichEndpointFromBrowser(current, source) },
-                            initialInfoRequest = ReceiverDetectionRuntime.infoRequest(effectiveEndpoint.observation),
-                            detecting = ReceiverDetectionRuntime.collecting(effectiveEndpoint.observation),
-                            explicitStartScreenClaim = explicitStartScreenClaimLease,
-                            retryTick = { attempt ->
-                                // 配对重试期间车机仍可能没探测到 ctrl（Bonjour 漏掉首次公告）：
-                                // 周期性强制重播一次，并把 mDNS 现状写进日志——否则排查时
-                                // 只看得到「端口未开」的重试刷屏，无法判断是车机没邀请还是
-                                // 地址不对（2026-10-19 奥迪 0.1.7 日志就缺这两条信息）。
-                                ctrlAdvertiser?.ensureForNetwork(
-                                    endpoint.ssid,
-                                    force = true,
-                                    network = wifiConnector?.currentNetwork,
-                                )
-                                val invites = ctrlAdvertiser?.inviteCount ?: 0
-                                val found = endpointBrowser?.awaitEndpoint(0)
-                                appendLog(
-                                    "AIRPLAY: 重试 #$attempt —— 已重新公告 ctrl；" +
-                                        "车机邀请=$invites 次，mDNS _airplay._tcp=" +
-                                        (found?.let { "${it.host?.hostAddress}:${it.port}" } ?: "未发现"),
-                                )
-                            },
-                        ).also { created ->
-                            created.onControlChannelClosed = { retryBufferedInvite(created) }
-                            created.onMilestone = { reached, detail ->
-                                if (reached == ConnectionMilestone.AIRPLAY_CONNECTED) {
-                                    airPlayConnected.set(true)
-                                    val current = ConnectionDiagnostics.timeline.snapshot()?.stage
-                                    if (ConnectionStagePolicy.shouldEnterPairing(current)) {
-                                        ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.PAIRING)
-                                    }
-                                }
-                                ConnectionDiagnostics.timeline.milestone(diagnosticAttempt, reached, detail)
-                            }
-                            // 车机媒体键（iAP2 0x6802 通路）：方向盘/面板的上一曲、下一曲。
-                            // 放在这里而不是调用点，保证重连重建 client 时也挂得上。
-                            created.onMediaKey = { keyCode -> routeCarMediaKey(keyCode, "iAP2 0x6802") }
-                            // 旋钮/四向拨杆（iAP2 0x6802 通路）：转发 CarWith 硬按键。
-                            created.onNavKey = { keyCode -> routeCarNavigationKey(keyCode) }
-                            // MIB3 控制会话完成 → modesChanged 资源重申 burst（082446 定谳：
-                            // 只在会话早期声明过一次的话，第二控制会话把车机资源仲裁重置，
-                            // 车机全程健康却永不切 CarPlay 画面）。
-                            created.onTunnelControlSessionComplete = {
-                                scheduleModesReclaim(created)
-                            }
-                        }
-                    if (scope.isCurrent) retireSession()
-                    // 会话静默降噪（2026-10-10）：从交接点起暂停其它接收端的出站连接探测
-                    // （典型：连着 DiPlay 测试台时不再噪音式探测 Audi）。会话结束/断开时解除。
-                    BtSessionGate.sessionActive = true
-                    // 第一阶段：保持 BT 在位直接配对 + SETUP（协议上正确的形态）
-                    ui.phase(t(R.string.sc_pairing))
-                    var client = newClient()
-                    if (!scope.isActive) {
-                        client.close()
-                        return@run
-                    }
-                    currentClient = client
-                    attemptRegistry.bindClient(client, realScope)
-                    drainPendingEndpoint(client)
-                    val compatibility = ReceiverCompatibility.describe(client.receiverCompatibility())
-                    appendLog(compatibility)
-                    ConnectionDiagnostics.timeline.note(diagnosticAttempt, compatibility)
-                    // pre-HomeKit 老车机（CarPlay 210.81 时代，奥迪 4xxx 固件）在
-                    // `_airplay._tcp` 里**不声明** HK_PAIRING_AND_ENCRYPT：它们只接受
-                    // 明文 SETUP（et=NONE）+ AES-CTR 屏幕流，走 pair-setup 必然失败。
-                    // catplay 的接收端分类 1 即此形态；旧实现会在这里空转 120s 配对窗口，
-                    // 用户看到的就是「连不上」。
-                    val noPairing = client.receiverCompatibility().pairingMode == ReceiverCompatibility.PairingMode.ADVERTISED_PLAIN
-                    var keys: PairVerifyClient.ControlKeys? =
-                        if (noPairing) {
-                            client.skipPairing("TXT features 未声明 HK_PAIRING_AND_ENCRYPT")
-                            client.reconnect()
-                            null
-                        } else {
-                            client.runPairing()
-                        }
-                    if (!scope.isActive) {
-                        if (scope.isCurrent) retireSession()
-                        appendLog("AIRPLAY: 用户已取消——中止配对")
-                        releaseHandoff()
-                        return@run
-                    }
-                    // 配对失败后的兜底路径（纯函数决策，真机抓包场景由 PairingFallbackTest 钉死）
-                    val fallbackAfterFirstRound =
-                        pairingFallback(
-                            keysEstablished = keys != null,
-                            noPairing = noPairing,
-                            pairSetupRejected = client.pairSetupRejected,
-                            pairingForbidden = client.pairingForbidden,
-                            attemptedPairing = client.attemptedPairing,
-                            pairingUnsupported = client.pairingUnsupported,
-                            policy = client.receiverCompatibility(),
-                        )
-                    if (fallbackAfterFirstRound.useBtRetireHack) {
-                        // 第二阶段（仅测试台 DiPlay）：复现「BT 控制已结束」状态再试一次。
-                        // 真车（Audi）绝不能断 BT——真无线 CarPlay 的 BT 控制通道全程保活，
-                        // 断开会让车机拆掉整轮 AirPlay 窗口（实车实测）。
-                        // pairingForbidden（任意段 403，含 verify/认证段——2026-10-21 真机
-                        // sysdiagnose 定谳：首连被 403 是车机固有状态，它 18~20s 后自动
-                        // 重邀、第二次即成）时同样禁用：断 BT 会让车机整栈重建、恰好错过
-                        // 即将到来的重邀窗口。
-                        // 门槛：仅当本轮真的连上过接收端 RTSP（attemptedPairing）才用此 hack；
-                        // 端点未解析（无 IP）/端口未开时绝不值得断 BT（2026-10-11 踩过：
-                        // mDNS 失败也触发 detach，白白拆掉车机窗口）。
-                        // 这里只模拟交接后的退役状态，不结束 EA 会话。
-                        detachActiveBtSessions(eaStopReason = null)
-                        client = newClient()
-                        if (!scope.isActive) {
-                            client.close()
-                            return@run
-                        }
-                        currentClient = client
-                        attemptRegistry.bindClient(client, realScope)
-                        drainPendingEndpoint(client)
-                        keys = client.runPairing()
-                        if (!scope.isActive) {
-                            if (scope.isCurrent) retireSession()
-                            appendLog("AIRPLAY: 用户已取消——中止配对")
-                            releaseHandoff()
-                            return@run
-                        }
-                    }
-                    // keys == null 时仍有合法路径：**catplay 的 et=NONE 明文会话**。
-                    //  - 接收端明确不支持配对（pre-HomeKit / TXT 无 HK_PAIRING_AND_ENCRYPT）；
-                    //  - 配对端点明确返回不支持。超时、连接复位或普通失败不构成明文依据。
-                    //  - 403（pairingForbidden）禁止降级：既可能是车机尚未就绪，
-                    //    也可能是软件接收端拒绝设备身份，不能从状态码推断明文能力。
-                    // hack 段可能已重跑拿到 keys：决策以重跑后的状态为准。
-                    val plainSession =
-                        pairingFallback(
-                            keysEstablished = keys != null,
-                            noPairing = noPairing,
-                            pairSetupRejected = client.pairSetupRejected,
-                            pairingForbidden = client.pairingForbidden,
-                            attemptedPairing = client.attemptedPairing,
-                            pairingUnsupported = client.pairingUnsupported,
-                            policy = client.receiverCompatibility(),
-                            allowPlainAfterFailure = appContext?.let(CompatibilityPrefs::plainFallback) == true,
-                        ).usePlainSession
-                    if (plainSession &&
-                        appContext?.let(CompatibilityPrefs::plainFallback) == true &&
-                        !client.pairingUnsupported &&
-                        client.receiverCompatibility().pairingMode != ReceiverCompatibility.PairingMode.ADVERTISED_PLAIN
-                    ) {
-                        appendLog("COMPAT: 用户开启「配对失败后尝试明文」，本轮按明文会话兜底")
-                    }
-                    if (plainSession) {
-                        ui.phase(t(R.string.sc_plain_session))
-                        appendLog(
-                            "AIRPLAY: 配对不可用（${if (client.pairingUnsupported) "接收端不支持" else "配对失败"}）" +
-                                "——改用 et=NONE 明文会话 + AES-CTR 屏幕流（catplay 接收端分类 1/2）",
-                        )
-                        // 配对循环结束时 socket 已关/状态机不可用：SETUP 前必须重连一次。
-                        // 失败不直接判死：车机 AirPlay 端口可能还没开，下面会按窗口重试。
-                        if (!client.reconnect()) {
-                            appendLog("AIRPLAY: 明文会话首次重连未成功——继续按窗口重试 SETUP")
-                        }
-                    }
-                    // keys 是 lambda 内的可变捕获变量：Kotlin 无法智能转换，先固化成不可变值。
-                    val pairedKeys = keys
-                    if (pairedKeys != null || plainSession) {
-                        ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.SETUP)
-                        ui.phase(if (pairedKeys != null) t(R.string.sc_paired_setup) else t(R.string.sc_plain_session))
-                        if (pairedKeys != null) {
-                            appendLog(
-                                "AIRPLAY: ✓ 配对完成 writeKey=" +
-                                    pairedKeys.phoneWriteKey.joinToString("") { "%02x".format(it) }.take(16) + "… " +
-                                    "readKey=" + pairedKeys.phoneReadKey.joinToString("") { "%02x".format(it) }.take(16) + "…",
-                            )
-                        }
-                        // 已配对 → 共享密钥；明文会话 → null（流加密降级为 AES-CTR 零密钥）
-                        var sessionKey = pairedKeys?.sharedSecret
-                        var setup = runInitialSetup(client, plainSession, noPairing, scope)
-                        if (setup == null && plainSession && noPairing) {
-                            // catplay 的「加密升级」路径：只有在**我们主动跳过配对**（TXT 未声明
-                            // HK_PAIRING_AND_ENCRYPT）且明文 SETUP 仍失败时才补做。
-                            // 反过来（配对先试过且失败）再试一次没有意义，只会多等 30s。
-                            val upgraded = client.retryWithPairing(PAIRING_UPGRADE_WINDOW_MS)
-                            if (upgraded != null) {
-                                sessionKey = upgraded.sharedSecret
-                                setup = client.runSetup()
-                            }
-                        }
-                        if (!scope.isActive) {
-                            client.close()
-                            return@run
-                        }
-                        updateGenericReceiverIdentityWarning(context, client, peerAddress, realScope)
-                        if (setup != null && client.controlChannelClosed) {
-                            // 帕萨特 2025（VW4211）：没等到新鲜 ctrl 邀请就连入时，初始 SETUP 照回 200
-                            // 但随即关控制通道；继续往下走只会得到假会话（/info、事件通道、屏幕流全失败）。
-                            appendLog(
-                                "AIRPLAY: 车机在初始 SETUP 后立即关闭控制通道（多为未等到新鲜 ctrl 邀请就连入）" +
-                                    "——放弃本次会话，等车机下一次邀请后重连",
-                            )
-                            runCatching { client.close() }
-                            inviteRetryScheduled = scheduleInviteRetry(endpoint, source, explicitStartScreenClaimLease)
-                            return@run
-                        }
-                        if (setup != null) {
-                            fun failMediaStartup(code: DiagnosticCode) {
-                                val sender =
-                                    synchronized(this) {
-                                        if (currentClient !== client) return
-                                        ConnectionDiagnostics.timeline.finish(diagnosticAttempt, code, true)
-                                        if (scope.isActive && recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress)) {
-                                            disconnect(context, code)
-                                            return
-                                        }
-                                        videoSender.also { retireSession(closeClient = false, preserveScreenSocket = true) }
-                                    }
-                                try {
-                                    if (!client.controlChannelClosed) client.teardownSession()
-                                } finally {
-                                    try {
-                                        sender?.stop()
-                                    } finally {
-                                        client.close()
-                                    }
-                                }
+        val attemptRunner =
+            AttemptRunner(
+                session = connectionSession,
+                network =
+                    object : AttemptNetworkPort {
+                        override fun endpointSelfContained(endpoint: Iap2SenderSession.CarPlayEndpoint): Boolean =
+                            usb != null || (endpoint.airPlayPort > 0 && EndpointHosts.hasUsable(endpoint.ipAddresses))
+
+                        override fun hasUsableAddresses(endpoint: Iap2SenderSession.CarPlayEndpoint): Boolean =
+                            usb != null || EndpointHosts.hasUsable(endpoint.ipAddresses)
+
+                        override fun awaitInvite(
+                            attempt: Attempt,
+                            timeoutMillis: Long,
+                        ): Boolean =
+                            awaitCtrlInvite(
+                                attempt.input.endpoint,
+                                timeoutMillis,
+                                { connectionSession.handoffCancelled(attempt) },
+                            ) { millis ->
+                                if (!attempt.scope.sleep(millis)) throw InterruptedException("attempt cancelled")
                             }
 
-                            // 记录会话凭据：投影授权晚于连接时用于动态补启音频。
-                            // 用 client.currentEndpoint 而非 effectiveEndpoint：配对期间
-                            // mDNS 刷新过端点时，真正连上的是 client 里的地址（2026-10-18：
-                            // 0x4301 的定长 IP 字段带 NUL，mDNS 给的是干净地址，取旧值
-                            // 会让视频端口/keepAlive 用脏地址 → 一律解析失败）。
-                            currentSharedSecret = sessionKey
-                            currentAudioHost =
-                                client.activeHost ?: EndpointHosts.candidates(client.currentEndpoint.ipAddresses).firstOrNull()
-                            // 每通道一个 router；媒体键边沿与旧轮隔离。
-                            val eventCommandRouter =
-                                EventCommandRouter(
-                                    scope = scope,
-                                    setup = setup,
-                                    isStaleClient = { currentClient !== client },
-                                    client =
-                                        object : EventCommandRouter.EventClient {
-                                            override val modes = client.modes
-
-                                            override fun onIapEventBytes(data: ByteArray) = client.onIapEventBytes(data)
-                                        },
-                                    counters =
-                                        object : EventCommandRouter.EventCounters {
-                                            override var touchLogCount: Int
-                                                get() = this@SessionController.touchLogCount
-                                                set(value) {
-                                                    this@SessionController.touchLogCount = value
-                                                }
-
-                                            override var consumerReleaseCount: Int
-                                                get() = this@SessionController.consumerReleaseCount
-                                                set(value) {
-                                                    this@SessionController.consumerReleaseCount = value
-                                                }
-
-                                            override var iapEventMessageCount: Int
-                                                get() = this@SessionController.iapEventMessageCount
-                                                set(value) {
-                                                    this@SessionController.iapEventMessageCount = value
-                                                }
-
-                                            override var forceKeyFrameCount: Int
-                                                get() = this@SessionController.forceKeyFrameCount
-                                                set(value) {
-                                                    this@SessionController.forceKeyFrameCount = value
-                                                }
-
-                                            override var requestUiCount: Int
-                                                get() = this@SessionController.requestUiCount
-                                                set(value) {
-                                                    this@SessionController.requestUiCount = value
-                                                }
-                                        },
-                                    nowUptimeMillis = { SystemClock.uptimeMillis() },
-                                    output =
-                                        object : EventCommandRouter.EventOutput {
-                                            override fun appendLog(line: String) = this@SessionController.appendLog(line)
-
-                                            override fun routeCarMediaKey(
-                                                keyCode: Int,
-                                                label: String,
-                                            ) = this@SessionController.routeCarMediaKey(keyCode, label)
-
-                                            override fun injectNavigationKey(keyCode: Int) =
-                                                this@SessionController.routeCarNavigationKey(keyCode)
-
-                                            override fun onSiriButtonPressed() {
-                                                val sent =
-                                                    currentCarLifeSession?.sendHardKey(CarLifeProtocol.HARD_KEY_VR_START) == true
-                                                appendLog(
-                                                    "EVENT: 方向盘语音键 → CarLife VR_START " +
-                                                        if (sent) "已发送" else "未发送",
-                                                )
-                                            }
-
-                                            override fun enqueueModesAssert(
-                                                reason: String,
-                                                requestKeyFrame: Boolean,
-                                                retakeScreen: Boolean,
-                                                rebuildStream: Boolean,
-                                            ) {
-                                                this@SessionController.enqueueModesAssert(
-                                                    client,
-                                                    reason,
-                                                    requestKeyFrame = requestKeyFrame,
-                                                    retakeScreen = retakeScreen,
-                                                    rebuildStream = rebuildStream,
-                                                )
-                                            }
-
-                                            override fun runBackground(
-                                                name: String,
-                                                task: () -> Unit,
-                                            ) = Bg.run(name, task)
-
-                                            override fun retryAudioAfterClaimReturned() =
-                                                this@SessionController.retryAudioAfterClaimReturned(client)
-
-                                            override fun onTouchSent() = ReceiverDetectionRuntime.touch(client.currentEndpoint.observation)
-                                        },
-                                    currentVideoSender = {
-                                        videoSender?.let { sender ->
-                                            object : EventCommandRouter.KeyFrameSender {
-                                                override fun requestKeyFrame(): Boolean = sender.requestKeyFrame()
-
-                                                override val lastReceiverRequestIdrGapMs: Long?
-                                                    get() = sender.lastReceiverRequestIdrGapMs
-
-                                                override val isExternalPassthrough: Boolean
-                                                    get() = sender.isExternalPassthrough
-
-                                                override val isTranscoding: Boolean
-                                                    get() = sender.isTranscoding
-                                            }
-                                        }
-                                    },
-                                    currentTouchTarget = {
-                                        currentCarLifeSession?.let { carLife ->
-                                            object : EventCommandRouter.TouchTarget {
-                                                override val videoWidth: Int
-                                                    get() = carLife.videoWidth
-
-                                                override val videoHeight: Int
-                                                    get() = carLife.videoHeight
-
-                                                override fun sendTouch(
-                                                    x: Int,
-                                                    y: Int,
-                                                    down: Boolean,
-                                                ): Boolean = carLife.sendTouch(x, y, down)
-                                            }
-                                        }
-                                    },
-                                    audioEnabled = { audioEnabledForSession },
-                                    audioStreamRunning = { audioSender?.isRunning == true },
-                                    resolveScreenReturnRebuild = { requested ->
-                                        ScreenReturnPolicy.rebuildStream(currentScreenReturnPolicy(client).screenReturn, requested)
-                                    },
-                                )
-                            client.connectEventChannel(sessionKey, setup) { command ->
-                                eventCommandRouter.onCommand(command)
-                            }
-                            // 初始 SETUP 完成后先激活会话，再协商各条媒体流。
-                            if (!client.record()) {
-                                appendLog("AIRPLAY: RECORD 未确认——结束本轮，不启动视频或音频")
-                                if (scope.isCurrent && currentClient === client) {
-                                    ui.phase(t(R.string.sc_record_unconfirmed))
-                                    ui.hint { t(R.string.sc_record_unconfirmed) }
-                                }
-                                failMediaStartup(DiagnosticCode.SETUP_FAILED)
-                                return@run
-                            }
-                            // 像 iPhone 一样请车机关蓝牙（真 iPhone 会话开始约 0.1 s 即发，早于屏幕流）
-                            if (client.receiverCompatibility().releaseBluetoothAfterSetup) client.releaseReceiverBluetooth()
-                            if (client.receiverCompatibility().autoRequestCarplayUi && !client.modes.phoneOwnsScreen) {
-                                if (client.requestCarplayUi()) {
-                                    val request = client.modes.onUserRequestedUi(takeAudio = false)
-                                    if (request.allowed) {
-                                        appendLog("MODE: Bicv 主屏初始归车机——自动 requestUI 并接管主屏")
-                                    }
-                                }
-                            }
-                            val screenPolicy = client.receiverCompatibility()
-                            // 资源声明（must）：真车对未声明资源的屏幕流 SETUP 直接 400
-                            client.assertModes(acknowledgeInitialScreenClaim = true)
-                            if (screenPolicy.repeatScreenModesDeclaration) {
-                                appendLog("AIRPLAY: MBUX 屏幕 SETUP 前重申主屏资源")
-                                client.assertModes()
-                            }
-                            // HID 输入模式武装：/info hidDevices（奥迪字符串 "0"/"1"，触摸="1"）。
-                            // display features=0x08（高保真触摸）已声明，缺这步车机不发 hidSendReport。
-                            if (!screenPolicy.skipScreenHidArming) {
-                                setup.hidDeviceUuids.forEach { uuid ->
-                                    client.sendHidSetInputMode(uuid, mode = 0)
-                                }
-                            }
-                            val screen = client.runScreenStream(sessionKey, setup.displayUuid)
-                            if (screen != null) {
-                                // 地址取 client 真正连通的那个（配对期间可能被 mDNS 刷新过）：
-                                // 视频数据端口与 keepAlive 都按它建 socket；IPv6 端点也算
-                                // 可用地址（EndpointHosts 统一排序：IPv4 → 全局 IPv6 → 链路本地 IPv6）。
-                                val host = client.activeHost ?: EndpointHosts.candidates(client.currentEndpoint.ipAddresses).firstOrNull()
-                                // 心跳双保险（缺失任一都会被车机 ~10s 看门狗拆会话，2026-10-11 实测）：
-                                //   keepAlive UDP ping（车机 SETUP 返回的 keepAlivePort，10s 周期）
-                                //   + RTSP POST /feedback（1s 周期，catplay FEEDBACK_INTERVAL）
-                                if (host != null && setup.keepAlivePort != null) {
-                                    client.startKeepAlive(host, setup.keepAlivePort!!)
-                                }
-                                client.startFeedbackLoop()
-                                var pendingVideoW = 0
-                                var pendingVideoH = 0
-                                var carLife: CarLifeSession? = null
-                                lateinit var sessionVideoSender: VideoSender
-                                if (host != null) {
-                                    // 「显示」偏好：流画布/虚拟屏按车机分辨率百分比生成。
-                                    // 只在会话建立时生效——编码器与虚拟屏尺寸此时定型；
-                                    // 密度同步缩放，逻辑布局（dp）与 100% 完全一致。
-                                    val scalePct =
-                                        appContext
-                                            ?.let {
-                                                DisplayPrefs
-                                                    .scalePercent(it)
-                                            } ?: 100
-                                    val scale = scalePct / 100f
-                                    // 缩放后向下对齐偶数（H.264 要求）：虚拟屏/合成器/编码器
-                                    // 三方必须同一尺寸，故在源头对齐（VideoSender 内另有兜底）
-                                    val streamW =
-                                        ((setup.displayWidth * scale).toInt().coerceAtLeast(320) / 2) * 2
-                                    val streamH =
-                                        ((setup.displayHeight * scale).toInt().coerceAtLeast(180) / 2) * 2
-                                    val fps =
-                                        appContext
-                                            ?.let {
-                                                DisplayPrefs
-                                                    .fps(it)
-                                            } ?: 30
-                                    // 缩放后的画布才是交给编码器的最终尺寸。实验面板可能把它推到编码器
-                                    // 无法承受的规模（2288×1728@160% ≈ 10.1MP），这里按资源上限收敛；
-                                    // 被缩小时「实际发送尺寸」判定会如实报告实验未生效（PR #78 P2）。
-                                    val (fittedW, fittedH) =
-                                        if (setup.experimentalPanelGeometry != null) {
-                                            DisplaySurfaceReport.fitWithinCanvasLimits(streamW, streamH)
-                                        } else {
-                                            streamW to streamH
-                                        }
-                                    if (fittedW != streamW || fittedH != streamH) {
-                                        appendLog(
-                                            "DISPLAY: 实验画布 ${streamW}x$streamH 超出资源上限 → 收敛为 " +
-                                                "${fittedW}x$fittedH（不会再请求 ${streamW}x$streamH）",
-                                        )
-                                    }
-                                    val effectiveW = fittedW
-                                    val effectiveH = fittedH
-                                    activeScalePercent = scalePct
-                                    activeTargetFps = fps
-                                    appendLog(
-                                        "DISPLAY: 流 ${setup.displayWidth}x${setup.displayHeight} → " +
-                                            "${effectiveW}x$effectiveH（$scalePct%）@${fps}fps",
-                                    )
-                                    // 实验（issue #62）：面板几何同时成为触摸映射的源尺寸。目前没有证据
-                                    // 证明车机 HID 坐标范围也随之变化；若它仍按 displays[0] 上报，触摸会偏移。
-                                    // 这里明确写出待验证点，避免把「实验已开启」误读成「触摸已适配」。
-                                    if (setup.experimentalPanelGeometry != null) {
-                                        appendLog(
-                                            "EVENT: 实验面板几何 ${setup.displayWidth}x${setup.displayHeight} " +
-                                                "仅作为无 HID 触摸范围时的回退；有描述符时优先按 HID Logical Min/Max 映射",
-                                        )
-                                    }
-                                    pendingVideoW = effectiveW
-                                    pendingVideoH = effectiveH
-                                    val carLifeSource =
-                                        object : ExternalVideoSource {
-                                            override fun requestKeyFrame(): Boolean = currentCarLifeSession?.requestKeyFrame() == true
-                                        }
-
-                                    val senderContext =
-                                        java.util.Collections.synchronizedMap(
-                                            java.util.IdentityHashMap<VideoSender, Pair<Network?, CtrlInviteEvidence<Network>?>>(),
-                                        )
-                                    val defaultRouteLogged = AtomicBoolean(false)
-                                    val screenPlan =
-                                        ScreenSenderPlan(
-                                            host = host,
-                                            width = effectiveW,
-                                            height = effectiveH,
-                                            targetFps = fps,
-                                            keepAliveWithStats = setup.keepAliveSendStatsAsBody,
-                                            receiverMaxFps = setup.maxFps,
-                                            transcodeFromStart = client.receiverCompatibility().transcodeFromStart,
-                                            externalVideoSource = carLifeSource,
-                                            phoneOwnsScreen = {
-                                                client.modes.phoneOwnsScreen &&
-                                                    !(screenPolicy.rebuildScreenOnResourceReturn && client.modes.screenNeedsRebuild)
-                                            },
-                                            transcodeOnGeometryMismatch =
-                                                client.receiverCompatibility().transcodeOnGeometryMismatch && setup.displayFromInfo,
-                                            // 宽高比自动转码同样受 Policy 约束：手动「通用」关闭，
-                                            // WinPlay/DiPlay 等软件接收端由 Policy 排除。
-                                            transcodeOnAspectMismatch =
-                                                client.receiverCompatibility().transcodeOnAspectMismatch && setup.displayFromInfo,
-                                            hooks =
-                                                object : ScreenSenderHooks {
-                                                    override fun onScreenOutputSuspended(suspended: Boolean) {
-                                                        ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
-                                                    }
-
-                                                    override fun newVideoFrameObserver(): (Int) -> Unit {
-                                                        val firstFrameSent = AtomicBoolean(false)
-                                                        return { bytes ->
-                                                            ConnectionDiagnostics.timeline.media(diagnosticAttempt, true, bytes)
-                                                            if (firstFrameSent.compareAndSet(false, true)) {
-                                                                // 真出画了：清空自动重连熔断计数（本轮已是健康会话）
-                                                                appContext?.let { app ->
-                                                                    if (defaultRouteLogged.compareAndSet(false, true)) {
-                                                                        val mode = preferredInternetNetwork()
-                                                                        val projection = wifiConnector?.currentNetwork
-                                                                        val carSsid = boundCarSsid
-                                                                        Bg.run("projection-internet") {
-                                                                            appendLog(
-                                                                                ProjectionInternetStatus
-                                                                                    .read(
-                                                                                        app,
-                                                                                        mode,
-                                                                                        projection,
-                                                                                        carSsid,
-                                                                                    ).logLine(),
-                                                                            )
-                                                                        }
-                                                                    }
-                                                                    AutoReconnectGuard.recordHealthy(
-                                                                        app,
-                                                                        peerAddress,
-                                                                        diagnosticAttempt,
-                                                                    )
-                                                                }
-                                                            }
-                                                            val now = android.os.SystemClock.uptimeMillis()
-                                                            if (lastEnvironmentSampleAt == 0L ||
-                                                                now - lastEnvironmentSampleAt >= ENVIRONMENT_SAMPLE_MS
-                                                            ) {
-                                                                lastEnvironmentSampleAt = now
-                                                                appContext?.let { app ->
-                                                                    Bg.run("stream-environment") {
-                                                                        appendLog("ENV: ${StreamEnvironment.describe(app)}")
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-
-                                                    override fun newVideoConfigObserver(): ((Int, Int) -> Unit)? {
-                                                        // 实验（issue #62，PR #78 评审 P2）：只在 VideoConfig 真正写出后判定，
-                                                        // 且尺寸变化时重新判定——首个源帧可能未发送，之后还可能切转码/主屏恢复。
-                                                        val target = setup.experimentalPanelGeometry ?: return null
-                                                        val lastReported = AtomicReference<Pair<Int, Int>?>(null)
-                                                        return { actualWidth, actualHeight ->
-                                                            reportPanelExperiment(target, actualWidth, actualHeight, lastReported)
-                                                        }
-                                                    }
-
-                                                    override fun onSenderCreated(sender: VideoSender) {
-                                                        senderContext[sender] = wifiConnector?.currentNetwork to ctrlInviteEvidence
-                                                    }
-
-                                                    override fun onEnded(sender: VideoSender) {
-                                                        val (sessionNetwork, inviteBeforeStream) =
-                                                            senderContext.remove(sender) ?: (null to null)
-                                                        if (screenPolicy.rebuildScreenOnResourceReturn &&
-                                                            client.modes.screenNeedsRebuild &&
-                                                            currentClient === client &&
-                                                            videoSender === sender &&
-                                                            client.sessionActive &&
-                                                            !client.controlChannelClosed &&
-                                                            scope.isActive
-                                                        ) {
-                                                            appendLog("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏")
-                                                            return
-                                                        }
-                                                        videoEndedHandling.handle(
-                                                            object : VideoEndCapture<VideoSender, CarLifeSession> {
-                                                                override val senderIdentity: () -> VideoSender = { sender }
-
-                                                                override val carLifeBinding: () -> CarLifeSession? = { carLife }
-
-                                                                override val mediaObservation: () -> Any? =
-                                                                    { client.currentEndpoint.observation }
-
-                                                                override val attempt: String = diagnosticAttempt
-
-                                                                override val peerAddress: String? = peerAddress
-                                                            },
-                                                        )
-                                                        if (!connectCancelled &&
-                                                            currentClient === client &&
-                                                            videoSender === sender &&
-                                                            sessionNetwork != null &&
-                                                            wifiConnector?.currentNetwork == sessionNetwork
-                                                        ) {
-                                                            endedScreen = EndedScreen(client, inviteBeforeStream, handoffOwnership)
-                                                            retryBufferedInvite(client)
-                                                        }
-                                                    }
-                                                },
-                                        )
-                                    sessionVideoSender = streamPipeline.newScreenSender(screenPlan, screen)
-                                    videoSender = sessionVideoSender
-                                    // 屏幕流 SETUP 后立即连接数据口，满足车机等待窗口。
-                                    if (!sessionVideoSender.openDataPort()) {
-                                        failMediaStartup(DiagnosticCode.SETUP_FAILED)
-                                        return@run
-                                    }
-                                    val tunnel = client.runIapTunnel(sessionKey)
-                                    tunnel?.onIapMessage = { frame ->
-                                        if (frame.messageId != 0x0000) {
-                                            val hex = frame.body.joinToString(" ") { "%02x".format(it) }
-                                            appendLog(
-                                                "TUNNEL: rx 0x${frame.messageId.toString(16)} " +
-                                                    "(${Iap2MessageIds.nameOf(frame.messageId)}) ${frame.body.size}B" +
-                                                    if (frame.body.isNotEmpty()) " hex=${hex.take(120)}" else "",
-                                            )
-                                        }
-                                    }
-                                    streamPipeline.installRecovery(
-                                        plan = screenPlan,
-                                        client = client,
-                                        carLife = { carLife },
-                                        sessionKey = sessionKey,
-                                        displayUuid = setup.displayUuid,
-                                        diagnosticAttempt = diagnosticAttempt,
-                                        rebuildOnResourceReturn = screenPolicy.rebuildScreenOnResourceReturn,
-                                        port =
-                                            object : ScreenRecoveryPort {
-                                                override fun isScopeActive(): Boolean = scope.isActive
-
-                                                override fun isCurrentClient(client: AirPlayClient): Boolean = currentClient === client
-
-                                                override fun isClientCancelled(client: AirPlayClient): Boolean = client.cancelled
-
-                                                override fun phoneOwnsScreen(client: AirPlayClient): Boolean = client.modes.phoneOwnsScreen
-
-                                                override fun teardownScreenStream(client: AirPlayClient): Boolean =
-                                                    client.teardownScreenStream()
-
-                                                override fun runScreenStream(
-                                                    client: AirPlayClient,
-                                                    sessionKey: ByteArray?,
-                                                    displayUuid: String?,
-                                                ): AirPlayClient.ScreenStreamInfo? = client.runScreenStream(sessionKey, displayUuid)
-
-                                                override fun record(client: AirPlayClient): Boolean = client.record()
-
-                                                override fun onScreenStreamRestored(client: AirPlayClient) {
-                                                    client.modes.onScreenStreamRestored()
-                                                }
-                                            },
-                                    )
-                                    ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.CARWITH)
-                                    val videoW = pendingVideoW
-                                    val videoH = pendingVideoH
-                                    // 按接收端屏幕比例请求，减少缩放/黑边；CarWith 不采纳时以其返回为准。
-                                    // 实验（issue #62）：默认 1920 长边上限会把面板尺寸先压小（2288×1728 →
-                                    // 1920×1448），使实验连「请求正确尺寸」都做不到；命中面板时放开到面板长边，
-                                    // 但是否真的生效仍以实际返回尺寸为准（见 StreamPipeline.newFormalSession）。
-                                    val experimentalPanelWidth = setup.experimentalPanelGeometry?.first
-                                    val experimentalPanelHeight = setup.experimentalPanelGeometry?.second
-                                    val requestMaxLongSide =
-                                        if (experimentalPanelWidth != null && experimentalPanelHeight != null) {
-                                            maxOf(
-                                                CarLifeProtocol.VIDEO_REQUEST_MAX_LONG_SIDE,
-                                                experimentalPanelWidth,
-                                                experimentalPanelHeight,
-                                            )
-                                        } else {
-                                            CarLifeProtocol.VIDEO_REQUEST_MAX_LONG_SIDE
-                                        }
-                                    val compatibility = client.receiverCompatibility()
-                                    // issue #127：是否声明 DISABLE_RESOLUTION_OPTION=1 与请求尺寸统一由
-                                    // CarWithVideoNegotiation 决定；有合法 displays[0] 几何时按车机尺寸精确
-                                    // 请求（不再被 1920 长边压缩），否则回退 1920 请求且不声明该 key。
-                                    val negotiation =
-                                        CarWithVideoNegotiation.decide(
-                                            preferVehicleResolution = compatibility.preferVehicleResolution,
-                                            displayFromInfo = setup.displayFromInfo,
-                                            displayWidth = setup.displayWidth,
-                                            displayHeight = setup.displayHeight,
-                                            maxLongSide = requestMaxLongSide,
-                                        )
-                                    if (setup.experimentalPanelGeometry != null) {
-                                        appendLog(
-                                            "DISPLAY: 实验面板几何 ${experimentalPanelWidth}x$experimentalPanelHeight" +
-                                                " → 请求 CarWith ${negotiation.width}x${negotiation.height}" +
-                                                "（长边上限 $requestMaxLongSide）",
-                                        )
-                                    }
-                                    if (negotiation.declareDisableResolutionOption) {
-                                        val exactNote = if (negotiation.exactVehicleGeometry) "（精确几何）" else ""
-                                        appendLog(
-                                            "CARLIFE: 将声明 DISABLE_RESOLUTION_OPTION=1，请求 CarWith 按车机显示尺寸 " +
-                                                "${negotiation.width}x${negotiation.height} 编码$exactNote",
-                                        )
-                                    } else if (compatibility.preferVehicleResolution) {
-                                        appendLog(
-                                            "CARLIFE: 未取得合法的 /info displays[0] 几何，不声明 DISABLE_RESOLUTION_OPTION，" +
-                                                "回退 1920 长边请求 ${negotiation.width}x${negotiation.height}",
-                                        )
-                                    }
-                                    val createdCarLife =
-                                        streamPipeline.newFormalSession(
-                                            context.applicationContext as android.app.Application,
-                                            negotiation.width to negotiation.height,
-                                            preferVehicleResolution = negotiation.declareDisableResolutionOption,
-                                        )
-                                    carLife = createdCarLife
-                                    val claimed = streamPipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, createdCarLife)
-                                    val videoStarted = claimed && videoSender?.start {} == true
-                                    // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
-                                    if (videoStarted) StreamingWifiLock.acquire(context)
-                                    if (videoStarted) streamingDiagnosticAttempt = diagnosticAttempt
-                                    // 锁屏/息屏/Doze 迁移写进日志与时间线（锁屏退出的定位依据，只读不改状态）
-                                    if (videoStarted) {
-                                        ScreenLockMonitor.start(
-                                            context,
-                                            log = ::appendLog,
-                                            note = { ConnectionDiagnostics.timeline.note(diagnosticAttempt, it) },
-                                        )
-                                    }
-                                    if (videoStarted) streamPipeline.publishOutput(diagnosticAttempt, sessionVideoSender)
-                                    // 在 CarWith 启动前布防：CarWith 可能在 start() 内就恢复媒体，
-                                    // 启动后再取 nowPlaying 会把自动播放误当成“连接前已在播放”。
-                                    if (videoStarted) armAutoPlayBehavior(createdCarLife, scope)
-                                    val carLifeStarted = videoStarted && createdCarLife.start()
-                                    appendLog(
-                                        "MODE: CarWith ${if (carLifeStarted) "已请求连接，等待真实视频" else "连接请求失败"} " +
-                                            "${videoW}x$videoH（等待 CarLife 首帧，不代表已完成握手）",
-                                    )
-                                    if (carLifeStarted) {
-                                        appendLog("SCREEN: CarWith 尚未收到首帧，保持手机可见以完成原厂连接")
-                                    } else {
-                                        if (!claimed) {
-                                            appendLog("MODE: CarWith 自检正在占用 CarWith，本次 CarPlay 不启动视频桥接")
-                                        }
-                                        stopAutoPlayWatch()
-                                        streamPipeline.clearOutputIf(sessionVideoSender)
-                                        streamPipeline.release(createdCarLife)
-                                        failMediaStartup(if (claimed) DiagnosticCode.CARWITH_FAILED else DiagnosticCode.CARWITH_BUSY)
-                                        return@run
-                                    }
-                                    // 音频通道（可选）：SETUP type=100 → UDP RTP 推流。
-                                    // 会话已激活（RECORD 完成）后再协商；失败不影响视频主链路。
-                                    val audioStarted =
-                                        startAudioAndRecord(
-                                            context,
-                                            client,
-                                            sessionKey,
-                                            host,
-                                            "AUDIO: 音频流已加入——检查会话激活",
-                                            recordAfterSetup = false,
-                                        )
-                                    // 主音频被车机约束占用时的“未启动”不是音频故障：不写结论码，
-                                    // 否则它会长期盖住后续真正需要的诊断（如屏幕暂停）。
-                                    if (audioEnabledForSession &&
-                                        !audioStarted &&
-                                        !client.modes.audioClaimAwaitingReturn &&
-                                        client.modes.phoneOwnsAudio
-                                    ) {
-                                        ConnectionDiagnostics.timeline.issue(diagnosticAttempt, DiagnosticCode.AUDIO_UNAVAILABLE)
-                                    }
-                                } else {
-                                    failMediaStartup(DiagnosticCode.SETUP_FAILED)
-                                    return@run
-                                }
+                        override fun resolve(
+                            attempt: Attempt,
+                            allowGatewayFallback: Boolean,
+                        ): Iap2SenderSession.CarPlayEndpoint =
+                            if (usb != null) {
+                                attempt.input.endpoint
                             } else {
-                                failMediaStartup(DiagnosticCode.SETUP_FAILED)
-                                return@run
+                                resolveEndpointHost(
+                                    attempt.input.endpoint,
+                                    attempt.input.source,
+                                    allowGatewayFallback = allowGatewayFallback,
+                                )
                             }
-                        } else {
-                            // 会话级 SETUP 被拒（典型：接收端按设备过滤回 403，见
-                            // AirPlayClient.runSetup 的 deviceID 说明）。主动关闭控制通道：
-                            // 否则接收端要等约 45s 视频超时才拆 BT 链路，用户只看到
-                            // 「连上之后自动断开」，无从判断是会话建立失败。
+
+                        override fun wifiDetached(attempt: Attempt): Boolean =
+                            usb == null && handoffOwnership.wifiDetached(attempt.input.endpoint.observation)
+
+                        override fun mergePending(
+                            attempt: Attempt,
+                            resolved: Iap2SenderSession.CarPlayEndpoint,
+                        ): Iap2SenderSession.CarPlayEndpoint {
+                            if (usb != null) return resolved
+                            var merged = resolved
+                            pendingEndpointUpdate
+                                .takeIf { it.endpoint.observation === attempt.input.endpoint.observation }
+                                ?.let { late ->
+                                    merged = preferEndpoint(late.endpoint, merged)
+                                    appendLog(
+                                        "AIRPLAY: 并入交接期间晚到的 0x4301 端点 → " +
+                                            "${merged.ipAddresses.firstOrNull()}:${merged.airPlayPort}",
+                                    )
+                                    if (late.claimLease !== attempt.input.claimLease) {
+                                        explicitStartScreenClaim.cancel(late.claimLease)
+                                    }
+                                }
+                            return merged
+                        }
+
+                        override fun drainPending(client: AirPlayClient) {
+                            if (usb == null) drainPendingEndpoint(client)
+                        }
+                    },
+                join =
+                    object : AttemptJoinPort {
+                        override fun dispatch(
+                            attempt: Attempt,
+                            onResult: (Boolean) -> Unit,
+                        ): Boolean =
+                            if (usb != null) {
+                                onResult(true)
+                                true
+                            } else {
+                                dispatchJoinHandoff(attempt, onResult)
+                            }
+
+                        override fun reportJoinFailure(attempt: Attempt) = reportJoinFailure()
+
+                        override fun recoverHandoff(
+                            attempt: Attempt,
+                            code: DiagnosticCode?,
+                        ): Boolean = recoverHandoff(code)
+
+                        override fun finishFailedJoin(attempt: Attempt) {
+                            if (usb != null) {
+                                finishUsbMediaJoinFailure(usb)
+                            } else {
+                                finishFailedJoinHandoff(attempt)
+                            }
+                        }
+
+                        override fun cancelClaim(attempt: Attempt) = cancelJoinClaim(attempt)
+
+                        override fun prepareDiscovery(attempt: Attempt): Boolean = usb != null || prepareAttemptDiscovery(attempt)
+                    },
+                clients =
+                    object : AttemptClientPort {
+                        override fun create(
+                            attempt: Attempt,
+                            endpoint: Iap2SenderSession.CarPlayEndpoint,
+                            onMilestone: (ConnectionMilestone, String) -> Unit,
+                        ): AirPlayClient = createAttemptClient(attempt, endpoint, onMilestone, usb)
+
+                        override fun runPairing(client: AirPlayClient): PairVerifyClient.ControlKeys? = client.runPairing()
+
+                        override fun skipPairing(
+                            client: AirPlayClient,
+                            reason: String,
+                        ) {
+                            client.skipPairing(reason)
+                        }
+
+                        override fun reconnect(
+                            client: AirPlayClient,
+                            timeoutMillis: Int,
+                        ): Boolean = client.reconnect(timeoutMillis)
+
+                        override fun close(client: AirPlayClient) {
+                            client.close()
+                        }
+
+                        override fun runSetup(client: AirPlayClient): AirPlayClient.SetupInfo? = client.runSetup()
+
+                        override fun retryWithPairing(
+                            client: AirPlayClient,
+                            windowMillis: Long,
+                        ): PairVerifyClient.ControlKeys? = client.retryWithPairing(windowMillis)
+                    },
+                lifecycle =
+                    object : AttemptLifecyclePort {
+                        override fun releaseHandoff(attempt: Attempt) {
+                            releaseHandoffOwnership(attempt.input.endpoint.observation)
+                        }
+
+                        override fun retireRound() {
+                            retireSession()
+                        }
+
+                        override fun setBtSessionActive(active: Boolean) {
+                            BtSessionGate.sessionActive = active
+                        }
+
+                        override fun updateIdentityWarning(
+                            attempt: Attempt,
+                            client: AirPlayClient,
+                        ) {
+                            updateGenericReceiverIdentityWarning(
+                                attempt.input.context,
+                                client,
+                                attempt.input.peerAddress,
+                                attempt.realScope,
+                            )
+                        }
+
+                        override fun scheduleInviteRetry(attempt: Attempt): Boolean =
+                            usb == null &&
+                                scheduleInviteRetry(
+                                    attempt.input.endpoint,
+                                    attempt.input.source,
+                                    attempt.input.claimLease,
+                                )
+
+                        override fun setupRejected(
+                            attempt: Attempt,
+                            client: AirPlayClient,
+                        ) {
                             ui.phase(t(R.string.sc_setup_rejected))
-                            ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.SETUP_FAILED, true)
-                            // 该出口只关客户端、不走 disconnect：必须在这里记账。
+                            ConnectionDiagnostics.timeline.finish(attempt.diagnosticAttempt, DiagnosticCode.SETUP_FAILED, true)
                             val tripped =
-                                recordAutoReconnectOutcome(diagnosticAttempt, DiagnosticCode.SETUP_FAILED, peerAddress)
+                                usb == null &&
+                                    recordAutoReconnectOutcome(
+                                        attempt.diagnosticAttempt,
+                                        DiagnosticCode.SETUP_FAILED,
+                                        attempt.input.peerAddress,
+                                    )
                             appendLog("AIRPLAY: 会话建立失败——主动关闭控制通道，本轮结束")
                             ui.hint { t(R.string.sc_setup_rejected_hint) }
                             runCatching { client.close() }
@@ -4843,6 +4524,596 @@ object SessionController {
                                 }
                             }
                         }
+                    },
+                prefs =
+                    object : PairingPreferences {
+                        override fun allowPlainAfterFailure(): Boolean = appContext?.let(CompatibilityPrefs::plainFallback) == true
+                    },
+                output =
+                    object : AttemptOutput {
+                        override fun log(line: String) = appendLog(line)
+
+                        override fun text(
+                            id: Int,
+                            vararg args: Any,
+                        ): String = t(id, *args)
+
+                        override val ui: SessionUiPort<DialogSpec>
+                            get() = this@SessionController.ui
+
+                        override fun stage(
+                            attemptId: String,
+                            stage: ConnectionStage,
+                        ) = ConnectionDiagnostics.timeline.stage(attemptId, stage)
+
+                        override val currentStage: ConnectionStage?
+                            get() = ConnectionDiagnostics.timeline.snapshot()?.stage
+
+                        override fun milestone(
+                            attemptId: String,
+                            milestone: ConnectionMilestone,
+                            detail: String,
+                        ) = ConnectionDiagnostics.timeline.milestone(attemptId, milestone, detail)
+
+                        override fun note(
+                            attemptId: String,
+                            detail: String,
+                        ) = ConnectionDiagnostics.timeline.note(attemptId, detail)
+
+                        override fun finish(
+                            attemptId: String,
+                            code: DiagnosticCode,
+                            failed: Boolean,
+                        ) = ConnectionDiagnostics.timeline.finish(attemptId, code, failed)
+
+                        override fun abandon(
+                            attemptId: String,
+                            cancelled: Boolean,
+                            fallback: DiagnosticCode?,
+                        ) = ConnectionDiagnostics.timeline.abandon(attemptId, cancelled, fallback)
+
+                        override fun currentCode(attemptId: String): DiagnosticCode? = ConnectionDiagnostics.timeline.snapshot()?.code
+                    },
+                uptimeMillis = { SystemClock.uptimeMillis() },
+                ctrlInviteWaitMs = CTRL_INVITE_WAIT_MS,
+                pairingUpgradeWindowMs = PAIRING_UPGRADE_WINDOW_MS,
+                initialSetupWindowMs = INITIAL_SETUP_WINDOW_MS,
+            )
+
+        fun startPreparedAttempt(facts: AttemptRunFacts) {
+            Bg.run("airplay-pairing") {
+                try {
+                    val prepared = attemptRunner.prepare(attempt, facts)
+                    if (prepared != null) {
+                        val client = prepared.client
+                        val setup = prepared.setup
+                        val sessionKey = prepared.sessionKey
+
+                        fun failMediaStartup(
+                            code: DiagnosticCode,
+                            detail: String = "",
+                        ) {
+                            val sender =
+                                synchronized(this) {
+                                    if (currentClient !== client) return
+                                    ConnectionDiagnostics.timeline.finish(diagnosticAttempt, code, true, detail)
+                                    if (usb == null &&
+                                        scope.isActive &&
+                                        recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress)
+                                    ) {
+                                        disconnect(context, code)
+                                        return
+                                    }
+                                    videoSender.also { retireSession(closeClient = false, preserveScreenSocket = true) }
+                                }
+                            try {
+                                if (!client.controlChannelClosed) client.teardownSession()
+                            } finally {
+                                try {
+                                    sender?.stop()
+                                } finally {
+                                    client.close()
+                                }
+                            }
+                        }
+                        val dashboard = AtomicReference<DashboardProjection?>()
+                        attemptMediaStartup.start(
+                            attempt = attempt,
+                            prepared = prepared,
+                            port =
+                                object : AttemptMediaStartupPort {
+                                    override fun isCurrentClient(client: AirPlayClient): Boolean = currentClient === client
+
+                                    override fun onInitialNightMode(nightMode: Boolean?) {
+                                        synchronized(receiverNightModeLock) {
+                                            receiverNightMode = nightMode
+                                            nightMode?.let { currentCarLifeSession?.setNightMode(it) }
+                                        }
+                                    }
+
+                                    override fun onPreparedCredentials(
+                                        sessionKey: ByteArray?,
+                                        audioHost: String?,
+                                    ) {
+                                        currentSharedSecret = sessionKey
+                                        currentAudioHost = audioHost
+                                    }
+
+                                    override fun prepareVideoSource(): Boolean {
+                                        val videoSource = sessionVideoSource
+                                        ConnectionDiagnostics.timeline.note(diagnosticAttempt, "VIDEO_SOURCE ${videoSource.id}")
+                                        return videoSource == VideoSource.DASHBOARD
+                                    }
+
+                                    override fun wireEvents(
+                                        attempt: Attempt,
+                                        prepared: PreparedAttempt,
+                                        useDashboard: Boolean,
+                                    ) {
+                                        val setup = prepared.setup
+                                        val client = prepared.client
+                                        val sessionKey = prepared.sessionKey
+                                        attemptEventWiring.wire(
+                                            scope = attempt.scope,
+                                            setup = setup,
+                                            client = client,
+                                            sessionKey = sessionKey,
+                                            isStaleClient = { currentClient !== client },
+                                            counters =
+                                                object : EventCommandRouter.EventCounters {
+                                                    override var touchLogCount: Int
+                                                        get() = this@SessionController.touchLogCount
+                                                        set(value) {
+                                                            this@SessionController.touchLogCount = value
+                                                        }
+
+                                                    override var consumerReleaseCount: Int
+                                                        get() = this@SessionController.consumerReleaseCount
+                                                        set(value) {
+                                                            this@SessionController.consumerReleaseCount = value
+                                                        }
+
+                                                    override var iapEventMessageCount: Int
+                                                        get() = this@SessionController.iapEventMessageCount
+                                                        set(value) {
+                                                            this@SessionController.iapEventMessageCount = value
+                                                        }
+
+                                                    override var forceKeyFrameCount: Int
+                                                        get() = this@SessionController.forceKeyFrameCount
+                                                        set(value) {
+                                                            this@SessionController.forceKeyFrameCount = value
+                                                        }
+
+                                                    override var requestUiCount: Int
+                                                        get() = this@SessionController.requestUiCount
+                                                        set(value) {
+                                                            this@SessionController.requestUiCount = value
+                                                        }
+                                                },
+                                            nowUptimeMillis = { SystemClock.uptimeMillis() },
+                                            useDashboard = useDashboard,
+                                            currentDashboard = {
+                                                dashboard.get()?.takeIf { dashboardProjection.get() === it }?.let { active ->
+                                                    object : AttemptEventDashboard {
+                                                        override val videoWidth: Int
+                                                            get() = active.videoWidth
+
+                                                        override val videoHeight: Int
+                                                            get() = active.videoHeight
+
+                                                        override fun sendTouch(
+                                                            x: Int,
+                                                            y: Int,
+                                                            down: Boolean,
+                                                        ): Boolean = active.sendTouch(x, y, down)
+
+                                                        override fun key(keyCode: Int) {
+                                                            active.key(keyCode)
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            currentCarLife = {
+                                                currentCarLifeSession?.let { carLife ->
+                                                    object : AttemptEventCarLife {
+                                                        override val videoWidth: Int
+                                                            get() = carLife.videoWidth
+
+                                                        override val videoHeight: Int
+                                                            get() = carLife.videoHeight
+
+                                                        override fun sendTouch(
+                                                            x: Int,
+                                                            y: Int,
+                                                            down: Boolean,
+                                                        ): Boolean = carLife.sendTouch(x, y, down)
+
+                                                        override fun sendHardKey(keyCode: Int): Boolean = carLife.sendHardKey(keyCode)
+                                                    }
+                                                }
+                                            },
+                                            currentVideoSender = { videoSender },
+                                            audioEnabled = { audioEnabledForSession },
+                                            audioStreamRunning = { audioSender?.isRunning == true },
+                                            resolveScreenReturnRebuild = { requested ->
+                                                ScreenReturnPolicy.rebuildStream(currentScreenReturnPolicy(client).screenReturn, requested)
+                                            },
+                                            appendLog = ::appendLog,
+                                            routeCarMediaKey = ::routeCarMediaKey,
+                                            routeCarNavigationKey = ::routeCarNavigationKey,
+                                            enqueueModesAssert = { reason, requestKeyFrame, retakeScreen, rebuildStream ->
+                                                this@SessionController.enqueueModesAssert(
+                                                    client,
+                                                    reason,
+                                                    requestKeyFrame = requestKeyFrame,
+                                                    retakeScreen = retakeScreen,
+                                                    rebuildStream = rebuildStream,
+                                                )
+                                            },
+                                            runBackground = { name, task -> Bg.run(name, task) },
+                                            retryAudioAfterClaimReturned = {
+                                                this@SessionController.retryAudioAfterClaimReturned(client)
+                                            },
+                                            onTouchSent = { ReceiverDetectionRuntime.touch(client.currentEndpoint.observation) },
+                                            onNightModeChanged = { nightMode ->
+                                                val label = AirPlayNightMode.label(nightMode)
+                                                synchronized(receiverNightModeLock) {
+                                                    this@SessionController.receiverNightMode = nightMode
+                                                    val carLife = currentCarLifeSession
+                                                    if (carLife == null) {
+                                                        appendLog("EVENT: 车机日夜模式 → $label，等待 CarWith 会话")
+                                                    } else {
+                                                        appendLog("EVENT: 车机日夜模式 → $label")
+                                                        carLife.setNightMode(nightMode)
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
+
+                                    override fun onRecordUnconfirmed() {
+                                        ui.phase(t(R.string.sc_record_unconfirmed))
+                                        ui.hint { t(R.string.sc_record_unconfirmed) }
+                                    }
+
+                                    override fun failMediaStartup(
+                                        client: AirPlayClient,
+                                        code: DiagnosticCode,
+                                        detail: String,
+                                    ) = failMediaStartup(code, detail)
+
+                                    override fun buildScreenPlan(
+                                        attempt: Attempt,
+                                        client: AirPlayClient,
+                                        setup: AirPlayClient.SetupInfo,
+                                        host: String,
+                                        screenPolicy: ReceiverCompatibility.Policy,
+                                        useDashboard: Boolean,
+                                        carLife: () -> CarLifeSession?,
+                                    ): BuiltScreenPlan {
+                                        // 「显示」偏好：流画布/虚拟屏按车机分辨率百分比生成。
+                                        // 只在会话建立时生效——编码器与虚拟屏尺寸此时定型；
+                                        // 密度同步缩放，逻辑布局（dp）与 100% 完全一致。
+                                        val scalePct = appContext?.let(DisplayPrefs::scalePercent) ?: 100
+                                        val fps = appContext?.let(DisplayPrefs::fps) ?: 30
+                                        val defaultRouteLogged = AtomicBoolean(false)
+                                        return attemptScreenPlanFactory.build(
+                                            attempt = attempt,
+                                            client = client,
+                                            setup = setup,
+                                            host = host,
+                                            screenPolicy = screenPolicy,
+                                            useDashboard = useDashboard,
+                                            scalePercent = scalePct,
+                                            targetFps = fps,
+                                            port =
+                                                object : AttemptScreenPlanPort {
+                                                    override var lastEnvironmentSampleAtMs: Long
+                                                        get() = this@SessionController.lastEnvironmentSampleAt
+                                                        set(value) {
+                                                            this@SessionController.lastEnvironmentSampleAt = value
+                                                        }
+
+                                                    override fun carLife(): CarLifeSession? = carLife()
+
+                                                    override fun currentCarLife(): CarLifeSession? = currentCarLifeSession
+
+                                                    override fun closeDashboard() {
+                                                        dashboard.get()?.let {
+                                                            if (dashboardProjection.compareAndSet(it, null)) it.close()
+                                                        }
+                                                    }
+
+                                                    override fun isCurrentClient(): Boolean = currentClient === client
+
+                                                    override fun isCurrentVideoSender(sender: VideoSender): Boolean = videoSender === sender
+
+                                                    override fun currentNetwork(): Network? = wifiConnector?.currentNetwork
+
+                                                    override fun currentCtrlInviteEvidence(): CtrlInviteEvidence<Network>? =
+                                                        ctrlInviteEvidence
+
+                                                    override fun onScreenOutputSuspended(suspended: Boolean) {
+                                                        ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
+                                                    }
+
+                                                    override fun onVideoFrameSent(bytes: Int) {
+                                                        ConnectionDiagnostics.timeline.media(diagnosticAttempt, true, bytes)
+                                                    }
+
+                                                    override fun onFirstVideoFrame() {
+                                                        if (usb != null && usbMediaEndpoint === usb) {
+                                                            val onMediaStarted = usbMediaStartedCallback
+                                                            usbMediaStartedCallback = null
+                                                            runCatching { onMediaStarted?.invoke() }.onFailure {
+                                                                appendLog("USB-BENCH: 首帧状态通知失败：${it.message}")
+                                                            }
+                                                        }
+                                                        // 真出画了：清空自动重连熔断计数（本轮已是健康会话）
+                                                        appContext?.let { app ->
+                                                            if (defaultRouteLogged.compareAndSet(false, true)) {
+                                                                val mode = preferredInternetNetwork()
+                                                                val projection = wifiConnector?.currentNetwork
+                                                                val carSsid = boundCarSsid
+                                                                Bg.run("projection-internet") {
+                                                                    appendLog(
+                                                                        ProjectionInternetStatus
+                                                                            .read(
+                                                                                app,
+                                                                                mode,
+                                                                                projection,
+                                                                                carSsid,
+                                                                            ).logLine(),
+                                                                    )
+                                                                }
+                                                            }
+                                                            AutoReconnectGuard.recordHealthy(
+                                                                app,
+                                                                peerAddress,
+                                                                diagnosticAttempt,
+                                                            )
+                                                        }
+                                                    }
+
+                                                    override fun onEnvironmentSampleDue() {
+                                                        appContext?.let { app ->
+                                                            Bg.run("stream-environment") {
+                                                                appendLog("ENV: ${StreamEnvironment.describe(app)}")
+                                                            }
+                                                        }
+                                                    }
+
+                                                    override fun reportPanelExperiment(
+                                                        target: Pair<Int, Int>,
+                                                        actualWidth: Int,
+                                                        actualHeight: Int,
+                                                        lastReported: AtomicReference<Pair<Int, Int>?>,
+                                                    ) = this@SessionController.reportPanelExperiment(
+                                                        target,
+                                                        actualWidth,
+                                                        actualHeight,
+                                                        lastReported,
+                                                    )
+
+                                                    override fun handleVideoEnded(capture: VideoEndCapture<VideoSender, CarLifeSession>) {
+                                                        videoEndedHandling.handle(capture)
+                                                        if (usb != null) {
+                                                            finishUsbMediaBench(usb, DiagnosticCode.VIDEO_CLOSED)
+                                                        }
+                                                    }
+
+                                                    override fun onScreenStreamEndedOnSameNetwork(
+                                                        inviteBeforeStream: CtrlInviteEvidence<Network>?,
+                                                    ) {
+                                                        endedScreen = EndedScreen(client, inviteBeforeStream, handoffOwnership)
+                                                        retryBufferedInvite(client)
+                                                    }
+
+                                                    override fun appendLog(line: String) = this@SessionController.appendLog(line)
+                                                },
+                                        )
+                                    }
+
+                                    override fun recordScreenGeometry(builtPlan: BuiltScreenPlan) {
+                                        activeScalePercent = builtPlan.scalePercent
+                                        activeTargetFps = builtPlan.targetFps
+                                    }
+
+                                    override fun createScreenSender(
+                                        screenPlan: ScreenSenderPlan,
+                                        screen: AirPlayClient.ScreenStreamInfo,
+                                    ): VideoSender = streamPipeline.newScreenSender(screenPlan, screen)
+
+                                    override fun publishVideoSender(sender: VideoSender) {
+                                        videoSender = sender
+                                    }
+
+                                    override fun installScreenRecovery(
+                                        plan: ScreenSenderPlan,
+                                        client: AirPlayClient,
+                                        carLife: () -> CarLifeSession?,
+                                        sessionKey: ByteArray?,
+                                        displayUuid: String?,
+                                        rebuildOnResourceReturn: Boolean,
+                                        useDashboard: Boolean,
+                                    ) {
+                                        streamPipeline.installRecovery(
+                                            plan = plan,
+                                            client = client,
+                                            carLife = carLife,
+                                            sessionKey = sessionKey,
+                                            displayUuid = displayUuid,
+                                            diagnosticAttempt = diagnosticAttempt,
+                                            rebuildOnResourceReturn = rebuildOnResourceReturn,
+                                            dashboard =
+                                                if (useDashboard) {
+                                                    object : DashboardScreenRecovery {
+                                                        override fun isCurrent(): Boolean =
+                                                            dashboard.get()?.let { dashboardProjection.get() === it } == true
+
+                                                        override fun detachEncoder() {
+                                                            dashboard.get()?.detachEncoder()
+                                                        }
+
+                                                        override fun attach(surface: Surface) {
+                                                            checkNotNull(dashboard.get()).attach(surface)
+                                                        }
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                            port =
+                                                object : ScreenRecoveryPort {
+                                                    override fun isScopeActive(): Boolean = scope.isActive
+
+                                                    override fun isCurrentClient(client: AirPlayClient): Boolean = currentClient === client
+
+                                                    override fun isClientCancelled(client: AirPlayClient): Boolean = client.cancelled
+
+                                                    override fun phoneOwnsScreen(client: AirPlayClient): Boolean =
+                                                        client.modes.phoneOwnsScreen
+
+                                                    override fun teardownScreenStream(client: AirPlayClient): Boolean =
+                                                        client.teardownScreenStream()
+
+                                                    override fun runScreenStream(
+                                                        client: AirPlayClient,
+                                                        sessionKey: ByteArray?,
+                                                        displayUuid: String?,
+                                                    ): AirPlayClient.ScreenStreamInfo? = client.runScreenStream(sessionKey, displayUuid)
+
+                                                    override fun record(client: AirPlayClient): Boolean = client.record()
+
+                                                    override fun onScreenStreamRestored(client: AirPlayClient) {
+                                                        client.modes.onScreenStreamRestored()
+                                                    }
+                                                },
+                                        )
+                                    }
+
+                                    override fun startDashboardVideo(
+                                        attempt: Attempt,
+                                        client: AirPlayClient,
+                                        sessionVideoSender: VideoSender,
+                                        width: Int,
+                                        height: Int,
+                                    ): Boolean {
+                                        val projection = DashboardProjection(context.applicationContext, width, height, ::appendLog)
+                                        dashboard.set(projection)
+                                        synchronized(this@SessionController) {
+                                            if (connectionSession.handoffCancelled(attempt) ||
+                                                currentClient !== client ||
+                                                videoSender !== sessionVideoSender
+                                            ) {
+                                                projection.close()
+                                                return false
+                                            }
+                                            dashboardProjection.getAndSet(projection)?.close()
+                                        }
+                                        if (!sessionVideoSender.start(projection::attach)) {
+                                            ui.hint { t(R.string.car_dashboard_unavailable) }
+                                            failMediaStartup(DiagnosticCode.SETUP_FAILED, "Could not start custom dashboard display")
+                                            return false
+                                        }
+                                        synchronized(this@SessionController) {
+                                            if (connectionSession.handoffCancelled(attempt) ||
+                                                currentClient !== client ||
+                                                videoSender !== sessionVideoSender
+                                            ) {
+                                                return false
+                                            }
+                                            StreamingWifiLock.acquire(context)
+                                            streamingDiagnosticAttempt = diagnosticAttempt
+                                            ScreenLockMonitor.start(
+                                                context,
+                                                log = ::appendLog,
+                                                note = { ConnectionDiagnostics.timeline.note(diagnosticAttempt, it) },
+                                            )
+                                        }
+                                        return true
+                                    }
+
+                                    override fun markCarWithStage() {
+                                        ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.CARWITH)
+                                    }
+
+                                    override fun createFormalCarLifeSession(
+                                        dimensions: Pair<Int, Int>,
+                                        preferVehicleResolution: Boolean,
+                                    ): CarLifeSession =
+                                        streamPipeline.newFormalSession(
+                                            context.applicationContext as android.app.Application,
+                                            dimensions,
+                                            preferVehicleResolution = preferVehicleResolution,
+                                        )
+
+                                    override fun claimCarLife(carLifeSession: CarLifeSession): Boolean {
+                                        val claimed = streamPipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, carLifeSession)
+                                        if (claimed) {
+                                            synchronized(receiverNightModeLock) {
+                                                receiverNightMode?.let(carLifeSession::setNightMode)
+                                            }
+                                        }
+                                        return claimed
+                                    }
+
+                                    override fun onCarWithVideoStarted(
+                                        sessionVideoSender: VideoSender,
+                                        carLifeSession: CarLifeSession,
+                                    ) {
+                                        // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
+                                        StreamingWifiLock.acquire(context)
+                                        streamingDiagnosticAttempt = diagnosticAttempt
+                                        // 锁屏/息屏/Doze 迁移写进日志与时间线（锁屏退出的定位依据，只读不改状态）
+                                        ScreenLockMonitor.start(
+                                            context,
+                                            log = ::appendLog,
+                                            note = { ConnectionDiagnostics.timeline.note(diagnosticAttempt, it) },
+                                        )
+                                        streamPipeline.publishOutput(diagnosticAttempt, sessionVideoSender)
+                                        // 在 CarWith 启动前布防：CarWith 可能在 start() 内就恢复媒体，
+                                        // 启动后再取 nowPlaying 会把自动播放误当成“连接前已在播放”。
+                                        armAutoPlayBehavior(carLifeSession, scope)
+                                    }
+
+                                    override fun startCarLife(carLifeSession: CarLifeSession): Boolean = carLifeSession.start()
+
+                                    override fun onCarWithStartFailed(
+                                        client: AirPlayClient,
+                                        sessionVideoSender: VideoSender,
+                                        carLifeSession: CarLifeSession,
+                                        claimed: Boolean,
+                                    ) {
+                                        stopAutoPlayWatch()
+                                        streamPipeline.clearOutputIf(sessionVideoSender)
+                                        streamPipeline.release(carLifeSession)
+                                        failMediaStartup(if (claimed) DiagnosticCode.CARWITH_FAILED else DiagnosticCode.CARWITH_BUSY)
+                                    }
+
+                                    override fun startInitialAudio(
+                                        client: AirPlayClient,
+                                        sessionKey: ByteArray?,
+                                        host: String,
+                                    ): Boolean =
+                                        startAudioAndRecord(
+                                            context,
+                                            client,
+                                            sessionKey,
+                                            host,
+                                            "AUDIO: 音频流已加入——检查会话激活",
+                                            recordAfterSetup = false,
+                                        )
+
+                                    override fun audioEnabled(): Boolean = audioEnabledForSession
+
+                                    override fun reportAudioUnavailable() {
+                                        ConnectionDiagnostics.timeline.issue(diagnosticAttempt, DiagnosticCode.AUDIO_UNAVAILABLE)
+                                    }
+
+                                    override fun appendLog(line: String) = this@SessionController.appendLog(line)
+                                },
+                        )
                     }
                 } catch (error: Throwable) {
                     // 配对线程任何异常都不能留下「已有会话在处理中」的卡死状态
@@ -4861,12 +5132,20 @@ object SessionController {
                             ConnectionDiagnostics.timeline.abandon(
                                 diagnosticAttempt,
                                 !scope.isActive,
-                                if (!airPlayConnected.get() && scope.isActive) DiagnosticCode.AIRPLAY_CONNECT_FAILED else null,
+                                if (!facts.airPlayConnected.get() && scope.isActive) DiagnosticCode.AIRPLAY_CONNECT_FAILED else null,
                             )
                             // 配对/加入/异常等失败都从这里收尾，且不经过 disconnect：按实际结束码记账。
                             val abandonCode = ConnectionDiagnostics.timeline.snapshot()?.code
-                            recovered = recoverHandoff(abandonCode, retry = !airPlayConnected.get())
+                            recovered =
+                                if (usb == null) {
+                                    recoverHandoff(abandonCode, retry = !facts.airPlayConnected.get())
+                                } else {
+                                    false
+                                }
                             BtSessionGate.sessionActive = false
+                            if (usb != null && usbMediaEndpoint === usb) {
+                                finishUsbMediaBench(usb, abandonCode ?: DiagnosticCode.CONNECTION_INCOMPLETE)
+                            }
                         }
                     } finally {
                         val canReplayPending =
@@ -4890,7 +5169,7 @@ object SessionController {
                                     if (shouldCancelExplicitStartScreenClaim(
                                             recovered = recovered,
                                             pendingEndpoint = queuedEndpoint != null,
-                                            retryScheduled = inviteRetryScheduled,
+                                            retryScheduled = facts.inviteRetryScheduled,
                                             bluetoothRetryDeferred =
                                                 explicitStartScreenClaim.isBluetoothRetryDeferred(explicitStartScreenClaimLease),
                                         )
@@ -4937,6 +5216,20 @@ object SessionController {
                 }
             }
         }
+        // 先绑网络再解析端点：mDNS 组播跟随 bindProcessToNetwork 的网络，解析放前面
+        // 只会拿到旧网络的结果（此前靠 resolveEndpointHost 内部重试掩盖，白等数秒）。
+        // 绑定完成后再并行做三件事：ctrl 广播针对新网络重注册、后台发现 _airplay._tcp、
+        // 等车机 ctrl 邀请（车机已发现我们的权威信号）。
+        return attemptRunner.joinWifi(attempt, ::startPreparedAttempt)
+    }
+
+    private fun dispatchJoinHandoff(
+        attempt: Attempt,
+        onResult: (Boolean) -> Unit,
+    ): Boolean {
+        val endpoint = attempt.input.endpoint
+        val source = attempt.input.source
+        val scope = attempt.scope
         val targetBinding = wifiCacheBinding(endpoint.observation)
         val sourceKind =
             when {
@@ -4953,43 +5246,71 @@ object SessionController {
             }
 
         val accessoryWifiConfig = endpoint.accessoryWifiOrNull()?.copy(observation = endpoint.observation)
-        val dispatched =
-            carWifiJoiner.dispatchHandoff(
-                CarWifiHandoffRequest(
-                    sourceLabel = source,
-                    source =
-                        when (sourceKind) {
-                            WifiCredentialSource.ACCESSORY -> CarWifiHandoffSource.ACCESSORY
-                            WifiCredentialSource.KNOWN_SSID -> CarWifiHandoffSource.KNOWN_SSID
-                            WifiCredentialSource.CURRENT_NETWORK -> CarWifiHandoffSource.CURRENT_NETWORK
-                            WifiCredentialSource.NONE -> CarWifiHandoffSource.NONE
-                        },
-                    ssid = endpoint.ssid,
-                    accessoryWifi = accessoryWifiConfig,
-                    cachedWifi = cachedWifi,
-                    verifiedCurrentNetwork = verifiedCurrentNetwork,
-                    requireCurrentBinding = requireCurrentBinding,
-                    pendingEndpoint = pendingEndpointPort(endpoint, source),
-                    targetCurrent = { scope.isCurrent },
-                    scopeActive = { scope.isActive },
-                    cachedRetryCancelled = { !scope.isActive },
-                    handoffCancelled = { handoffCancelled() },
-                    sleep = { millis -> scope.sleep(millis) },
-                    awaitLatch = { latch, millis -> scope.await(latch, millis) },
-                    freshInvite = { receiverHasInvited(endpoint.observation) },
-                    continueWithNetwork = { success -> continueWithNetwork(success) },
-                    releaseHandoff = ::releaseHandoff,
-                    clearCachedCredentials = { wifiCredentialCache.clear() },
-                    inviteNetwork = { verifiedInviteNetwork(endpoint.observation) },
-                    detached = { handoffOwnership.wifiDetached(endpoint.observation) },
-                    earlyJoin = accessoryWifiConfig?.let { activeReceiverObservations.wifiJoin(it) },
-                ),
-            )
-        if (!dispatched && !explicitStartScreenClaim.isBluetoothRetryDeferred(explicitStartScreenClaimLease)) {
-            explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
-        }
-        return dispatched
+        return carWifiJoiner.dispatchHandoff(
+            CarWifiHandoffRequest(
+                sourceLabel = source,
+                source =
+                    when (sourceKind) {
+                        WifiCredentialSource.ACCESSORY -> CarWifiHandoffSource.ACCESSORY
+                        WifiCredentialSource.KNOWN_SSID -> CarWifiHandoffSource.KNOWN_SSID
+                        WifiCredentialSource.CURRENT_NETWORK -> CarWifiHandoffSource.CURRENT_NETWORK
+                        WifiCredentialSource.NONE -> CarWifiHandoffSource.NONE
+                    },
+                ssid = endpoint.ssid,
+                accessoryWifi = accessoryWifiConfig,
+                cachedWifi = cachedWifi,
+                verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork,
+                requireCurrentBinding = attempt.input.requireCurrentBinding,
+                pendingEndpoint = pendingEndpointPort(endpoint, source),
+                targetCurrent = { scope.isCurrent },
+                scopeActive = { scope.isActive },
+                cachedRetryCancelled = { !scope.isActive },
+                handoffCancelled = { connectionSession.handoffCancelled(attempt) },
+                sleep = { millis -> scope.sleep(millis) },
+                awaitLatch = { latch, millis -> scope.await(latch, millis) },
+                freshInvite = { receiverHasInvited(endpoint.observation) },
+                continueWithNetwork = onResult,
+                releaseHandoff = { releaseHandoffOwnership(endpoint.observation) },
+                clearCachedCredentials = { wifiCredentialCache.clear() },
+                inviteNetwork = { verifiedInviteNetwork(endpoint.observation) },
+                detached = { handoffOwnership.wifiDetached(endpoint.observation) },
+                earlyJoin = accessoryWifiConfig?.let { activeReceiverObservations.wifiJoin(it) },
+            ),
+        )
     }
+
+    private fun finishFailedJoinHandoff(attempt: Attempt) {
+        val endpoint = attempt.input.endpoint
+        val source = attempt.input.source
+        val late = completePendingOrRelease(endpoint) { releaseHandoffOwnership(endpoint.observation) }
+        if (late != null) {
+            appendLog(">>> [$source] 网络交接失败时收到完整 0x4301——接替本轮连接")
+            onCarPlayEndpoint(
+                late.endpoint,
+                "$source/交接失败晚到0x4301",
+                ownershipPreAcquired = true,
+                claimLease = late.claimLease,
+            )
+        } else {
+            cancelJoinClaim(attempt)
+        }
+    }
+
+    private fun cancelJoinClaim(attempt: Attempt) {
+        if (!explicitStartScreenClaim.isBluetoothRetryDeferred(attempt.input.claimLease)) {
+            explicitStartScreenClaim.cancel(attempt.input.claimLease)
+        }
+    }
+
+    private fun prepareAttemptDiscovery(attempt: Attempt): Boolean =
+        wifiHandoffGuard.runIfActive({ connectionSession.handoffCancelled(attempt) }) {
+            ctrlAdvertiser?.ensureForNetwork(
+                attempt.input.endpoint.ssid,
+                force = true,
+                network = wifiConnector?.currentNetwork,
+            )
+            endpointBrowser?.restart()
+        }
 
     /** 等待已知 SSID 时，把晚到完整 0x4301 交回上层接替（端点对象不进入 net）。 */
     private fun pendingEndpointPort(

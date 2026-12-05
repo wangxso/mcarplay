@@ -159,4 +159,5 @@
     <string name="ma_shell_reset_result">Reset result:\n%1$s\nLeftover virtual displays: released %2$d/%3$d (current session displays kept)\nNote: letterbox tuning is reapplied on the next connection</string>
     <string name="ma_overlay_title">\"Display over other apps\" permission needed</string>
     <string name="ma_overlay_body">%1$s\n\nUsed to turn the panel off when idle without locking the phone, so car touch keeps working. It does not read or cover other apps; tap the screen to restore.</string>
+    <string name="ma_connected_usb_subline">Connected · USB wired · %1$02d:%2$02d · streaming video</string>
 </resources>

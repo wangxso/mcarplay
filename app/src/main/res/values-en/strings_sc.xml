@@ -5,6 +5,8 @@
     <string name="sc_hotspot_lost">Car hotspot disconnected (%1$s)</string>
     <string name="sc_hotspot_lost_hint">Car hotspot \"%1$s\" disconnected; start the connection again</string>
     <string name="sc_bt_ready">Bluetooth ready, waiting for the head unit to connect back…</string>
+    <string name="sc_bt_listener_conflict">Another mcarplay build is using Bluetooth; this connection has stopped</string>
+    <string name="sc_bt_listener_conflict_hint">Keep only one mcarplay build running. Starting the standard build automatically takes over Bluetooth listening from the remote-debug build.</string>
     <string name="sc_tap_phone_on_receiver">Waiting for \"%1$s\" to connect back; select this phone on the head unit…</string>
     <string name="sc_tap_phone_on_receiver_hint">\"%1$s\" does not accept connections from the phone; select this phone in the head unit\'s Bluetooth or CarPlay device list</string>
     <string name="sc_got_credentials">Got the car hotspot credentials, binding Wi-Fi…</string>

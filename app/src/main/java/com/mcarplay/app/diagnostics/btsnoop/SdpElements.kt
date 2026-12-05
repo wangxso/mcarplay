@@ -153,7 +153,7 @@ internal object SdpElements {
     ): Long = (u16be(bytes, offset).toLong() shl 16) or u16be(bytes, offset + 2).toLong()
 }
 
-/** SDP 服务记录摘要：只保留服务类 UUID、RFCOMM 信道和编码长度，不保留服务名。 */
+/** SDP 服务记录摘要。不保留服务名或字符串属性。 */
 internal class SdpRecordSummary(
     val handle: Long?,
     val serviceClasses: List<UUID>,
@@ -161,18 +161,27 @@ internal class SdpRecordSummary(
     val rfcommChannel: Int?,
     val bytes: Int,
     val complete: Boolean,
+    val deviceIdVendor: Int?,
+    val deviceIdVendorSource: Int?,
 )
 
 internal object SdpRecords {
     private const val ATTR_HANDLE = 0x0000L
     private const val ATTR_SERVICE_CLASS_IDS = 0x0001L
     private const val ATTR_PROTOCOL_DESCRIPTORS = 0x0004L
+    private const val ATTR_PNP_VENDOR_ID = 0x0201L
+    private const val ATTR_PNP_VENDOR_ID_SOURCE = 0x0205L
 
     /** 一条属性列表（`[id, value, id, value…]` 序列）→ 记录摘要。 */
-    fun summarize(record: SdpSequence): SdpRecordSummary {
+    fun summarize(
+        record: SdpSequence,
+        requestedDeviceId: Boolean,
+    ): SdpRecordSummary {
         var handle: Long? = null
-        var classes = emptyList<UUID>()
+        var classes: List<UUID>? = null
         var channel: Int? = null
+        var vendor: Int? = null
+        var vendorSource: Int? = null
         val items = record.items
         var index = 0
         while (index + 1 < items.size) {
@@ -182,19 +191,34 @@ internal object SdpRecords {
                 ATTR_HANDLE -> handle = (value as? SdpUint)?.value
                 ATTR_SERVICE_CLASS_IDS -> classes = SdpElements.uuids(value)
                 ATTR_PROTOCOL_DESCRIPTORS -> channel = rfcommChannel(value)
+                ATTR_PNP_VENDOR_ID -> vendor = uint16(value)
+                ATTR_PNP_VENDOR_ID_SOURCE -> vendorSource = uint16(value)
             }
             index += 2
         }
-        return SdpRecordSummary(handle, classes, SdpElements.uuids(record).toSet(), channel, record.size, record.complete)
+        val isDeviceId = classes?.contains(BtUuids.PNP_INFORMATION) ?: requestedDeviceId
+        return SdpRecordSummary(
+            handle,
+            classes.orEmpty(),
+            SdpElements.uuids(record).toSet(),
+            channel,
+            record.size,
+            record.complete,
+            vendor.takeIf { isDeviceId },
+            vendorSource.takeIf { isDeviceId },
+        )
     }
+
+    private fun uint16(element: SdpElement): Int? = (element as? SdpUint)?.takeIf { it.size == 3 }?.value?.toInt()
 
     /** ServiceSearchAttribute 回复：属性列表的序列。不完整时返回能解析出的部分。 */
     fun summarizeLists(
         bytes: ByteArray,
         length: Int,
+        requestedDeviceId: Boolean,
     ): List<SdpRecordSummary> {
         val outer = SdpElements.parse(bytes, 0, length, lenient = true) as? SdpSequence ?: return emptyList()
-        return outer.items.filterIsInstance<SdpSequence>().map { summarize(it) }
+        return outer.items.filterIsInstance<SdpSequence>().map { summarize(it, requestedDeviceId) }
     }
 
     private fun rfcommChannel(descriptors: SdpElement): Int? {
@@ -216,6 +240,7 @@ internal class EirSummary(
     val nameComplete: Boolean,
     val uuid16Count: Int,
     val uuid16Complete: Boolean,
+    val leCarPlayUuidPresent: Boolean,
     val uuid128: List<UUID>,
     val uuid128Complete: Boolean,
 ) {
@@ -231,6 +256,7 @@ internal class EirSummary(
             var nameComplete = false
             var uuid16 = 0
             var uuid16Complete = true
+            var leCarPlayUuidPresent = false
             val uuid128 = ArrayList<UUID>()
             var uuid128Complete = true
             while (cursor < end) {
@@ -242,6 +268,10 @@ internal class EirSummary(
                 when (type) {
                     0x02, 0x03 -> {
                         uuid16 += dataLength / 2
+                        for (index in dataStart until dataStart + dataLength - 1 step 2) {
+                            val uuid = (bytes[index].toInt() and 0xff) or ((bytes[index + 1].toInt() and 0xff) shl 8)
+                            if (uuid == BtUuids.LE_CARPLAY) leCarPlayUuidPresent = true
+                        }
                         if (type == 0x02) uuid16Complete = false
                     }
                     0x06, 0x07 -> {
@@ -255,20 +285,33 @@ internal class EirSummary(
                 }
                 cursor += 1 + fieldLength
             }
-            return EirSummary(cursor - offset, nameBytes, nameComplete, uuid16, uuid16Complete, uuid128, uuid128Complete)
+            return EirSummary(
+                cursor - offset,
+                nameBytes,
+                nameComplete,
+                uuid16,
+                uuid16Complete,
+                leCarPlayUuidPresent,
+                uuid128,
+                uuid128Complete,
+            )
         }
     }
 }
 
 /** 已知 UUID 的可读名称（只用于报告；未知 UUID 原样输出，它们是服务标识而非个人信息）。 */
 internal object BtUuids {
+    const val LE_CARPLAY = 0xfc94
     val RFCOMM: UUID = SdpElements.shortUuid(0x0003)
     val L2CAP: UUID = SdpElements.shortUuid(0x0100)
+    val PNP_INFORMATION: UUID = SdpElements.shortUuid(0x1200)
     val CARPLAY: UUID = UUID.fromString("2d8d2466-e14d-451c-88bc-7301abea291a")
     val CARPLAY_REVERSED: UUID = UUID.fromString("1a29eaab-0173-bc88-1c45-4de166248d2d")
     val IAP2_PHONE: UUID = UUID.fromString("00000000-deca-fade-deca-deafdecacafe")
     val IAP2_ACCESSORY: UUID = UUID.fromString("00000000-deca-fade-deca-deafdecacaff")
     val IAP2_VARIANT: UUID = UUID.fromString("00000000-cade-defa-deca-deafdecacafe")
+    val WIAP_PHONE: UUID = UUID.fromString("02030302-1d19-415f-86f2-22a2106a0a77")
+    val WIAP_SINK: UUID = UUID.fromString("ec884348-cd41-40a2-9727-575d50bf1fd3")
 
     private val names =
         mapOf(
@@ -277,6 +320,8 @@ internal object BtUuids {
             IAP2_PHONE to "iAP2(手机)",
             IAP2_ACCESSORY to "iAP2(车机)",
             IAP2_VARIANT to "iAP2(cade-defa)",
+            WIAP_PHONE to "WiAP(手机)",
+            WIAP_SINK to "WiAP Sink(车机)",
             L2CAP to "L2CAP",
             RFCOMM to "RFCOMM",
             SdpElements.shortUuid(0x1002) to "公共浏览组",
@@ -296,7 +341,7 @@ internal object BtUuids {
             SdpElements.shortUuid(0x1132) to "MAP服务端",
             SdpElements.shortUuid(0x1133) to "MAP通知",
             SdpElements.shortUuid(0x1134) to "MAP",
-            SdpElements.shortUuid(0x1200) to "PnP",
+            PNP_INFORMATION to "PnP",
             SdpElements.shortUuid(0x1203) to "通用音频",
         )
 

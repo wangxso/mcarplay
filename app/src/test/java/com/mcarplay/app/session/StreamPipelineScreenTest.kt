@@ -2,6 +2,8 @@ package com.mcarplay.app.session
 
 import android.app.Application
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.AirPlayLivenessMonitor
+import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.session.StreamPipelineTestSupport.cipher
@@ -229,6 +231,143 @@ class StreamPipelineScreenTest {
             assertNull(pipeline.currentOutput())
             assertEquals(listOf("teardown", "run", "record"), port.calls)
             assertTrue("失败回滚必须经控制器锁端口", ports.lockCalls >= 2)
+        }
+    }
+
+    @Test
+    fun activeScreenSenderForwardsVideoActivityAndEndToClientMonitor() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val endpoint =
+                com.mcarplay.app.iap2.Iap2SenderSession.CarPlayEndpoint(
+                    ssid = "test",
+                    passphrase = "",
+                    channel = 0,
+                    securityType = 0,
+                    airPlayPort = peer.port,
+                    deviceIdentifier = null,
+                    publicKey = null,
+                    sourceVersion = null,
+                    ipAddresses = listOf("127.0.0.1"),
+                )
+            val liveClient = AirPlayClient(endpoint, log = {})
+            try {
+                assertTrue(liveClient.reconnect())
+                ports.client = liveClient
+
+                val stale = pipeline.newScreenSender(plan(hooks), AirPlayClient.ScreenStreamInfo(1L, 9, cipher()))
+                val active = pipeline.newScreenSender(plan(hooks), AirPlayClient.ScreenStreamInfo(2L, 9, cipher()))
+                pipeline.sender = active
+
+                // Stale sender callbacks must not affect active client's media liveness
+                invokeVideoCallback(stale, "onVideoFrameSent", 512)
+                assertEquals(
+                    AirPlayLivenessMonitor.State.IDLE,
+                    liveClient.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state,
+                )
+                invokeVideoCallback(stale, "onEnded")
+                assertFalse(liveClient.livenessSnapshot().confirmedDisconnected)
+
+                // Active sender forwards frame activity & termination
+                invokeVideoCallback(active, "onVideoFrameSent", 1024)
+                assertEquals(
+                    AirPlayLivenessMonitor.State.HEALTHY,
+                    liveClient.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state,
+                )
+                invokeVideoCallback(active, "onEnded")
+                val endedSnap = liveClient.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, endedSnap.overallState)
+                assertEquals(AirPlayLivenessMonitor.Channel.MEDIA_STREAM, endedSnap.dominantChannel)
+                assertEquals("video_ended", endedSnap.confirmedDisconnectReason)
+                assertEquals(listOf(512, 1024), hooks.frames)
+                assertEquals(listOf(stale, active), hooks.ended)
+            } finally {
+                liveClient.close()
+            }
+        }
+    }
+
+    @Test
+    fun activeScreenSenderForwardsScreenPauseAndResumeToClientMonitor() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val endpoint =
+                com.mcarplay.app.iap2.Iap2SenderSession.CarPlayEndpoint(
+                    ssid = "test",
+                    passphrase = "",
+                    channel = 0,
+                    securityType = 0,
+                    airPlayPort = peer.port,
+                    deviceIdentifier = null,
+                    publicKey = null,
+                    sourceVersion = null,
+                    ipAddresses = listOf("127.0.0.1"),
+                )
+            val liveClient = AirPlayClient(endpoint, log = {})
+            val clock =
+                java.util.concurrent.atomic
+                    .AtomicLong(1_000L)
+            liveClient.configureLivenessForTest(nowMillis = { clock.get() })
+            try {
+                assertTrue(liveClient.reconnect())
+                ports.client = liveClient
+
+                val stale = pipeline.newScreenSender(plan(hooks), AirPlayClient.ScreenStreamInfo(1L, 9, cipher()))
+                val active = pipeline.newScreenSender(plan(hooks), AirPlayClient.ScreenStreamInfo(2L, 9, cipher()))
+                pipeline.sender = active
+
+                invokeVideoCallback(active, "onVideoFrameSent", 512)
+                assertEquals(
+                    AirPlayLivenessMonitor.State.HEALTHY,
+                    liveClient.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state,
+                )
+
+                // Stale sender pause must not suspend active client monitor
+                invokeVideoBooleanCallback(stale, "onScreenOutputSuspended", true)
+                assertEquals(
+                    AirPlayLivenessMonitor.State.HEALTHY,
+                    liveClient.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state,
+                )
+
+                // Active sender pause suspends watchdog across long silence; resume restores HEALTHY with silentMs=0
+                invokeVideoBooleanCallback(active, "onScreenOutputSuspended", true)
+                clock.set(200_000L)
+                val pausedSnap = liveClient.livenessSnapshot()
+                assertEquals(AirPlayLivenessMonitor.State.HEALTHY, pausedSnap.overallState)
+                assertEquals(AirPlayLivenessMonitor.State.IDLE, pausedSnap.channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state)
+
+                invokeVideoBooleanCallback(active, "onScreenOutputSuspended", false)
+                val resumedMedia = liveClient.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]
+                assertEquals(AirPlayLivenessMonitor.State.HEALTHY, resumedMedia?.state)
+                assertEquals(0L, resumedMedia?.silentMs)
+                assertEquals(listOf(true, true, false), hooks.suspended)
+            } finally {
+                liveClient.close()
+            }
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun invokeVideoBooleanCallback(
+        target: VideoSender,
+        fieldName: String,
+        arg: Boolean,
+    ) {
+        val field = VideoSender::class.java.getDeclaredField(fieldName).apply { isAccessible = true }
+        val callback = field.get(target) as (Boolean) -> Unit
+        callback.invoke(arg)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun invokeVideoCallback(
+        target: VideoSender,
+        fieldName: String,
+        arg: Int? = null,
+    ) {
+        val field = VideoSender::class.java.getDeclaredField(fieldName).apply { isAccessible = true }
+        val callback = field.get(target)
+        if (arg != null) {
+            (callback as (Int) -> Unit).invoke(arg)
+        } else {
+            (callback as () -> Unit).invoke()
         }
     }
 

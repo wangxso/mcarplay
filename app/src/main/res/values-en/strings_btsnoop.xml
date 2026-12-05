@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="btsnoop_title">Bluetooth capture analysis</string>
-    <string name="btsnoop_entry_desc">Analyze the Bluetooth HCI log in a bug report to see what the car received</string>
+    <string name="btsnoop_entry_desc">Inspect Bluetooth EIR commands and SDP queries in a bug report</string>
     <string name="btsnoop_steps">1. Developer options → set \"Enable Bluetooth HCI snoop log\" to \"Enabled\". On Android 13, \"Filtered\" is the same as off.\n2. Turn Bluetooth off and on so the log starts fresh.\n3. Return to mcarplay, tap Connect, let the car search and pair as usual, and stay connected for at least 3–5 minutes. Avoid playing music: a full log overwrites earlier packets.\n4. Developer options → \"Take bug report\", then share it to mcarplay from the notification, or come back here and pick the file.\n5. Afterwards set the HCI log back to \"Disabled\".</string>
-    <string name="btsnoop_privacy">The file is read and analyzed only on this phone; it is not copied, stored or uploaded. The result contains only times, counts, class of device and service UUIDs, no addresses or device names, and is written to the diagnostic log. The bug report itself holds a lot of personal data: do not post it in group chats.</string>
+    <string name="btsnoop_privacy">Analysis runs locally without copying, saving, or uploading the file. The diagnostic log includes times, counts, class of device, service UUIDs and PnP vendor fields. Addresses and device names are omitted. Share the analysis summary and keep the original bug report private.</string>
     <string name="btsnoop_open_developer">Open developer options</string>
     <string name="btsnoop_pick">Pick a bug report or btsnoop file</string>
     <string name="btsnoop_copy">Copy result</string>

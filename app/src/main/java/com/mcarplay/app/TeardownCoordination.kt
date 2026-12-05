@@ -40,6 +40,7 @@ internal class TeardownCoordination(
     fun deferStartIfStopping(
         retryOriginalEntry: () -> Unit,
         logTimeout: () -> Unit,
+        onAbandoned: () -> Unit = {},
     ): Boolean {
         val stopping = state.completion ?: return false
         val stopGeneration = state.userStopGeneration
@@ -49,7 +50,11 @@ internal class TeardownCoordination(
                 return@submit
             }
             synchronized(ownerMonitor) {
-                if (state.userStopGeneration == stopGeneration) retryOriginalEntry()
+                if (state.userStopGeneration == stopGeneration) {
+                    retryOriginalEntry()
+                } else {
+                    onAbandoned()
+                }
             }
         }
         return true

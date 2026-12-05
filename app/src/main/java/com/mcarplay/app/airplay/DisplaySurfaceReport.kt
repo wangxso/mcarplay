@@ -1,5 +1,7 @@
 package com.mcarplay.app.airplay
 
+import java.util.Locale
+
 /**
  * `/info` 显示屏几何与「车机实际接收视频的表面」的对照（只描述，不改协商结果）。
  *
@@ -58,6 +60,134 @@ internal object DisplaySurfaceReport {
             } ?: false
         return "$head；车机视频表面：$panelText" +
             if (mismatch) "（与 displays[0] 高度不同——按 displays 发送的流可能落在不显示的面板上）" else ""
+    }
+
+    /**
+     * C4-0 observe-only capability snapshot for `/info`: summarizes PPID, sourceVersion,
+     * model/manufacturer/firmware, physical dimensions (mm), `viewAreas`, `displayPanels`
+     * (via [describe] UUID aliasing), and optional final canvas dimensions without exposing
+     * raw receiver UUIDs or altering display negotiation.
+     */
+    fun describeCapabilities(
+        infoRoot: Map<*, *>?,
+        canvasWidth: Int? = null,
+        canvasHeight: Int? = null,
+    ): String {
+        if (infoRoot == null) return "无 /info 能力（infoRoot=null）"
+        val displays = infoRoot["displays"] as? List<*>
+        val primaryDisplay = displays?.firstOrNull() as? Map<*, *>
+        val panels = infoRoot["displayPanels"] as? List<*>
+
+        val ppid = (infoRoot["ppid"] ?: infoRoot["PPID"])?.toString()?.takeIf { it.isNotBlank() } ?: "缺"
+        val sourceVersion = infoRoot["sourceVersion"]?.toString()?.takeIf { it.isNotBlank() } ?: "缺"
+        val model = infoRoot["model"]?.toString()?.takeIf { it.isNotBlank() } ?: "缺"
+        val manufacturer = infoRoot["manufacturer"]?.toString()?.takeIf { it.isNotBlank() } ?: "缺"
+        val firmware =
+            (infoRoot["firmwareRevision"] ?: infoRoot["firmwareVersion"] ?: infoRoot["fwVersion"])
+                ?.toString()
+                ?.takeIf { it.isNotBlank() } ?: "缺"
+
+        val wPhys = (primaryDisplay?.get("widthPhysical") as? Number)?.toDouble()
+        val hPhys = (primaryDisplay?.get("heightPhysical") as? Number)?.toDouble()
+        val physText =
+            if (wPhys != null && hPhys != null) {
+                "${wPhys.toInt()}x${hPhys.toInt()}mm"
+            } else {
+                "缺"
+            }
+
+        val viewAreas = DisplayGeometry.parseViewAreas(primaryDisplay?.get("viewAreas"))
+        val viewAreasText =
+            if (viewAreas.isEmpty()) {
+                "0"
+            } else {
+                viewAreas.joinToString(",", prefix = "${viewAreas.size}[", postfix = "]") {
+                    "${it.width}x${it.height}@(${it.originX},${it.originY})"
+                }
+            }
+        val surfaceSummary = describe(primaryDisplay, panels)
+        val canvasText =
+            if (canvasWidth != null && canvasHeight != null) {
+                " canvas=${canvasWidth}x$canvasHeight"
+            } else {
+                ""
+            }
+        return "ppid=$ppid sourceVersion=$sourceVersion manufacturer=$manufacturer model=$model " +
+            "firmware=$firmware physicalMm=$physText viewAreas=$viewAreasText$canvasText | $surfaceSummary"
+    }
+
+    /**
+     * C4-2 observe-only shadow geometry diff line comparing [DisplayGeometry.resolve] against
+     * legacy `displays[0]` dimensions without altering SETUP or exposing raw receiver UUIDs.
+     */
+    fun describeShadowDiff(
+        infoRoot: Map<*, *>?,
+        legacyWidth: Int? = null,
+        legacyHeight: Int? = null,
+    ): String {
+        if (infoRoot == null) return "legacy=${legacyWidth ?: "?"}x${legacyHeight ?: "?"} shadow=缺 diff=missing_display"
+        val primaryDisplay = (infoRoot["displays"] as? List<*>)?.firstOrNull() as? Map<*, *>
+        val panels = infoRoot["displayPanels"] as? List<*>
+        val displayGeometry = geometryOf(primaryDisplay, "displays[0]")
+        val rawPixelW = displayGeometry?.width
+        val rawPixelH = displayGeometry?.height
+        val panelHeightMismatch =
+            rawPixelH?.let { h ->
+                videoSurfaceGeometry(panels).any { it.geometry.height != null && it.geometry.height != h }
+            } ?: false
+
+        val resolvedLegacyW = legacyWidth ?: rawPixelW?.takeIf { it >= MIN_DIMENSION }
+        val resolvedLegacyH = legacyHeight ?: rawPixelH?.takeIf { it >= MIN_DIMENSION }
+        val input =
+            if (rawPixelW != null && rawPixelH != null) {
+                DisplayGeometry.DisplayInput(
+                    pixelWidth = rawPixelW,
+                    pixelHeight = rawPixelH,
+                    physicalWidthMm = (primaryDisplay?.get("widthPhysical") as? Number)?.toDouble(),
+                    physicalHeightMm = (primaryDisplay?.get("heightPhysical") as? Number)?.toDouble(),
+                    rotationDegrees =
+                        (
+                            (
+                                primaryDisplay?.get(
+                                    "rotation",
+                                ) ?: primaryDisplay?.get("rotationDegrees")
+                            ) as? Number
+                        )?.toInt() ?: 0,
+                    viewAreas = DisplayGeometry.parseViewAreas(primaryDisplay?.get("viewAreas")),
+                )
+            } else {
+                null
+            }
+        val comparison =
+            DisplayGeometry.compareShadow(
+                input = input,
+                legacyWidth = resolvedLegacyW,
+                legacyHeight = resolvedLegacyH,
+                panelHeightMismatch = panelHeightMismatch,
+            )
+        val legacyText =
+            if (comparison.legacyWidth != null && comparison.legacyHeight != null) {
+                "${comparison.legacyWidth}x${comparison.legacyHeight}"
+            } else {
+                "缺"
+            }
+        val resolved = comparison.resolved
+        val diffText = if (comparison.diffs.isEmpty()) "none" else comparison.diffs.joinToString(",")
+        if (resolved == null) {
+            return "legacy=$legacyText shadow=缺 diff=$diffText"
+        }
+        val aspectText = String.format(Locale.US, "%.3f", resolved.aspectCorrection)
+        val viewAreaText =
+            resolved.activeViewArea?.let { " viewArea=${it.width}x${it.height}@(${it.originX},${it.originY})" }.orEmpty()
+        val fallbackText =
+            if (resolved.fallbackReasons.isNotEmpty()) {
+                " fallback=[${resolved.fallbackReasons.joinToString(",")}]"
+            } else {
+                ""
+            }
+        return "legacy=$legacyText shadow=${resolved.squaredWidth}x${resolved.squaredHeight} " +
+            "scale=${resolved.recommendedScale}x aspect=$aspectText rot=${resolved.effectiveRotationDegrees}" +
+            "$viewAreaText$fallbackText diff=$diffText"
     }
 
     /**

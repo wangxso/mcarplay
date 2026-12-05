@@ -21,6 +21,10 @@ class SessionUiPortSourceContractTest {
         SourceTree.mainKotlinFiles.getValue("net/CarWifiJoiner.kt").readText()
     }
 
+    private val runner: String by lazy {
+        KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("session/AttemptRunner.kt").readText()).code
+    }
+
     private val port: String by lazy {
         SourceTree.mainKotlinFiles.getValue("session/SessionUiPort.kt").readText()
     }
@@ -329,7 +333,6 @@ class SessionUiPortSourceContractTest {
         requireContains(code, "ui.phase(t(R.string.sc_resolving_hotspot))", "端点携带 AP 信息必须写 phaseHint")
         requireContains(code, "if (endpoint.ssid != INVITED_WIFI_LABEL) ui.ssidChanged { endpoint.ssid }", "端点 SSID 必须排除占位标签后回填")
         requireContains(code, "ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))", "交接网络不匹配必须写 phaseHint")
-        requireContains(code, "ui.phase(t(R.string.sc_pairing))", "交接配对阶段必须写 phaseHint")
         requireOrder(code, "ui.phase(t(R.string.sc_waiting_4301))", "watchForPendingStartSession(pending, source)", "端点无 AP 信息先写提示再进入等待")
         requireOrder(
             code,
@@ -337,16 +340,26 @@ class SessionUiPortSourceContractTest {
             "if (endpoint.ssid != INVITED_WIFI_LABEL) ui.ssidChanged { endpoint.ssid }",
             "先更新解析提示再回填 SSID",
         )
+        requireContains(
+            runner,
+            "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_pairing))",
+            "AttemptRunner 配对阶段必须写 phaseHint",
+        )
     }
 
     @Test
     fun sessionSetupWritesThePlainAndPairedHints() {
-        val code = KotlinSource.scan(controller.substringAfter("ui.phase(t(R.string.sc_pairing))")).code
-        requireContains(code, "ui.phase(t(R.string.sc_plain_session))", "明文会话必须写 phaseHint")
         requireContains(
-            code,
-            "ui.phase(if (pairedKeys != null) t(R.string.sc_paired_setup) else t(R.string.sc_plain_session))",
-            "加密会话必须按配对密钥分档写 phaseHint",
+            runner,
+            "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_plain_session))",
+            "明文会话必须写 phaseHint",
+        )
+        requireContains(
+            runner.replace(Regex("\\s+"), " "),
+            "output.ui.phase( if (pairedKeys != null) { " +
+                "output.text(com.mcarplay.app.R.string.sc_paired_setup) } else { " +
+                "output.text(com.mcarplay.app.R.string.sc_plain_session) }, )",
+            "SETUP 必须保留 paired/plain 分档 phaseHint",
         )
     }
 

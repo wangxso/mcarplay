@@ -147,13 +147,19 @@ object ReceiverProfile {
         return Profile(era, wifiGen, identityKeyOf(signals), reasons)
     }
 
-    /** 身份原文（name+model+manufacturer，与 0x1D01 逐字一致；空档跳过）。 */
-    fun identityKeyOf(signals: Signals): String =
-        listOfNotNull(
-            signals.name?.takeIf { it.isNotBlank() },
-            signals.model?.takeIf { it.isNotBlank() },
-            signals.manufacturer?.takeIf { it.isNotBlank() },
-        ).joinToString(" ").ifBlank { "unknown" }
+    /** 稳定的车机身份原文（name+model+manufacturer）；不可持久化（空或 unknown/tunnel 占位）时返回 `null`。 */
+    fun stableIdentityKeyOf(signals: Signals): String? {
+        val joined =
+            listOfNotNull(
+                signals.name?.takeIf { it.isNotBlank() },
+                signals.model?.takeIf { it.isNotBlank() },
+                signals.manufacturer?.takeIf { it.isNotBlank() },
+            ).joinToString(" ")
+        return joined.takeIf { MfiLengthMemory.persistableReceiverKey(it) != null }
+    }
+
+    /** 身份原文（name+model+manufacturer，与 0x1D01 逐字一致；空档跳过，缺失时回退 [MfiLengthMemory.UNKNOWN_RECEIVER_KEY] 供日志展示）。 */
+    fun identityKeyOf(signals: Signals): String = stableIdentityKeyOf(signals) ?: MfiLengthMemory.UNKNOWN_RECEIVER_KEY
 
     /**
      * 一行可读判定（进文件日志）。

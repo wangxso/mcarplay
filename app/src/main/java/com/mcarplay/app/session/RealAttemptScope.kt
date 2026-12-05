@@ -11,11 +11,16 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * 真实轮次作用域：单调取消、独立取代、锁外 LIFO 资源清理、无中断污染 [sleep] 与 Per-Waiter 叶锁 [await]。
  *
+ * Phase 3c 起检测侧的 epoch/session 归属也折进本对象：构建时注入 [isObservationCurrent]，
+ * 每次读 [isCurrent]/[isActive] 都活读该守卫，不缓存结果。`cancel` 仍保持 `isCurrent == true`
+ * （由本轮负责释放交接与记诊断），`supersede` 则同时清掉 current 与 active。
+ *
  * 锁序不变量：内部 [resourceLock] 与 [Waiter] 监视器均为私有叶锁，持锁期间绝不调用任何外部回调、日志或 `close()`。
  */
 internal class RealAttemptScope(
     override val id: String,
     override val observation: ReceiverObservation?,
+    private val isObservationCurrent: () -> Boolean = { true },
 ) : AttemptScope {
     private class Waiter(
         val thread: Thread,
@@ -36,10 +41,10 @@ internal class RealAttemptScope(
         get() = reasonRef.get()
 
     override val isCurrent: Boolean
-        get() = !supersededFlag.get()
+        get() = !supersededFlag.get() && isObservationCurrent()
 
     override val isActive: Boolean
-        get() = reasonRef.get() == null && !supersededFlag.get()
+        get() = reasonRef.get() == null && isCurrent
 
     override fun cancel(reason: DiagnosticCode) {
         reasonRef.compareAndSet(null, reason)
@@ -57,9 +62,11 @@ internal class RealAttemptScope(
     }
 
     override fun <T : AutoCloseable> own(resource: T): T {
+        // 先在叶锁外求值活判据（可能读检测 runtime），避免持 [resourceLock] 调用外部守卫。
+        val active = isActive
         val closeNow =
             synchronized(resourceLock) {
-                if (resourcesClosed || !isActive) {
+                if (resourcesClosed || !active) {
                     true
                 } else {
                     owned.add(resource)

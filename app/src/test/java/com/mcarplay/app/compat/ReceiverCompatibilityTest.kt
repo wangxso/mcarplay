@@ -54,8 +54,25 @@ class ReceiverCompatibilityTest {
         val android = ReceiverCompatibility.resolve(diPlay)
         assertEquals(ReceiverCompatibility.Family.DIPLAY, android.family)
         assertTrue(android.allowBluetoothRetireRetry)
-        assertEquals(ReceiverCompatibility.Family.CLASSIC_MIB3, ReceiverCompatibility.resolve(mib3).family)
-        assertFalse(ReceiverCompatibility.resolve(mib3).allowBluetoothRetireRetry)
+        val classicMib3 = ReceiverCompatibility.resolve(mib3)
+        assertEquals(ReceiverCompatibility.Family.CLASSIC_MIB3, classicMib3.family)
+        assertFalse(classicMib3.allowBluetoothRetireRetry)
+        assertTrue(classicMib3.claimScreenOnExplicitStart)
+        assertTrue("behavior.explicit-start-screen-claim" in classicMib3.rules)
+        val unknown = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        assertEquals(ReceiverCompatibility.Family.GENERIC, unknown.family)
+        assertTrue(unknown.claimScreenOnExplicitStart)
+        assertTrue("behavior.explicit-start-screen-claim" in unknown.rules)
+        val otherBrand = ReceiverCompatibility.resolve(ReceiverProfile.Signals(manufacturer = "BMW", model = "iDrive"))
+        assertEquals(ReceiverCompatibility.Family.GENERIC, otherBrand.family)
+        assertTrue(otherBrand.claimScreenOnExplicitStart)
+        assertTrue("behavior.explicit-start-screen-claim" in otherBrand.rules)
+        val genericOverride = ReceiverCompatibility.resolve(mib3, preset = VehiclePreset.GENERIC)
+        assertFalse(genericOverride.claimScreenOnExplicitStart)
+        assertFalse("behavior.explicit-start-screen-claim" in genericOverride.rules)
+        val mismatchedIdentity = ReceiverCompatibility.resolve(mib3.copy(manufacturer = "OTHER"))
+        assertEquals(ReceiverCompatibility.Family.GENERIC, mismatchedIdentity.family)
+        assertTrue(mismatchedIdentity.claimScreenOnExplicitStart)
     }
 
     @Test
@@ -282,8 +299,9 @@ class ReceiverCompatibilityTest {
         assertTrue(gs3.waitForIap2PeerMarker)
         assertTrue(gs3.keepNetworkSessionDuringSetupHandoffOnBluetoothLoss)
         assertTrue(gs3.claimScreenOnExplicitStart)
+        assertTrue("behavior.explicit-start-screen-claim" in gs3.rules)
         assertTrue("manual.trumpchi-gs3.iap2-marker-first" in gs3.rules)
-        assertTrue("manual.trumpchi-gs3.explicit-start-screen-claim" in gs3.rules)
+        assertFalse("manual.trumpchi-gs3.explicit-start-screen-claim" in gs3.rules)
         assertEquals(
             ReceiverCompatibility.BluetoothLossAction.END_SESSION,
             ReceiverCompatibility.bluetoothLossAction(gs3, videoRunning = false, networkHandoffReady = false),
@@ -303,7 +321,7 @@ class ReceiverCompatibilityTest {
             assertEquals(Iap2LinkEngine.DEFAULT_MAX_OUTGOING, policy.iap2InitialMaxOutgoing)
             assertFalse(policy.waitForIap2PeerMarker)
             assertFalse(policy.keepNetworkSessionDuringSetupHandoffOnBluetoothLoss)
-            assertFalse(policy.claimScreenOnExplicitStart)
+            assertEquals(preset != VehiclePreset.GENERIC, policy.claimScreenOnExplicitStart)
             assertEquals(
                 preset.name,
                 ReceiverCompatibility.BluetoothLossAction.END_SESSION,

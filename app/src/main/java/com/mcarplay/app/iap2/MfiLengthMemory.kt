@@ -37,6 +37,8 @@ object MfiLengthMemory {
         internal val demoted: Boolean get() = successDrops >= DROP_LIMIT
     }
 
+    const val UNKNOWN_RECEIVER_KEY = "unknown"
+
     private const val FILE = "mfi_length_memory"
     private const val KEY_OK = "ok_"
     private const val KEY_SILENT = "silent_"
@@ -44,22 +46,37 @@ object MfiLengthMemory {
     private const val KEY_SUCCESS_DROPS = "success_drops_"
     private const val KEY_TRIED_ALTERNATES = "tried_alternates_"
     private const val DROP_LIMIT = 2
+    private val NON_PERSISTABLE_KEYS = setOf(UNKNOWN_RECEIVER_KEY, "tunnel", "unknown_tunnel")
 
-    /** 车机身份 → 存储键。只用稳定字段，避免蓝牙名里的可变后缀影响命中。 */
-    fun receiverKey(identityText: String): String =
+    /** 车机身份 → 存储键（用于展示/日志）。只用稳定字段，避免蓝牙名里的可变后缀影响命中。 */
+    fun receiverKey(identityText: String): String = normalizeKey(identityText).ifBlank { UNKNOWN_RECEIVER_KEY }
+
+    /**
+     * 可持久化的车机存储键；未知或仅含通道后缀的身份（`""` / `"unknown"` / `"tunnel"` / `"unknown tunnel"`）
+     * 返回 `null`，禁止把多台未知车机的记忆写进同一条目。
+     */
+    fun persistableReceiverKey(identityText: String?): String? {
+        val normalized = identityText?.let(::normalizeKey)?.takeIf { it.isNotBlank() } ?: return null
+        return normalized.takeUnless { it in NON_PERSISTABLE_KEYS }
+    }
+
+    /** 基于已校验的稳定基础身份生成隧道隔离记忆键；基础身份不可持久化时返回 `null`。 */
+    fun tunnelIdentityText(baseIdentity: String?): String? =
+        baseIdentity?.takeIf { persistableReceiverKey(it) != null }?.let { "$it tunnel" }
+
+    private fun normalizeKey(identityText: String): String =
         identityText
             .lowercase()
             .replace(Regex("[^a-z0-9]+"), "_")
             .trim('_')
             .take(64)
-            .ifBlank { "unknown" }
 
-    /** 读取某车机的记忆（无 context 时退化为进程内内存表，便于单测）。 */
+    /** 读取某车机的记忆（无 context 时退化为进程内内存表，便于单测；不可识别身份返回空记忆）。 */
     fun load(
         context: Context?,
         identityText: String,
     ): Entry {
-        val key = receiverKey(identityText)
+        val key = persistableReceiverKey(identityText) ?: return Entry()
         val prefs = prefs(context)
         if (prefs == null) {
             return synchronized(memory) { memory[key] ?: Entry() }
@@ -79,8 +96,9 @@ object MfiLengthMemory {
         context: Context?,
         identityText: String,
         baseline: List<Int>,
-    ): Pair<Entry, List<Int>> =
-        synchronized(memory) {
+    ): Pair<Entry, List<Int>> {
+        val key = persistableReceiverKey(identityText) ?: return Entry() to orderAttempts(baseline, Entry())
+        return synchronized(memory) {
             val entry = load(context, identityText)
             val order = orderAttempts(baseline, entry)
             if (!entry.demoted) return@synchronized entry to order
@@ -92,9 +110,10 @@ object MfiLengthMemory {
                 } else {
                     entry.copy(triedAlternates = entry.triedAlternates + first)
                 }
-            save(context, receiverKey(identityText), next)
+            save(context, key, next)
             next to order
         }
+    }
 
     fun recordSuccess(
         context: Context?,
@@ -236,7 +255,7 @@ object MfiLengthMemory {
         identityText: String,
         transform: (Entry) -> Entry,
     ) {
-        val key = receiverKey(identityText)
+        val key = persistableReceiverKey(identityText) ?: return
         synchronized(memory) {
             save(context, key, transform(load(context, identityText)))
         }

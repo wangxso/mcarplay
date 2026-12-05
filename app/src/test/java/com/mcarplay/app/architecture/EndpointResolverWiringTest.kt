@@ -28,6 +28,10 @@ class EndpointResolverWiringTest {
         controllerScan.code
     }
 
+    private val runnerCode: String by lazy {
+        SourceTree.scan("session/AttemptRunner.kt").code
+    }
+
     private val resolverText: String by lazy {
         SourceTree.mainKotlinFiles.getValue("net/EndpointResolver.kt").readText()
     }
@@ -207,11 +211,11 @@ class EndpointResolverWiringTest {
 
         val onEndpointBody = normalizeWhitespace(functionBody(controllerCode, "private fun onCarPlayEndpoint("))
         assertTrue(
-            "onCarPlayEndpoint 必须调用 preferEndpoint(late.endpoint, effectiveEndpoint)",
-            onEndpointBody.contains("effectiveEndpoint = preferEndpoint(late.endpoint, effectiveEndpoint)"),
+            "AttemptNetworkPort 适配器必须调用 preferEndpoint(late.endpoint, merged)",
+            onEndpointBody.contains("merged = preferEndpoint(late.endpoint, merged)"),
         )
         assertEquals(
-            "onCarPlayEndpoint 必须恰好有 1 处 preferEndpoint 调用",
+            "AttemptNetworkPort 适配器必须恰好有 1 处 preferEndpoint 调用",
             1,
             Regex("""\bpreferEndpoint\(""").findAll(onEndpointBody).count(),
         )
@@ -420,51 +424,69 @@ class EndpointResolverWiringTest {
             "return result",
         )
 
-        // 3) onCarPlayEndpoint 内 airplay-pairing 任务的调用顺序与返回值忽略契约
-        val endpointCode = functionBody(controllerCode, "private fun onCarPlayEndpoint(")
-        val rawEndpointStart = controller.indexOf("private fun onCarPlayEndpoint(")
-        check(rawEndpointStart >= 0) { "找不到原始 onCarPlayEndpoint" }
-        val pairingMarker = "Bg.run(\"airplay-pairing\")"
-        val pairingAtInRaw = controller.indexOf(pairingMarker, rawEndpointStart)
-        check(pairingAtInRaw > rawEndpointStart) { "onCarPlayEndpoint 缺少 Bg.run(\"airplay-pairing\") 任务" }
+        // 3) AttemptRunner.discover 内发现顺序与返回值忽略契约
+        val discover = normalizeWhitespace(functionBody(runnerCode, "private fun discover("))
         assertTrue(
-            "airplay-pairing 前必须计算 endpointSelfContained",
-            normalizeWhitespace(endpointCode).contains(
-                "val endpointSelfContained = endpoint.airPlayPort > 0 && EndpointHosts.hasUsable(endpoint.ipAddresses)",
-            ),
+            "AttemptRunner 必须通过端口计算 endpointSelfContained",
+            discover.contains("val endpointSelfContained = network.endpointSelfContained(endpoint)"),
         )
-
-        val pairingTailCode = KotlinSource.scan(controller.substring(pairingAtInRaw)).code
-        val pairingBlock = bracedBlockAfter(pairingTailCode, "Bg.run(\"\")")
         requireOrder(
-            pairingBlock,
+            discover,
             "if (!scope.isActive) {",
             "if (endpointSelfContained) {",
-            "awaitCtrlInvite(endpoint, CTRL_INVITE_WAIT_MS, ::handoffCancelled) { ms ->",
-            "if (!scope.sleep(ms)) throw InterruptedException(",
-            "var effectiveEndpoint = resolveEndpointHost(endpoint, source, allowGatewayFallback = !detachedWithoutInvite)",
-            "pendingEndpointUpdate.takeIf { it.endpoint.observation === endpoint.observation }?.let { late ->",
-            "effectiveEndpoint = preferEndpoint(late.endpoint, effectiveEndpoint)",
-            "if (effectiveEndpoint.airPlayPort > 0 && EndpointHosts.hasUsable(effectiveEndpoint.ipAddresses)) {",
-            "ConnectionDiagnostics.timeline.milestone( diagnosticAttempt, ConnectionMilestone.RECEIVER_RESOLVED,",
+            "network.awaitInvite(attempt, ctrlInviteWaitMs)",
+            "var effectiveEndpoint = network.resolve(",
+            "effectiveEndpoint = network.mergePending(attempt, effectiveEndpoint)",
+            "if (effectiveEndpoint.airPlayPort > 0 && network.hasUsableAddresses(effectiveEndpoint)) {",
+            "ConnectionMilestone.RECEIVER_RESOLVED,",
             "if (!scope.isActive) {",
-            "endpointRefresher = { current -> enrichEndpointFromBrowser(current, source) },",
         )
-        // awaitCtrlInvite 与 resolveEndpointHost 之间不得插入新的 scope.isActive 门禁；
-        // sleeper 自身的 scope.sleep 属于端口实参，不算门禁。
-        val afterAwaitBeforeResolve =
-            normalizeWhitespace(pairingBlock)
-                .substringAfter("awaitCtrlInvite(endpoint, CTRL_INVITE_WAIT_MS, ::handoffCancelled)")
-                .substringBefore(
-                    "var effectiveEndpoint = resolveEndpointHost(endpoint, source, allowGatewayFallback = !detachedWithoutInvite)",
-                )
+        val adapter = normalizeWhitespace(functionBody(controllerCode, "private fun onCarPlayEndpoint("))
+        assertTrue(
+            "生产适配器必须保留可取消的 awaitCtrlInvite 端口",
+            adapter.contains(
+                "awaitCtrlInvite( attempt.input.endpoint, timeoutMillis, " +
+                    "{ connectionSession.handoffCancelled(attempt) }, ) { millis -> " +
+                    "if (!attempt.scope.sleep(millis)) throw InterruptedException(",
+            ),
+        )
+        assertTrue("生产适配器必须保留 resolveEndpointHost", adapter.contains("resolveEndpointHost("))
+        assertTrue(
+            "runner 必须把 detachedWithoutInvite 反向传给 gateway fallback",
+            discover.contains("allowGatewayFallback = !detachedWithoutInvite"),
+        )
+        assertTrue(
+            "生产适配器必须转发 gateway fallback 参数",
+            adapter.contains("allowGatewayFallback = allowGatewayFallback"),
+        )
+        assertTrue(
+            "pending 合并必须按 observation 身份过滤",
+            adapter.contains(
+                "pendingEndpointUpdate .takeIf { it.endpoint.observation === attempt.input.endpoint.observation }",
+            ),
+        )
+        val normalizedController = normalizeWhitespace(controllerCode)
+        assertTrue(
+            "无线 client 必须保留 endpointRefresher，有线 USB client 不刷新 Wi-Fi 发现端点",
+            normalizedController.contains(
+                "endpointRefresher = if (usb == null) {",
+            ) &&
+                normalizedController.contains(
+                    "enrichEndpointFromBrowser(current, attempt.input.source)",
+                ) &&
+                normalizedController.contains("} else { null },"),
+        )
+        val betweenInviteAndResolve =
+            discover
+                .substringAfter("network.awaitInvite(attempt, ctrlInviteWaitMs)")
+                .substringBefore("var effectiveEndpoint = network.resolve(")
         assertFalse(
-            "awaitCtrlInvite 与 resolveEndpointHost 之间不得新增 scope.isActive 检查",
-            afterAwaitBeforeResolve.contains("scope.isActive"),
+            "awaitInvite 与 resolve 之间不得新增 scope.isActive 门禁",
+            betweenInviteAndResolve.contains("scope.isActive"),
         )
         assertFalse(
-            "awaitCtrlInvite 与 resolveEndpointHost 之间不得新增 scope.checkActive()",
-            afterAwaitBeforeResolve.contains("scope.checkActive"),
+            "awaitInvite 与 resolve 之间不得新增 scope.checkActive",
+            betweenInviteAndResolve.contains("scope.checkActive"),
         )
     }
 }

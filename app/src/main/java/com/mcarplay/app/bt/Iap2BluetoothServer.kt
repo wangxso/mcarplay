@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession
@@ -53,6 +54,8 @@ class Iap2BluetoothServer(
     private val onGeneration: (ReceiverProfile.LinkGeneration) -> Unit = {},
     /** 目标车机（动态读取：拒绝非目标设备的连入；null=来者不拒）。 */
     private val targetProvider: () -> TargetDevicePrefs.Target? = { null },
+    /** 正式版接管蓝牙监听后通知主控退役当前调试会话。 */
+    private val onPreempted: () -> Unit = {},
     private val diagnostics: BluetoothDiagnostics = BluetoothDiagnostics({}),
 ) {
     companion object {
@@ -64,7 +67,44 @@ class Iap2BluetoothServer(
         private const val SESSION_TIMEOUT_MILLIS = 60_000L
     }
 
+    enum class StartResult {
+        STARTED,
+        ALREADY_RUNNING,
+        BLOCKED_BY_OTHER_INSTANCE,
+        STALE_START,
+        FAILED,
+    }
+
     private var diagnosticsEpoch = 0L
+    private val listenerLifecycle = BluetoothListenerLifecycle()
+
+    @Volatile
+    private var preemptionInProgress = false
+    private val listenerLease =
+        BluetoothListenerLease(
+            owner =
+                if (BuildConfig.FLAVOR == "standard") {
+                    BluetoothListenerLease.Owner.STANDARD
+                } else {
+                    BluetoothListenerLease.Owner.REMOTE_DEBUG
+                },
+            onPreempted = { lease, token ->
+                val stopped =
+                    listenerLifecycle.preemptIfCurrent(token, lease::isCurrent) {
+                        preemptionInProgress = true
+                        log("BT: 正式版 mcarplay 已请求蓝牙监听——当前调试实例主动让出")
+                        stopLocked()
+                        true
+                    } ?: false
+                if (stopped) {
+                    try {
+                        onPreempted()
+                    } finally {
+                        preemptionInProgress = false
+                    }
+                }
+            },
+        )
     private val listener =
         PhoneSdpListener(
             open = ::openRecords,
@@ -81,27 +121,118 @@ class Iap2BluetoothServer(
 
     val isRunning: Boolean get() = listener.isRunning
 
+    fun isPreemptionInProgress(): Boolean = preemptionInProgress
+
     fun hasPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun start(): Boolean =
-        try {
-            listener.start()
-        } catch (error: IOException) {
-            log("BT: 监听失败 - ${BluetoothFailure.describe(error)}")
-            listener.recoveryToken()?.let(::recoverListener)
-            false
-        } catch (error: SecurityException) {
-            log("BT: 监听失败 - ${BluetoothFailure.describe(error)}")
-            false
+    fun listenerGeneration(): Long = listenerLifecycle.currentGeneration()
+
+    /** Must run on a worker thread because the cross-package lease performs loopback socket I/O. */
+    fun start(expectedGeneration: Long? = null): StartResult {
+        if (preemptionInProgress) return StartResult.STALE_START
+        val operation = operation@{
+            if (listener.isRunning) return@operation StartResult.ALREADY_RUNNING
+            when (listenerLease.acquire()) {
+                BluetoothListenerLease.Result.ALREADY_HELD -> Unit
+                BluetoothListenerLease.Result.ACQUIRED -> Unit
+                BluetoothListenerLease.Result.BLOCKED -> {
+                    log("BT: 另一个 mcarplay 或本地服务正在占用蓝牙监听互斥端口——本实例不注册 SDP，避免回连被错误实例拒绝")
+                    return@operation StartResult.BLOCKED_BY_OTHER_INSTANCE
+                }
+            }
+            if (!listenerLease.isHeld) return@operation StartResult.FAILED
+            try {
+                if (listener.start()) {
+                    StartResult.STARTED
+                } else {
+                    listenerLease.close()
+                    StartResult.FAILED
+                }
+            } catch (error: IOException) {
+                log("BT: 监听失败 - ${BluetoothFailure.describe(error)}")
+                listener.recoveryToken()?.let(::recoverListener) ?: listenerLease.close()
+                StartResult.FAILED
+            } catch (error: SecurityException) {
+                log("BT: 监听失败 - ${BluetoothFailure.describe(error)}")
+                listenerLease.close()
+                StartResult.FAILED
+            }
         }
+        val result =
+            if (expectedGeneration == null) {
+                listenerLifecycle.start(operation)
+            } else {
+                listenerLifecycle.startAfter(expectedGeneration, operation)
+            }
+        return result ?: StartResult.STALE_START
+    }
 
     /** 复用客户端的系统状态广播；仅恢复仍由用户请求的公告，不重新启动媒体或连接车机。 */
     internal fun onAdapterStateChanged(state: Int) {
         when (state) {
-            BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> listener.adapterUnavailable()
-            BluetoothAdapter.STATE_ON -> listener.recoveryToken()?.let(::recoverListener)
+            BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                listenerLifecycle.stop {
+                    listener.adapterUnavailable()
+                    listenerLease.close()
+                }
+            }
+
+            BluetoothAdapter.STATE_ON -> {
+                val token = listener.recoveryToken() ?: return
+                val lifecycleGeneration = listenerLifecycle.currentGeneration()
+                Bg.run("bt-lease-resume") {
+                    if (listener.recoveryToken() != token) return@run
+                    when (listenerLease.acquire()) {
+                        BluetoothListenerLease.Result.ACQUIRED -> {
+                            val leaseToken = listenerLease.currentToken()
+                            val resumed =
+                                listenerLifecycle.withCurrentGeneration(lifecycleGeneration) {
+                                    if (listener.recoveryState().requestToken == token) {
+                                        recoverListener(token)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } ?: false
+                            if (!resumed && leaseToken != null) {
+                                listenerLifecycle.withLock {
+                                    val state = listener.recoveryState()
+                                    if (
+                                        BluetoothListenerResumePolicy.shouldReleaseAcquiredLease(
+                                            currentRequestToken = state.requestToken,
+                                            listenerRunning = state.running,
+                                        )
+                                    ) {
+                                        listenerLease.releaseIfCurrent(leaseToken)
+                                    }
+                                }
+                            }
+                        }
+
+                        BluetoothListenerLease.Result.ALREADY_HELD -> {
+                            listenerLifecycle.withCurrentGeneration(lifecycleGeneration) {
+                                if (listener.recoveryToken() == token) recoverListener(token)
+                            }
+                        }
+
+                        BluetoothListenerLease.Result.BLOCKED -> {
+                            val stopped =
+                                listenerLifecycle.withCurrentGeneration(lifecycleGeneration) {
+                                    if (listener.recoveryToken() == token) {
+                                        listener.stop()
+                                        log("BT: 蓝牙重新开启时另一个 mcarplay 已接管监听——本实例保持停止")
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } ?: false
+                            if (stopped) onPreempted()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -146,21 +277,41 @@ class Iap2BluetoothServer(
     }
 
     private fun recoverListener(token: Long) {
+        val lifecycleGeneration = listenerLifecycle.currentGeneration()
+        val leaseToken = listenerLease.currentToken() ?: return
         Bg.run("bt-sdp-recover") {
-            for ((index, delay) in listOf(0L, 500L, 1_500L).withIndex()) {
-                try {
-                    if (delay > 0) Thread.sleep(delay)
-                    // 手动停止、蓝牙再次关闭或另一任务已恢复时，旧任务直接退役。
-                    if (listener.recover(token)) log("BT: 已恢复本机 iAP2/CarPlay 公告（不代表车机已识别）")
-                    return@run
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return@run
-                } catch (error: IOException) {
-                    log("BT: 公告恢复 ${index + 1}/3 失败 - ${BluetoothFailure.describe(error)}")
-                } catch (error: SecurityException) {
-                    log("BT: 公告恢复需要蓝牙权限 - ${BluetoothFailure.describe(error)}")
-                    return@run
+            try {
+                for ((index, delay) in listOf(0L, 500L, 1_500L).withIndex()) {
+                    try {
+                        if (delay > 0) Thread.sleep(delay)
+                        if (!listenerLease.isCurrent(leaseToken)) return@run
+                        // 手动停止、蓝牙再次关闭或另一任务已恢复时，旧任务直接退役。
+                        if (listener.recover(token)) {
+                            log("BT: 已恢复本机 iAP2/CarPlay 公告（不代表车机已识别）")
+                        }
+                        return@run
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return@run
+                    } catch (error: IOException) {
+                        log("BT: 公告恢复 ${index + 1}/3 失败 - ${BluetoothFailure.describe(error)}")
+                    } catch (error: SecurityException) {
+                        log("BT: 公告恢复需要蓝牙权限 - ${BluetoothFailure.describe(error)}")
+                        break
+                    }
+                }
+            } finally {
+                listenerLifecycle.withCurrentGeneration(lifecycleGeneration) {
+                    val state = listener.recoveryState()
+                    if (
+                        BluetoothListenerRecoveryPolicy.shouldReleaseLease(
+                            attemptToken = token,
+                            currentRequestToken = state.requestToken,
+                            listenerRunning = state.running,
+                        )
+                    ) {
+                        listenerLease.releaseIfCurrent(leaseToken)
+                    }
                 }
             }
         }
@@ -378,8 +529,13 @@ class Iap2BluetoothServer(
     }
 
     fun stop() {
+        listenerLifecycle.stop { stopLocked() }
+    }
+
+    private fun stopLocked() {
         listener.stop()
         detachCurrentSession()
+        listenerLease.close()
         log("BT: 监听已停止")
     }
 }

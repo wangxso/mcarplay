@@ -1,6 +1,7 @@
 package com.mcarplay.app.iap2
 
 import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
 
 /** 手机端回显 SYN|ACK 时声明的发送窗口（真机 iPhone / AADisplay 同值 0x7F）。 */
 private const val PHONE_DECLARED_MAX_OUTGOING = Iap2LinkEngine.MAX_OUTGOING_LIMIT
@@ -92,6 +93,8 @@ class Iap2LinkEngine(
     sealed class Event {
         class Control(
             val bytes: ByteArray,
+            /** 仅保留在接收本帧时已成立的对端 ACK，供上层关联请求。 */
+            val acknowledgement: Int?,
         ) : Event()
 
         class Dead(
@@ -106,6 +109,12 @@ class Iap2LinkEngine(
         var deadlineMillis: Long = 0,
         val awaitAck: Boolean = true,
         val holdStopAndWaitSlot: Boolean = false,
+        val onSent: ((Int) -> Unit)? = null,
+    )
+
+    private data class OutputHandoff(
+        val handedToWireSequence: Int? = null,
+        val inProgressSequence: Int? = null,
     )
 
     var state: State = State.IDLE
@@ -114,7 +123,13 @@ class Iap2LinkEngine(
         private set
 
     private var sentSequence = INITIAL_SEQUENCE
+
+    @Volatile
+    private var outputHandoff = OutputHandoff()
     private var lastSentAcknowledged: Int? = null
+
+    // 零重传路径可以推进本地发送水位，只有收到对端 ACK 才更新这里。
+    private var lastPeerAcknowledgement: Int? = null
     private var lastReceivedInOrder = 0
 
     /**
@@ -190,16 +205,24 @@ class Iap2LinkEngine(
 
     val isDead: Boolean get() = state == State.DEAD
 
+    /** 无锁快照供读线程在等待引擎锁前记录输入到达时已发出的序号。 */
+    internal fun sentSequenceAtWireSnapshot(): Int? = outputHandoff.inProgressSequence ?: outputHandoff.handedToWireSequence
+
+    internal fun hasPeerAcknowledgedControl(sequence: Int): Boolean =
+        lastPeerAcknowledgement?.let { sequenceDistance(it, sequence) < 0x80 } == true
+
     /** 本引擎是否发起过 SYN（start=发起方；enterNegotiating/startResponder=响应方）。 */
     private var originatedSyn = false
     private var bluetoothResponder = false
+
+    private val configuredMaxOutgoing = maxOutgoing.coerceIn(1, MAX_OUTGOING_LIMIT)
 
     /**
      * **本方声明的发送窗口**（LSP maxOutgoing 语义 = 声明方自己的未确认包上限）：
      * 发送窗口按此计，而非对端声明值——回显时我们会声明 0x7F（ownSyncOf），
      * 按对端值计窗会把突发消息卡死在对端的小窗口里（MIB3 突发 8 条 × 对端 4）。
      */
-    private var declaredMaxOutgoing = maxOutgoing
+    private var declaredMaxOutgoing = configuredMaxOutgoing
 
     /** 进入协商。默认连续发送 marker 与 SYN，实验模式等对端 marker 后才发起 SYN。 */
     fun start(nowMillis: Long) {
@@ -279,6 +302,7 @@ class Iap2LinkEngine(
     fun feed(
         bytes: ByteArray,
         nowMillis: Long,
+        sentSequenceAtArrival: Int? = outputHandoff.handedToWireSequence,
     ) {
         if (state == State.DEAD) return
         var offset = 0
@@ -289,7 +313,7 @@ class Iap2LinkEngine(
                 return
             }
             val count = minOf(room, bytes.size - offset)
-            receive.append(bytes, offset, count)
+            receive.append(bytes, offset, count, sentSequenceAtArrival)
             offset += count
             while (parseAvailable(nowMillis) && state != State.DEAD) {
                 // 排空所有完整帧
@@ -309,10 +333,28 @@ class Iap2LinkEngine(
 
     fun feedEof() = die(null)
 
-    fun takeOutput(): ByteArray {
+    fun takeOutput(markAsHandedToWire: Boolean = true): ByteArray {
         val bytes = output.toByteArray()
+        if (markAsHandedToWire && bytes.isNotEmpty()) {
+            outputHandoff = OutputHandoff(handedToWireSequence = sentSequence)
+        }
         output.reset()
         return bytes
+    }
+
+    /** 标记刚取出的输出正在同步写入；此时读线程可把到达的应答绑定到该发送边界。 */
+    internal fun beginOutputHandoff() {
+        outputHandoff = outputHandoff.copy(inProgressSequence = sentSequence)
+    }
+
+    /** 将刚取出的输出标记为已交给同步传输层。 */
+    internal fun markOutputHandedToWire() {
+        val sequence = outputHandoff.inProgressSequence ?: sentSequence
+        outputHandoff = OutputHandoff(handedToWireSequence = sequence)
+    }
+
+    internal fun abortOutputHandoff() {
+        outputHandoff = outputHandoff.copy(inProgressSequence = null)
     }
 
     fun pollEvent(): Event? = if (pendingEvents.isEmpty()) null else pendingEvents.removeFirst()
@@ -354,12 +396,14 @@ class Iap2LinkEngine(
      * （0x4E0E 传输标识）。[holdStopAndWaitSlot]=true 是例外：停等链路上仍保留
      * 一个不重传的未确认槽，避免它和下一条可靠帧合并成同一个 RFCOMM burst；
      * 超时后释放该槽，但**不会因它未被 ACK 杀掉链路**。
+     * [onSent] 只在首次输出时记录序号，重传沿用原序号。
      */
     fun sendControl(
         bytes: ByteArray,
         nowMillis: Long,
         awaitAck: Boolean = true,
         holdStopAndWaitSlot: Boolean = false,
+        onSent: ((Int) -> Unit)? = null,
     ): Boolean {
         if (state == State.DEAD) return false
         val limit = (peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
@@ -373,6 +417,7 @@ class Iap2LinkEngine(
                 bytes.copyOf(),
                 awaitAck = awaitAck,
                 holdStopAndWaitSlot = holdStopAndWaitSlot,
+                onSent = onSent,
             )
         drainSendWindow(nowMillis)
         return true
@@ -418,12 +463,14 @@ class Iap2LinkEngine(
             return true
         }
         if (receive.size < length) return false
-        val frame = receive.take(length)
+        val frame = receive.peek(length)
+        val sentSequenceAtArrival = receive.sentSequenceAt(6)
         val payloadWithChecksum = frame.copyOfRange(HEADER_BYTES, length)
         if (payloadWithChecksum.isNotEmpty() && !checksumValid(payloadWithChecksum)) {
             receive.discard(1)
             return true
         }
+        receive.discard(length)
         val payload =
             if (payloadWithChecksum.isEmpty()) {
                 null
@@ -437,6 +484,7 @@ class Iap2LinkEngine(
             sessionId = u8(frame[7]),
             payload = payload,
             nowMillis = nowMillis,
+            sentSequenceAtArrival = sentSequenceAtArrival,
         )
         return true
     }
@@ -448,6 +496,7 @@ class Iap2LinkEngine(
         sessionId: Int,
         payload: ByteArray?,
         nowMillis: Long,
+        sentSequenceAtArrival: Int?,
     ) {
         onFrameReceived?.invoke(control, sequence, ack, sessionId, payload?.size ?: 0)
         if (control and CONTROL_RESET != 0) {
@@ -552,9 +601,19 @@ class Iap2LinkEngine(
         ) {
             return
         }
-        if (control and CONTROL_ACKNOWLEDGEMENT != 0) {
-            handleAcknowledgement(ack, nowMillis)
-        }
+        val acknowledgedSequence =
+            if (
+                control and CONTROL_ACKNOWLEDGEMENT != 0 &&
+                handleAcknowledgement(ack, nowMillis, sentSequenceAtArrival)
+            ) {
+                // 同一次 feed 中可能因 ACK 产生新出站包，此时对端还没有收到这些包。
+                ack.takeIf {
+                    outputHandoff.handedToWireSequence?.let { sent -> sequenceDistance(sent, ack) < 0x80 } == true
+                }
+            } else {
+                null
+            }
+        if (acknowledgedSequence != null) lastPeerAcknowledgement = acknowledgedSequence
         val isDataFrame =
             payload != null &&
                 (control and CONTROL_ACKNOWLEDGEMENT) != 0 &&
@@ -565,7 +624,7 @@ class Iap2LinkEngine(
             if (sessionId == SESSION_CONTROL || sessionId == adoptedPeerControlSessionId) {
                 // 收到对端的数据即代表对端认为链路可用；ACK 帧若丢失/被跳过，这里兜底进入 NORMAL
                 completeNegotiationIfPending(nowMillis)
-                handleData(sequence, payload!!)
+                handleData(sequence, acknowledgedSequence, payload!!)
             } else if (sessionId == SESSION_EA && onEaData != null) {
                 // EA 会话数据（含触摸 HID）：对端序号账法与控制会话独立，直接上抛
                 onEaData?.invoke(payload!!)
@@ -666,27 +725,44 @@ class Iap2LinkEngine(
     private fun handleAcknowledgement(
         acknowledgement: Int,
         nowMillis: Long,
-    ) {
+        sentSequenceAtArrival: Int?,
+    ): Boolean {
+        if (sentSequenceAtArrival?.let { sequenceDistance(it, acknowledgement) < 0x80 } != true) return false
         completeNegotiationIfPending(nowMillis)
+        val prevAck = lastSentAcknowledged
+        if (prevAck != null && acknowledgement == prevAck) return true
+        val validAdvance =
+            prevAck == null ||
+                acknowledgement == sentSequence ||
+                unacknowledged.any { it.sequence == acknowledgement } ||
+                run {
+                    val sentSpan = sequenceDistance(sentSequence, prevAck)
+                    val advance = sequenceDistance(acknowledgement, prevAck)
+                    sentSpan in 1..ACK_RETENTION_LIMIT && advance in 1..sentSpan
+                }
+        if (!validAdvance) return false
         lastSentAcknowledged = acknowledgement
         // ACK 是累计水位；序号采用模 256 半区间比较，保留量必须小于 128。
         // 超过半区间会让旧 ACK 包重新落入“前方”窗口，永远无法清除并最终重传致死。
         val window =
-            (maxOf(effectiveSendWindow(), peerSynchronization?.maxOutgoing ?: maxOutgoing) + ACK_SLACK)
+            (maxOf(effectiveSendWindow(), peerSynchronization?.maxOutgoing ?: configuredMaxOutgoing) + ACK_SLACK)
                 .coerceAtMost(ACK_RETENTION_LIMIT)
         unacknowledged.removeAll { sequenceDistance(it.sequence, acknowledgement) !in 1..window }
         packetsInFlight = unacknowledged.size
         retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
         drainSendWindow(nowMillis)
+        return true
     }
 
     private fun handleData(
         sequence: Int,
+        acknowledgement: Int?,
         payload: ByteArray,
     ) {
         val distance = sequenceDistance(sequence, lastReceivedInOrder)
-        val peerWindow = peerSynchronization?.maxOutgoing ?: maxOutgoing
-        if (distance == 0 || distance > peerWindow + ACK_SLACK) {
+        val peerWindow = (peerSynchronization?.maxOutgoing ?: configuredMaxOutgoing).coerceAtLeast(1)
+        val acceptWindow = (peerWindow + ACK_SLACK).coerceAtMost(ACK_RETENTION_LIMIT)
+        if (distance == 0 || distance > acceptWindow) {
             sendAcknowledgement() // 重复或过期：重新确认当前序号
             return
         }
@@ -697,7 +773,7 @@ class Iap2LinkEngine(
             die("event queue overflow")
             return
         }
-        pendingEvents += Event.Control(payload)
+        pendingEvents += Event.Control(payload, acknowledgement)
         sendAcknowledgement()
     }
 
@@ -708,13 +784,21 @@ class Iap2LinkEngine(
         while (sendBacklog.isNotEmpty()) {
             val packet = sendBacklog.first()
             val peer = peerSynchronization
+            val limit = (peer?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
+            if (limit <= 0 || packet.payload.size > limit) {
+                die("control payload ${packet.payload.size} exceeds negotiated limit $limit")
+                return
+            }
             val window = effectiveSendWindow()
             val windowFull =
                 if (window == 1) {
                     packetsInFlight >= 1
                 } else {
-                    lastSentAcknowledged != null &&
-                        sequenceDistance(sentSequence, lastSentAcknowledged!!) >= window
+                    packetsInFlight >= window ||
+                        (
+                            lastSentAcknowledged != null &&
+                                sequenceDistance(sentSequence, lastSentAcknowledged!!) >= window
+                        )
                 }
             if (windowFull) {
                 return
@@ -729,13 +813,14 @@ class Iap2LinkEngine(
                     nowMillis + retransmissionTimeoutMillis
                 }
             writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
+            packet.onSent?.invoke(packet.sequence)
             if (!packet.awaitAck && !packet.holdStopAndWaitSlot) {
                 continue // 发后不管：不追踪、不重传（见 sendControl 注释）
             }
             if (peer == null || window == 1 || peer.maxRetransmissions > 0 || packet.holdStopAndWaitSlot) {
                 unacknowledged += packet
                 packetsInFlight += 1
-                retransmitDeadline = packet.deadlineMillis
+                retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
             } else {
                 lastSentAcknowledged = sentSequence
             }
@@ -778,7 +863,7 @@ class Iap2LinkEngine(
     private fun sendSynchronization() {
         val payload =
             SynchronizationPayload(
-                maxOutgoing = maxOutgoing,
+                maxOutgoing = configuredMaxOutgoing,
                 maxLength = 0xFFFF,
                 retransmissionTimeoutMillis = retransmissionTimeoutMillis.toInt().coerceIn(0, 0xFFFF),
                 acknowledgementTimeoutMillis = 500,
@@ -848,7 +933,13 @@ class Iap2LinkEngine(
     }
 
     private class ReceiveBuffer {
+        private class Segment(
+            var size: Int,
+            val sentSequenceAtArrival: Int?,
+        )
+
         private val bytes = ByteArray(0xFFFF + 8)
+        private val segments = ArrayDeque<Segment>()
         private var head = 0
         private var tail = 0
 
@@ -865,13 +956,42 @@ class Iap2LinkEngine(
             source: ByteArray,
             offset: Int,
             count: Int,
+            sentSequenceAtArrival: Int?,
         ) {
             source.copyInto(bytes, tail, offset, offset + count)
             tail += count
+            val last = segments.peekLast()
+            if (last != null && last.sentSequenceAtArrival == sentSequenceAtArrival) {
+                last.size += count
+            } else {
+                segments.addLast(Segment(count, sentSequenceAtArrival))
+            }
+        }
+
+        fun sentSequenceAt(index: Int): Int? {
+            if (index !in 0 until size) return null
+            var remaining = index
+            for (segment in segments) {
+                if (remaining < segment.size) return segment.sentSequenceAtArrival
+                remaining -= segment.size
+            }
+            return null
         }
 
         fun discard(count: Int) {
-            head += count
+            val clamped = count.coerceIn(0, size)
+            var remaining = clamped
+            while (remaining > 0) {
+                val first = segments.peekFirst() ?: break
+                if (remaining >= first.size) {
+                    remaining -= first.size
+                    segments.removeFirst()
+                } else {
+                    first.size -= remaining
+                    remaining = 0
+                }
+            }
+            head += clamped
             if (head == tail) {
                 head = 0
                 tail = 0
