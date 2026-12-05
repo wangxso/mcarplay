@@ -16,6 +16,7 @@ import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.iap2.RouteGuidanceCue
 import com.mcarplay.app.net.EndpointHosts
 import com.mcarplay.app.net.TcpLiveness
 import com.mcarplay.app.net.WifiMacResolver
@@ -2161,6 +2162,8 @@ class AirPlayClient(
      */
     var onMediaKey: ((Int) -> Unit)? = null
 
+    internal var routeGuidanceSource: (() -> RouteGuidanceCue?)? = null
+
     /** 导航键（iDrive 旋钮/四向拨杆）：需要虚拟屏焦点，由会话层注入 DPAD。 */
     var onNavKey: ((Int) -> Unit)? = null
 
@@ -2220,6 +2223,10 @@ class AirPlayClient(
                         alive = { isSessionAlive(epoch) },
                     ).also { created ->
                         created.pinnedMfiLength = receiverCompatibility().pinnedMfiChallengeLength
+                        routeGuidanceSource?.let { source ->
+                            created.routeGuidanceSource = source
+                            created.routeGuidanceReady = { sessionActive && isSessionAlive(epoch) }
+                        }
                         created.onMediaKey = { keyCode ->
                             if (iapLink === created && isSessionAlive(epoch)) onMediaKey?.invoke(keyCode)
                         }

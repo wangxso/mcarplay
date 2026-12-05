@@ -64,6 +64,9 @@ object Iap2MessageIds {
     // ---- 配件 bring-up 期间发来的订阅请求（接收并忽略即可）----
     const val START_NOW_PLAYING_UPDATES = 0x5000
     const val START_ROUTE_GUIDANCE_UPDATES = 0x5200
+    const val ROUTE_GUIDANCE_UPDATE = 0x5201
+    const val ROUTE_GUIDANCE_MANEUVER_UPDATE = 0x5202
+    const val STOP_ROUTE_GUIDANCE_UPDATES = 0x5203
     const val START_POWER_UPDATES = 0xAE00
     const val START_COMMUNICATIONS_UPDATES = 0x4157
     const val START_CALL_STATE_UPDATES = 0x4154
@@ -102,6 +105,9 @@ object Iap2MessageIds {
             MFI_AUTHENTICATION_SUCCEEDED,
             START_NOW_PLAYING_UPDATES,
             START_ROUTE_GUIDANCE_UPDATES,
+            ROUTE_GUIDANCE_UPDATE,
+            ROUTE_GUIDANCE_MANEUVER_UPDATE,
+            STOP_ROUTE_GUIDANCE_UPDATES,
             START_POWER_UPDATES,
             START_COMMUNICATIONS_UPDATES,
             START_CALL_STATE_UPDATES,
@@ -141,6 +147,9 @@ object Iap2MessageIds {
             EA_SESSION_STATUS -> "EASessionStatus"
             START_NOW_PLAYING_UPDATES -> "StartNowPlayingUpdates"
             START_ROUTE_GUIDANCE_UPDATES -> "StartRouteGuidanceUpdates"
+            ROUTE_GUIDANCE_UPDATE -> "RouteGuidanceUpdate"
+            ROUTE_GUIDANCE_MANEUVER_UPDATE -> "RouteGuidanceManeuverUpdate"
+            STOP_ROUTE_GUIDANCE_UPDATES -> "StopRouteGuidanceUpdates"
             START_POWER_UPDATES -> "StartPowerUpdates"
             START_COMMUNICATIONS_UPDATES -> "StartCommunicationsUpdates"
             START_CALL_STATE_UPDATES -> "StartCallStateUpdates"

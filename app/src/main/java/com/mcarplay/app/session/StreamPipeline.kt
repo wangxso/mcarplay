@@ -297,6 +297,7 @@ internal class StreamPipeline(
         application: Application,
         requestedVideoSize: Pair<Int, Int>? = null,
         preferVehicleResolution: Boolean = false,
+        enableRouteGuidance: Boolean = false,
     ): CarLifeSession {
         lateinit var session: CarLifeSession
         session =
@@ -310,6 +311,7 @@ internal class StreamPipeline(
                 preferVehicleResolution = preferVehicleResolution,
                 launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
                 onReturnToCar = { handleReturnToCar(session) },
+                enableRouteGuidance = enableRouteGuidance,
             )
         return session
     }
