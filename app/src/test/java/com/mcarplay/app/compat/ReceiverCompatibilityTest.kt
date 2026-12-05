@@ -463,6 +463,38 @@ class ReceiverCompatibilityTest {
         assertFalse(ReceiverCompatibility.resolve(ReceiverProfile.Signals()).reconnectOnStreamingInvite)
     }
 
+    /**
+     * issue #230：Volkswagen ID MEB 的 32B 首帧会让 iAP2 停 ACK。只有已登记身份与 `VWxxxx`
+     * 型号前缀改走 20B 首试；未知和邻近型号仍保持测试台 32B 基线，由通用静默轮换兜底。
+     */
+    @Test
+    fun legacyMfi20FirstCoversVolkswagenIdentityWithoutLeakingToUnknownReceivers() {
+        val idMeb =
+            ReceiverProfile.Signals(
+                name = "VW BT 7094",
+                model = "VW3161",
+                manufacturer = "Volkswagen",
+            )
+        val passat = ReceiverProfile.Signals(model = "VW4211", manufacturer = "Toppower")
+        assertTrue(ReceiverCompatibility.resolve(idMeb).preferLegacyMfi20First)
+        assertTrue(ReceiverCompatibility.resolve(passat).preferLegacyMfi20First)
+        assertTrue(ReceiverCompatibility.resolve(mib3).preferLegacyMfi20First)
+
+        listOf(
+            ReceiverProfile.Signals(),
+            ReceiverProfile.Signals(model = "iDrive", manufacturer = "BMW"),
+            ReceiverProfile.Signals(model = "VW", manufacturer = "Unknown"),
+            ReceiverProfile.Signals(model = "VW41310", manufacturer = "Unknown"),
+            ReceiverProfile.Signals(model = "XVW3161", manufacturer = "Unknown"),
+            ReceiverProfile.Signals(model = "OTHER", manufacturer = "Volkswagen Group"),
+        ).forEach { signals ->
+            assertFalse("不应把未核验身份纳入 20B 首试：$signals", ReceiverCompatibility.resolve(signals).preferLegacyMfi20First)
+        }
+
+        assertTrue(ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.VOLKSWAGEN).preferLegacyMfi20First)
+        assertFalse(ReceiverCompatibility.resolve(idMeb, preset = VehiclePreset.GENERIC).preferLegacyMfi20First)
+    }
+
     // ---- Phase 2e：回屏策略只由「手动大众 + 保存值 + context 可用」决定 ----
 
     @Test
