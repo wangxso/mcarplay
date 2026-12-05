@@ -344,7 +344,7 @@ class AudioChannelStarterSourceContractTest {
             "watchdog = {",
             "currentClient?.let { client ->",
             "Mib3LinkWatchdog(",
-            "armed = client.mib3LinkArmed",
+            "armed = client.controlIapLinkArmed",
             "controlSessionDone = client.mib3ControlSessionDone",
         )
         contains(teardown, "watchdog = { currentClient?.let { client ->")

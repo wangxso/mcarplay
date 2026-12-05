@@ -422,6 +422,9 @@ class AirPlayRecordLifecycleTest {
         private val executor = Executors.newCachedThreadPool()
         private val connections = CopyOnWriteArrayList<Connection>()
         private val received = LinkedBlockingQueue<Request>()
+
+        @Volatile
+        private var newConnectionCipher: (() -> ControlCipher)? = null
         val port: Int get() = server.localPort
 
         @Volatile
@@ -432,6 +435,7 @@ class AirPlayRecordLifecycleTest {
                 try {
                     while (!server.isClosed) {
                         val connection = Connection(server.accept())
+                        connection.cipher = newConnectionCipher?.invoke()
                         connections += connection
                         executor.execute { readRequests(connection) }
                     }
@@ -495,6 +499,14 @@ class AirPlayRecordLifecycleTest {
         }
 
         fun next(timeoutMillis: Long = 2_000): Request? = received.poll(timeoutMillis, TimeUnit.MILLISECONDS)
+
+        /** Test-only encryption for the next accepted control connection. */
+        fun encryptNewConnections(
+            readerKey: ByteArray,
+            writerKey: ByteArray,
+        ) {
+            newConnectionCipher = { ControlCipher(readerKey, writerKey) }
+        }
 
         override fun close() {
             server.close()

@@ -2962,3 +2962,37 @@ Android `connect()` 在 socket 关闭后仍未返回的超时路径由并发单�
   看 `requestUI（手机→车机）ok=true`、`modesChanged` 是否回显归属、`sourceVideoFrames/videoFramesSent`
   是否同步增长、触摸是否到达，以及音频 `6011` 是否仍 `ECONNREFUSED`。SETUP 隧道应答 `streams=null`
   与音频 controlPort 拒绝暂不改代码。
+
+## 2026-12-05 issue #223：CarLetter / MRKOO 在 RECORD 后复位
+
+- **来源与版本：** `wangxso/mcarplay#223` 附带的脱敏报告
+  `mcarplay-log-20261204-102715-11c7df01-diagnostics.txt`（报告不入库）。手机 Xiaomi 18 Pro Max /
+  HyperOS 4.0.31.0 / Android 17；CarWith `4.0.23-20261016 (104000023)`、CarLife `8.8.5 (274)`；
+  应用 `0.1.7 (1070000)` standard/release。接收端为后装 MRKOO，`/info` 自报
+  `manufacturer=CarLetter`、`model=CarPlay`、`sourceVersion=475.8.2`，主屏 `1200×1672@60`。
+- **链路边界：** 蓝牙 iAP2、`0x5703` 热点凭据、Wi-Fi、mDNS、ctrl 邀请、pair-setup/verify、
+  auth-setup、初始 SETUP、`/info`、EVENT、RECORD、`modesChanged`、`hidSetInputMode`、timesync
+  和主屏 SETUP 均成功。视频数据端口 TCP 已连通，但 `videoFrames=0` 时接收端复位，随后 CarWith
+  才尝试连接已经消失的端口，因此表面的 `CARWITH_FAILED` 是下游结果。
+- **关键时序：** Generic 轮在 10:10:07.611 发 `IAPLINK: MIB3 detect`，10:10:07.626 屏幕数据口连通；
+  入站记录到 CSeq=9 `POST /command`（detect）和 CSeq=11 type-130 SETUP 都因控制通道关闭而失败。
+  另一轮 10:26:00.429 仍发 detect，10:26:00.440 兼容策略已跳过 type-130，但 10:26:00.736
+  控制通道仍因 detect 关闭。至少在这个画像上，跳过 type-130 不足以避免复位。
+- **分类：** 主要修复是 **G0**：旧实现只按“加密且没有 type-130 隧道”判断，导致所有 EVENT_LINK
+  接收端都先收到 classic MIB3 detect，而不是只有 Audi MIB3/已核验预设收到。改为被动等待车机
+  marker，第一枚 marker 即回应；主动 detect 后仍以两枚 marker 过滤探测重复。Honda HFT 的回退保留。
+  另登记 **G3** `carletter.475.8.2.no-iap-tunnel`：type-130 与 detect 在同一失败轮同时出现，尚无
+  只保留 type-130 的同设备 A/B，且协议里没有可安全判断“支持 type-130”的能力位；因此只在
+  `manufacturer=CarLetter` + `srcvers=475.8.2` 时跳过，近似栈版本、改名或未知厂商均不继承。
+- **回归：** 策略测试覆盖目标画像、版本近似、其它厂商、手动「通用」和未知身份；虚拟链路测试覆盖
+  被动首 marker 与主动 detect 两条路径；真实 TCP 回环测试确认未知/CarLetter 在屏幕 SETUP 后没有
+  `POST /command`，classic MIB3 仍有该探测，CarLetter 不发送 type-130 SETUP。
+- **验证边界：** 本轮只有手机侧报告，没有接收端串口/tombstone，也不能隔离 type-130 是否单独触发；
+  所有 11 轮都没有从事件通道收到车机命令或 marker，385 个 `videoFrames` 快照均为 0，所以“不主动
+  detect、只等 marker”只清除了一个未请求的写入，尚未证明 CarLetter 会自行发起链路。自动探测
+  「Detect this head unit」沿用同一被动语义，不会为了探测重新发 detect；它是否能在 trial=0 越过
+  `CARWITH_FAILED` 仍取决于接收端是否保持视频端口并产生 CarWith 首帧，不能用本轮策略测试推断。
+  下一轮应先确认 `IAPLINK: 屏幕 SETUP 完成——等待车机 marker`、没有 `MIB3 detect 已发` 和
+  `TUNNEL: ...type-130`，再观察是否出现 `EVENT: 本轮车机命令统计`、视频首帧与触控。若仍需隔离
+  type-130，应另建“保留 detect、只跳过 type-130”的单变量构建。即使被动轮通过，也只能更新该固件
+  画像的实测记录，不能泛化为所有 CarLetter/AirPlay 475.8.2 设备或车型兼容。

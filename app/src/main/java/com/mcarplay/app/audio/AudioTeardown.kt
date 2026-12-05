@@ -9,7 +9,7 @@ internal data class AudioTeardownState(
     val receiverKey: String,
 )
 
-/** MIB3 看门狗当前状态；读取保持调用时刻语义。 */
+/** 事件链路控制会话看门狗当前状态；读取保持调用时刻语义。 */
 internal data class Mib3LinkWatchdog(
     val armed: Boolean,
     val controlSessionDone: Boolean,
@@ -86,7 +86,7 @@ internal class DefaultAudioTeardownMemory : AudioTeardownMemory {
  * SessionController 音频拆链归因的窄封装。
  *
  * controller 只保留音频状态写入与真实叶子接线；helper 负责原控制流的顺序、
- * MIB3 看门狗短路、20 秒阈值和 rejected 后的提示分支。
+ * 事件链路控制会话看门狗短路、20 秒阈值和 rejected 后的提示分支。
  */
 internal class AudioTeardown(
     private val probeMillis: Long,

@@ -87,8 +87,9 @@ class AirPlayClient(
     private val context: Context? = null,
     /**
      * 车机链路代际（蓝牙侧 0x1D01 画像判定，见 [ReceiverProfile.linkGenerationOf]）。
-     * 2026-10-23 二次定谳后仅用于日志——marker 协商策略全代际统一（不完成链路协商
-     * 车机 ~10s 拆链；切屏靠协商完成后的 modesChanged 重申）。
+     * 2026-10-23 二次定谳后 marker 协商策略全代际统一（不完成链路协商车机 ~10s
+     * 拆链；切屏靠协商完成后的 modesChanged 重申）。控制通道是否先发 detect 由
+     * [ReceiverCompatibility.Policy.probeControlIapAfterScreenSetup] 决定。
      */
     private val linkGeneration: ReceiverProfile.LinkGeneration? = null,
     /**
@@ -942,7 +943,7 @@ class AirPlayClient(
                 recordAccepted = false
                 networkIapAuthenticated = false
                 mib3ControlSessionDone = false
-                mib3LinkArmed = false
+                controlIapLinkArmed = false
                 samplerToInterrupt = livenessSamplerThread
                 livenessSamplerThread = null
                 Triple(socket, feedbackThread, keepAliveThread).also {
@@ -2189,9 +2190,13 @@ class AirPlayClient(
         runCatching { onMilestone?.invoke(reached, detail) }
     }
 
-    /** MIB3 虚拟链路是否已布防（armMib3 成功）——拆链归因用：布防了但控制会话没完成就被拆 = 链路看门狗，与音频档位无关。 */
+    /**
+     * 事件通道 iAP2 控制链路是否已开始协商：主动 detect 在 armMib3 时置位；被动模式只在
+     * 车机自己的 marker 触发协商后置位。已开始但控制会话没完成就被拆 = 链路看门狗，
+     * 与音频档位无关；未收到 marker 的被动会话保持 false。
+     */
     @Volatile
-    var mib3LinkArmed: Boolean = false
+    var controlIapLinkArmed: Boolean = false
         private set
 
     /** MIB3 控制会话是否完成过（auth+burst 已发）。 */
@@ -2228,6 +2233,11 @@ class AirPlayClient(
                         created.onNavKey = { keyCode ->
                             if (iapLink === created && isSessionAlive(epoch)) onNavKey?.invoke(keyCode)
                         }
+                        created.onControlLinkStarted = {
+                            synchronized(this) {
+                                if (iapLink === created && isSessionAlive(epoch)) controlIapLinkArmed = true
+                            }
+                        }
                         created.onAuthenticationComplete = {
                             synchronized(this) {
                                 if (iapLink === created && isSessionAlive(epoch)) networkIapAuthenticated = true
@@ -2255,17 +2265,21 @@ class AirPlayClient(
     }
 
     /**
-     * MIB3 布防：屏幕流 SETUP 成功后调用——主动经**控制通道** POST /command 发一次
-     * DETECT，随后等车机 SYN（真机 Frida 时序，详见 [VirtualIap2Link.armMib3]）。
-     * 明文会话（pre-HomeKit 老车机）没有 WiFi 隧道语义，跳过。
+     * 屏幕流 SETUP 后准备事件通道 iAP2：只有已核验画像才主动经控制通道发一次 DETECT；
+     * 其余接收端只等待它自己的 marker。明文会话（pre-HomeKit 老车机）没有此语义，跳过。
      */
-    private fun armMib3VirtualLink() {
+    private fun prepareVirtualIapLinkAfterScreenSetup() {
         if (cipher == null) return
         if (iapTunnel != null) return // DiPlay 隧道形态：不需要（也不该）布防
         val generation = linkGeneration ?: ReceiverProfile.LinkGeneration.EVENT_LINK
-        obtainIapLink().setGeneration(generation)
-        obtainIapLink().armMib3()
-        mib3LinkArmed = true
+        val link = obtainIapLink()
+        link.setGeneration(generation)
+        if (receiverCompatibility().probeControlIapAfterScreenSetup) {
+            link.armMib3()
+            controlIapLinkArmed = true
+        } else {
+            link.prepareForReceiverMarkers()
+        }
     }
 
     /**
@@ -3000,9 +3014,8 @@ class AirPlayClient(
             "AIRPLAY: ✓ 主屏流协商成功 dataPort=$dataPort connId=$connectionId " +
                 "加密=${if (cipher is StreamFrameCipher.ChaCha) "ChaCha20" else "AES-128-CTR（未配对会话）"}",
         )
-        // MIB3：屏幕流 SETUP 200 拿到 dataPort 后，真机此时在控制通道发 detect（Frida
-        // 时序：screen SETUP → phone detect on control → HU SYN on control）。见 armMib3VirtualLink。
-        armMib3VirtualLink()
+        // 仅已核验画像在屏幕 SETUP 后由手机主动发 detect；未知接收端只等它的 marker。
+        prepareVirtualIapLinkAfterScreenSetup()
         screenStreamUuid = streamUuid
         return ScreenStreamInfo(connectionId, dataPort, cipher)
     }

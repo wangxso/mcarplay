@@ -77,6 +77,9 @@ class VirtualIap2Link(
     @Volatile
     internal var beforeInboundFeed: ((ByteArray) -> Unit)? = null
 
+    /** 车机自己的 marker 已触发控制通道协商；主动 detect 由宿主在调用 armMib3 时同步置位。 */
+    var onControlLinkStarted: (() -> Unit)? = null
+
     private enum class CsmReassembly { UNKNOWN, PROBING, CONFIRMED, SINGLE_PACKET }
 
     private var csmReassembly = CsmReassembly.UNKNOWN
@@ -100,6 +103,7 @@ class VirtualIap2Link(
 
     // ---- MIB3 路径状态 ----
     private var mib3Armed = false
+    private var screenSetupCompleted = false
 
     /**
      * 车机链路代际（枚举与判定收口在 [ReceiverProfile]，判定依据随 PROFILE/IAPLINK
@@ -240,6 +244,21 @@ class VirtualIap2Link(
     }
 
     /**
+     * 屏幕流 SETUP 完成但本接收端没有主动 detect 证据：只等待车机在事件通道发 marker。
+     * 原始实现对所有加密 EVENT_LINK 会话都先发一次 MIB3 detect；issue #223 的 CarLetter
+     * 在发出该未请求 `POST /command` 的轮次中复位，但报告尚未隔离该命令与其它步骤的
+     * 因果。被动模式仍保留 Honda HFT 的 marker 升级路径，只是不先替车机发起探测。
+     */
+    fun prepareForReceiverMarkers() {
+        synchronized(lock) {
+            begin()
+            if (screenSetupCompleted) return
+            screenSetupCompleted = true
+            log("IAPLINK: 屏幕 SETUP 完成——等待车机 marker，不主动发控制通道 detect")
+        }
+    }
+
+    /**
      * MIB3 布防（屏幕流 SETUP 成功后调用，且仅一次）：主动向**控制通道**发一次 DETECT。
      * 必须等 SETUP 完成后再发——早发会在 SETUP 交换期间被冲掉（Frida 结论）；此后
      * 车机的 marker 都是探测重发，真机（MIB3）回一次 SYN 就不再重发。
@@ -253,6 +272,7 @@ class VirtualIap2Link(
         synchronized(lock) {
             begin()
             if (mib3Armed) return
+            screenSetupCompleted = true
             mib3Armed = true
             sendControlIap(Iap2LinkEngine.MARKER)
             log("IAPLINK: MIB3 detect 已发（控制通道 iAPSendMessage，代际=$generation）——等待车机")
@@ -285,6 +305,7 @@ class VirtualIap2Link(
         synchronized(lock) {
             if (tunnelWriter() != null) return
             eventLinkArmed = true
+            onControlLinkStarted?.invoke()
             startControlRoundLocked(reason)
         }
     }
@@ -330,67 +351,69 @@ class VirtualIap2Link(
                     bytes[0] == 0xFF.toByte() &&
                     bytes[1] == 0x55.toByte()
             if (isMarker && tunnelWriter() == null) {
-                if (mib3Armed) {
-                    mib3MarkerIgnores++
-                    val now = nowMillis()
-                    when (generation) {
-                        // 2026-10-23 定谳：**所有代际都必须完成链路协商**。曾按「奥迪忽略
-                        // marker」分派（0.1.16/0.1.17），被车主 0.1.17 日志证伪——车机 marker
-                        // 以 1Hz **无限重发**（远超旧注释的「2~5 个后静默」），链路永远到不了
-                        // NORMAL，RECORD 后 10.18s 车机拆掉整条会话（0.1.9 同款 10.17s）。
-                        // 协商完成本身无副作用（082446 全程健康），缺的是协商完成后的
-                        // modesChanged 重申（见 onControlSessionComplete）。
-                        ReceiverProfile.LinkGeneration.CLASSIC_MIB3,
-                        ReceiverProfile.LinkGeneration.EVENT_LINK,
-                        -> {
-                            if (!eventLinkArmed && mib3MarkerIgnores >= EVENT_LINK_MARKER_THRESHOLD) {
-                                eventLinkArmed = true
-                                log(
-                                    "IAPLINK: 车机连续发 SYN marker ×$mib3MarkerIgnores" +
-                                        "（它在等我们的会话表）→ 控制通道补发协商轮次",
-                                )
-                                startControlRoundLocked("车机 marker 重发")
-                            } else if (eventLinkArmed) {
-                                eventLinkMarkers++
-                                if (engine.state != Iap2LinkEngine.State.NORMAL && !controlSynGaveUp) {
-                                    val stale = now - controlSynRoundStartedAtMs >= CONTROL_SYN_ROUND_MILLIS
-                                    when {
-                                        !stale -> Unit
-                                        controlSynRounds >= MAX_CONTROL_SYN_ROUNDS -> {
-                                            controlSynGaveUp = true
-                                            engine.stopNegotiationRetries()
-                                            log(
-                                                "IAPLINK: 控制通道 $MAX_CONTROL_SYN_ROUNDS 轮协商无应答——停止自动重发，" +
-                                                    "链路停在 ${engine.state}（车机若发 0x1D01 会自动继续）",
-                                            )
-                                        }
-
-                                        else -> startControlRoundLocked("上一轮 ${CONTROL_SYN_ROUND_MILLIS}ms 无应答")
-                                    }
-                                }
-                                // 引擎节拍线程也会重发，这里把待发字节立刻冲出去
-                                drainLocked()
-                                if (eventLinkMarkers <= 3 || eventLinkMarkers % 20 == 0) {
-                                    log(
-                                        "IAPLINK: 车机 marker（#$eventLinkMarkers）链路状态=${engine.state}" +
-                                            "（控制通道第 $controlSynRounds 轮）",
-                                    )
-                                }
-                                return
-                            } else if (mib3MarkerIgnores <= 3) {
-                                log("IAPLINK: 车机 marker（#$mib3MarkerIgnores）——凑够 $EVENT_LINK_MARKER_THRESHOLD 个后补发协商")
-                            }
-                        }
-                    }
-                } else {
-                    // 布防前（屏幕 SETUP 未完成）：不回应——真机在 SETUP 前不 detect，
-                    // 事件通道上的回显对 MIB3 无意义（它只认控制通道）；旧明文接收端
-                    // 不走此链路语义
+                if (!screenSetupCompleted) {
+                    // 屏幕 SETUP 前：不回应——真机在 SETUP 前不 detect，事件通道上的回显
+                    // 对 MIB3 无意义（它只认控制通道）；旧明文接收端不走此链路语义。
                     if (mib3DeferredLogs < 2) {
                         mib3DeferredLogs++
-                        log("IAPLINK: SETUP 前的车机 marker 暂不回应（布防后主动 detect）")
+                        log("IAPLINK: 屏幕 SETUP 前的车机 marker 暂不回应")
                     }
                     return
+                }
+                mib3MarkerIgnores++
+                val now = nowMillis()
+                when (generation) {
+                    // 2026-10-23 定谳：**所有代际都必须完成链路协商**。曾按「奥迪忽略
+                    // marker」分派（0.1.16/0.1.17），被车主 0.1.17 日志证伪——车机 marker
+                    // 以 1Hz **无限重发**（远超旧注释的「2~5 个后静默」），链路永远到不了
+                    // NORMAL，RECORD 后 10.18s 车机拆掉整条会话（0.1.9 同款 10.17s）。
+                    // 协商完成本身无副作用（082446 全程健康），缺的是协商完成后的
+                    // modesChanged 重申（见 onControlSessionComplete）。
+                    ReceiverProfile.LinkGeneration.CLASSIC_MIB3,
+                    ReceiverProfile.LinkGeneration.EVENT_LINK,
+                    -> {
+                        // 主动 detect 后，第一枚 marker 可能是对端对探测的重复；被动模式下
+                        // 第一枚 marker 就是车机自己发起请求，应立即回应。
+                        val markerThreshold = if (mib3Armed) EVENT_LINK_MARKER_THRESHOLD else 1
+                        if (!eventLinkArmed && mib3MarkerIgnores >= markerThreshold) {
+                            eventLinkArmed = true
+                            onControlLinkStarted?.invoke()
+                            log(
+                                "IAPLINK: 车机连续发 SYN marker ×$mib3MarkerIgnores" +
+                                    "（它在等我们的会话表）→ 控制通道补发协商轮次",
+                            )
+                            startControlRoundLocked("车机 marker 重发")
+                        } else if (eventLinkArmed) {
+                            eventLinkMarkers++
+                            if (engine.state != Iap2LinkEngine.State.NORMAL && !controlSynGaveUp) {
+                                val stale = now - controlSynRoundStartedAtMs >= CONTROL_SYN_ROUND_MILLIS
+                                when {
+                                    !stale -> Unit
+                                    controlSynRounds >= MAX_CONTROL_SYN_ROUNDS -> {
+                                        controlSynGaveUp = true
+                                        engine.stopNegotiationRetries()
+                                        log(
+                                            "IAPLINK: 控制通道 $MAX_CONTROL_SYN_ROUNDS 轮协商无应答——停止自动重发，" +
+                                                "链路停在 ${engine.state}（车机若发 0x1D01 会自动继续）",
+                                        )
+                                    }
+
+                                    else -> startControlRoundLocked("上一轮 ${CONTROL_SYN_ROUND_MILLIS}ms 无应答")
+                                }
+                            }
+                            // 引擎节拍线程也会重发，这里把待发字节立刻冲出去
+                            drainLocked()
+                            if (eventLinkMarkers <= 3 || eventLinkMarkers % 20 == 0) {
+                                log(
+                                    "IAPLINK: 车机 marker（#$eventLinkMarkers）链路状态=${engine.state}" +
+                                        "（控制通道第 $controlSynRounds 轮）",
+                                )
+                            }
+                            return
+                        } else if (mib3MarkerIgnores <= 3) {
+                            log("IAPLINK: 车机 marker（#$mib3MarkerIgnores）——凑够 $markerThreshold 个后补发协商")
+                        }
+                    }
                 }
             }
             engine.feed(bytes, System.nanoTime() / 1_000_000L, sentSequenceAtArrival)
