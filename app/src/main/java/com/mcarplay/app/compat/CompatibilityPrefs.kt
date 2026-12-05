@@ -19,8 +19,10 @@ object CompatibilityPrefs {
     private const val KEY_TRANSCODE_ON_GEOMETRY_MISMATCH = "compat_transcode_geometry_mismatch"
 
     private const val KEY_EXPERIMENTAL_WIRED_USB = "compat_experimental_wired_usb"
+    private const val KEY_ENDPOINT_CANDIDATE_RACE = "compat_endpoint_candidate_race"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
+    const val ENDPOINT_CANDIDATE_RACE_DEFAULT = false
     const val PLAIN_FALLBACK_DEFAULT = false
     const val AUDIO_BASELINE_DEFAULT = false
     const val CHERY_DISABLE_BLUETOOTH_DEFAULT = false
@@ -67,6 +69,29 @@ object CompatibilityPrefs {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_EXPERIMENTAL_WIRED_USB, enabled)
+            .apply()
+    }
+
+    /**
+     * 实验（默认关）：同一车机的 IPv4/IPv6/mDNS 候选在有限预算内并行探测，
+     * 只有 `/info` 身份与当前 Wi-Fi 绑定都核对通过的通道才能胜出。
+     *
+     * 关闭时保持既有单路径解析与连接顺序；开启后失败仍回退到原单路径候选。
+     * 该路径尚需目标车机的 L3 证据，不能据此宣称通用兼容。
+     */
+    fun endpointCandidateRace(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ENDPOINT_CANDIDATE_RACE, ENDPOINT_CANDIDATE_RACE_DEFAULT)
+
+    fun setEndpointCandidateRace(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ENDPOINT_CANDIDATE_RACE, enabled)
             .apply()
     }
 
