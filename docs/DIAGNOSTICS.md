@@ -191,6 +191,19 @@ still-redacted recent runtime history.
   - `AIRPLAY: TEARDOWN` records separate screen-stream and full-session responses before Bluetooth/Wi-Fi cleanup.
     `SCREEN:` logs a screen-only SETUP/RECORD after a mid-session screen relinquishment and a later `requestUI`.
     A 200 reply or fresh video writes do not prove that the receiver returned to CarPlay; check touch counts and user feedback;
+  - `AIRPLAY-LIVENESS:` reports `TCP_CONTROL`, `RTSP_FEEDBACK`, `MEDIA_STREAM` and `UDP_KEEPALIVE` separately.
+    `PROBE_DUE` and `STALLED` are observations, not proof that the receiver closed the session. A TCP EOF or reset is
+    reported immediately as `CONFIRMED_DISCONNECTED reason=peer_closed`; local close is `client_closed`. Orderly stop
+    remains `stopping=true` until the local socket closes. RTSP `/feedback` waits one second after a successful response
+    before its next request (request latency adds to the start-to-start interval); silence is `PROBE_DUE` at 2,017 ms,
+    `STALLED` at 10 s, and emits repeat stall notices every 180 s while it remains silent. UDP keepAlive sends a 4-byte
+    datagram every 5 s and has no reply; its 7 s probe and 10 s stalled states are advisory and cannot confirm disconnect.
+    The monitor only observes local send success or error, so a successful UDP `send()` does not prove receiver delivery.
+    An intentional media pause makes `MEDIA_STREAM` idle; it does not suppress an independent RTSP or TCP failure.
+    L1 virtual-clock tests cover 1 s feedback events, thresholds and channel priority in `AirPlayLivenessMonitorTest`;
+    L2 loopback replays verify recurring feedback requests and cover withheld feedback, EOF/reset, silent UDP and media
+    pause in `AirPlayLivenessReplayTest`. These synthetic replays do not establish behavior on a physical receiver. Any
+    future change to disconnection or keepAlive policy needs its own behavior-only slice and receiver evidence;
   - `ENV:` at the first frame and every 60 s: Wi-Fi RSSI, frequency, standard and link speeds, estimated
     bandwidth, thermal status, interactive, power-save and battery level. SSID and BSSID are not recorded.
 - Uncaught stacks and up to five exit records from this app only; an available

@@ -64,6 +64,41 @@ class AirPlayLivenessMonitorTest {
     }
 
     @Test
+    fun oneSecondFeedbackActivityKeepsRtspHealthyUntilTheChannelGoesSilent() {
+        var now = 1_000L
+        val monitor = AirPlayLivenessMonitor(nowMillis = { now })
+        monitor.recordTcpConnected()
+        monitor.recordRtspFeedbackStarted()
+
+        // Input: five successful /feedback responses, each one virtual second after the last.
+        repeat(5) { tick ->
+            now = 2_000L + tick * 1_000L
+            monitor.recordRtspFeedbackOk()
+            val response = monitor.snapshot()
+            assertEquals(AirPlayLivenessMonitor.State.HEALTHY, response.overallState)
+            assertEquals(
+                AirPlayLivenessMonitor.State.HEALTHY,
+                response.channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state,
+            )
+            assertEquals(0L, response.channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.silentMs)
+        }
+
+        // Input: no further response after t=6 s. The feedback channel stays healthy through 2,016 ms,
+        // becomes probe-due at 2,017 ms and stalls at 10 s without confirming a disconnect.
+        now = 8_016L
+        assertEquals(
+            AirPlayLivenessMonitor.State.HEALTHY,
+            monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK]?.state,
+        )
+        now = 8_017L
+        assertEquals(AirPlayLivenessMonitor.State.PROBE_DUE, monitor.snapshot().overallState)
+        now = 16_000L
+        val stalled = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, stalled.overallState)
+        assertFalse(stalled.confirmedDisconnected)
+    }
+
+    @Test
     fun confirmedTcpDisconnectIsImmediateAndNeverBlockedBy180sRepeatWindow() {
         var now = 0L
         val monitor = AirPlayLivenessMonitor(nowMillis = { now })
@@ -103,17 +138,21 @@ class AirPlayLivenessMonitorTest {
             monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
         )
         now = 5_000L
+        monitor.recordUdpKeepAliveSent()
+        monitor.recordRtspFeedbackOk()
         assertEquals(
             AirPlayLivenessMonitor.State.HEALTHY,
             monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
         )
-        now = AirPlayLivenessMonitor.UDP_KEEPALIVE_PROBE_THRESHOLD_MS - 1L
+        now = 11_999L
+        monitor.recordRtspFeedbackOk()
         assertEquals(
             AirPlayLivenessMonitor.State.HEALTHY,
             monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
         )
 
-        now = AirPlayLivenessMonitor.UDP_KEEPALIVE_PROBE_THRESHOLD_MS
+        // The 5 s send cadence gets its next probe 7 s after the last successful local send.
+        now = 12_000L
         monitor.recordRtspFeedbackOk()
         val probeSnap = monitor.snapshot()
         assertEquals(
@@ -122,7 +161,15 @@ class AirPlayLivenessMonitorTest {
         )
         assertEquals(AirPlayLivenessMonitor.State.HEALTHY, probeSnap.overallState)
 
-        now = AirPlayLivenessMonitor.UDP_KEEPALIVE_STALLED_THRESHOLD_MS
+        now = 14_999L
+        monitor.recordRtspFeedbackOk()
+        assertEquals(
+            AirPlayLivenessMonitor.State.PROBE_DUE,
+            monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+        )
+
+        // UDP reaches its 10 s stalled mark while the independent RTSP channel remains healthy.
+        now = 15_000L
         monitor.recordRtspFeedbackOk()
         val stalledSnap = monitor.snapshot()
         val udpStalled = stalledSnap.channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]
@@ -149,6 +196,60 @@ class AirPlayLivenessMonitorTest {
         val custom = AirPlayLivenessMonitor(udpKeepAliveIntervalMs = 8_000L)
         assertEquals(10_000L, custom.udpProbeThresholdMs)
         assertEquals(16_000L, custom.udpStalledThresholdMs)
+    }
+
+    @Test
+    fun signalOrderAndChannelPrecedenceKeepUdpAndPausedMediaOutOfTerminalAttribution() {
+        var now = 0L
+        val monitor = AirPlayLivenessMonitor(nowMillis = { now })
+        monitor.recordTcpConnected()
+        monitor.recordRtspFeedbackOk()
+        monitor.recordMediaStreamActive()
+        monitor.recordUdpKeepAliveSent()
+
+        // At t=10 s, RTSP, media and UDP are all silent. Equal STALLED severity is attributed
+        // to RTSP by channel priority; only a disconnect callback may produce a terminal state.
+        now = 10_000L
+        val simultaneousStall = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, simultaneousStall.overallState)
+        assertEquals(AirPlayLivenessMonitor.Channel.RTSP_FEEDBACK, simultaneousStall.dominantChannel)
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, simultaneousStall.channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state)
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, simultaneousStall.channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state)
+        assertEquals(1, simultaneousStall.stalledNotificationCount)
+        assertFalse(simultaneousStall.confirmedDisconnected)
+
+        // A fresh feedback at t=10.5 s recovers RTSP, leaving the still-silent media channel dominant.
+        now = 10_500L
+        monitor.recordRtspFeedbackOk()
+        val mediaStall = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.STALLED, mediaStall.overallState)
+        assertEquals(AirPlayLivenessMonitor.Channel.MEDIA_STREAM, mediaStall.dominantChannel)
+        assertFalse(mediaStall.confirmedDisconnected)
+
+        // The receiver owns the screen: media becomes IDLE. A simulated UDP send error at t=11 s
+        // stays advisory even when no other liveness channel is degraded.
+        now = 11_000L
+        monitor.recordRtspFeedbackOk()
+        monitor.recordMediaStreamSuspended(true)
+        monitor.recordUdpKeepAliveError("udp_send_failed")
+        val pausedWithUdpError = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.IDLE, pausedWithUdpError.channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state)
+        assertEquals(AirPlayLivenessMonitor.State.HEALTHY, pausedWithUdpError.overallState)
+        assertEquals(AirPlayLivenessMonitor.Channel.TCP_CONTROL, pausedWithUdpError.dominantChannel)
+        assertEquals(1, pausedWithUdpError.channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.errorCount)
+        assertFalse(pausedWithUdpError.confirmedDisconnected)
+
+        // A confirmed TCP reset is terminal immediately. Late lower-priority activity cannot replace its cause.
+        monitor.recordTcpConfirmedDisconnect("peer_reset")
+        now = 11_001L
+        monitor.recordRtspFeedbackOk()
+        monitor.recordMediaStreamActive()
+        monitor.recordUdpKeepAliveSent()
+        val confirmed = monitor.snapshot()
+        assertEquals(AirPlayLivenessMonitor.State.CONFIRMED_DISCONNECTED, confirmed.overallState)
+        assertEquals(AirPlayLivenessMonitor.Channel.TCP_CONTROL, confirmed.dominantChannel)
+        assertEquals("peer_reset", confirmed.confirmedDisconnectReason)
+        assertTrue(confirmed.confirmedDisconnected)
     }
 
     @Test
