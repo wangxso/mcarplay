@@ -48,6 +48,7 @@ import com.mcarplay.app.legal.DisclaimerDialog
 import com.mcarplay.app.legal.DisclaimerPrefs
 import com.mcarplay.app.legal.needsDisclaimerAtLaunch
 import com.mcarplay.app.media.MediaSessionsState
+import com.mcarplay.app.media.NavigationGuidanceState
 import com.mcarplay.app.media.NotificationAccess
 import com.mcarplay.app.service.BatteryExemption
 import com.mcarplay.app.service.CarPlayService
@@ -1488,6 +1489,7 @@ class MainActivity : AppCompatActivity() {
 
         CarInputClient.logSink = { line -> log(line) }
         MediaSessionsState.logSink = { line -> log(line) }
+        NavigationGuidanceState.logSink = { line -> log(line) }
 
         log("mcarplay Phase 0 就绪")
         log("真车：与车机蓝牙配对 + 手机加入车机热点 -> 点「启动连接」（自动主动连入车机）")

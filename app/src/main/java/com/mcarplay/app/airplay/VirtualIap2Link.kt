@@ -2,6 +2,7 @@ package com.mcarplay.app.airplay
 
 import android.content.Context
 import android.os.SystemClock
+import com.mcarplay.app.iap2.FileTransferSender
 import com.mcarplay.app.iap2.Iap2ControlStream
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
@@ -9,7 +10,12 @@ import com.mcarplay.app.iap2.Iap2LinkPacket
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.MfiLengthMemory
+import com.mcarplay.app.iap2.NowPlayingSession
+import com.mcarplay.app.iap2.NowPlayingState
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.iap2.RouteGuidance
+import com.mcarplay.app.iap2.RouteGuidanceCodec
+import com.mcarplay.app.iap2.RouteGuidanceSession
 import com.mcarplay.app.input.ConsumerKeys
 import com.mcarplay.app.input.HidActionKind
 import com.mcarplay.app.input.HidCalibrationResult
@@ -63,6 +69,9 @@ class VirtualIap2Link(
     private val notifications = Iap2Notifications(notificationIdempotence)
     private val lock = Any()
     private val engine = Iap2LinkEngine()
+    private val nowPlayingSession = NowPlayingSession()
+    private val routeGuidanceSession = RouteGuidanceSession()
+    private var pendingSeekMs: Long? = null
     private var invalidCsmLengthLogged = false
     private val parser =
         Iap2ControlStream(
@@ -216,6 +225,7 @@ class VirtualIap2Link(
 
     init {
         engine.onEaData = { bytes -> handleEaData(bytes) }
+        engine.onFileTransferData = { bytes -> handleFileTransferDataLocked(bytes) }
         engine.onSynchronizationEchoSent = { pendingEchoFlush = true }
         Thread(
             {
@@ -225,13 +235,17 @@ class VirtualIap2Link(
                     } catch (_: InterruptedException) {
                         return@Thread
                     }
+                    var seekToNotify: Long? = null
                     synchronized(lock) {
                         engine.advanceTime(System.nanoTime() / 1_000_000L)
+                        pollTransferTimeoutsLocked()
                         drainLocked()
                         // 未布防时 watchdog 自身返回 null；不在这里按 mib3Armed 过滤，
                         // 因为 Honda 事件链路形态也可能走到突发（见 sendMib3BurstLocked）。
                         mib3Subscriptions.poll(nowMillis())?.let { log("IAPLINK: $it") }
+                        seekToNotify = consumePendingSeekLocked()
                     }
+                    seekToNotify?.let { pos -> onNowPlayingSeek?.invoke(pos) }
                 }
             },
             "iap-link-pacer",
@@ -348,6 +362,7 @@ class VirtualIap2Link(
 
     /** 车机链路字节入口（事件通道 iAPSendMessage 的 data）。 */
     fun onCarBytes(bytes: ByteArray) {
+        var seekToNotify: Long? = null
         val sentSequenceAtArrival = engine.sentSequenceAtWireSnapshot()
         beforeInboundFeed?.invoke(bytes)
         synchronized(lock) {
@@ -425,7 +440,9 @@ class VirtualIap2Link(
             }
             engine.feed(bytes, System.nanoTime() / 1_000_000L, sentSequenceAtArrival)
             drainLocked()
+            seekToNotify = consumePendingSeekLocked()
         }
+        seekToNotify?.let { pos -> onNowPlayingSeek?.invoke(pos) }
     }
 
     /**
@@ -663,7 +680,7 @@ class VirtualIap2Link(
             true
         }
 
-    /** 链路上的 CSM 发送（进入引擎 backlog，由引擎按发送窗口 flush）。 */
+    /** 链路上的 CSM 发送（进入引擎 backlog，按对端 maxLength 分片并按发送窗口 flush）。 */
     private fun sendCsmLocked(
         messageId: Int,
         body: ByteArray = ByteArray(0),
@@ -678,7 +695,7 @@ class VirtualIap2Link(
         return ok
     }
 
-    /** 直接投递完整 CSM 帧（Frida 抓的逐字节常量，勿重新编码）。 */
+    /** 直接投递完整 CSM 帧（按对端 maxLength 经 [enqueueCsmLocked] 校验/分片，Frida 常量保留原字节内容）。 */
     private fun sendRawCsmLocked(frame: ByteArray): Boolean {
         val ok = enqueueCsmLocked(frame, optional = true)
         // CSM 帧布局：40 40 [len:2] [msgId:2] …——消息号在 [4..5]，[2..3] 是含头总长。
@@ -779,6 +796,71 @@ class VirtualIap2Link(
         return true
     }
 
+    private fun sendFileTransferDatagramsLocked(datagrams: List<ByteArray>) {
+        if (datagrams.isEmpty()) return
+        val now = nowMillis()
+        for (datagram in datagrams) {
+            val ok = engine.sendFileTransfer(datagram, now)
+            val tid = datagram.getOrNull(0)?.toInt()?.and(0xFF) ?: -1
+            val code = datagram.getOrNull(1)?.toInt()?.and(0xFF) ?: -1
+            if (datagram.size <= 16 || (code and FileTransferSender.FLAG_FIRST) != 0 || (code and FileTransferSender.FLAG_LAST) != 0) {
+                log("IAPLINK: FT tx tid=0x%02x code=0x%02x %dB ok=%s".format(tid, code, datagram.size, ok))
+            }
+        }
+    }
+
+    private fun handleFileTransferDataLocked(bytes: ByteArray) {
+        val maxPayload = engine.peerMaxPayload()
+        val outbound = nowPlayingSession.fileTransfer.onCarDatagram(bytes, nowMillis(), maxPayload)
+        val tid = bytes.getOrNull(0)?.toInt()?.and(0xFF) ?: -1
+        val cmd = bytes.getOrNull(1)?.toInt()?.and(0xFF) ?: -1
+        log("IAPLINK: FT rx tid=0x%02x cmd=0x%02x %dB -> %d datagrams".format(tid, cmd, bytes.size, outbound.size))
+        sendFileTransferDatagramsLocked(outbound)
+    }
+
+    private fun pollTransferTimeoutsLocked() {
+        val canceled = nowPlayingSession.fileTransfer.pollTimeout(nowMillis())
+        if (canceled.isNotEmpty()) {
+            sendFileTransferDatagramsLocked(canceled)
+            log("IAPLINK: FT 超时取消 ${canceled.size} 条")
+        }
+    }
+
+    private fun consumePendingSeekLocked(): Long? = pendingSeekMs.also { pendingSeekMs = null }
+
+    /** 推送当前手机端 Now Playing 元数据与封面到车机（仅在车机已订阅 0x5000 后发送）。 */
+    fun updateNowPlaying(
+        state: NowPlayingState?,
+        artworkJpeg: ByteArray? = null,
+        artworkKey: String? = null,
+    ) {
+        synchronized(lock) {
+            val out =
+                nowPlayingSession.onStateUpdate(
+                    state = state,
+                    artworkJpeg = artworkJpeg,
+                    artworkKey = artworkKey,
+                    nowMs = nowMillis(),
+                    fileTransferSupported = engine.fileTransferSessionId() != null,
+                    fileTransferVersion = engine.fileTransferVersion(),
+                )
+            if (out.csmFrames.isEmpty() && out.fileTransferDatagrams.isEmpty()) return
+            out.csmFrames.forEach(::sendRawCsmLocked)
+            sendFileTransferDatagramsLocked(out.fileTransferDatagrams)
+            flushOutputLocked()
+        }
+    }
+
+    /** 推送当前导航引导、动作与车道信息到车机（仅在车机已订阅 0x5200 后发送）。 */
+    fun updateRouteGuidance(guidance: RouteGuidance?) {
+        synchronized(lock) {
+            val frames = routeGuidanceSession.onGuidanceUpdate(guidance)
+            if (frames.isEmpty()) return
+            frames.forEach(::sendRawCsmLocked)
+            flushOutputLocked()
+        }
+    }
+
     /**
      * 控制会话应答（隧道与 MIB3 共用识别/MFi 骨架，MIB3 另有突发与订阅应答）：
      *   0x1D01 → 0x1D02 + 0xAA00；0xAA06 → 再发 0xAA00；
@@ -838,6 +920,14 @@ class VirtualIap2Link(
                     // 通过 ReceiverProfile.stableIdentityKeyOf + MfiLengthMemory.tunnelIdentityText 统一生成隔离记忆键；
                     // 未知身份返回 null，跳过记忆读写避免 "unknown"/"tunnel" 跨设备碰撞。
                     mfiIdentity = mfiIdentityOf(params)
+                }
+                val rgComponents = RouteGuidanceCodec.parseDisplayComponents(frame.body)
+                routeGuidanceSession.onIdentifyComponents(rgComponents)
+                if (rgComponents.isNotEmpty()) {
+                    log(
+                        "IAPLINK: 导航显示组件 count=${rgComponents.size} " +
+                            "ids=${rgComponents.map { it.componentId }}",
+                    )
                 }
                 sendCsmLocked(ids.IDENTIFICATION_ACCEPTED)
                 sendCsmLocked(ids.MFI_REQUEST_CERTIFICATE)
@@ -946,11 +1036,49 @@ class VirtualIap2Link(
             }
 
             Iap2MessageIds.START_NOW_PLAYING_UPDATES -> {
-                if (!mib3) return
-                val queued = sendRawCsmLocked(MIB3_NOW_PLAYING_UPDATE_IDLE)
-                // 仪表盘歌词/媒体卡的数据通路（0x5001 + file-transfer 封面）后续接
-                // MediaSessionsState——空态应答是 MIB3 存活的前置，先落这版。
-                if (queued) log("IAPLINK: MIB3 0x5000 → 0x5001（空态）——仪表盘媒体数据待接")
+                val out =
+                    nowPlayingSession.onStartUpdates(
+                        body = frame.body,
+                        nowMs = nowMillis(),
+                        idleFallbackFrame = if (mib3) MIB3_NOW_PLAYING_UPDATE_IDLE else null,
+                        fileTransferSupported = engine.fileTransferSessionId() != null,
+                        fileTransferVersion = engine.fileTransferVersion(),
+                    )
+                val queuedCount = out.csmFrames.count { sendRawCsmLocked(it) }
+                sendFileTransferDatagramsLocked(out.fileTransferDatagrams)
+                if (queuedCount > 0) {
+                    if (mib3 && out.csmFrames.size == 1 && out.csmFrames[0] === MIB3_NOW_PLAYING_UPDATE_IDLE) {
+                        log("IAPLINK: MIB3 0x5000 → 0x5001（空态）——仪表盘媒体数据待接")
+                    } else {
+                        log(
+                            "IAPLINK: 0x5000 → 0x5001 frames=$queuedCount/${out.csmFrames.size} " +
+                                "ft=${out.fileTransferDatagrams.size}",
+                        )
+                    }
+                }
+            }
+
+            Iap2MessageIds.STOP_NOW_PLAYING_UPDATES -> {
+                val out = nowPlayingSession.onStopUpdates()
+                sendFileTransferDatagramsLocked(out.fileTransferDatagrams)
+                log("IAPLINK: 0x5002 StopNowPlayingUpdates")
+            }
+
+            Iap2MessageIds.SET_NOW_PLAYING_INFORMATION -> {
+                val out = nowPlayingSession.onSetInformation(frame.body)
+                out.seekRequestMs?.let { pendingSeekMs = it }
+                log("IAPLINK: 0x5003 SetNowPlayingInformation seekMs=${out.seekRequestMs ?: "ignored"}")
+            }
+
+            Iap2MessageIds.START_ROUTE_GUIDANCE_UPDATES -> {
+                val frames = routeGuidanceSession.onStartUpdates(frame.body)
+                frames.forEach(::sendRawCsmLocked)
+                log("IAPLINK: 0x5200 → ${frames.size} 帧")
+            }
+
+            Iap2MessageIds.STOP_ROUTE_GUIDANCE_UPDATES -> {
+                val stopped = routeGuidanceSession.onStopUpdates(frame.body)
+                log("IAPLINK: 0x5203 StopRouteGuidanceUpdates ok=$stopped")
             }
 
             ids.START_HID -> {
@@ -1248,6 +1376,9 @@ class VirtualIap2Link(
     /** 导航键（iDrive 旋钮/四向）：交给会话层注入虚拟屏（DPAD_*），不是全局媒体键。 */
     var onNavKey: ((Int) -> Unit)? = null
 
+    /** 车机通过 `0x5003 SetNowPlayingInformation` 请求跳转到指定播放位置（毫秒）。 */
+    var onNowPlayingSeek: ((Long) -> Unit)? = null
+
     /** 语音键（校准学习命中方向盘语音键时触发 CarLife VR_START）。 */
     var onVoiceKey: (() -> Unit)? = null
 
@@ -1343,6 +1474,7 @@ class VirtualIap2Link(
                 START_CALL_STATE_UPDATES,
                 START_LIST_UPDATES,
                 Iap2MessageIds.START_NOW_PLAYING_UPDATES,
+                Iap2MessageIds.START_ROUTE_GUIDANCE_UPDATES,
                 Iap2MessageIds.START_HID,
             )
 

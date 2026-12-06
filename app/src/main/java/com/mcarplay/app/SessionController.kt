@@ -141,6 +141,7 @@ import com.mcarplay.app.session.CurrentClientSlot
 import com.mcarplay.app.session.DashboardScreenRecovery
 import com.mcarplay.app.session.EventCommandRouter
 import com.mcarplay.app.session.LegacySessionUiPort
+import com.mcarplay.app.session.MediaNavigationBridge
 import com.mcarplay.app.session.PairingPreferences
 import com.mcarplay.app.session.PreparedAttempt
 import com.mcarplay.app.session.RealAttemptScope
@@ -750,11 +751,18 @@ object SessionController {
                 get() = currentClient
                 set(value) {
                     currentClient = value
+                    val ctx = appContext
+                    if (value != null && ctx != null) {
+                        mediaNavigationBridge.attach(ctx, value)
+                    } else if (value == null) {
+                        mediaNavigationBridge.detach()
+                    }
                 }
         }
 
     /** Phase 2g：正式 CarLife 源、租约、输出去向、发送端槽与主屏流重建的编排组件。 */
     private val streamPipeline = createStreamPipeline()
+    private val mediaNavigationBridge = MediaNavigationBridge(log = ::appendLog)
 
     private val currentCarLifeSession: CarLifeSession?
         get() = streamPipeline.currentFormalSession()
@@ -2331,6 +2339,7 @@ object SessionController {
 
                 override fun clearEndedScreen() {
                     endedScreen = null
+                    mediaNavigationBridge.detach()
                 }
 
                 override fun clearRecovery() {
