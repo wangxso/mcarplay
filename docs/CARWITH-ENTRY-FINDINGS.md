@@ -2996,3 +2996,21 @@ Android `connect()` 在 socket 关闭后仍未返回的超时路径由并发单�
   `TUNNEL: ...type-130`，再观察是否出现 `EVENT: 本轮车机命令统计`、视频首帧与触控。若仍需隔离
   type-130，应另建“保留 detect、只跳过 type-130”的单变量构建。即使被动轮通过，也只能更新该固件
   画像的实测记录，不能泛化为所有 CarLetter/AirPlay 475.8.2 设备或车型兼容。
+- **2026-12-05 实车复测（成功）：** 车主使用附件
+  `mcarplay-issue223-1543164-standard-debug-v1.zip` 内的 standard/debug APK，报告
+  `mcarplay-log-20261205-162745-16e7bbfc-diagnostics.txt`，`app.apk.sha256` 与本构建一致
+  （`8626e2a2…57705`），车型适配保持 `Automatic`。
+  - `0ee88362` 连续 734 s，发送 10,405 帧；`48dadc4a` 运行 105 s，发送 1,262 帧。两轮均以
+    `USER_STOP` 结束，MRKOO 未再重启，`1200×1672@30` 画面与 `0..1200 × 0..1672` 触控正常，
+    日夜模式切换正常；分别收到 `hidSendReport=938/38` 与 `setNightMode=2`。
+  - 两轮均命中 `family=CARLETTER`，打印 `屏幕 SETUP 完成——等待车机 marker，不主动发控制通道
+    detect`，没有 `MIB3 detect 已发`，并打印 `接收端兼容策略跳过 type-130`。接收端全程没有发
+    iAP marker，但视频与触控仍正常工作，确认该事件链路不是这条视频路径的前置条件。
+  - **声音不在本修复范围内且仍无声：** MRKOO `/info` 的音频输出位图为 0，mcarplay 正确跳过
+    AirPlay 音频发送（`audioPacketsSent=0`）。CarWith 仍向 CarLife MEDIA 通道产生原生 PCM
+    （`nativeAudioChunks=12,811/2,037`），但 `audioEnabledForSession=false` 只阻止 mcarplay
+    建立 AirPlay 音频发送器，并不会阻止 CarWith 自己接管/采集媒体音频；让声音保留在手机或
+    Tesla 原车蓝牙需要另开音频路由实验，不能把丢弃这些 PCM 当作已修复。
+  - **验证边界：** 本次确认的是该 Xiaomi 18 Pro Max、HyperOS/Android、CarWith 4.0.23 与
+    MRKOO `mrkoo_v1.0.0.0518 / CarLetter 475.8.2` 画像的视频、触控、日夜模式和无重启行为；
+    不扩展到其它 CarLetter 固件、车型、音频或替代视频源。
