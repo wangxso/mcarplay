@@ -4720,6 +4720,9 @@ object SessionController {
                                 object : AttemptMediaStartupPort {
                                     override fun isCurrentClient(client: AirPlayClient): Boolean = currentClient === client
 
+                                    override fun screenReturnPolicy(client: AirPlayClient): ReceiverCompatibility.Policy =
+                                        currentScreenReturnPolicy(client)
+
                                     override fun onInitialNightMode(nightMode: Boolean?) {
                                         synchronized(receiverNightModeLock) {
                                             receiverNightMode = nightMode

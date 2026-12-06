@@ -26,7 +26,7 @@
   - `MediaExperience` `_fsm_requestModeChange` / `FigStarkModeChangeGetActions`：主屏由 Controller 让给 Accessory 时先发送 `POST /command modesChanged`，同时调用 `SuspendScreenStream_PostScreenBecameUnavailable` → `_screenstream_teardownTransportStream` → `_apsession_teardownStreamInternal`，关闭视频 TCP 通道并发送 `TEARDOWN streams=[{type=110, uuid}]`（保留控制通道、事件通道与音频流）；主屏归还时再 `ResumeScreenStream_PostScreenBecameAvailable` 重新 `SETUP type=110` 而不重复会话级 `RECORD`。
 - **对应修改：**
   1. `AirPlayClient`：事件通道收到 `type == "changeModes"` 时先同步执行命令回调更新 `modes`，随后在 `RTSP/1.0 200 OK` 中返回 `{ "status": 0, "params": modesParams() }` bplist；`requestUI` 与其他命令维持空体 `200 OK`。
-  2. `StreamPipeline` + `ScreenOwnership` + `SessionController`：开启 `rebuildScreenOnResourceReturn` 时，主屏让出且 `modesChanged` 已应答后，在控制器锁内摘除 `sender` / `output`（避免 `onEnded` 误触发整轮断开）、停止屏幕发送端并调用 `teardownScreenStream()` 发 `TEARDOWN type=110`，保留控制、事件、音频与 CarWith 会话等待车机发 `requestUI` / 归还主屏后重建。
+  2. `StreamPipeline` + `ScreenOwnership` + `SessionController`：主屏让出且 `modesChanged` 已应答后，对除 `ScreenReturnStrategy.NO_REBUILD`（如 `saic.roewe.490.0` 或手动禁止重建）外的接收端默认启用该 iOS 策略——在控制器锁内摘除 `sender` / `output`（避免 `onEnded` 误触发整轮断开）、停止屏幕发送端并调用 `teardownScreenStream()` 发 `TEARDOWN type=110`，保留控制、事件、音频与 CarWith 会话等待车机发 `requestUI` / 归还主屏后重建。
 - **验证边界：** 仅通过本地 JVM 单元测试与 CI 门禁（`AirPlayEventChannelReplyTest`、`ScreenOwnershipTest`、`StreamPipelineScreenTest` 及全套架构契约测试），**尚未在真实 `MB_E-P-4` 车机上复测**「按主页键回桌面 → 再点 CarPlay 重进」的完整链路。
 ## 2026-12-05：大众 ID MEB（VW3161 / Volkswagen）32B MFi 首帧导致 iAP2 停 ACK（#230）
 

@@ -268,14 +268,32 @@ class ScreenOwnershipTest {
 
     @Test
     fun screenYieldSuspendsOnlyWhenRebuildEnabledAndAssertAccepted() {
-        val disabled = Rig()
-        disabled.client.ownsScreen = false
-        disabled.ownership.enqueueModesAssert(disabled.client, "yield without rebuild flag", requestKeyFrame = false)
-        disabled.scheduling.runNextControl()
-        assertEquals(0, disabled.runtime.suspendCalls)
+        val noRebuild = Rig()
+        noRebuild.runtime.receiverPolicyValue =
+            samplePolicy(ScreenReturnStrategy.NO_REBUILD).copy(rebuildScreenOnResourceReturn = false)
+        noRebuild.client.ownsScreen = false
+        noRebuild.ownership.enqueueModesAssert(noRebuild.client, "yield with no_rebuild", requestKeyFrame = false)
+        noRebuild.scheduling.runNextControl()
+        assertEquals(0, noRebuild.runtime.suspendCalls)
+
+        val noRebuildStrategyOnly = Rig()
+        noRebuildStrategyOnly.runtime.receiverPolicyValue = samplePolicy(ScreenReturnStrategy.NO_REBUILD)
+        noRebuildStrategyOnly.client.ownsScreen = false
+        noRebuildStrategyOnly.ownership.enqueueModesAssert(
+            noRebuildStrategyOnly.client,
+            "yield with strategy guard",
+            requestKeyFrame = false,
+        )
+        noRebuildStrategyOnly.scheduling.runNextControl()
+        assertEquals(0, noRebuildStrategyOnly.runtime.suspendCalls)
+
+        val defaultIos = Rig()
+        defaultIos.client.ownsScreen = false
+        defaultIos.ownership.enqueueModesAssert(defaultIos.client, "yield with default iOS policy", requestKeyFrame = false)
+        defaultIos.scheduling.runNextControl()
+        assertEquals(1, defaultIos.runtime.suspendCalls)
 
         val failedAssert = Rig()
-        failedAssert.runtime.receiverPolicyValue = failedAssert.runtime.receiverPolicyValue.copy(rebuildScreenOnResourceReturn = true)
         failedAssert.client.ownsScreen = false
         failedAssert.client.plainResult = false
         failedAssert.ownership.enqueueModesAssert(failedAssert.client, "assert rejected", requestKeyFrame = false)

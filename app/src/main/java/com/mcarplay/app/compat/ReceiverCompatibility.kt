@@ -149,7 +149,12 @@ object ReceiverCompatibility {
          * `MERCEDES_MB_E` 跳过；其它接收端（奥迪等）继续靠该命令武装触摸。
          */
         val skipScreenHidArming: Boolean = false,
-        val rebuildScreenOnResourceReturn: Boolean = false,
+        /**
+         * iOS 26.0（AirPlaySender / MediaExperience）策略：主屏被车机拿走且 `modesChanged` 已应答后，
+         * 挂起并 `TEARDOWN type=110` 屏幕流（保留控制/事件/音频与 CarWith），等归还时再 `SETUP type=110`
+         * 重建主屏流。除 [ScreenReturnStrategy.NO_REBUILD] 外默认开启。
+         */
+        val rebuildScreenOnResourceReturn: Boolean = true,
         /**
          * 回屏策略（原帕萨特「回主界面再进」实验）。只由用户在主页「车型适配」**手动**选择大众时经
          * [withScreenReturnPreference] 读取偏好叠加；[VehiclePreset.AUTO] 自动识别到大众也不启用。
@@ -352,7 +357,7 @@ object ReceiverCompatibility {
                     offerHevc = false,
                     repeatScreenModesDeclaration = false,
                     skipScreenHidArming = false,
-                    rebuildScreenOnResourceReturn = false,
+                    rebuildScreenOnResourceReturn = true,
                     iap2InitialMaxOutgoing = Iap2LinkEngine.DEFAULT_MAX_OUTGOING,
                     waitForIap2PeerMarker = false,
                     keepNetworkSessionDuringSetupHandoffOnBluetoothLoss = false,
@@ -473,15 +478,18 @@ object ReceiverCompatibility {
         policy: Policy,
         preset: VehiclePreset,
         readPreference: () -> ScreenReturnStrategy,
-    ): Policy =
-        policy.copy(
-            screenReturn =
-                if (preset == VehiclePreset.VOLKSWAGEN) {
-                    readPreference()
-                } else {
-                    policy.screenReturn
-                },
+    ): Policy {
+        val resolved =
+            if (preset == VehiclePreset.VOLKSWAGEN) {
+                readPreference()
+            } else {
+                policy.screenReturn
+            }
+        return policy.copy(
+            screenReturn = resolved,
+            rebuildScreenOnResourceReturn = policy.rebuildScreenOnResourceReturn && resolved != ScreenReturnStrategy.NO_REBUILD,
         )
+    }
 
     /** 手动奔驰预设的冲突守卫：厂商未知时放行，已知时必须自报 Mercedes-Benz。 */
     private fun manualMercedesAllowed(signals: ReceiverProfile.Signals): Boolean {
@@ -663,6 +671,7 @@ object ReceiverCompatibility {
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
             transcodeOnAspectMismatch = !winPlay && !diPlay,
+            rebuildScreenOnResourceReturn = !roewe490,
             screenReturn = if (roewe490) ScreenReturnStrategy.NO_REBUILD else ScreenReturnStrategy.OFF,
         )
     }

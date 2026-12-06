@@ -6,6 +6,7 @@ import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
+import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.net.EndpointHosts
@@ -13,6 +14,8 @@ import com.mcarplay.app.video.VideoSender
 
 internal interface AttemptMediaStartupPort {
     fun isCurrentClient(client: AirPlayClient): Boolean
+
+    fun screenReturnPolicy(client: AirPlayClient): ReceiverCompatibility.Policy
 
     fun onInitialNightMode(nightMode: Boolean?)
 
@@ -172,7 +175,10 @@ internal class AttemptMediaStartup {
                 }
             }
         }
-        val screenPolicy = client.receiverCompatibility()
+        val screenPolicy = port.screenReturnPolicy(client)
+        val rebuildScreenOnReturn =
+            screenPolicy.rebuildScreenOnResourceReturn &&
+                screenPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
         // 资源声明（must）：真车对未声明资源的屏幕流 SETUP 直接 400
         client.assertModes(acknowledgeInitialScreenClaim = true)
         if (screenPolicy.repeatScreenModesDeclaration) {
@@ -288,7 +294,7 @@ internal class AttemptMediaStartup {
             carLife = { carLife },
             sessionKey = sessionKey,
             displayUuid = setup.displayUuid,
-            rebuildOnResourceReturn = screenPolicy.rebuildScreenOnResourceReturn,
+            rebuildOnResourceReturn = rebuildScreenOnReturn,
             useDashboard = useDashboard,
         )
 

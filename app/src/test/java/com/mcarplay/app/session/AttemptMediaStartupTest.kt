@@ -536,6 +536,7 @@ class AttemptMediaStartupTest {
         private val audioStartedResult: Boolean = true,
         private val audioEnabledResult: Boolean = false,
         private val onNewScreenSender: (VideoSender) -> Unit = {},
+        private val screenPolicyOverride: ReceiverCompatibility.Policy? = null,
     ) : AttemptMediaStartupPort {
         private val pipeline = StreamPipeline(FakeStreamPorts())
         private val app = context.applicationContext as Application
@@ -545,6 +546,9 @@ class AttemptMediaStartupTest {
         val logs = mutableListOf<String>()
 
         override fun isCurrentClient(client: AirPlayClient): Boolean = currentClient(client)
+
+        override fun screenReturnPolicy(client: AirPlayClient): ReceiverCompatibility.Policy =
+            screenPolicyOverride ?: client.receiverCompatibility()
 
         override fun onInitialNightMode(nightMode: Boolean?) {
             events += "onInitialNightMode"

@@ -792,12 +792,14 @@ class ReceiverCompatibilityTest {
             assertTrue(policy.transcodeFromStart)
             assertTrue(policy.rules.contains("saic.roewe.490.0.transcode-from-start"))
             assertEquals(ScreenReturnStrategy.NO_REBUILD, policy.screenReturn)
+            assertFalse(policy.rebuildScreenOnResourceReturn)
             assertTrue(policy.rules.contains("saic.roewe.490.0.no-screen-rebuild"))
             val overlaid =
                 ReceiverCompatibility.withScreenReturnPreference(policy, VehiclePreset.AUTO) {
                     error("非手动大众不得读取回屏偏好")
                 }
             assertEquals(ScreenReturnStrategy.NO_REBUILD, overlaid.screenReturn)
+            assertFalse(overlaid.rebuildScreenOnResourceReturn)
         }
         for (signals in listOf(
             roeweInfo.copy(srcvers = "490.1"),
@@ -809,11 +811,22 @@ class ReceiverCompatibilityTest {
             assertFalse(other.transcodeFromStart)
             assertFalse(other.rules.contains("saic.roewe.490.0.transcode-from-start"))
             assertEquals(ScreenReturnStrategy.OFF, other.screenReturn)
+            assertTrue(other.rebuildScreenOnResourceReturn)
             assertFalse(other.rules.contains("saic.roewe.490.0.no-screen-rebuild"))
         }
         val generic = ReceiverCompatibility.resolve(roeweInfo, preset = VehiclePreset.GENERIC)
         assertFalse(generic.transcodeFromStart)
         assertEquals(ScreenReturnStrategy.OFF, generic.screenReturn)
+        assertTrue(generic.rebuildScreenOnResourceReturn)
+
+        val vwBase = ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.VOLKSWAGEN)
+        assertTrue(vwBase.rebuildScreenOnResourceReturn)
+        val vwNoRebuild =
+            ReceiverCompatibility.withScreenReturnPreference(vwBase, VehiclePreset.VOLKSWAGEN) {
+                ScreenReturnStrategy.NO_REBUILD
+            }
+        assertEquals(ScreenReturnStrategy.NO_REBUILD, vwNoRebuild.screenReturn)
+        assertFalse(vwNoRebuild.rebuildScreenOnResourceReturn)
     }
 
     @Test

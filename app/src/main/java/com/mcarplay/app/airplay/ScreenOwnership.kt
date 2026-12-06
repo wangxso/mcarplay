@@ -137,7 +137,10 @@ internal class ScreenOwnership<C : Any>(
                 return@control
             }
             // 用户点图标时主屏本就归手机：车机停在原车界面却不认这个归属，先报让出、再报拿回
-            val rebuildOnResourceReturn = runtime.receiverPolicy(client).rebuildScreenOnResourceReturn
+            val receiverPolicy = runtime.receiverPolicy(client)
+            val rebuildOnResourceReturn =
+                receiverPolicy.rebuildScreenOnResourceReturn &&
+                    receiverPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
             if (request.retakeScreen &&
                 clients.phoneOwnsScreen(client) &&
                 !(rebuildOnResourceReturn && clients.screenNeedsRebuild(client))
@@ -163,9 +166,10 @@ internal class ScreenOwnership<C : Any>(
             ) {
                 return@control
             }
-            val rebuildScreen = if (rebuildOnResourceReturn) clients.screenNeedsRebuild(client) else request.rebuildStream
+            val resourceReturned = rebuildOnResourceReturn && clients.screenNeedsRebuild(client)
+            val rebuildScreen = request.rebuildStream || resourceReturned
             val restoreScreen =
-                (request.requestKeyFrame || (rebuildOnResourceReturn && rebuildScreen)) && asserted && clients.phoneOwnsScreen(client)
+                (request.requestKeyFrame || resourceReturned) && asserted && clients.phoneOwnsScreen(client)
             val recovery = runtime.readRecovery()
             if (restoreScreen && rebuildScreen && recovery != null) {
                 when (recovery()) {
