@@ -178,6 +178,13 @@ still-redacted recent runtime history.
     most once per second, off the CarLife reader thread;
   - `VIDEO: 车机经屏幕数据口回传` / `车机关闭了屏幕数据口` when the receiver writes to or closes the video data port;
   - `TIMING:` drift of the receiver's clock against the phone's monotonic clock, and the timesync request interval;
+  - `AIRPLAY: /info 显示表面` shows the receiver's `displays[0]` pixel size, the initial UI region when `viewAreas`
+    is declared, and advertised `displayPanels` geometry. It flags a difference of at least 10% between the pixel
+    and physical aspect ratios. The line represents display identifiers with aliases;
+  - `CARLIFE: 将声明 DISABLE_RESOLUTION_OPTION=1，请求 CarWith 宽屏布局` records the source layout request and
+    AirPlay target size when a registered layout applies. The first `CARLIFE: 实际视频尺寸` reports the source SPS size.
+    `DISPLAY: 物理比例布局候选` gives the inferred size for diagnosis. `DISPLAY: 物理比例布局已启用` records an
+    activated profile. `DISPLAY: 物理比例布局回退` records the new CarWith size request after transcode startup fails;
   - `EVENT: 首次收到车机命令` (the structure of each new command type, never its values), `EVENT: 本轮车机命令统计`,
     non-200 event replies, the `modesChanged` reply shape and the full `/info modes`;
   - `EVENT: 触摸坐标范围 minX..maxX × minY..maxY` on the first mapped touch, showing whether the HID descriptor's

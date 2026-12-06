@@ -24,6 +24,50 @@ class DisplaySurfaceReportTest {
             "initialVideoStreams" to listOf(mapOf("zIndex" to 1L, "uuid" to displayUuid)),
         )
 
+    private val cheryDisplay =
+        mapOf(
+            "widthPixels" to 1280L,
+            "heightPixels" to 720L,
+            "widthPhysical" to 243L,
+            "heightPhysical" to 91L,
+        )
+
+    @Test
+    fun describesTheInitialViewAreaBesideTheVideoCanvas() {
+        val displayWithAreas =
+            (cheryDisplay + ("widthPixels" to 1920L)) +
+                ("initialViewArea" to 1L) +
+                (
+                    "viewAreas" to
+                        listOf(
+                            mapOf("widthPixels" to 1920L, "heightPixels" to 720L),
+                            mapOf("widthPixels" to 1280L, "heightPixels" to 720L),
+                        )
+                )
+        val text = DisplaySurfaceReport.describe(displayWithAreas, null)
+        assertTrue(text, text.contains("displays[0]=1920x720"))
+        assertTrue(text, text.contains("初始 UI 区域 viewAreas[1]=1280x720"))
+        assertFalse(text, text.contains("像素/物理宽高比不一致"))
+    }
+
+    @Test
+    fun reportsMissingOrInvalidInitialViewAreaIndex() {
+        val displayWithAreas = cheryDisplay + ("viewAreas" to listOf(mapOf("widthPixels" to 960L, "heightPixels" to 720L)))
+        for (display in listOf(displayWithAreas, displayWithAreas + ("initialViewArea" to 9L))) {
+            val text = DisplaySurfaceReport.describe(display, null)
+            assertTrue(text, text.contains("viewAreas=1项，未声明有效 initialViewArea"))
+            assertFalse(text, text.contains("960x720"))
+        }
+    }
+
+    @Test
+    fun cheryPhysicalAspectMismatchIsDiagnosticOnly() {
+        val text = DisplaySurfaceReport.describe(cheryDisplay, null)
+        assertTrue(text, text.contains("displays[0]=1280x720"))
+        assertTrue(text, text.contains("像素/物理宽高比不一致"))
+        assertTrue(text, text.contains("243x91mm"))
+    }
+
     @Test
     fun reportsHeightMismatchBetweenDisplayAndVideoPanel() {
         val text = DisplaySurfaceReport.describe(display, listOf(panel))

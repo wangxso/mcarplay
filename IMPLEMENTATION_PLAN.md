@@ -89,6 +89,16 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
   standard JVM 单测 2,097 项、remote bridge 单测 25 项、`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。
   [固件核对与对照步骤](docs/ARRIZO8-PROTOCOL-REGRESSION.md#蓝牙首次识别2026-12-02)
 
+- **12 月 1 日奇瑞宽屏布局兼容（iPhone 与车机双端对照，候选待实车复测）：** `1280×720`、`243×91mm` 的
+  显示描述下，iPhone 虚拟屏均为 `1922×720`，六轮记录的 15 次编码器初始化均为 `1280×720`。车机一侧
+  本地屏幕为 `1920×720`，有线和无线共 12 条 `ScreenStreamSetWidthHeight` 均为 `1280×720`。候选向
+  CarWith 请求 `1920×720` 源画布，AirPlay 按车机声明的画布编码，以实车画面、触控和实际 SPS 验收。
+  [设备证据与取证点](docs/CARWITH-ENTRY-FINDINGS.md)
+
+- **物理比例推导（离线）：** 手动预设和已登记的显示策略优先。符合条件的自动模式会话报告推导画布，并按已验证的
+  接收端及几何登记启用。启用后以实际 SPS 判定是否转码，初始化失败时在同一 AirPlay 会话内按原尺寸重开一次
+  CarLife。实车画面比例和触控仍待验证。[规则与登记方式](docs/RECEIVER-COMPATIBILITY.md)
+
 - **12 月 1 日 CarWith 日夜模式联动（#139，静态取证，未实车验证）：**
   从 AirPlay `/info nightMode` 与接收端 `/command setNightMode` 取得日/夜信号，经 CarLife
   `0x18078`（`CarlifeThemeChange.themeModes`，0=日、1=夜）触发 CarWith 的

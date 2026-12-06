@@ -1,5 +1,7 @@
 package com.mcarplay.app.compat
 
+import com.mcarplay.app.carlife.CarLifeProtocol
+import com.mcarplay.app.carlife.CarWithVideoNegotiation.Layout
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.net.AirPlayFeatures
@@ -219,6 +221,85 @@ object ReceiverCompatibility {
             authSetupBeforeSession = !unifiedMfi && (standaloneMfi || policy.iphoneAuthSequence),
             rules = if (standaloneMfi) policy.rules + "protocol.mfi-sap-auth-setup" else policy.rules,
         )
+    }
+
+    internal data class PhysicalLayoutProfile(
+        val manufacturer: String,
+        val model: String,
+        val sourceVersion: String,
+        val firmwareRevision: String,
+        val displaySize: Pair<Int, Int>,
+        val physicalSizeMm: Pair<Double, Double>,
+    )
+
+    internal fun carWithLayout(
+        info: Map<*, *>?,
+        policy: Policy,
+        viewAreasEnabled: Boolean,
+        preset: VehiclePreset = VehiclePresetRuntime.current,
+        verifiedPhysicalLayouts: Set<PhysicalLayoutProfile> = VERIFIED_PHYSICAL_LAYOUTS,
+    ): Layout? {
+        if (info == null || !policy.preferVehicleResolution) return null
+        if (preset != VehiclePreset.AUTO && preset != VehiclePreset.CHERY) return null
+        val display = (info["displays"] as? List<*>)?.singleOrNull() as? Map<*, *> ?: return null
+        val manufacturer = info["manufacturer"] as? String
+        val model = info["model"] as? String
+        val sourceVersion = info["sourceVersion"] as? String
+        val width = (display["widthPixels"] as? Number)?.toDouble() ?: return null
+        val height = (display["heightPixels"] as? Number)?.toDouble() ?: return null
+        val widthMm = (display["widthPhysical"] as? Number)?.toDouble() ?: return null
+        val heightMm = (display["heightPhysical"] as? Number)?.toDouble() ?: return null
+        if (isCheryTiggo320(manufacturer, model, sourceVersion) &&
+            width == 1280.0 &&
+            height == 720.0 &&
+            widthMm == 243.0 &&
+            heightMm == 91.0
+        ) {
+            return Layout(1920 to 720, Layout.Kind.REGISTERED)
+        }
+        if (preset != VehiclePreset.AUTO ||
+            policy.usePanelVideoGeometry ||
+            policy.transcodeFromStart ||
+            !policy.transcodeOnAspectMismatch ||
+            policy.transcodeOnGeometryMismatch
+        ) {
+            return null
+        }
+        if (viewAreasEnabled || display.containsKey("initialViewArea")) return null
+        if (display.containsKey("viewAreas") && (display["viewAreas"] as? List<*>)?.isEmpty() != true) return null
+        if (info.containsKey("displayPanels")) {
+            val panels = info["displayPanels"] as? List<*> ?: return null
+            if (panels.isNotEmpty()) {
+                val panel = panels.singleOrNull() as? Map<*, *> ?: return null
+                if ((panel["widthPixels"] as? Number)?.toDouble() != width ||
+                    (panel["heightPixels"] as? Number)?.toDouble() != height
+                ) {
+                    return null
+                }
+            }
+        }
+        val pixelWidth = width.toInt()
+        val pixelHeight = height.toInt()
+        if (width != pixelWidth.toDouble() || height != pixelHeight.toDouble()) return null
+        if (CarLifeProtocol.vehicleResolutionRequestFor(pixelWidth, pixelHeight) == null) return null
+        if (!widthMm.isFinite() || !heightMm.isFinite() || widthMm <= 0.0 || heightMm <= 0.0) return null
+        val layoutWidth = height * (widthMm / heightMm)
+        if (layoutWidth <= width * PHYSICAL_ASPECT_RATIO_THRESHOLD || layoutWidth > CarLifeProtocol.VIDEO_REQUEST_MAX_EXACT_DIMENSION) {
+            return null
+        }
+        val size = CarLifeProtocol.vehicleResolutionRequestFor(layoutWidth.toInt(), pixelHeight) ?: return null
+        val profile =
+            PhysicalLayoutProfile(
+                manufacturer = normalize(manufacturer),
+                model = normalize(model),
+                sourceVersion = normalize(sourceVersion),
+                firmwareRevision = normalize(info["firmwareRevision"] as? String),
+                displaySize = pixelWidth to pixelHeight,
+                physicalSizeMm = widthMm to heightMm,
+            )
+        val kind =
+            if (profile in verifiedPhysicalLayouts) Layout.Kind.VERIFIED_PHYSICAL else Layout.Kind.CANDIDATE
+        return Layout(size, kind)
     }
 
     /**
@@ -478,8 +559,7 @@ object ReceiverCompatibility {
         // 但直接熄火下车时车机可能来不及 setBtEnable，导致下次上车蓝牙保持关闭；默认不发，仅开关打开时启用。
         val chery = normalize(signals.manufacturer) == "chery"
         val cheryReleasesBluetooth = chery && cheryDisableBluetooth
-        val arrizo8ConnectWindowHint =
-            chery && normalize(signals.model) == "tiggo" && normalize(signals.srcvers) == "320.17.7"
+        val arrizo8ConnectWindowHint = isCheryTiggo320(signals.manufacturer, signals.model, signals.srcvers)
         val bicvGseEv3 =
             normalize(signals.manufacturer) == "bicv" &&
                 normalize(signals.model) == "gse,ev3,suv" &&
@@ -625,6 +705,15 @@ object ReceiverCompatibility {
     private val WINPLAY_HANDOFF_FIRMWARE = setOf("1.2.4", "1.2.5")
 
     private val VW_MODEL = Regex("vw\\d{4}")
+
+    private const val PHYSICAL_ASPECT_RATIO_THRESHOLD = 1.2
+    private val VERIFIED_PHYSICAL_LAYOUTS = emptySet<PhysicalLayoutProfile>()
+
+    private fun isCheryTiggo320(
+        manufacturer: String?,
+        model: String?,
+        sourceVersion: String?,
+    ): Boolean = normalize(manufacturer) == "chery" && normalize(model) == "tiggo" && normalize(sourceVersion) == "320.17.7"
 
     private fun normalize(value: String?): String = value.orEmpty().trim().lowercase(java.util.Locale.ROOT)
 }

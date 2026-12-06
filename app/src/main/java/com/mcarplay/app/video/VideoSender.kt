@@ -8,10 +8,13 @@ import com.mcarplay.app.airplay.AirPlayCrypto
 import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.airplay.StreamFrameCipher
 import com.mcarplay.app.airplay.TimingServer
+import com.mcarplay.app.carlife.spsDimensions
 import com.mcarplay.app.net.TcpLiveness
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -77,6 +80,7 @@ class VideoSender(
     /** 自动宽高比转码：源画面明显宽于车机流时，首个源帧即启动手机端转码（由 Policy 门控）。 */
     private val transcodeOnAspectMismatch: Boolean = false,
     private val uptimeMs: () -> Long = { android.os.SystemClock.uptimeMillis() },
+    private val onPhysicalLayoutTranscodeFailed: (() -> Unit)? = null,
 ) {
     /**
      * 画布尺寸 + 是否转码：两者必须原子地一起读写（评审 P2）。
@@ -120,6 +124,15 @@ class VideoSender(
 
     @Volatile
     private var sourceHeight = 0
+
+    private enum class PhysicalLayoutState { ACTIVE, WAITING_FOR_BASELINE, BASELINE }
+
+    @Volatile
+    private var physicalLayoutState =
+        if (onPhysicalLayoutTranscodeFailed == null) PhysicalLayoutState.BASELINE else PhysicalLayoutState.ACTIVE
+    private val baselineReady = CountDownLatch(1)
+    internal val waitingForBaselineSource: Boolean
+        get() = physicalLayoutState == PhysicalLayoutState.WAITING_FOR_BASELINE
 
     /** 透传失败后的手机端转码（null = 透传）；只切换一次，失败不再重试。 */
     @Volatile
@@ -939,7 +952,7 @@ class VideoSender(
         }
         if (externalVideoSource != null && transcoder == null) {
             val storm =
-                if (fromReceiver && !transcodeClaimed.get()) {
+                if (fromReceiver && physicalLayoutState == PhysicalLayoutState.BASELINE && !transcodeClaimed.get()) {
                     keyFrameStorm.record(android.os.SystemClock.uptimeMillis())
                 } else {
                     KeyFrameStorm.Level.NONE
@@ -1102,7 +1115,11 @@ class VideoSender(
      * 两条路径都只做内存操作，本线程（CarLife 读线程）不做任何网络调用。
      */
     fun submitExternalFrame(frame: ExternalVideoFrame): Boolean =
-        if (externalVideoSource == null || !running.get() || quiescing.get()) {
+        if (externalVideoSource == null ||
+            !running.get() ||
+            quiescing.get() ||
+            physicalLayoutState == PhysicalLayoutState.WAITING_FOR_BASELINE
+        ) {
             false
         } else {
             val offer = externalQueue.offer(frame)
@@ -1167,7 +1184,25 @@ class VideoSender(
         sourceWidth = alignedWidth
         sourceHeight = alignedHeight
         // 转码中画布固定为车机流尺寸；CarWith 尺寸变化交给解码器自适应
-        if (canvas.applySourceSize(alignedWidth, alignedHeight)) cachedVideoConfig = null
+        if (physicalLayoutState == PhysicalLayoutState.BASELINE && canvas.applySourceSize(alignedWidth, alignedHeight)) {
+            cachedVideoConfig = null
+        }
+    }
+
+    internal fun resumeWithBaselineSource(): Boolean {
+        if (!waitingForBaselineSource || !isRunning || quiescing.get() || transcoder != null) {
+            return false
+        }
+        externalQueue.clear()
+        sourceWidth = 0
+        sourceHeight = 0
+        canvas.reset(streamWidth, streamHeight)
+        cachedVideoConfig = null
+        configSent = false
+        transcodeClaimed.set(false)
+        physicalLayoutState = PhysicalLayoutState.BASELINE
+        baselineReady.countDown()
+        return true
     }
 
     /**
@@ -1181,11 +1216,12 @@ class VideoSender(
         initialFrame: ExternalVideoFrame? = null,
         initialDiscontinuity: Boolean = false,
         firstFrameReason: String? = null,
+        requiredSourceSize: Pair<Int, Int>? = null,
     ): Boolean {
         if (!running.get() || quiescing.get()) return false
         val fps = TranscodePolicy.cappedFps(targetFps, receiverMaxFps)
-        val srcWidth = sourceWidth.takeIf { it > 0 } ?: streamWidth
-        val srcHeight = sourceHeight.takeIf { it > 0 } ?: streamHeight
+        val srcWidth = requiredSourceSize?.first ?: sourceWidth.takeIf { it > 0 } ?: streamWidth
+        val srcHeight = requiredSourceSize?.second ?: sourceHeight.takeIf { it > 0 } ?: streamHeight
         val mismatchReason =
             if (TranscodePolicy.needsTranscode(sourceWidth, sourceHeight, streamWidth, streamHeight)) {
                 "CarWith ${sourceWidth}x$sourceHeight 与车机流 ${streamWidth}x$streamHeight 不符，"
@@ -1223,6 +1259,9 @@ class VideoSender(
                     externalVideoSource?.requestKeyFrame()
                 }
             pipeline.start()
+            if (requiredSourceSize != null) {
+                check(pipeline.prepareDecoder(requireNotNull(initialFrame))) { "无法初始化 CarWith 解码器" }
+            }
             // 初始化可能耗时数秒：期间断开的话 stop() 已收尾，资源不再发布到字段
             published =
                 synchronized(lifecycleLock) {
@@ -1254,7 +1293,11 @@ class VideoSender(
             }
             return true
         } catch (error: Exception) {
-            log("VIDEO: 转码启动失败，保持透传 - ${error.message}")
+            if (requiredSourceSize != null) {
+                log("VIDEO: 物理比例布局转码启动失败 - ${error.message}")
+            } else {
+                log("VIDEO: 转码启动失败，保持透传 - ${error.message}")
+            }
             return false
         } finally {
             if (!published) releaseVideoResources(pipeline, codec, surface)
@@ -1265,7 +1308,13 @@ class VideoSender(
         try {
             val client = socket ?: return
             val output = client.getOutputStream()
+            val layoutResync = IdrResync()
             while (running.get() && !client.isClosed) {
+                if (physicalLayoutState == PhysicalLayoutState.WAITING_FOR_BASELINE) {
+                    maybeSendKeepAlive(output)
+                    baselineReady.await(250, TimeUnit.MILLISECONDS)
+                    continue
+                }
                 val entry = externalQueue.poll(250)
                 // 转码中：帧改喂解码器，数据口（含 keepAlive）由编码线程独占
                 val pipeline = transcoder
@@ -1294,22 +1343,41 @@ class VideoSender(
                     continue
                 }
                 val frame = entry.frame
-                val sizeMismatch = TranscodePolicy.needsTranscode(sourceWidth, sourceHeight, streamWidth, streamHeight)
+                val physicalLayout = physicalLayoutState == PhysicalLayoutState.ACTIVE
+                val frameSize = if (physicalLayout) frame.sps?.let(::spsDimensions) else null
+                if (physicalLayout && frameSize == null) {
+                    layoutResync.discontinuity()
+                    maybeSendKeepAlive(output)
+                    continue
+                }
+                val inputWidth = frameSize?.first ?: sourceWidth
+                val inputHeight = frameSize?.second ?: sourceHeight
+                val sizeMismatch = TranscodePolicy.needsTranscode(inputWidth, inputHeight, streamWidth, streamHeight)
+                val requiresTranscode = physicalLayout && sizeMismatch
+                if (requiresTranscode && !frame.keyFrame) {
+                    layoutResync.discontinuity()
+                    maybeSendKeepAlive(output)
+                    continue
+                }
+                if (physicalLayout && !layoutResync.admit(frame.keyFrame)) {
+                    maybeSendKeepAlive(output)
+                    continue
+                }
                 val sourceWiderThanStream =
-                    TranscodePolicy.sourceWiderThanStream(sourceWidth, sourceHeight, streamWidth, streamHeight)
+                    TranscodePolicy.sourceWiderThanStream(inputWidth, inputHeight, streamWidth, streamHeight)
                 val mismatchStartReason =
                     if (!transcodeFromStart &&
                         TranscodePolicy.shouldTranscodeOnFirstFrame(
                             sizeMismatch = sizeMismatch,
                             sourceWiderThanStream = sourceWiderThanStream,
-                            forceOnAnyMismatch = transcodeOnGeometryMismatch,
+                            forceOnAnyMismatch = transcodeOnGeometryMismatch || requiresTranscode,
                             autoOnAspectMismatch = transcodeOnAspectMismatch,
                         )
                     ) {
-                        if (sourceWiderThanStream && transcodeOnAspectMismatch) {
-                            "源画面明显宽于车机流"
-                        } else {
-                            "已启用尺寸不符即转码"
+                        when {
+                            requiresTranscode -> "物理比例布局要求输出尺寸匹配"
+                            sourceWiderThanStream && transcodeOnAspectMismatch -> "源画面明显宽于车机流"
+                            else -> "已启用尺寸不符即转码"
                         }
                     } else {
                         null
@@ -1323,12 +1391,21 @@ class VideoSender(
                             initialFrame = frame,
                             initialDiscontinuity = entry.discontinuityBefore,
                             firstFrameReason = mismatchStartReason,
+                            requiredSourceSize = frameSize.takeIf { requiresTranscode },
                         )
                     if (started) {
                         markSourceInput()
                         maybeSendKeepAlive(output)
                         continue
                     }
+                    if (requiresTranscode && running.get() && !quiescing.get()) {
+                        physicalLayoutState = PhysicalLayoutState.WAITING_FOR_BASELINE
+                        onPhysicalLayoutTranscodeFailed?.invoke()
+                    }
+                }
+                if (requiresTranscode) {
+                    maybeSendKeepAlive(output)
+                    continue
                 }
                 var nalUnits = splitAnnexB(frame.data)
                 if (nalUnits.isEmpty()) continue
