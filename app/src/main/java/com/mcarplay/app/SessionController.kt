@@ -44,6 +44,7 @@ import com.mcarplay.app.bt.AutoConnectPrefs
 import com.mcarplay.app.bt.AutoConnectRequests
 import com.mcarplay.app.bt.AutoReconnectGuard
 import com.mcarplay.app.bt.BluetoothDiagnostics
+import com.mcarplay.app.bt.BluetoothListenerStartPolicy
 import com.mcarplay.app.bt.BtProfiles
 import com.mcarplay.app.bt.BtSessionGate
 import com.mcarplay.app.bt.DashboardA2dpGuard
@@ -629,7 +630,7 @@ object SessionController {
             watchdog = {
                 currentClient?.let { client ->
                     Mib3LinkWatchdog(
-                        armed = client.mib3LinkArmed,
+                        armed = client.controlIapLinkArmed,
                         controlSessionDone = client.mib3ControlSessionDone,
                     )
                 }
@@ -1441,6 +1442,12 @@ object SessionController {
                         appendLog("IAPLINK: 本条蓝牙会话链路代际 → $g（随端点传递到 AirPlay）")
                     },
                     targetProvider = targetProvider,
+                    onPreempted = {
+                        appendLog("SESSION: 正式版 mcarplay 已接管蓝牙监听——当前调试实例停止连接，避免回连被错误目标拒绝")
+                        disconnect(context, DiagnosticCode.SUPERSEDED)
+                        ui.phase(t(R.string.sc_bt_listener_conflict))
+                        ui.hint { t(R.string.sc_bt_listener_conflict_hint) }
+                    },
                     diagnostics = bluetoothDiagnostics,
                 )
             bluetoothClient =
@@ -1909,8 +1916,35 @@ object SessionController {
         Bg.run("ctrl-publish") { ctrlAdvertiser?.start() }
         // 真车路径：手机主动连车机（SDP …caff 配件服务）
         // 测试台路径：监听手机侧 iPhone UUID，等 DiPlay/xcertplay 回连
-        bluetoothClient?.start()
-        bluetoothServer?.start()
+        val listenerGeneration = bluetoothServer?.listenerGeneration()
+        Bg.run("bt-start") {
+            fun cancelled(): Boolean =
+                BluetoothListenerStartPolicy.shouldAbort(
+                    connectCancelled = synchronized(this@SessionController) { connectCancelled },
+                    preemptionInProgress = bluetoothServer?.isPreemptionInProgress() == true,
+                )
+
+            if (cancelled()) return@run
+            val listenerStart = bluetoothServer?.start(listenerGeneration)
+            if (cancelled()) {
+                bluetoothServer?.stop()
+                return@run
+            }
+            if (listenerStart == Iap2BluetoothServer.StartResult.STALE_START) return@run
+            if (listenerStart == Iap2BluetoothServer.StartResult.BLOCKED_BY_OTHER_INSTANCE) {
+                appendLog("SESSION: 检测到另一个 mcarplay 正在使用蓝牙监听——本实例停止，避免两个版本争抢车机回连")
+                bluetoothClient?.stop()
+                disconnect(context, DiagnosticCode.SUPERSEDED)
+                ui.phase(t(R.string.sc_bt_listener_conflict))
+                ui.hint { t(R.string.sc_bt_listener_conflict_hint) }
+                return@run
+            }
+            if (!cancelled()) bluetoothClient?.start()
+            if (cancelled()) {
+                bluetoothClient?.stop()
+                bluetoothServer?.stop()
+            }
+        }
         // 诊断（奥迪实测：手机与车机「蓝牙已连接」时车机不开放 CarPlay）：
         // 连之前把目标设备的蓝牙配置文件状态打出来，失败时一眼看出是不是这个原因。
         Bg.run("bt-profile-diag") {
@@ -2127,11 +2161,12 @@ object SessionController {
         address: String? = activePeerAddress,
     ): Boolean = reconnectAttribution.record(attempt, code, address)
 
-    /** 首页展示用薄 facade；Context 与墙钟都由调用方显式传入。 */
+    /** 首页展示用薄 facade；已知目标只查询该接收端，空地址才回退到任意活动熔断。 */
     internal fun activeReconnectBlock(
         context: Context,
+        targetAddress: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-    ): AutoReconnectGuard.Block? = reconnectAttribution.activeBlock(context, nowMs)
+    ): AutoReconnectGuard.Block? = reconnectAttribution.blockForTarget(context, targetAddress, nowMs)
 
     /** 手动清空自动重连熔断的薄 facade。 */
     internal fun clearReconnectGuard(context: Context) {

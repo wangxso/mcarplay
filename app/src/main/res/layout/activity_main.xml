@@ -170,6 +170,20 @@
                     android:textColor="@color/m3_on_var"
                     android:textSize="12.5sp" />
 
+                <TextView
+                    android:id="@+id/reconnectGuidance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_icon_tile"
+                    android:gravity="start"
+                    android:lineSpacingExtra="2dp"
+                    android:padding="12dp"
+                    android:text="@string/main_reconnect_guidance"
+                    android:textColor="@color/m3_on_var"
+                    android:textSize="11.5sp"
+                    android:visibility="gone" />
+
                 <ProgressBar
                     android:id="@+id/heroProgress"
                     style="@android:style/Widget.Material.ProgressBar.Horizontal"

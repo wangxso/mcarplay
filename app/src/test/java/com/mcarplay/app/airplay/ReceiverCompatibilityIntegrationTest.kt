@@ -64,6 +64,118 @@ class ReceiverCompatibilityIntegrationTest {
     }
 
     @Test
+    fun unverifiedEventLinkReceiversAreNotProbedAfterScreenSetup() {
+        listOf(
+            "unknown" to ReceiverProfile.Signals(model = "Other", manufacturer = "Other", srcvers = "950.7.1"),
+            "CarLetter 475.8.2" to
+                ReceiverProfile.Signals(
+                    name = "Interface TSL_9859",
+                    model = "CarPlay",
+                    manufacturer = "CarLetter",
+                    srcvers = "475.8.2",
+                ),
+        ).forEach { (name, signals) ->
+            AirPlayRecordLifecycleTest.Peer().use { peer ->
+                peer.reply = screenSetupReply()
+                val logs = mutableListOf<String>()
+                val client =
+                    AirPlayClient(
+                        endpoint().copy(
+                            airPlayPort = peer.port,
+                            receiverSignals = signals,
+                            sourceVersion = signals.srcvers,
+                        ),
+                        log = logs::add,
+                    )
+                try {
+                    val testCipher = prepareEncryptedConnection(peer)
+                    assertTrue(client.reconnect())
+                    field("cipher").set(client, testCipher)
+                    val recorded = client.record()
+                    assertTrue(logs.joinToString("\n"), recorded)
+                    assertEquals("RECORD", peer.next()!!.method)
+                    assertNotNull(client.runScreenStream(ByteArray(32) { 1 }, "display-test"))
+                    assertEquals("SETUP", peer.next()!!.method)
+                    assertNull("$name must wait for its own marker", peer.next(300))
+                    assertFalse(client.controlIapLinkArmed)
+                    assertTrue(logs.any { it.contains("等待车机 marker，不主动发控制通道 detect") })
+                } finally {
+                    client.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun classicMib3StillGetsTheVerifiedControlChannelProbe() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            peer.reply = screenSetupReply()
+            val logs = mutableListOf<String>()
+            val client =
+                AirPlayClient(
+                    endpoint().copy(
+                        airPlayPort = peer.port,
+                        receiverSignals =
+                            ReceiverProfile.Signals(
+                                model = "AUDI 5163",
+                                manufacturer = "DELPHI",
+                                sendIds = setOf(0x4301, 0xea03),
+                                receiveIds = setOf(0x5703, 0x4e09, 0x4e0b, 0x4e0d, 0x4e0e),
+                            ),
+                        sourceVersion = "950.7.1",
+                    ),
+                    log = logs::add,
+                    linkGeneration = ReceiverProfile.LinkGeneration.CLASSIC_MIB3,
+                )
+            try {
+                val testCipher = prepareEncryptedConnection(peer)
+                assertTrue(client.reconnect())
+                field("cipher").set(client, testCipher)
+                val recorded = client.record()
+                assertTrue(logs.joinToString("\n"), recorded)
+                assertEquals("RECORD", peer.next()!!.method)
+                assertNotNull(client.runScreenStream(ByteArray(32) { 1 }, "display-test"))
+                assertEquals("SETUP", peer.next()!!.method)
+                val probe = peer.next()!!
+                assertEquals("POST", probe.method)
+                assertEquals("/command", probe.path)
+                assertTrue(client.controlIapLinkArmed)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun carLetter4758SkipsTheType130TunnelWithoutSendingARequest() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val logs = mutableListOf<String>()
+            val client =
+                AirPlayClient(
+                    endpoint().copy(
+                        airPlayPort = peer.port,
+                        receiverSignals =
+                            ReceiverProfile.Signals(
+                                model = "CarPlay",
+                                manufacturer = "CarLetter",
+                                srcvers = "475.8.2",
+                            ),
+                        sourceVersion = "475.8.2",
+                    ),
+                    log = logs::add,
+                )
+            try {
+                assertTrue(client.reconnect())
+                assertNull(client.runIapTunnel(ByteArray(32) { 1 }))
+                assertNull(peer.next(300))
+                assertTrue(logs.any { it.contains("接收端兼容策略跳过 type-130") })
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
     fun gs3ExplicitStartClaimsA500ScreenAndAnnouncesItWithoutTakingAudio() {
         AirPlayRecordLifecycleTest.Peer().use { peer ->
             val previousPreset = VehiclePresetRuntime.current
@@ -784,6 +896,29 @@ class ReceiverCompatibilityIntegrationTest {
             "takeConstraint" to constraint.toLong(),
             "borrowConstraint" to 100L,
         )
+
+    private fun screenSetupReply(): (AirPlayRecordLifecycleTest.Request) -> Unit =
+        { request ->
+            if (request.method == "SETUP" && request.path == "/") {
+                request.respond(
+                    200,
+                    BinaryPlist.encode(
+                        mapOf(
+                            "streams" to listOf(mapOf("type" to 110L, "dataPort" to 40_002L)),
+                        ),
+                    ),
+                )
+            } else {
+                request.respond(200)
+            }
+        }
+
+    private fun prepareEncryptedConnection(peer: AirPlayRecordLifecycleTest.Peer): ControlCipher {
+        val clientWriteKey = ByteArray(32) { 0x11 }
+        val receiverWriteKey = ByteArray(32) { 0x22 }
+        peer.encryptNewConnections(readerKey = clientWriteKey, writerKey = receiverWriteKey)
+        return ControlCipher(readKey = receiverWriteKey, writeKey = clientWriteKey)
+    }
 
     private fun endpoint() =
         Iap2SenderSession.CarPlayEndpoint(

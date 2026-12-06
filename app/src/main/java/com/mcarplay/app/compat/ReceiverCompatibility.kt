@@ -7,7 +7,7 @@ import java.security.MessageDigest
 
 /** 协议事实 → 可解释策略。接收端例外只在这里登记；本轮状态通过参数传入，不跨会话缓存。 */
 object ReceiverCompatibility {
-    enum class Family { GENERIC, WINPLAY, DIPLAY, CLASSIC_MIB3 }
+    enum class Family { GENERIC, WINPLAY, DIPLAY, CLASSIC_MIB3, CARLETTER }
 
     enum class PairingMode { ADVERTISED_PLAIN, PAIR_AND_ENCRYPT, PROBE }
 
@@ -43,6 +43,15 @@ object ReceiverCompatibility {
          * reset 控制通道（2026-11-20 issue #62 日志），HyperCar 成功路径也不请求 type-130。
          */
         val skipIapTunnel: Boolean = false,
+        /**
+         * 屏幕流 SETUP 成功后，主动经控制通道发送 classic MIB3 detect。
+         *
+         * 该时序只来自 Audi MIB3/事件链路的实车抓包；未知 EVENT_LINK 接收端没有证据要求
+         * 手机先发 `POST /command`。issue #223 的 CarLetter/MRKOO 在发出该探测的轮次中复位，
+         * 但报告尚未隔离命令与其它会话步骤的因果，因此默认改为被动等待车机 marker；
+         * 只有已核验画像显式打开。
+         */
+        val probeControlIapAfterScreenSetup: Boolean = false,
         /**
          * 控制通道请求带 `X-Apple-Client-Name` / `X-Apple-ProtocolVersion`（车机 AirPlay 库含这两个头名）。
          * 艾瑞泽 8 对 iPhone 记 `session started: From=iPhone`，对 mcarplay 为空 `From=`（2026-11-02）。
@@ -112,12 +121,11 @@ object ReceiverCompatibility {
          */
         val offerMainBufferedAudio: Boolean = true,
         /**
-         * 会话 SETUP 是否提议 `hevc`。本端视频编码器始终输出 H.264；对只按能力集选解码器的
-         * 接收端，提议 HEVC 会让车机等待一条永远不会来的 HEVC 流。HyperCar 0.1.0.588 在
-         * `MB_E-P-4` 成功轮提议了 HEVC，但用户要求本车型固定走 H.264，故仅手动
-         * `MERCEDES_MB_E` 关闭；其它接收端保持既有能力集。
+         * 会话 SETUP 是否提议 `hevc`。本端视频编码器固定输出 H.264，默认必须关闭；
+         * 只有实际实现并验证 HEVC 输出后才能显式打开。按 iPhone 能力清单提议未实现的
+         * HEVC，会让只按能力集选解码器的接收端等待一条永远不会来的 HEVC 流。
          */
-        val offerHevc: Boolean = true,
+        val offerHevc: Boolean = false,
         /**
          * 屏幕 SETUP 前再发一次 `modesChanged`。HyperCar 0.1.0.588 在 `MB_E-P-4` 成功轮的
          * 顺序是 RECORD → 首次资源声明 → 第二次资源声明 → 屏幕 SETUP；第二次声明与其屏幕
@@ -243,13 +251,14 @@ object ReceiverCompatibility {
                     releaseBluetoothAfterSetup = false,
                     reportWifiMacInSetup = false,
                     skipIapTunnel = false,
+                    probeControlIapAfterScreenSetup = false,
                     sendAppleClientHeaders = false,
                     iphoneAuthSequence = false,
                     pinnedMfiChallengeLength = null,
                     reconnectOnStreamingInvite = false,
                     usePanelVideoGeometry = false,
                     preferVehicleResolution = false,
-                    offerHevc = true,
+                    offerHevc = false,
                     repeatScreenModesDeclaration = false,
                     skipScreenHidArming = false,
                     rebuildScreenOnResourceReturn = false,
@@ -267,7 +276,8 @@ object ReceiverCompatibility {
                             it == "behavior.explicit-start-screen-claim" ||
                                 it == "compat.transcode-on-geometry-mismatch" ||
                                 it == "saic.roewe.490.0.transcode-from-start" ||
-                                it == "saic.roewe.490.0.no-screen-rebuild"
+                                it == "saic.roewe.490.0.no-screen-rebuild" ||
+                                it.startsWith("carletter.")
                         } + "manual.generic",
                 )
             VehiclePreset.CHERY ->
@@ -309,6 +319,7 @@ object ReceiverCompatibility {
                 policy.copy(
                     family = Family.CLASSIC_MIB3,
                     linkGeneration = ReceiverProfile.LinkGeneration.CLASSIC_MIB3,
+                    probeControlIapAfterScreenSetup = true,
                     rules = policy.rules + "manual.classic-mib3",
                 )
             // 2023 款传祺 GS3 影速：先等车机 marker，再用 0x7F 窗口发起 iAP2。
@@ -338,6 +349,7 @@ object ReceiverCompatibility {
                         skipScreenHidArming = true,
                         rebuildScreenOnResourceReturn = true,
                         skipIapTunnel = true,
+                        probeControlIapAfterScreenSetup = true,
                         rules =
                             policy.rules + "manual.mercedes-mb-e.vehicle-resolution" +
                                 "manual.mercedes-mb-e.mfi-32" +
@@ -460,10 +472,16 @@ object ReceiverCompatibility {
                 normalize(signals.manufacturer) == "roylyl" &&
                 "io.github.roylyl.winplay" in protocols
         val diPlay = normalize(signals.name) == "diplay" && "com.shilapi.xcertplay" in protocols
+        val normalizedManufacturer = normalize(signals.manufacturer)
+        // issue #223：后装 MRKOO 的 CarLetter 475.8.2 在 RECORD 后收到控制通道
+        // iAPSendMessage 或 type-130 SETUP 都会复位。该识别只使用已核验的厂商与
+        // AirPlay 栈组合；型号/显示名可被安装商修改，不作为门控条件。
+        val carLetter475 = normalizedManufacturer == "carletter" && normalize(signals.srcvers) == "475.8.2"
         val family =
             when {
                 winPlay -> Family.WINPLAY
                 diPlay -> Family.DIPLAY
+                carLetter475 -> Family.CARLETTER
                 generation == ReceiverProfile.LinkGeneration.CLASSIC_MIB3 -> Family.CLASSIC_MIB3
                 else -> Family.GENERIC
             }
@@ -485,7 +503,6 @@ object ReceiverCompatibility {
                 normalize(signals.model) == "gse,ev3,suv" &&
                 normalize(signals.srcvers) == "475.8.3" &&
                 normalize(signals.firmwareVersion) == "mica3a01"
-        val normalizedManufacturer = normalize(signals.manufacturer)
         val roewe490 =
             (normalizedManufacturer == "saic" || normalizedManufacturer.startsWith("saicmotor")) &&
                 normalize(signals.model) == "roewe" &&
@@ -501,6 +518,8 @@ object ReceiverCompatibility {
                 if (family == Family.CLASSIC_MIB3) {
                     add("iap2.classic-mib3")
                 }
+                if (carLetter475) add("carletter.475.8.2.no-iap-tunnel")
+                if (carLetter475) add("carletter.475.8.2.passive-control-iap")
                 if (winPlay && !winPlayHandoff) add("winplay.unverified-firmware")
                 if (diPlay && !diPlayWire010) add("diplay.unverified-firmware")
                 if (cheryReleasesBluetooth) add("chery.disable-bluetooth")
@@ -527,7 +546,8 @@ object ReceiverCompatibility {
             rules = rules,
             releaseBluetoothAfterSetup = cheryReleasesBluetooth,
             reportWifiMacInSetup = chery,
-            skipIapTunnel = chery,
+            skipIapTunnel = chery || carLetter475,
+            probeControlIapAfterScreenSetup = family == Family.CLASSIC_MIB3,
             sendAppleClientHeaders = chery,
             iphoneAuthSequence = chery,
             pinnedMfiChallengeLength = if (chery) 32 else null,
@@ -539,7 +559,6 @@ object ReceiverCompatibility {
             // 本轮 /info displays[0] 的合法几何门控（CarWithVideoNegotiation）。
             preferVehicleResolution = true,
             autoRequestCarplayUi = bicvGseEv3,
-            offerHevc = !roewe490,
             transcodeFromStart = roewe490,
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。

@@ -35,6 +35,15 @@ class ReceiverCompatibilityTest {
             sendIds = setOf(0x4301, 0xea03),
             receiveIds = setOf(0x5703, 0x4e09, 0x4e0b, 0x4e0d, 0x4e0e),
         )
+    private val carLetter475 =
+        ReceiverProfile.Signals(
+            name = "Interface TSL_9859",
+            model = "CarPlay",
+            manufacturer = "CarLetter",
+            srcvers = "475.8.2",
+            sendIds = setOf(0x5703),
+            receiveIds = setOf(0x5702, 0x4e0d, 0x4e0b),
+        )
 
     @Test
     fun receiverMatrixKeepsRulesSeparate() {
@@ -57,10 +66,12 @@ class ReceiverCompatibilityTest {
         val classicMib3 = ReceiverCompatibility.resolve(mib3)
         assertEquals(ReceiverCompatibility.Family.CLASSIC_MIB3, classicMib3.family)
         assertFalse(classicMib3.allowBluetoothRetireRetry)
+        assertTrue("classic MIB3 is the only default profile that probes the control channel", classicMib3.probeControlIapAfterScreenSetup)
         assertTrue(classicMib3.claimScreenOnExplicitStart)
         assertTrue("behavior.explicit-start-screen-claim" in classicMib3.rules)
         val unknown = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
         assertEquals(ReceiverCompatibility.Family.GENERIC, unknown.family)
+        assertFalse("unknown event-link receivers must wait for their own marker", unknown.probeControlIapAfterScreenSetup)
         assertTrue(unknown.claimScreenOnExplicitStart)
         assertTrue("behavior.explicit-start-screen-claim" in unknown.rules)
         val otherBrand = ReceiverCompatibility.resolve(ReceiverProfile.Signals(manufacturer = "BMW", model = "iDrive"))
@@ -73,6 +84,58 @@ class ReceiverCompatibilityTest {
         val mismatchedIdentity = ReceiverCompatibility.resolve(mib3.copy(manufacturer = "OTHER"))
         assertEquals(ReceiverCompatibility.Family.GENERIC, mismatchedIdentity.family)
         assertTrue(mismatchedIdentity.claimScreenOnExplicitStart)
+    }
+
+    @Test
+    fun carLetter4758SkipsOnlyItsVerifiedIapTunnelAndNeverProbesFirst() {
+        val policy = ReceiverCompatibility.resolve(carLetter475)
+        assertEquals(ReceiverCompatibility.Family.CARLETTER, policy.family)
+        assertTrue(policy.skipIapTunnel)
+        assertTrue("carletter.475.8.2.no-iap-tunnel" in policy.rules)
+        assertTrue("carletter.475.8.2.passive-control-iap" in policy.rules)
+        assertFalse("CarLetter did not require the classic MIB3 control-channel detect", policy.probeControlIapAfterScreenSetup)
+
+        listOf(
+            carLetter475.copy(srcvers = "475.8.3"),
+            carLetter475.copy(manufacturer = "OTHER"),
+            carLetter475.copy(srcvers = null),
+        ).forEach { nearMiss ->
+            val other = ReceiverCompatibility.resolve(nearMiss)
+            assertFalse("approximate profile must not inherit the tunnel exception: $nearMiss", other.skipIapTunnel)
+            assertFalse(other.rules.any { it.startsWith("carletter.") })
+            assertFalse(other.probeControlIapAfterScreenSetup)
+        }
+
+        val generic = ReceiverCompatibility.resolve(carLetter475, preset = VehiclePreset.GENERIC)
+        assertFalse(generic.skipIapTunnel)
+        assertFalse(generic.rules.any { it.startsWith("carletter.") })
+        assertTrue(
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.CLASSIC_MIB3).probeControlIapAfterScreenSetup,
+        )
+        assertTrue(
+            "the manual Mercedes event-link preset still needs the verified proactive detect",
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.MERCEDES_MB_E).probeControlIapAfterScreenSetup,
+        )
+    }
+
+    @Test
+    fun hevcIsNotOfferedUntilTheVideoEncoderSupportsIt() {
+        val receivers =
+            listOf(
+                ReceiverProfile.Signals(),
+                winPlay,
+                diPlay,
+                mib3,
+                ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo"),
+                ReceiverProfile.Signals(manufacturer = "SAIC", model = "ROEWE", srcvers = "490.0"),
+            )
+
+        receivers.forEach { signals ->
+            assertFalse(
+                "${signals.model}/${signals.manufacturer} 不得协商未实现的 HEVC",
+                ReceiverCompatibility.resolve(signals).offerHevc,
+            )
+        }
     }
 
     /** issue #127：出画协商对所有接收端自动启用，只有手动「通用」预设关闭。 */

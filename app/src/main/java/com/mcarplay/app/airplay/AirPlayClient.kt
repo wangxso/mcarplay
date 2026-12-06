@@ -87,8 +87,9 @@ class AirPlayClient(
     private val context: Context? = null,
     /**
      * 车机链路代际（蓝牙侧 0x1D01 画像判定，见 [ReceiverProfile.linkGenerationOf]）。
-     * 2026-10-23 二次定谳后仅用于日志——marker 协商策略全代际统一（不完成链路协商
-     * 车机 ~10s 拆链；切屏靠协商完成后的 modesChanged 重申）。
+     * 2026-10-23 二次定谳后 marker 协商策略全代际统一（不完成链路协商车机 ~10s
+     * 拆链；切屏靠协商完成后的 modesChanged 重申）。控制通道是否先发 detect 由
+     * [ReceiverCompatibility.Policy.probeControlIapAfterScreenSetup] 决定。
      */
     private val linkGeneration: ReceiverProfile.LinkGeneration? = null,
     /**
@@ -942,7 +943,7 @@ class AirPlayClient(
                 recordAccepted = false
                 networkIapAuthenticated = false
                 mib3ControlSessionDone = false
-                mib3LinkArmed = false
+                controlIapLinkArmed = false
                 samplerToInterrupt = livenessSamplerThread
                 livenessSamplerThread = null
                 Triple(socket, feedbackThread, keepAliveThread).also {
@@ -977,9 +978,13 @@ class AirPlayClient(
             runCatching { iapTunnel?.socket?.close() }
             iapTunnel = null
             // 事件通道与计时服务也属于这一轮会话。
-            val events = eventCommandSocket
-            eventCommandSocket = null
-            eventCommandCipher = null
+            val events =
+                synchronized(eventCommandLock) {
+                    eventCommandSocket.also {
+                        eventCommandSocket = null
+                        eventCommandCipher = null
+                    }
+                }
             runCatching { events?.close() }
             timingServer.stop()
         } finally {
@@ -1101,8 +1106,20 @@ class AirPlayClient(
         socket: Socket,
         cipher: ControlCipher?,
     ) {
-        eventCommandSocket = socket
-        eventCommandCipher = cipher
+        synchronized(eventCommandLock) {
+            eventCommandSocket = socket
+            eventCommandCipher = cipher
+        }
+    }
+
+    /** 事件读线程退出或帧校验失败时注销当前通道，避免已关闭 socket 继续挂起。 */
+    private fun unregisterEventCommandChannel(socket: Socket) {
+        synchronized(eventCommandLock) {
+            if (eventCommandSocket === socket) {
+                eventCommandSocket = null
+                eventCommandCipher = null
+            }
+        }
     }
 
     /** 在事件通道上发 POST /command（通道加密时加密）。通道未就绪时返回 false。 */
@@ -1151,6 +1168,7 @@ class AirPlayClient(
         val cipher = eventCommandCipher
         try {
             synchronized(eventCommandLock) {
+                if (eventCommandSocket !== socket) return
                 val head =
                     "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n" +
                         (cseq?.let { "CSeq: $it\r\n" } ?: "") + "\r\n"
@@ -1406,7 +1424,7 @@ class AirPlayClient(
             log("AIRPLAY: 不提议 mainBuffered（本端仅实现 UDP type100/101 音频，未实现 type103 缓冲音频）")
         }
         if (!policy.offerHevc) {
-            log("AIRPLAY: 接收端兼容策略不提议 HEVC（本端固定 H.264）")
+            log("AIRPLAY: 不提议 HEVC（本端视频编码器固定 H.264）")
         }
         log(
             "AIRPLAY: 初始 SETUP body=${body.size}B timingPort=${timingServer.port} " +
@@ -1754,10 +1772,10 @@ class AirPlayClient(
                 flush()
             }
             val input = probe.getInputStream()
-            val collected = java.io.ByteArrayOutputStream()
             val chunk = ByteArray(16 * 1024)
-            var expected = -1
-            while (true) {
+            val framer = RtspFramer()
+            var reply: RtspFramer.Message? = null
+            while (reply == null) {
                 val count =
                     try {
                         input.read(chunk)
@@ -1765,29 +1783,14 @@ class AirPlayClient(
                         -1
                     }
                 if (count < 0) break
-                collected.write(chunk, 0, count)
-                val bytes = collected.toByteArray()
-                if (expected < 0) {
-                    val separator = indexOf(bytes, HEAD_SEPARATOR)
-                    if (separator >= 0) {
-                        val (_, contentLength) =
-                            parseRtspHead(String(bytes, 0, separator, Charsets.ISO_8859_1))
-                        expected = separator + HEAD_SEPARATOR.size + contentLength
-                    }
-                }
-                if (expected >= 0 && bytes.size >= expected) break
+                reply = framer.offer(chunk.copyOf(count)).firstOrNull()
             }
-            val bytes = collected.toByteArray()
-            val separator = indexOf(bytes, HEAD_SEPARATOR)
-            if (separator < 0) {
-                log("AIRPLAY: /info 侧信道无有效应答（${bytes.size}B，车机可能只服务已绑定会话）")
+            val message = reply
+            if (message == null) {
+                log("AIRPLAY: /info 侧信道无有效应答（车机可能只服务已绑定会话）")
                 return null
             }
-            val headText = String(bytes, 0, separator, Charsets.ISO_8859_1)
-            val (line, contentLength) = parseRtspHead(headText)
-            val bodyStart = separator + HEAD_SEPARATOR.size
-            val infoBody = bytes.copyOfRange(bodyStart, minOf(bodyStart + contentLength, bytes.size))
-            return parseInfoBody("侧信道 $line", infoBody)
+            return parseInfoBody("侧信道 ${message.firstLine}", message.body)
         } catch (error: Exception) {
             log("AIRPLAY: /info 侧信道失败 - ${error.javaClass.simpleName}: ${error.message}")
             null
@@ -2187,9 +2190,13 @@ class AirPlayClient(
         runCatching { onMilestone?.invoke(reached, detail) }
     }
 
-    /** MIB3 虚拟链路是否已布防（armMib3 成功）——拆链归因用：布防了但控制会话没完成就被拆 = 链路看门狗，与音频档位无关。 */
+    /**
+     * 事件通道 iAP2 控制链路是否已开始协商：主动 detect 在 armMib3 时置位；被动模式只在
+     * 车机自己的 marker 触发协商后置位。已开始但控制会话没完成就被拆 = 链路看门狗，
+     * 与音频档位无关；未收到 marker 的被动会话保持 false。
+     */
     @Volatile
-    var mib3LinkArmed: Boolean = false
+    var controlIapLinkArmed: Boolean = false
         private set
 
     /** MIB3 控制会话是否完成过（auth+burst 已发）。 */
@@ -2226,6 +2233,11 @@ class AirPlayClient(
                         created.onNavKey = { keyCode ->
                             if (iapLink === created && isSessionAlive(epoch)) onNavKey?.invoke(keyCode)
                         }
+                        created.onControlLinkStarted = {
+                            synchronized(this) {
+                                if (iapLink === created && isSessionAlive(epoch)) controlIapLinkArmed = true
+                            }
+                        }
                         created.onAuthenticationComplete = {
                             synchronized(this) {
                                 if (iapLink === created && isSessionAlive(epoch)) networkIapAuthenticated = true
@@ -2253,17 +2265,21 @@ class AirPlayClient(
     }
 
     /**
-     * MIB3 布防：屏幕流 SETUP 成功后调用——主动经**控制通道** POST /command 发一次
-     * DETECT，随后等车机 SYN（真机 Frida 时序，详见 [VirtualIap2Link.armMib3]）。
-     * 明文会话（pre-HomeKit 老车机）没有 WiFi 隧道语义，跳过。
+     * 屏幕流 SETUP 后准备事件通道 iAP2：只有已核验画像才主动经控制通道发一次 DETECT；
+     * 其余接收端只等待它自己的 marker。明文会话（pre-HomeKit 老车机）没有此语义，跳过。
      */
-    private fun armMib3VirtualLink() {
+    private fun prepareVirtualIapLinkAfterScreenSetup() {
         if (cipher == null) return
         if (iapTunnel != null) return // DiPlay 隧道形态：不需要（也不该）布防
         val generation = linkGeneration ?: ReceiverProfile.LinkGeneration.EVENT_LINK
-        obtainIapLink().setGeneration(generation)
-        obtainIapLink().armMib3()
-        mib3LinkArmed = true
+        val link = obtainIapLink()
+        link.setGeneration(generation)
+        if (receiverCompatibility().probeControlIapAfterScreenSetup) {
+            link.armMib3()
+            controlIapLinkArmed = true
+        } else {
+            link.prepareForReceiverMarkers()
+        }
     }
 
     /**
@@ -2476,8 +2492,8 @@ class AirPlayClient(
         /**
          * SETUP 里的 iPhone 能力清单（接收端按「车机支持 ∩ 提议」计算 enabledFeatures，
          * 缺失的能力整个功能被关——2026-10-11 奥迪实测：videoPlayback 单独提议时
-         * 视频管线未启用、屏幕流 400）。清单对照 catplay 真车发送端；具体接收端可经
-         * `includeHevc = false` 撤回 `hevc`。
+         * 视频管线未启用、屏幕流 400）。清单对照 catplay 真车发送端；`hevc` 默认撤回，
+         * 只有真实具备 HEVC 输出能力的路径才可显式提议。
          */
         val CONTROLLER_FEATURES =
             listOf(
@@ -2536,37 +2552,7 @@ class AirPlayClient(
         /** 隧道 APTransportPackage 头长（4B BE 总长 + 12B 保留 + 4B type="comm" + 12B 保留）。 */
         private const val TUNNEL_PACKAGE_HEADER_BYTES = 32
 
-        /** RTSP 报文头结束分隔符与头部字段正则（请求/应答两条重组路径共用，勿再内联）。 */
-        private val HEAD_SEPARATOR = "\r\n\r\n".toByteArray(Charsets.US_ASCII)
-
-        private val CONTENT_LENGTH_REGEX = Regex("Content-Length:\\s*(\\d+)", RegexOption.IGNORE_CASE)
-
         private val CSEQ_REGEX = Regex("CSeq:\\s*(\\d+)", RegexOption.IGNORE_CASE)
-
-        /** 解析 RTSP 报文头：首行 + Content-Length（两条重组路径共用）。 */
-        fun parseRtspHead(headText: String): Pair<String, Int> {
-            val contentLength =
-                CONTENT_LENGTH_REGEX
-                    .find(headText)
-                    ?.groupValues
-                    ?.get(1)
-                    ?.toIntOrNull() ?: 0
-            val firstLine = headText.lineSequence().firstOrNull() ?: ""
-            return firstLine to contentLength
-        }
-
-        fun indexOf(
-            source: ByteArray,
-            target: ByteArray,
-        ): Int {
-            outer@ for (index in 0..source.size - target.size) {
-                for (offset in target.indices) {
-                    if (source[index + offset] != target[offset]) continue@outer
-                }
-                return index
-            }
-            return -1
-        }
     }
 
     /**
@@ -3028,9 +3014,8 @@ class AirPlayClient(
             "AIRPLAY: ✓ 主屏流协商成功 dataPort=$dataPort connId=$connectionId " +
                 "加密=${if (cipher is StreamFrameCipher.ChaCha) "ChaCha20" else "AES-128-CTR（未配对会话）"}",
         )
-        // MIB3：屏幕流 SETUP 200 拿到 dataPort 后，真机此时在控制通道发 detect（Frida
-        // 时序：screen SETUP → phone detect on control → HU SYN on control）。见 armMib3VirtualLink。
-        armMib3VirtualLink()
+        // 仅已核验画像在屏幕 SETUP 后由手机主动发 detect；未知接收端只等它的 marker。
+        prepareVirtualIapLinkAfterScreenSetup()
         screenStreamUuid = streamUuid
         return ScreenStreamInfo(connectionId, dataPort, cipher)
     }
@@ -3172,7 +3157,7 @@ class AirPlayClient(
             registerEventCommandChannel(socket, cipher)
             Thread({
                 val input = socket.getInputStream()
-                val accumulator = RtspAccumulator()
+                val accumulator = RtspFramer()
                 var pending = ByteArray(0)
                 val buffer = ByteArray(8192)
                 try {
@@ -3278,6 +3263,8 @@ class AirPlayClient(
                 } catch (error: IOException) {
                     log("EVENT: 读取结束 - ${error.message}")
                 } finally {
+                    unregisterEventCommandChannel(socket)
+                    runCatching { socket.close() }
                     log(
                         "EVENT: 本轮车机命令统计 " +
                             eventCommandCounts.entries
@@ -3294,40 +3281,6 @@ class AirPlayClient(
             }
         } catch (error: IOException) {
             log("EVENT: 连接失败 - ${error.message}")
-        }
-    }
-
-    /** 流式 RTSP 报文重组器：喂入任意分片明文，弹出完整消息（首行 + body）。 */
-    private class RtspAccumulator {
-        /** 完整报文：首行（分类用）、头部全文（提取 CSeq）、body。 */
-        class Message(
-            val firstLine: String,
-            val head: String,
-            val body: ByteArray,
-        )
-
-        private var buffer = ByteArray(0)
-
-        fun offer(bytes: ByteArray): List<Message> {
-            if (bytes.isEmpty()) return emptyList()
-            buffer += bytes
-            val messages = ArrayList<Message>()
-            while (true) {
-                val index = indexOf(buffer, HEAD_SEPARATOR)
-                if (index < 0) break
-                val headText = String(buffer, 0, index, Charsets.ISO_8859_1)
-                val (firstLine, contentLength) = parseRtspHead(headText)
-                val bodyStart = index + HEAD_SEPARATOR.size
-                if (buffer.size - bodyStart < contentLength) break
-                messages +=
-                    Message(
-                        firstLine,
-                        headText,
-                        buffer.copyOfRange(bodyStart, bodyStart + contentLength),
-                    )
-                buffer = buffer.copyOfRange(bodyStart + contentLength, buffer.size)
-            }
-            return messages
         }
     }
 
@@ -3632,7 +3585,7 @@ class AirPlayClient(
         generation: Int,
     ) {
         var cipherPending = ByteArray(0)
-        var buffer = ByteArray(0)
+        val framer = RtspFramer()
         var encryptedMode = false
         try {
             val input = client.getInputStream()
@@ -3645,6 +3598,7 @@ class AirPlayClient(
                     // 切换点：清掉明文侧残留，之后一律走帧解密
                     encryptedMode = true
                     cipherPending = ByteArray(0)
+                    framer.reset()
                 }
                 val data =
                     if (encryption == null) {
@@ -3662,14 +3616,14 @@ class AirPlayClient(
                         decrypted.data
                     }
                 if (data.isEmpty()) continue
-                buffer += data
-                while (true) {
-                    val parsed = parseRtspMessage(buffer) ?: break
-                    buffer = parsed.rest
-                    dispatchResponse(parsed.statusLine, parsed.body, parsed.head)
+                for (message in framer.offer(data)) {
+                    dispatchResponse(message.firstLine, message.body, message.head)
                 }
             }
-        } catch (_: IOException) {
+        } catch (error: IOException) {
+            if (error is RtspFrameException && !sessionStopping) {
+                log("AIRPLAY: RTSP 分帧拒绝 - ${error.message}")
+            }
         } finally {
             // 与登记请求、切换读线程使用同一把锁：旧读线程不得清理新连接的待响应表，
             // 同时校验当前 socket 后再通知控制通道断开回调。
@@ -3857,35 +3811,6 @@ class AirPlayClient(
             ?.replace("\r\n", " | ")
             .orEmpty()
 
-    /** 解析结果（报文 + 未消费的剩余字节）。 */
-    private class ParsedRtsp(
-        val statusLine: String,
-        val body: ByteArray,
-        val head: String,
-        val rest: ByteArray,
-    )
-
-    /**
-     * 从缓冲区切出完整报文（头 + Content-Length body）。
-     * 只在控制通道读线程里调用（缓冲区是该线程的局部状态，无跨线程共享）。
-     */
-    private fun parseRtspMessage(buffer: ByteArray): ParsedRtsp? {
-        val separatorIndex = indexOf(buffer, HEAD_SEPARATOR)
-        if (separatorIndex < 0) return null
-        val headText = String(buffer, 0, separatorIndex, Charsets.ISO_8859_1)
-        val (statusLine, contentLength) = parseRtspHead(headText)
-        val bodyStart = separatorIndex + HEAD_SEPARATOR.size
-        if (buffer.size - bodyStart < contentLength) return null
-        val responseBody = buffer.copyOfRange(bodyStart, bodyStart + contentLength)
-        val rest =
-            if (buffer.size > bodyStart + contentLength) {
-                buffer.copyOfRange(bodyStart + contentLength, buffer.size)
-            } else {
-                ByteArray(0)
-            }
-        return ParsedRtsp(statusLine, responseBody, headText, rest)
-    }
-
     // ---- 身份持久化 ----
 
     private fun loadOrCreateIdentity(): ControllerIdentity {
@@ -3945,8 +3870,8 @@ class AirPlayClient(
         macAddress: String = PLACEHOLDER_WIFI_MAC,
         /** false = 不提议 `mainBuffered`：本端没有 type 103 缓冲音频发送端。 */
         includeMainBuffered: Boolean = true,
-        /** false = 不提议 `hevc`：本端只发送 H.264。 */
-        includeHevc: Boolean = true,
+        /** false = 不提议 `hevc`：本端只发送 H.264；默认关闭，避免能力声明与编码器不一致。 */
+        includeHevc: Boolean = false,
     ): ByteArray {
         val features =
             CONTROLLER_FEATURES

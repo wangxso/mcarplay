@@ -182,6 +182,21 @@ internal class ReconnectAttribution(
         nowMs: Long = System.currentTimeMillis(),
     ): AutoReconnectGuard.Block? = query.activeBlock(context, nowMs)
 
+    /**
+     * 首页引导查询：已知目标时只认该接收端的熔断；自动/未知目标才回退到任意活动熔断。
+     * 自动模式无法确认车机身份，调用方必须用不含接收端专属结论的通用文案。
+     */
+    fun blockForTarget(
+        context: Any,
+        address: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): AutoReconnectGuard.Block? =
+        if (address.isNullOrBlank()) {
+            query.activeBlock(context, nowMs)
+        } else {
+            query.block(context, address, nowMs)
+        }
+
     /** 手动连接/停止清空接线；显式 Context 保持在调用点。 */
     fun clear(context: Any) {
         query.clear(context)

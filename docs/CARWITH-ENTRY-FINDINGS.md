@@ -1,5 +1,62 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-05：v0.1.8 standard 正式签名候选车主实车验收通过
+
+- **来源：** 所有者在 2026-12-05 的发布会话中先直接确认「实车验收通过了」，随后在 dashboard
+  音乐基础音量的 P2 修复完成后明确确认「signed-37 实车通过」。所有者未提供逐项结果、手机型号、
+  HyperOS/CarWith/CarLife 版本或车机型号/固件，因此这里只记录总体通过结论。
+- **候选与等价性：** 送交所有者的 `mcarplay-signed-33` 构建自已审查提交 `b0c4053`。发布分支合并提交
+  `9021fbb` 的 Git tree 与 `b0c4053` 相同；对应的 `mcarplay-signed-34` 与该 APK 的 552 个 ZIP 条目中有
+  551 个代码、资源和 asset 条目完全一致，唯一差异是 `META-INF/version-control-info.textproto` 中的
+  revision。该证据只说明两个 standard APK 的应用内容一致，不把构建元数据差异伪装成设备行为。
+- **最终复验：** `signed-37` 构建自提交 `8ba9931`，SHA-256 为
+  `8f1a575c1188afefa69213ed2e87fd95425d33b2bd6fed95441b03028e187cfc`，包名 `com.mcarplay.app`、
+  versionName `0.1.8`、versionCode `1080000`，签名证书与 v0.1.7 一致。所有者确认这个精确候选实车通过。
+- **验收边界：** 该结论记录正式 standard 签名候选的总体实车通过，不扩展为其它机型或固件已兼容，也不
+  单独证明新装、从 v0.1.7 覆盖、设置保留、更新器或每一个音画触控项目都曾被逐项检查。需要这些结论时，
+  仍需所有者后续补充具体结果和设备身份。
+- **修复与复验：** 后续审查发现 dashboard 的“音乐基础音量”只在地图专用采集可用时生效，并在采集降级后
+  丢失衰减。修复改为由 dashboard 配置独立驱动基础音量，新增无地图采集和通用采集降级路径的回归覆盖。
+  修复后的 `signed-37` 已由所有者重新实车验收通过。
+- **与早期证据区分：** 2026-12-04 的奇瑞艾瑞泽 8 记录来自 `0.1.8-rd-debug`，只覆盖当时重新配对后的
+  连接和流传输里程碑；它不能替代本条的 standard 正式签名候选实车验收。
+
+## 2026-12-04：standard 与 remote-debug 双包争抢 iAP2 回连
+
+- **来源：** 小米 17 Pro Max / Android 17，CarWith `4.0.23-20261016`、小米 CarLife `8.8.5`；
+  standard `0.1.7` 与 remote-debug `0.1.8-rd-debug` 同时安装并运行。用户确认目标是奇瑞艾瑞泽 8。
+- **现象：** standard 已选择 `Cloudrive-020934`，但车机回连被 remote-debug 实例按“非目标设备”关闭。
+  remote-debug 的持久目标仍是 `vivo Pad Air`。同一时刻 standard 只看到 ACL 建立和断开，没有收到入站
+  iAP2 socket，因此时间线始终没有 `BT_LINK`。Android 蓝牙历史记录到 RFCOMM server 建立后数毫秒即关闭。
+- **对照：** 早先单实例运行时的日志同样出现手机主动拨号 `READ_FAILED`，但车机随后回连并由唯一监听接受，
+  说明该车型的预期路径本来就是等待车机反向建立 iAP2；缺少 `…caff` 缓存不是本次根因。
+- **对应修改（待实车复测）：** 两个 flavor 共用一个仅监听 IPv4 回环地址的互斥端口。正式版优先级更高；
+  调试版先占用时，正式版启动会通知调试版停止蓝牙监听并接管。调试版在正式版占用期间不注册 iAP2/CarPlay
+  SDP，并停止主动连接，避免继续制造 ACL churn。旧版 remote-debug 不包含该协议，仍需先退出或升级。
+- **验证边界：** standard 2,318 项、remote bridge 25 项 JVM 测试及完整 Gradle 门禁通过，覆盖回环互斥、
+  抢占与失败关闭路径；未在手机上重装两包做实车验收，不能据此声明艾瑞泽 8 的端到端问题已关闭。
+
+## 2026-12-04：奇瑞艾瑞泽 8 删除并恢复配对后连接成功（Xiaomi 17 Pro Max，0.1.8-rd-debug）
+
+- **环境与来源：** 手机 Xiaomi 17 Pro Max，HyperOS `OS4.0.4.0.XPBCNXM` / Android 17；CarWith
+  `4.0.23-20261016 (104000023)`，小米 CarLife `8.8.5 (274)`；应用 `0.1.8-rd-debug (1080000)`。接收端为
+  奇瑞艾瑞泽 8，自报 `CHERY / Tiggo`、sourceVersion `320.17.7`，`/info` 显示 `1920x720@30`。这里的
+  1920×720@30 只是接收端自报字段，不是对实际画面输出质量的确认。
+- **恢复操作：** 车主确认删除并恢复配对后连接成功。该结果复现了此前 HeadUnit-1
+  记录中「清配对后恢复」的现场操作，但本轮没有可归因的密钥错误或接收端内部原因，也没有证明无需清配对
+  即可稳定恢复。
+- **时间线：** 记录为蓝牙 17.8 秒、Wi-Fi 5.8 秒、发现 7.9 秒、首帧 33.6 秒、首音频 34.8 秒。这里只按
+  应用记录复述，不把阶段耗时或首帧/首音频时刻换算成车机画面出现或声音可听的确认。
+- **Wi-Fi 入网异常：** `WifiNetworkSpecifier` 首窗持续 5 秒无回调；应用重发请求 17 毫秒后，
+  `com.android.settings:remote` 的 `WifiProvider` 启动并弹出系统 Wi-Fi 选择框，网络于 22:08:10.475 加入。
+  本轮没有出现应用内 specifier 失败后的「重试 / 打开 WLAN 设置」提示框。本任务在既有跨包蓝牙监听租约的
+  交接路径上增加了有界重试，以处理旧持有者关闭期间的瞬时 busy；RFCOMM `BtSessionGate` 入站/出站仲裁和
+  自动重连熔断未改动。首页引导只读取并展示这些既有状态。
+- **证据边界：** 本轮只记录上述 Xiaomi 17 Pro Max、奇瑞艾瑞泽 8 和 `0.1.8-rd-debug` 组合在删除并恢复
+  配对后，由车主确认连接成功，并达到应用侧连接/流传输的首帧与首音频里程碑。没有独立确认车机实际解码、
+  显示质量、音频是否可听或触控输入，也没有覆盖其它手机、系统、CarWith/CarLife 版本或艾瑞泽 8 车辆。
+  不据此声明车型、显示、音频或触控兼容。
+
 ## 2026-12-03：奥迪 3810 连接后黑屏，初始主屏归属与 G2 泛化
 
 - **环境与报告：** 脱敏报告 9d31df1c，mcarplay 0.1.7；手机为 Xiaomi（型号已脱敏）、Android 17 / SDK 37；CarWith 4.0.23-20261016 (104000023)、小米 CarLife 8.8.5 (274)。iAP2 身份自报 AUDI 3810 / DELPHI。报告未提供 HyperOS 版本、车机固件和连接步骤；用户反馈连接后黑屏。
@@ -2905,3 +2962,55 @@ Android `connect()` 在 socket 关闭后仍未返回的超时路径由并发单�
   看 `requestUI（手机→车机）ok=true`、`modesChanged` 是否回显归属、`sourceVideoFrames/videoFramesSent`
   是否同步增长、触摸是否到达，以及音频 `6011` 是否仍 `ECONNREFUSED`。SETUP 隧道应答 `streams=null`
   与音频 controlPort 拒绝暂不改代码。
+
+## 2026-12-05 issue #223：CarLetter / MRKOO 在 RECORD 后复位
+
+- **来源与版本：** `wangxso/mcarplay#223` 附带的脱敏报告
+  `mcarplay-log-20261204-102715-11c7df01-diagnostics.txt`（报告不入库）。手机 Xiaomi 18 Pro Max /
+  HyperOS 4.0.31.0 / Android 17；CarWith `4.0.23-20261016 (104000023)`、CarLife `8.8.5 (274)`；
+  应用 `0.1.7 (1070000)` standard/release。接收端为后装 MRKOO，`/info` 自报
+  `manufacturer=CarLetter`、`model=CarPlay`、`sourceVersion=475.8.2`，主屏 `1200×1672@60`。
+- **链路边界：** 蓝牙 iAP2、`0x5703` 热点凭据、Wi-Fi、mDNS、ctrl 邀请、pair-setup/verify、
+  auth-setup、初始 SETUP、`/info`、EVENT、RECORD、`modesChanged`、`hidSetInputMode`、timesync
+  和主屏 SETUP 均成功。视频数据端口 TCP 已连通，但 `videoFrames=0` 时接收端复位，随后 CarWith
+  才尝试连接已经消失的端口，因此表面的 `CARWITH_FAILED` 是下游结果。
+- **关键时序：** Generic 轮在 10:10:07.611 发 `IAPLINK: MIB3 detect`，10:10:07.626 屏幕数据口连通；
+  入站记录到 CSeq=9 `POST /command`（detect）和 CSeq=11 type-130 SETUP 都因控制通道关闭而失败。
+  另一轮 10:26:00.429 仍发 detect，10:26:00.440 兼容策略已跳过 type-130，但 10:26:00.736
+  控制通道仍因 detect 关闭。至少在这个画像上，跳过 type-130 不足以避免复位。
+- **分类：** 主要修复是 **G0**：旧实现只按“加密且没有 type-130 隧道”判断，导致所有 EVENT_LINK
+  接收端都先收到 classic MIB3 detect，而不是只有 Audi MIB3/已核验预设收到。改为被动等待车机
+  marker，第一枚 marker 即回应；主动 detect 后仍以两枚 marker 过滤探测重复。Honda HFT 的回退保留。
+  另登记 **G3** `carletter.475.8.2.no-iap-tunnel`：type-130 与 detect 在同一失败轮同时出现，尚无
+  只保留 type-130 的同设备 A/B，且协议里没有可安全判断“支持 type-130”的能力位；因此只在
+  `manufacturer=CarLetter` + `srcvers=475.8.2` 时跳过，近似栈版本、改名或未知厂商均不继承。
+- **回归：** 策略测试覆盖目标画像、版本近似、其它厂商、手动「通用」和未知身份；虚拟链路测试覆盖
+  被动首 marker 与主动 detect 两条路径；真实 TCP 回环测试确认未知/CarLetter 在屏幕 SETUP 后没有
+  `POST /command`，classic MIB3 仍有该探测，CarLetter 不发送 type-130 SETUP。
+- **验证边界：** 本轮只有手机侧报告，没有接收端串口/tombstone，也不能隔离 type-130 是否单独触发；
+  所有 11 轮都没有从事件通道收到车机命令或 marker，385 个 `videoFrames` 快照均为 0，所以“不主动
+  detect、只等 marker”只清除了一个未请求的写入，尚未证明 CarLetter 会自行发起链路。自动探测
+  「Detect this head unit」沿用同一被动语义，不会为了探测重新发 detect；它是否能在 trial=0 越过
+  `CARWITH_FAILED` 仍取决于接收端是否保持视频端口并产生 CarWith 首帧，不能用本轮策略测试推断。
+  下一轮应先确认 `IAPLINK: 屏幕 SETUP 完成——等待车机 marker`、没有 `MIB3 detect 已发` 和
+  `TUNNEL: ...type-130`，再观察是否出现 `EVENT: 本轮车机命令统计`、视频首帧与触控。若仍需隔离
+  type-130，应另建“保留 detect、只跳过 type-130”的单变量构建。即使被动轮通过，也只能更新该固件
+  画像的实测记录，不能泛化为所有 CarLetter/AirPlay 475.8.2 设备或车型兼容。
+- **2026-12-05 实车复测（成功）：** 车主使用附件
+  `mcarplay-issue223-1543164-standard-debug-v1.zip` 内的 standard/debug APK，报告
+  `mcarplay-log-20261205-162745-16e7bbfc-diagnostics.txt`，`app.apk.sha256` 与本构建一致
+  （`8626e2a2…57705`），车型适配保持 `Automatic`。
+  - `0ee88362` 连续 734 s，发送 10,405 帧；`48dadc4a` 运行 105 s，发送 1,262 帧。两轮均以
+    `USER_STOP` 结束，MRKOO 未再重启，`1200×1672@30` 画面与 `0..1200 × 0..1672` 触控正常，
+    日夜模式切换正常；分别收到 `hidSendReport=938/38` 与 `setNightMode=2`。
+  - 两轮均命中 `family=CARLETTER`，打印 `屏幕 SETUP 完成——等待车机 marker，不主动发控制通道
+    detect`，没有 `MIB3 detect 已发`，并打印 `接收端兼容策略跳过 type-130`。接收端全程没有发
+    iAP marker，但视频与触控仍正常工作，确认该事件链路不是这条视频路径的前置条件。
+  - **声音不在本修复范围内且仍无声：** MRKOO `/info` 的音频输出位图为 0，mcarplay 正确跳过
+    AirPlay 音频发送（`audioPacketsSent=0`）。CarWith 仍向 CarLife MEDIA 通道产生原生 PCM
+    （`nativeAudioChunks=12,811/2,037`），但 `audioEnabledForSession=false` 只阻止 mcarplay
+    建立 AirPlay 音频发送器，并不会阻止 CarWith 自己接管/采集媒体音频；让声音保留在手机或
+    Tesla 原车蓝牙需要另开音频路由实验，不能把丢弃这些 PCM 当作已修复。
+  - **验证边界：** 本次确认的是该 Xiaomi 18 Pro Max、HyperOS/Android、CarWith 4.0.23 与
+    MRKOO `mrkoo_v1.0.0.0518 / CarLetter 475.8.2` 画像的视频、触控、日夜模式和无重启行为；
+    不扩展到其它 CarLetter 固件、车型、音频或替代视频源。

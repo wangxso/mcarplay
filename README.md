@@ -369,6 +369,8 @@ Xiaomi CarWith (current content source)
     -> wireless CarPlay receiver
 ```
 
+![mcarplay architecture. Xiaomi CarWith sends video and audio over local CarLife. mcarplay sets up the receiver connection over Bluetooth iAP2, forwards media over Wi-Fi / AirPlay and relays HID touch back to CarWith.](docs/diagrams/architecture.svg)
+
 The target layered architecture is shown [above](#vision-and-architecture). In the
 current implementation, CarWith creates the source display and encoder; mcarplay
 consumes its media and handles receiver discovery, iAP2, AirPlay, media transport,

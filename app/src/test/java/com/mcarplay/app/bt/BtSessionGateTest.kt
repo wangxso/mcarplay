@@ -34,6 +34,27 @@ class BtSessionGateTest {
     }
 
     @Test
+    fun headUnitReconnectCancelsDialingOutboundAndWinsTheOnlyBluetoothChannel() {
+        val pending = AtomicBoolean(true)
+        val preempted = AtomicBoolean(false)
+        var closed = false
+        val socket = Closeable { closed = true }
+        assertTrue(BtSessionGate.beginOutbound(socket, pending, preempted))
+        try {
+            assertTrue(BtSessionGate.admitInbound())
+            assertTrue("head-unit reconnect must close the dialing outbound socket", closed)
+            assertTrue("the dial worker must stop as preempted", preempted.get())
+            assertFalse("the dial result must no longer count as successful", pending.get())
+            assertTrue(BtSessionGate.outboundPaused)
+            assertFalse(BtSessionGate.admitInbound())
+        } finally {
+            BtSessionGate.inboundFinished()
+            BtSessionGate.outboundFinished(socket)
+        }
+        assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
     fun registeredOutboundRejectsInboundWithoutClosingOutbound() {
         var closed = false
         val socket = Closeable { closed = true }

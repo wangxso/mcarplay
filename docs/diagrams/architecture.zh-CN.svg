@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="808" viewBox="0 0 760 808"
+     xml:lang="zh-CN" role="img" aria-labelledby="title desc">
+  <title id="title">mcarplay 架构图</title>
+  <desc id="desc">
+    小米 CarWith 通过鉴权后的本机 CarLife 通道发送 H.264 视频和原生 PCM 音频。
+    mcarplay 在 Android 手机上管理会话、接收端兼容策略、音视频、触控和诊断。
+    mcarplay 通过蓝牙 iAP2 建立连接，并经 Wi-Fi / AirPlay 向无线 CarPlay 接收端发送音视频。
+    接收端的 HID 触控事件经坐标映射后，通过 CarLife 回传给 CarWith。
+  </desc>
+  <style>
+    svg {
+      color-scheme: light dark;
+      --canvas: #f8fafc;
+      --outline: #d5dfe8;
+      --endpoint: #edf3f9;
+      --endpoint-border: #becfdf;
+      --bridge: #edf7f2;
+      --bridge-border: #6cae94;
+      --session: #dff0e8;
+      --session-border: #94c5b3;
+      --compatibility: #e5edfa;
+      --compatibility-border: #a7bde0;
+      --module: #ffffff;
+      --module-border: #c7d8d0;
+      --diagnostics: #e2ece7;
+      --text: #15283a;
+      --secondary: #40566a;
+      --media: #12674f;
+      --media-label: #e1f1e9;
+      --touch: #3f6094;
+      --touch-label: #e7eef9;
+      --setup: #485a70;
+      --setup-label: #e9eff5;
+      font-family: system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --canvas: #101823;
+        --outline: #2a394b;
+        --endpoint: #192a3c;
+        --endpoint-border: #3c5873;
+        --bridge: #132820;
+        --bridge-border: #528875;
+        --session: #1e382e;
+        --session-border: #437563;
+        --compatibility: #1d2c46;
+        --compatibility-border: #46628d;
+        --module: #1b3029;
+        --module-border: #36564b;
+        --diagnostics: #20352e;
+        --text: #edf4fa;
+        --secondary: #b7c8d6;
+        --media: #83d8b4;
+        --media-label: #1b332a;
+        --touch: #adc8f4;
+        --touch-label: #1e2e48;
+        --setup: #b9c7d8;
+        --setup-label: #233042;
+      }
+    }
+    .canvas { fill: var(--canvas); stroke: var(--outline); }
+    .endpoint { fill: var(--endpoint); stroke: var(--endpoint-border); }
+    .bridge { fill: var(--bridge); stroke: var(--bridge-border); stroke-width: 2; }
+    .session { fill: var(--session); stroke: var(--session-border); }
+    .compatibility { fill: var(--compatibility); stroke: var(--compatibility-border); }
+    .module { fill: var(--module); stroke: var(--module-border); }
+    .diagnostics { fill: var(--diagnostics); }
+
+    text { fill: var(--text); text-anchor: middle; }
+    .title { font-size: 31px; font-weight: 700; }
+    .brand { fill: var(--media); font-size: 38px; font-weight: 750; }
+    .heading { font-size: 24px; font-weight: 650; }
+    .detail { fill: var(--secondary); font-size: 22px; }
+
+    .link { fill: none; stroke-width: 2.5; stroke-linecap: round; }
+    .media-link { stroke: var(--media); }
+    .touch-link { stroke: var(--touch); stroke-dasharray: 5 5; }
+    .setup-link { stroke: var(--setup); }
+    .media-text, .media-arrow { fill: var(--media); }
+    .touch-text, .touch-arrow { fill: var(--touch); }
+    .setup-text, .setup-arrow { fill: var(--setup); }
+    .media-label { fill: var(--media-label); }
+    .touch-label { fill: var(--touch-label); }
+    .setup-label { fill: var(--setup-label); }
+  </style>
+  <defs>
+    <marker id="media" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10"
+            refX="9" refY="5" orient="auto">
+      <path class="media-arrow" d="M0 0 10 5 0 10Z"/>
+    </marker>
+    <marker id="touch" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10"
+            refX="9" refY="5" orient="auto">
+      <path class="touch-arrow" d="M0 0 10 5 0 10Z"/>
+    </marker>
+    <marker id="setup" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10"
+            refX="9" refY="5" orient="auto-start-reverse">
+      <path class="setup-arrow" d="M0 0 10 5 0 10Z"/>
+    </marker>
+  </defs>
+
+  <rect class="canvas" x="1" y="1" width="758" height="806" rx="26"/>
+
+  <g>
+    <rect class="endpoint" x="160" y="26" width="440" height="92" rx="18"/>
+    <text class="title" x="380" y="66">小米 CarWith</text>
+    <text class="detail" x="380" y="96">虚拟显示与编码</text>
+  </g>
+
+  <g>
+    <path class="link media-link" d="M230 118V225" marker-end="url(#media)"/>
+    <rect class="media-label" x="81" y="141" width="298" height="66" rx="13"/>
+    <text class="heading media-text" x="230" y="166">本机 CarLife 鉴权通道</text>
+    <text class="detail" x="230" y="195">H.264 视频 · 原生 PCM</text>
+
+    <path class="link touch-link" d="M530 230V123" marker-end="url(#touch)"/>
+    <rect class="touch-label" x="420" y="141" width="220" height="66" rx="13"/>
+    <text class="heading touch-text" x="530" y="166">CarLife 触控</text>
+    <text class="detail" x="530" y="195">回传至 CarWith</text>
+  </g>
+
+  <g>
+    <rect class="bridge" x="28" y="230" width="704" height="354" rx="23"/>
+    <text class="brand" x="380" y="280">mcarplay</text>
+    <text class="detail" x="380" y="313">Android 桥接应用</text>
+
+    <rect class="session" x="52" y="338" width="321" height="80" rx="13"/>
+    <text class="heading" x="212.5" y="371">SessionController</text>
+    <text class="detail" x="212.5" y="400">连接与会话生命周期</text>
+
+    <rect class="compatibility" x="387" y="338" width="321" height="80" rx="13"/>
+    <text class="heading" x="547.5" y="371">ReceiverCompatibility</text>
+    <text class="detail" x="547.5" y="400">能力探测与兼容策略</text>
+
+    <rect class="module" x="52" y="432" width="210" height="80" rx="13"/>
+    <text class="heading" x="157" y="464">视频</text>
+    <text class="detail" x="157" y="494">H.264 转发</text>
+
+    <rect class="module" x="275" y="432" width="210" height="80" rx="13"/>
+    <text class="heading" x="380" y="464">音频</text>
+    <text class="detail" x="380" y="494">AAC-LC / PCM</text>
+
+    <rect class="module" x="498" y="432" width="210" height="80" rx="13"/>
+    <text class="heading" x="603" y="464">触控</text>
+    <text class="detail" x="603" y="494">HID 坐标映射</text>
+
+    <rect class="diagnostics" x="52" y="526" width="656" height="36" rx="10"/>
+    <text class="detail" x="380" y="552">诊断 · 脱敏报告</text>
+  </g>
+
+  <g>
+    <path class="link media-link" d="M157 584V693" marker-end="url(#media)"/>
+    <rect class="media-label" x="48" y="608" width="218" height="66" rx="13"/>
+    <text class="heading media-text" x="157" y="633">Wi-Fi / AirPlay</text>
+    <text class="detail" x="157" y="662">视频与音频</text>
+
+    <path class="link setup-link" d="M380 589V693" marker-start="url(#setup)" marker-end="url(#setup)"/>
+    <rect class="setup-label" x="275" y="608" width="210" height="66" rx="13"/>
+    <text class="heading setup-text" x="380" y="633">蓝牙 iAP2</text>
+    <text class="detail" x="380" y="662">建立连接</text>
+
+    <path class="link touch-link" d="M603 698V589" marker-end="url(#touch)"/>
+    <rect class="touch-label" x="504" y="608" width="198" height="66" rx="13"/>
+    <text class="heading touch-text" x="603" y="633">HID 触控</text>
+    <text class="detail" x="603" y="662">接收端回传</text>
+  </g>
+
+  <g>
+    <rect class="endpoint" x="28" y="698" width="704" height="84" rx="18"/>
+    <text class="title" x="380" y="733">无线 CarPlay 接收端</text>
+    <text class="detail" x="380" y="764">车机 · 软件接收端</text>
+  </g>
+</svg>
