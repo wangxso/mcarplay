@@ -10,8 +10,14 @@ import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.MfiLengthMemory
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.input.ConsumerKeys
+import com.mcarplay.app.input.HidActionKind
+import com.mcarplay.app.input.HidCalibrationResult
+import com.mcarplay.app.input.HidChannel
+import com.mcarplay.app.input.HidKeyCalibration
 import com.mcarplay.app.input.HidNavigation
 import com.mcarplay.app.input.MediaKeyEdge
+import com.mcarplay.app.input.RawHidFrame
+import com.mcarplay.app.input.TouchReports
 import java.security.SecureRandom
 import java.util.TimeZone
 import java.util.UUID
@@ -181,8 +187,8 @@ class VirtualIap2Link(
     private var lastLinkState = Iap2LinkEngine.State.IDLE
 
     // ---- 车机 HID 媒体键（0x6802）状态 ----
-    /** 按下/长按连发的边沿判定（状态式报告 → 一次按键一次触发）。 */
-    private val hidKeyEdge = MediaKeyEdge(HID_HOLD_REPEAT_MILLIS)
+    /** 按下/长按连发的边沿判定（按 HIDComponentIdentifier 分组，避免多组件释放态互相重置）。 */
+    private val hidKeyEdgesByComponent = HashMap<Int, MediaKeyEdge>()
 
     /** 已打印的参数明细帧数（只打前几帧，之后按需打动作）。 */
     private var hidReportFrames = 0
@@ -947,11 +953,26 @@ class VirtualIap2Link(
             }
 
             ids.START_HID -> {
-                // 车机声明「我要开始发 HID 报告了」，通常带描述符（决定报告字节语义）
+                // 车机声明「我要开始发 HID 报告了」，通常带描述符与 HIDComponentIdentifier（param 0）
                 val params = Iap2Csm.parseParams(frame.body)
-                val descriptor = params.map { it.value }.firstOrNull { it.size > 8 }
+                val componentId = hidComponentIdFromParams(params)
+                val descriptor =
+                    params.firstOrNull { it.id != HID_COMPONENT_ID_PARAM && it.value.size > 8 }?.value
+                        ?: params.map { it.value }.firstOrNull { it.size > 8 }
                 if (descriptor != null) {
-                    hidDescriptor = descriptor
+                    if (componentId != null) {
+                        hidDescriptorsByComponent[componentId] = descriptor
+                        if (hidDescriptor == null) hidDescriptor = descriptor
+                    } else {
+                        hidDescriptor = descriptor
+                    }
+                    val consumerDesc = ConsumerKeys.parseDescriptor(descriptor)?.describe() ?: "none"
+                    val isNav = HidNavigation.isNavigationDevice(descriptor)
+                    val touchFmt = TouchReports.formatFromDescriptor(descriptor)?.name ?: "none"
+                    log(
+                        "IAPLINK: 0x6800 StartHID summary componentId=${componentId ?: -1} " +
+                            "size=${descriptor.size} consumer=$consumerDesc nav=$isNav touch=$touchFmt",
+                    )
                     log(
                         "IAPLINK: 车机 0x6800 StartHID 描述符 ${descriptor.size}B hex=" +
                             descriptor.joinToString(" ") { "%02x".format(it) }.take(120),
@@ -966,39 +987,94 @@ class VirtualIap2Link(
                 //
                 // 2026-10-20 本田 HFT 实测帧（11B）：
                 //   00 06 00 00 00 03 | 00 05 00 01 04
-                //   param id=0 值 00 03（报告类型/描述，恒定）← 之前被当成报告值
+                //   param id=0 值 00 03（HIDComponentIdentifier，恒定）← 之前被当成报告值
                 //   param id=1 值 04（真正的 HID 报文）
-                // 旧代码取「第一个 1~8 字节的 param」→ 永远拿到 00 03，位图里一位都不置，
-                // 于是日志一直打 `usage=无 keyCode=0`，按键到了却点不出任何动作。
+                // 多组件车机还会通过不同 HIDComponentIdentifier 注册旋钮/触摸/按键多个描述符，
+                // 必须按 componentId 路由对应描述符与独立 MediaKeyEdge，避免后注册的触摸/空描述符覆盖媒体键。
                 val params = Iap2Csm.parseParams(frame.body)
+                val componentId = hidComponentIdFromParams(params)
                 val report = hidReportFromParams(params)
-                // 导航类设备（iDrive 旋钮/四向拨杆）：Generic Desktop 页的 Wheel/Hat，
-                // 走 DPAD 注入（需要虚拟屏焦点），不能当媒体键全局分发。
-                if (report != null && HidNavigation.isNavigationDevice(hidDescriptor)) {
-                    val navKeys = HidNavigation.handle("iap2-hid", hidDescriptor, report)
-                    if (navKeys.isNotEmpty()) {
-                        log("IAPLINK: 旋钮/导航键 " + navKeys.joinToString("+") { HidNavigation.nameOf(it) })
-                        navKeys.forEach { onNavKey?.invoke(it) }
+                val activeDescriptor =
+                    when {
+                        componentId != null && hidDescriptorsByComponent.containsKey(componentId) ->
+                            hidDescriptorsByComponent[componentId]
+
+                        componentId == null || hidDescriptorsByComponent.isEmpty() ->
+                            hidDescriptor
+
+                        else -> null
                     }
+                if (report != null) {
+                    val hidHook = onHidFrame
+                    if (hidHook != null) {
+                        val rawFrame =
+                            RawHidFrame(
+                                channel = HidChannel.IAP2,
+                                sourceId = (componentId ?: -1).toString(),
+                                descriptorHash = HidKeyCalibration.descriptorHash(activeDescriptor),
+                                descriptorIsVariableBitmap = HidKeyCalibration.isVariableBitmapDescriptor(activeDescriptor),
+                                bytes = report,
+                                isTouchDevice = activeDescriptor?.let { TouchReports.formatFromDescriptor(it) != null } == true,
+                                uptimeMs = nowMillis(),
+                            )
+                        when (val cal = hidHook(rawFrame)) {
+                            HidCalibrationResult.Intercepted -> return
+                            is HidCalibrationResult.Handled -> {
+                                for (action in cal.actions) {
+                                    when (action.kind) {
+                                        HidActionKind.MEDIA -> onMediaKey?.invoke(action.keyCode)
+                                        HidActionKind.NAVIGATION -> onNavKey?.invoke(action.keyCode)
+                                        HidActionKind.VOICE -> onVoiceKey?.invoke()
+                                    }
+                                }
+                                return
+                            }
+
+                            HidCalibrationResult.PassThrough -> Unit
+                        }
+                    }
+                }
+                if (report != null && HidNavigation.rawLogEnabled) {
+                    log(
+                        "IAPLINK: HID-RAW componentId=${componentId ?: -1} bytes=" +
+                            report.joinToString(" ") { "%02X".format(it) } +
+                            " desc=${activeDescriptor?.size ?: 0}B",
+                    )
+                }
+                val navKeys =
+                    if (report != null && HidNavigation.isNavigationDevice(activeDescriptor)) {
+                        HidNavigation.handle("iap2-hid-${componentId ?: -1}", activeDescriptor, report)
+                    } else {
+                        emptyList()
+                    }
+                // 导航类设备（iDrive 旋钮/四向拨杆）：Generic Desktop 页的 Wheel/Hat，
+                // 走 DPAD 注入（需要虚拟屏焦点）；若组合描述符当前帧未触发导航键，仍继续检查 Consumer 键。
+                if (navKeys.isNotEmpty()) {
+                    log("IAPLINK: 旋钮/导航键 " + navKeys.joinToString("+") { HidNavigation.nameOf(it) })
+                    navKeys.forEach { onNavKey?.invoke(it) }
                 } else {
-                    val keyMap = hidDescriptor?.let(ConsumerKeys::parseDescriptor)
+                    val keyMap = activeDescriptor?.let(ConsumerKeys::parseDescriptor)
                     val usages =
                         when {
                             report == null -> emptyList()
                             keyMap != null -> keyMap.usagesFor(report)
-                            // 无描述符：退化为「单字节即 Usage ID」
-                            else -> listOf(report[0].toInt() and 0xFF).filter { it != 0 }
+                            // 无描述符：退化为「单字节即 Usage ID」（已注册非 Consumer 描述符时不降级误判）
+                            activeDescriptor == null && hidDescriptorsByComponent.isEmpty() ->
+                                listOf(report[0].toInt() and 0xFF).filter { it != 0 }
+
+                            else -> emptyList()
                         }
                     if (hidReportFrames < HID_REPORT_VERBOSE_FRAMES) {
                         hidReportFrames++
                         log(
                             "IAPLINK: 车机 0x6802 params=" +
                                 params.joinToString(",") { "${it.id}=" + it.value.joinToString("") { b -> "%02x".format(b) } } +
+                                " componentId=${componentId ?: -1}" +
                                 " 报告=" + (report?.joinToString(" ") { "%02x".format(it) } ?: "空") +
-                                " 位图=" + (keyMap?.isArray?.let { if (it) "Array" else "Variable" } ?: "无描述符"),
+                                " 位图=" + (keyMap?.describe() ?: "无描述符"),
                         )
                     }
-                    fireHidKeysLocked(usages)
+                    fireHidKeysLocked(componentId ?: -1, usages)
                 }
             }
 
@@ -1024,8 +1100,12 @@ class VirtualIap2Link(
      * 把一批「本次按下的 Usage」转成 Android 媒体键注入。
      * 边沿/长按连发语义见 [MediaKeyEdge]：按住期间的重复报告不会连跳几十首。
      */
-    private fun fireHidKeysLocked(usages: List<Int>) {
-        for (usage in hidKeyEdge.onReport(usages, nowMillis())) {
+    private fun fireHidKeysLocked(
+        componentId: Int,
+        usages: List<Int>,
+    ) {
+        val edge = hidKeyEdgesByComponent.getOrPut(componentId) { MediaKeyEdge(HID_HOLD_REPEAT_MILLIS) }
+        for (usage in edge.onReport(usages, nowMillis())) {
             val keyCode = ConsumerKeys.keyCodeFor(usage)
             log(
                 "IAPLINK: 车机媒体键 ${ConsumerKeys.nameOf(usage)}(0x%02x) → keyCode=".format(usage) +
@@ -1157,8 +1237,17 @@ class VirtualIap2Link(
     /** 导航键（iDrive 旋钮/四向）：交给会话层注入虚拟屏（DPAD_*），不是全局媒体键。 */
     var onNavKey: ((Int) -> Unit)? = null
 
-    /** 车机在 0x6800 StartHID 里给出的 HID 描述符（解析报告用；null = 未提供）。 */
+    /** 语音键（校准学习命中方向盘语音键时触发 CarLife VR_START）。 */
+    var onVoiceKey: (() -> Unit)? = null
+
+    /** 原始 HID 帧学习与自定义映射旁路（返回 Intercepted/Handled 时跳过默认解码）。 */
+    var onHidFrame: ((RawHidFrame) -> HidCalibrationResult)? = null
+
+    /** 车机在 0x6800 StartHID 里给出的 HID 描述符（单组件或未带 componentId 时的回退）。 */
     private var hidDescriptor: ByteArray? = null
+
+    /** 多组件 HID 描述符映射（key = HIDComponentIdentifier param 0）。 */
+    private val hidDescriptorsByComponent = HashMap<Int, ByteArray>()
 
     fun handleEaData(bytes: ByteArray) {
         eaCount++
@@ -1202,12 +1291,30 @@ class VirtualIap2Link(
         const val MAX_CONTROL_SYN_ROUNDS = 5
 
         /**
+         * 0x6800 StartHID / 0x6802 AccessoryHIDReport 的组件标识参数号（uint16 HIDComponentIdentifier）。
+         *
+         * 本田 HFT 实测：`param id=0` 恒为 `00 03`（componentId=3），`param id=1` 为 HID 报文。
+         */
+        const val HID_COMPONENT_ID_PARAM = 0
+
+        /**
          * 0x6802 AccessoryHIDReport 的报文参数号。
          *
-         * 本田 HFT 实测：param 0 = 报告类型/描述（`00 03`，永远不变），
+         * 本田 HFT 实测：param 0 = 组件标识（`00 03`，永远不变），
          * param 1 = 真正的 HID 报文（如 `04` = 下一首）。取错参数号等于所有按键都解码成「无」。
          */
         const val HID_REPORT_DATA_PARAM = 1
+
+        /** 从参数列表提取大端 uint HIDComponentIdentifier（1~4 字节）；缺失或超长返回 null。 */
+        fun hidComponentIdFromParams(params: List<Iap2Csm.Param>): Int? {
+            val bytes = params.firstOrNull { it.id == HID_COMPONENT_ID_PARAM }?.value ?: return null
+            if (bytes.isEmpty() || bytes.size > 4) return null
+            var id = 0
+            for (b in bytes) {
+                id = (id shl 8) or (b.toInt() and 0xFF)
+            }
+            return id
+        }
 
         /** 参数明细只打前几帧（之后每帧都会触发按键动作，日志已足够）。 */
         const val HID_REPORT_VERBOSE_FRAMES = 8

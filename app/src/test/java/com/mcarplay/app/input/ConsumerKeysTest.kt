@@ -173,4 +173,66 @@ class ConsumerKeysTest {
         assertEquals(listOf(0xB6), map.usagesFor(byteArrayOf(0x06)))
         assertEquals(emptyList<Int>(), map.usagesFor(byteArrayOf(0x00)))
     }
+
+    @Test
+    fun consumerBitmapAfterGenericDesktopPrefixDecodesAtExactBitOffset() {
+        // 1B Generic Desktop + 1B Consumer 位图（bit8=PLAY, bit9=PAUSE, bit10=NEXT, bit11=PREV）
+        val descriptor =
+            hex(
+                "05 01 09 06 a1 01 " +
+                    "75 08 95 01 81 03 " +
+                    "05 0c 15 00 25 01 75 01 95 04 " +
+                    "09 b0 09 b1 09 b5 09 b6 81 02 " +
+                    "75 04 95 01 81 03 c0",
+            )
+        val map = ConsumerKeys.parseDescriptor(descriptor)!!
+        assertEquals(listOf(0xB5), map.usagesFor(byteArrayOf(0x00, 0x04)))
+        assertEquals(listOf(0xB6), map.usagesFor(byteArrayOf(0x00, 0x08)))
+        assertEquals(emptyList<Int>(), map.usagesFor(byteArrayOf(0xFF.toByte(), 0x00)))
+    }
+
+    @Test
+    fun reportIdPrefixRoutesMatchingCollectionAndIgnoresOthers() {
+        // Report ID 1 = Keypad (0x01); Report ID 2 = Consumer Array (PLAY_PAUSE, NEXT, PREVIOUS)
+        val descriptor =
+            hex(
+                "05 01 09 06 a1 01 85 01 15 00 25 01 75 01 95 08 09 30 81 02 c0 " +
+                    "05 0c 09 01 a1 01 85 02 15 01 25 03 75 08 95 01 " +
+                    "09 cd 09 b5 09 b6 81 00 c0",
+            )
+        val map = ConsumerKeys.parseDescriptor(descriptor)!!
+        assertEquals(listOf(0xCD), map.usagesFor(byteArrayOf(0x02, 0x01)))
+        assertEquals(listOf(0xB5), map.usagesFor(byteArrayOf(0x02, 0x02)))
+        assertEquals(listOf(0xB6), map.usagesFor(byteArrayOf(0x02, 0x03)))
+        assertEquals(emptyList<Int>(), map.usagesFor(byteArrayOf(0x02, 0x00)))
+        assertEquals(emptyList<Int>(), map.usagesFor(byteArrayOf(0x01, 0x02)))
+    }
+
+    @Test
+    fun nestedLogicalCollectionUsageRangeAndPushPopDecodeCorrectly() {
+        // Application -> Push(Consumer) -> Logical Collection -> UsageMin(0xB5)..UsageMax(0xB6) -> Pop
+        val descriptor =
+            hex(
+                "05 0c 09 01 a1 01 a4 " +
+                    "09 02 a1 02 15 00 25 01 75 01 95 02 19 b5 29 b6 81 02 " +
+                    "75 06 95 01 81 03 c0 " +
+                    "b4 c0",
+            )
+        val map = ConsumerKeys.parseDescriptor(descriptor)!!
+        assertEquals(listOf(0xB5), map.usagesFor(byteArrayOf(0x01)))
+        assertEquals(listOf(0xB6), map.usagesFor(byteArrayOf(0x02)))
+    }
+
+    @Test
+    fun fourByteExtendedConsumerUsageDecodedInsideNonConsumerPage() {
+        val descriptor =
+            hex(
+                "05 01 09 05 a1 01 15 00 25 01 75 01 95 02 " +
+                    "0b cd 00 0c 00 0b b5 00 0c 00 81 02 " +
+                    "75 06 95 01 81 03 c0",
+            )
+        val map = ConsumerKeys.parseDescriptor(descriptor)!!
+        assertEquals(listOf(0xCD), map.usagesFor(byteArrayOf(0x01)))
+        assertEquals(listOf(0xB5), map.usagesFor(byteArrayOf(0x02)))
+    }
 }

@@ -5,9 +5,15 @@ import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayNightMode
 import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.carlife.mapCarLifeTouch
+import com.mcarplay.app.input.CalibratedAction
 import com.mcarplay.app.input.ConsumerKeys
+import com.mcarplay.app.input.HidActionKind
+import com.mcarplay.app.input.HidCalibrationResult
+import com.mcarplay.app.input.HidChannel
+import com.mcarplay.app.input.HidKeyCalibration
 import com.mcarplay.app.input.HidNavigation
 import com.mcarplay.app.input.MediaKeyEdge
+import com.mcarplay.app.input.RawHidFrame
 import com.mcarplay.app.input.SiriButtonEdge
 import com.mcarplay.app.input.TouchReports
 import com.mcarplay.app.requestUiAudioDecision
@@ -32,6 +38,7 @@ internal class EventCommandRouter(
     private val audioStreamRunning: () -> Boolean,
     private val resolveScreenReturnRebuild: (Boolean) -> Boolean,
     private val inputs: EventInputs = DefaultEventInputs,
+    private val hidCalibration: ((RawHidFrame) -> HidCalibrationResult)? = null,
 ) {
     /** 每台媒体键 HID 设备一个边沿判定器；随本条 event 通道重建，旧轮按住状态不残留。 */
     private val mediaKeyEdges = HashMap<String, MediaKeyEdge>()
@@ -71,6 +78,31 @@ internal class EventCommandRouter(
                 // DiPlay 的 knob(4B) 与 telephony(1B) 报告长度与媒体键重叠，
                 // 只靠长度会误判（如 telephony usage 0xB3 会误发「快进」）。
                 val descriptor = uuid?.let { setup.hidDescriptors[it] }
+                var cachedUptimeMs: Long? = null
+
+                fun reportUptimeMs(): Long = cachedUptimeMs ?: nowUptimeMillis().also { cachedUptimeMs = it }
+                if (report != null && hidCalibration != null) {
+                    val isTouch = descriptor?.let { touchDescriptor(uuid, it).format != null } == true
+                    val rawFrame =
+                        RawHidFrame(
+                            channel = HidChannel.AIRPLAY,
+                            sourceId = uuid.orEmpty(),
+                            descriptorHash = HidKeyCalibration.descriptorHash(descriptor),
+                            descriptorIsVariableBitmap = HidKeyCalibration.isVariableBitmapDescriptor(descriptor),
+                            bytes = report,
+                            isTouchDevice = isTouch,
+                            uptimeMs = reportUptimeMs(),
+                        )
+                    when (val cal = hidCalibration(rawFrame)) {
+                        HidCalibrationResult.Intercepted -> return
+                        is HidCalibrationResult.Handled -> {
+                            dispatchCalibratedActions(cal.actions, uuid)
+                            return
+                        }
+
+                        HidCalibrationResult.PassThrough -> Unit
+                    }
+                }
                 val keyMap =
                     descriptor?.let(ConsumerKeys::parseDescriptor)
                 // 本帧处于按下状态的 Consumer Usage；null = 不是媒体键设备。
@@ -130,11 +162,18 @@ internal class EventCommandRouter(
                             "（uuid=$uuid）",
                     )
                 } else if (consumerUsages != null) {
+                    if (inputs.rawLogEnabled() && report != null) {
+                        output.appendLog(
+                            "HID-RAW: consumer uuid=$uuid bytes=" +
+                                report.joinToString(" ") { "%02X".format(it) } +
+                                " desc=${descriptor?.size ?: 0}B",
+                        )
+                    }
                     // Consumer 设备的「无按键」/释放报文（值为 0 或下标越界）：
                     // 静默计数，避免释放事件刷屏
                     if (consumerUsages.isEmpty()) counters.consumerReleaseCount++
                     val edge = mediaKeyEdges.getOrPut(uuid.orEmpty()) { MediaKeyEdge() }
-                    for (usage in edge.onReport(consumerUsages, nowUptimeMillis())) {
+                    for (usage in edge.onReport(consumerUsages, reportUptimeMs())) {
                         if (usage == ConsumerKeys.USAGE_AC_BACK) {
                             output.injectNavigationKey(KeyEvent.KEYCODE_BACK)
                             continue
@@ -333,6 +372,19 @@ internal class EventCommandRouter(
                                     }
                             }.take(600),
                 )
+        }
+    }
+
+    private fun dispatchCalibratedActions(
+        actions: List<CalibratedAction>,
+        uuid: String?,
+    ) {
+        for (action in actions) {
+            when (action.kind) {
+                HidActionKind.MEDIA -> output.routeCarMediaKey(action.keyCode, "校准:${action.key} uuid=$uuid")
+                HidActionKind.NAVIGATION -> output.injectNavigationKey(action.keyCode)
+                HidActionKind.VOICE -> output.onSiriButtonPressed()
+            }
         }
     }
 

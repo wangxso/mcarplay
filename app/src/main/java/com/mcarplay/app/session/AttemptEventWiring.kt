@@ -2,6 +2,8 @@ package com.mcarplay.app.session
 
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.carlife.CarLifeProtocol
+import com.mcarplay.app.input.HidCalibrationResult
+import com.mcarplay.app.input.RawHidFrame
 import com.mcarplay.app.video.VideoSender
 
 internal interface AttemptEventDashboard : EventCommandRouter.TouchTarget {
@@ -51,6 +53,7 @@ internal class AttemptEventWiring(
         retryAudioAfterClaimReturned: () -> Unit,
         onTouchSent: () -> Unit,
         onNightModeChanged: (Boolean) -> Unit,
+        hidCalibration: ((RawHidFrame) -> HidCalibrationResult)? = null,
     ): EventCommandRouter {
         // 每通道一个 router；媒体键边沿与旧轮隔离。
         val eventCommandRouter =
@@ -136,6 +139,7 @@ internal class AttemptEventWiring(
                 audioEnabled = audioEnabled,
                 audioStreamRunning = audioStreamRunning,
                 resolveScreenReturnRebuild = resolveScreenReturnRebuild,
+                hidCalibration = hidCalibration,
             )
         connectEventChannel(client, sessionKey, setup) { command ->
             eventCommandRouter.onCommand(command)

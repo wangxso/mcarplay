@@ -325,6 +325,75 @@ class EventCommandRouterTest {
     }
 
     @Test
+    fun consumerHidRawLoggingAndMixedSteeringWheelReportRouteMediaKeys() {
+        val mixedDescriptor =
+            hex(
+                "05 01 09 06 a1 01 75 08 95 01 81 03 " +
+                    "05 0c 15 00 25 01 75 01 95 03 09 cd 09 b5 09 b6 81 02 75 05 95 01 81 03 c0",
+            )
+        val previousRaw = com.mcarplay.app.input.HidNavigation.rawLogEnabled
+        com.mcarplay.app.input.HidNavigation.rawLogEnabled = true
+        try {
+            val h =
+                Harness(
+                    descriptors = mapOf("wheel" to mixedDescriptor),
+                    inputs = EventCommandRouter.DefaultEventInputs,
+                )
+            h.send(hidCommand("wheel", byteArrayOf(0x00, 0x01)))
+            h.send(hidCommand("wheel", byteArrayOf(0x00, 0x00)))
+            h.send(hidCommand("wheel", byteArrayOf(0x00, 0x02)))
+            assertEquals(
+                listOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_NEXT),
+                h.output.mediaKeys.map { it.keyCode },
+            )
+            assertTrue(
+                h.output.logs.any {
+                    it == "HID-RAW: consumer uuid=wheel bytes=00 01 desc=${mixedDescriptor.size}B"
+                },
+            )
+        } finally {
+            com.mcarplay.app.input.HidNavigation.rawLogEnabled = previousRaw
+        }
+    }
+
+    @Test
+    fun calibratedHidReportOverridesDefaultParserAndInterceptsLearning() {
+        val seen = ArrayList<com.mcarplay.app.input.RawHidFrame>()
+        val h =
+            Harness(
+                descriptors = mapOf("k" to AUDI_ARRAY_DESCRIPTOR),
+                inputs = EventCommandRouter.DefaultEventInputs,
+                hidCalibration = { frame ->
+                    seen += frame
+                    when (
+                        frame.bytes
+                            .firstOrNull()
+                            ?.toInt()
+                            ?.and(0xFF)
+                    ) {
+                        0x02 ->
+                            com.mcarplay.app.input.HidCalibrationResult.Handled(
+                                listOf(com.mcarplay.app.input.CalibratedAction.VOICE),
+                            )
+                        0x05 -> com.mcarplay.app.input.HidCalibrationResult.Intercepted
+                        else -> com.mcarplay.app.input.HidCalibrationResult.PassThrough
+                    }
+                },
+            )
+        // 0x02 -> Handled(VOICE): dispatches Siri without invoking default Pause media key
+        h.send(hidCommand("k", byteArrayOf(0x02)))
+        // 0x05 -> Intercepted during learning: suppresses default Next track
+        h.send(hidCommand("k", byteArrayOf(0x05)))
+        // 0x06 -> PassThrough: falls back to default Audi Array -> PREVIOUS
+        h.send(hidCommand("k", byteArrayOf(0x06)))
+
+        assertEquals(3, seen.size)
+        assertEquals(com.mcarplay.app.input.HidChannel.AIRPLAY, seen[0].channel)
+        assertEquals(1, h.output.siriCommands.size)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PREVIOUS), h.output.mediaKeys.map { it.keyCode })
+    }
+
+    @Test
     fun h6RealTouchReportsSelectSlotZeroAndMapToCapturedTargetDimensions() {
         val target = FakeTouchTarget(width = 200, height = 400)
         val harness = Harness(inputs = EventCommandRouter.DefaultEventInputs)
@@ -1198,6 +1267,7 @@ class EventCommandRouterTest {
         descriptors: Map<String, ByteArray> = emptyMap(),
         modes: ModeArbiter = ModeArbiter(),
         inputs: EventCommandRouter.EventInputs = FakeInputs(),
+        hidCalibration: ((com.mcarplay.app.input.RawHidFrame) -> com.mcarplay.app.input.HidCalibrationResult)? = null,
     ) {
         val modeArbiter = modes
         val trace = Trace()
@@ -1259,6 +1329,7 @@ class EventCommandRouterTest {
                     rebuildResult
                 },
                 inputs = inputs,
+                hidCalibration = hidCalibration,
             )
 
         fun send(command: Map<*, *>) = router.onCommand(command)

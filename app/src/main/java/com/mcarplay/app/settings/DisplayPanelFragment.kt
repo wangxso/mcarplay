@@ -18,6 +18,8 @@ import com.mcarplay.app.bt.AutoConnectPrefs
 import com.mcarplay.app.bt.BtEnhancementPrefs
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ScreenReturnStrategy
+import com.mcarplay.app.input.HidCalibrationMemory
+import com.mcarplay.app.ui.HidCalibrationDialog
 
 /**
  * 「车机设置」主面板：按车载交互频率分层（连接与蓝牙 → 画面与显示 → 音频平衡 →
@@ -69,6 +71,24 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             hostToast(getString(if (enabled) R.string.sf_auto_connect_on else R.string.sf_auto_connect_off))
         }
         autoConnectRow.setOnClickListener { applyAutoConnect(!autoConnectSwitch.isChecked) }
+
+        // 方向盘与按键自助校准（无需开发者看日志即可学习每台车机的物理按键）
+        val hidCalibrationSummary = view.findViewById<TextView>(R.id.hidCalibrationSummary)
+
+        fun refreshHidCalibration() {
+            val count = HidCalibrationMemory.load(ctx, SessionController.currentCalibrationIdentity()).rules.size
+            hidCalibrationSummary.text =
+                if (count > 0) {
+                    getString(R.string.lay_hid_calibration_count, count)
+                } else {
+                    getString(R.string.lay_hid_calibration_none)
+                }
+        }
+        refreshHidCalibration()
+        view.findViewById<View>(R.id.rowHidCalibration).setOnClickListener { row ->
+            row.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            HidCalibrationDialog.show(requireActivity()) { refreshHidCalibration() }
+        }
 
         // 连接时真息屏（物理面板断电）：会话中切换立即生效
         bindSwitchRow(
