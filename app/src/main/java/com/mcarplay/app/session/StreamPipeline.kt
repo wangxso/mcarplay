@@ -58,6 +58,10 @@ internal class StreamPipeline(
     @Volatile
     private var recovery: (() -> ScreenRecoveryResult)? = null
 
+    /** 主屏让出时的屏幕流挂起闭包（停发送端 + TEARDOWN 屏幕流）；由 [installRecovery] 安装、[clearRecovery] 清除。 */
+    @Volatile
+    private var suspendScreen: (() -> Boolean)? = null
+
     fun isFormalActive(): Boolean = formal?.isRunning == true
 
     fun currentFormalSession(): CarLifeSession? = formal
@@ -117,8 +121,11 @@ internal class StreamPipeline(
 
     fun recoveryOrNull(): (() -> ScreenRecoveryResult)? = recovery
 
+    fun suspendScreenOrNull(): (() -> Boolean)? = suspendScreen
+
     fun clearRecovery() {
         recovery = null
+        suspendScreen = null
     }
 
     /**
@@ -291,6 +298,38 @@ internal class StreamPipeline(
                         replacement.stop()
                     }
                 }
+            }
+        suspendScreen =
+            if (rebuildOnResourceReturn) {
+                suspend@{
+                    fun canSuspend(): Boolean =
+                        port.isScopeActive() &&
+                            !port.isClientCancelled(client) &&
+                            port.isCurrentClient(client) &&
+                            !port.phoneOwnsScreen(client)
+
+                    if (!canSuspend()) return@suspend false
+                    var previousSender: VideoSender? = null
+                    ports.withControllerLock {
+                        if (!canSuspend()) return@withControllerLock
+                        val previous = sender
+                        if (previous != null) {
+                            clearOutputIf(previous)
+                            sender = null
+                            previousSender = previous
+                        }
+                    }
+                    if (!canSuspend()) return@suspend false
+                    if (previousSender != null) {
+                        ports.log("SCREEN: 主屏已让出——关闭屏幕流并发送 TEARDOWN，保留 CarWith 与音频")
+                        dashboard?.detachEncoder()
+                        previousSender?.stop()
+                    }
+                    if (!canSuspend()) return@suspend false
+                    port.teardownScreenStream(client)
+                }
+            } else {
+                null
             }
     }
 

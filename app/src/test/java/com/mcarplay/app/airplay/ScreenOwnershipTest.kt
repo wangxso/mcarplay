@@ -41,6 +41,8 @@ class ScreenOwnershipTest {
         var keyFrameReads: ArrayDeque<Int>? = null
         var recoveryValue: (() -> RecoveryOutcome)? = null
         var recoveryCalls = 0
+        var suspendCalls = 0
+        var suspendResult = true
         var reprimeCount = 0
         var localKeyFrameResult = true
         var localKeyFrameCalls = 0
@@ -68,6 +70,11 @@ class ScreenOwnershipTest {
                     recover()
                 }
             }
+
+        override fun suspendScreen(): Boolean {
+            suspendCalls++
+            return suspendResult
+        }
 
         override fun reprime() {
             reprimeCount++
@@ -246,6 +253,7 @@ class ScreenOwnershipTest {
         rig.ownership.enqueueModesAssert(rig.client, "screen borrowed", requestKeyFrame = false)
         rig.scheduling.runNextControl()
         assertEquals(0, rig.runtime.recoveryCalls)
+        assertEquals(1, rig.runtime.suspendCalls)
 
         rig.client.ownsScreen = true
         rig.ownership.enqueueModesAssert(rig.client, "screen returned", requestKeyFrame = false)
@@ -254,7 +262,25 @@ class ScreenOwnershipTest {
         rig.scheduling.runNextControl()
 
         assertEquals(1, rig.runtime.recoveryCalls)
+        assertEquals(1, rig.runtime.suspendCalls)
         assertEquals(List(3) { false to 1L }, rig.client.assertCalls)
+    }
+
+    @Test
+    fun screenYieldSuspendsOnlyWhenRebuildEnabledAndAssertAccepted() {
+        val disabled = Rig()
+        disabled.client.ownsScreen = false
+        disabled.ownership.enqueueModesAssert(disabled.client, "yield without rebuild flag", requestKeyFrame = false)
+        disabled.scheduling.runNextControl()
+        assertEquals(0, disabled.runtime.suspendCalls)
+
+        val failedAssert = Rig()
+        failedAssert.runtime.receiverPolicyValue = failedAssert.runtime.receiverPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        failedAssert.client.ownsScreen = false
+        failedAssert.client.plainResult = false
+        failedAssert.ownership.enqueueModesAssert(failedAssert.client, "assert rejected", requestKeyFrame = false)
+        failedAssert.scheduling.runNextControl()
+        assertEquals(0, failedAssert.runtime.suspendCalls)
     }
 
     @Test

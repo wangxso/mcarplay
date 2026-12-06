@@ -176,6 +176,8 @@ internal class ScreenOwnership<C : Any>(
                     }
                     RecoveryOutcome.RESTORED -> Unit
                 }
+            } else if (rebuildOnResourceReturn && asserted && !clients.phoneOwnsScreen(client)) {
+                runtime.suspendScreen()
             }
             if (runtime.connectCancelled ||
                 clients.isCancelled(client) ||
@@ -347,6 +349,8 @@ internal interface ScreenOwnershipRuntime<C : Any> {
     val forceKeyFrameCount: Int
 
     fun readRecovery(): (() -> RecoveryOutcome)?
+
+    fun suspendScreen(): Boolean = false
 
     fun reprime()
 

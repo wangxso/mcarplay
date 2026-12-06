@@ -176,6 +176,55 @@ class StreamPipelineScreenTest {
     }
 
     @Test
+    fun suspendScreenDetachesSenderStopsStreamTearsDownAndAllowsLaterRebuild() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { dataServer ->
+            val port =
+                FakeRecoveryPort().apply {
+                    phoneOwns = false
+                    screenInfo = AirPlayClient.ScreenStreamInfo(8L, dataServer.localPort, cipher())
+                }
+            prepare(port, originalRunning = true, rebuildOnResourceReturn = true)
+
+            assertTrue(pipeline.suspendScreenOrNull()!!.invoke())
+            assertNull(pipeline.sender)
+            assertNull(pipeline.currentOutput())
+            assertEquals(listOf("teardown"), port.calls)
+            assertTrue(hooks.ended.isEmpty())
+
+            // Idempotent when called again while already suspended
+            assertTrue(pipeline.suspendScreenOrNull()!!.invoke())
+            assertEquals(listOf("teardown", "teardown"), port.calls)
+
+            // Rebuilds cleanly when screen ownership returns
+            port.phoneOwns = true
+            assertEquals(ScreenRecoveryResult.RESTORED, recover())
+            try {
+                assertSame(pipeline.sender, pipeline.currentOutput()!!.sender)
+                assertEquals(listOf("teardown", "teardown", "teardown", "run", "record", "restored"), port.calls)
+            } finally {
+                pipeline.sender?.stop()
+            }
+        }
+    }
+
+    @Test
+    fun suspendScreenIsNotInstalledWithoutRebuildPolicyAndClearedByClearRecovery() {
+        val port = FakeRecoveryPort().apply { phoneOwns = false }
+        prepare(port, rebuildOnResourceReturn = false)
+        assertNull(pipeline.suspendScreenOrNull())
+
+        prepare(port, rebuildOnResourceReturn = true)
+        assertTrue(pipeline.suspendScreenOrNull() != null)
+        port.phoneOwns = true
+        assertFalse(pipeline.suspendScreenOrNull()!!.invoke())
+        assertTrue(port.calls.isEmpty())
+
+        pipeline.clearRecovery()
+        assertNull(pipeline.recoveryOrNull())
+        assertNull(pipeline.suspendScreenOrNull())
+    }
+
+    @Test
     fun failsWhenRunScreenStreamReturnsNull() {
         val port = FakeRecoveryPort().apply { screenInfo = null }
         prepare(port)

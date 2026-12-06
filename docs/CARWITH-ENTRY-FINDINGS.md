@@ -15,7 +15,19 @@
   报告缺少 commit、固件或逐项确认时，在索引中保留为「待验」或「缺项」；旧构建仍只对其精确候选有效。
 - **验证：** 仅文档数据结构、ID/引用和链接审查；独立 Claude 复核按本任务要求执行，完整意见与修复记录
   随 PR 保留。无生产代码、Gradle、Python 或 Node 变更，因此不运行应用门禁。
+## 2026-12-06 奔驰 MB_E-P-4（v0.1.8）：回原车桌面未 `TEARDOWN` 屏幕流且 `changeModes` 事件应答缺体——按 iOS 26.0 策略修复（未实车复测）
 
+- **来源：** 车主诊断报告 `mcarplay-log-20261206-143309-4dd117bc-diagnostics.txt`（报告不入库，主推流轮 `12ba8255`、手动断开对比轮 `be1a4f73`）。应用 `0.1.8` standard/release；手机 Xiaomi 24031PN0DC（HyperOS / Android 17），CarWith `4.0.23-20261016` / CarLife `8.8.5`；接收端 `Mercedes-Benz / MB_E-P-4`（固件 `E354.2_4221`、AirPlay `480.7.4`）。视频（`1624x1278@30`）与音频均正常，但按车机主页键返回车机桌面后无法重进 CarPlay。
+- **报告日志定位（两处缺口）：**
+  1. `14:32:45.188`（`12ba8255`）车机下发 `changeModes`（`resourceID=1, transferType=1 TAKE, priority=500, takeConstraint=500`）收回主屏后，mcarplay 仅停发视频帧并每秒继续在 `dataPort=6030` TCP 上发 `VIDEO: keepAlive opcode=5`，未停止屏幕发送端也未发 `TEARDOWN type=110`，车机此后始终未发 `requestUI`。而在前一轮 `be1a4f73` 中，持续 `requestUI=0` 约 51 秒后，用户手动断开在 `14:25:53.905` 发出 `AIRPLAY: TEARDOWN（屏幕流）[RTSP/1.0 200 OK]`，**仅 9 ms 后**（`14:25:53.914`）车机立即重新发出 `EVENT: type=requestUI`。
+  2. `AirPlayClient.connectEventChannel()` 在事件通道收到车机 `POST /command`（含 `changeModes`）时统一只回 `RTSP/1.0 200 OK` + `Content-Length: 0` 空体。
+- **iOS 26.0 IPSW 固件核对（`iPhone18,3_26.0_23A341_Restore.ipsw`：`AirPlaySender.framework` `890.79.1.2.0` / `MediaExperience.framework` `270.76.1.1.0`）：**
+  - `_carEndpoint_handleEventCreatingReply`：对 `changeModes` 先更新 `FigStarkModeControllerRequestModeChange`，再在事件通道 `200 OK` 中返回 `Content-Type: application/x-apple-binary-plist` 应答体 `{ "status": 0, "params": { "appStates": ..., "resources": ... } }`；对 `requestUI` 等其余命令返回 `Content-Length: 0` 空 `200 OK`。
+  - `MediaExperience` `_fsm_requestModeChange` / `FigStarkModeChangeGetActions`：主屏由 Controller 让给 Accessory 时先发送 `POST /command modesChanged`，同时调用 `SuspendScreenStream_PostScreenBecameUnavailable` → `_screenstream_teardownTransportStream` → `_apsession_teardownStreamInternal`，关闭视频 TCP 通道并发送 `TEARDOWN streams=[{type=110, uuid}]`（保留控制通道、事件通道与音频流）；主屏归还时再 `ResumeScreenStream_PostScreenBecameAvailable` 重新 `SETUP type=110` 而不重复会话级 `RECORD`。
+- **对应修改：**
+  1. `AirPlayClient`：事件通道收到 `type == "changeModes"` 时先同步执行命令回调更新 `modes`，随后在 `RTSP/1.0 200 OK` 中返回 `{ "status": 0, "params": modesParams() }` bplist；`requestUI` 与其他命令维持空体 `200 OK`。
+  2. `StreamPipeline` + `ScreenOwnership` + `SessionController`：开启 `rebuildScreenOnResourceReturn` 时，主屏让出且 `modesChanged` 已应答后，在控制器锁内摘除 `sender` / `output`（避免 `onEnded` 误触发整轮断开）、停止屏幕发送端并调用 `teardownScreenStream()` 发 `TEARDOWN type=110`，保留控制、事件、音频与 CarWith 会话等待车机发 `requestUI` / 归还主屏后重建。
+- **验证边界：** 仅通过本地 JVM 单元测试与 CI 门禁（`AirPlayEventChannelReplyTest`、`ScreenOwnershipTest`、`StreamPipelineScreenTest` 及全套架构契约测试），**尚未在真实 `MB_E-P-4` 车机上复测**「按主页键回桌面 → 再点 CarPlay 重进」的完整链路。
 ## 2026-12-05：大众 ID MEB（VW3161 / Volkswagen）32B MFi 首帧导致 iAP2 停 ACK（#230）
 
 - **来源：** [issue #230](https://github.com/wangxso/mcarplay/issues/230) 的脱敏诊断与车主后续实车日志。手机

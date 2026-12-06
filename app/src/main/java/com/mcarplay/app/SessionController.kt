@@ -3825,6 +3825,8 @@ object SessionController {
                             }
                         }
 
+                    override fun suspendScreen(): Boolean = streamPipeline.suspendScreenOrNull()?.invoke() == true
+
                     override fun reprime() {
                         videoSender?.reprimeOnNextKeyFrame()
                     }
