@@ -1,5 +1,6 @@
 package com.mcarplay.app.net
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -31,5 +32,29 @@ class WifiJoinHoldTest {
         assertFalse(WifiCarPlayConnector.shouldKeepWaiting(now = 5_000, deadline = 5_000, holdDeadline = 40_000, userChoicePending = false))
         assertTrue(WifiCarPlayConnector.shouldKeepWaiting(now = 12_000, deadline = 5_000, holdDeadline = 40_000, userChoicePending = true))
         assertFalse(WifiCarPlayConnector.shouldKeepWaiting(now = 40_000, deadline = 5_000, holdDeadline = 40_000, userChoicePending = true))
+    }
+
+    @Test
+    fun computeSpecifierWindowsPlansFirstWindowSettleDelayAndSecondWindow() {
+        assertEquals(
+            WifiCarPlayConnector.SpecifierWindows(firstWindowMs = 8_000L, secondWindowMs = 20_000L, settleDelayMs = 400L),
+            WifiCarPlayConnector.computeSpecifierWindows(40_000L),
+        )
+        assertEquals(
+            WifiCarPlayConnector.SpecifierWindows(firstWindowMs = 8_000L, secondWindowMs = 20_000L, settleDelayMs = 400L),
+            WifiCarPlayConnector.computeSpecifierWindows(120_000L),
+        )
+        assertEquals(
+            WifiCarPlayConnector.SpecifierWindows(firstWindowMs = 5_000L, secondWindowMs = 0L, settleDelayMs = 0L),
+            WifiCarPlayConnector.computeSpecifierWindows(5_000L),
+        )
+        assertEquals(
+            WifiCarPlayConnector.SpecifierWindows(firstWindowMs = 8_000L, secondWindowMs = 200L, settleDelayMs = 0L),
+            WifiCarPlayConnector.computeSpecifierWindows(8_200L),
+        )
+        assertEquals(
+            WifiCarPlayConnector.SpecifierWindows(firstWindowMs = 8_000L, secondWindowMs = 600L, settleDelayMs = 400L),
+            WifiCarPlayConnector.computeSpecifierWindows(9_000L),
+        )
     }
 }

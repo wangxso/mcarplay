@@ -14,9 +14,11 @@ import androidx.annotation.WorkerThread
 import com.mcarplay.app.net.CarWifiLink.JoinResult
 import com.mcarplay.app.net.CarWifiLink.SystemWifiState
 import com.mcarplay.app.util.Bg
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -57,30 +59,36 @@ internal class WifiCarPlayConnector(
 
     override val currentNetwork: Network? get() = binding.current()
 
+    private fun isWifiNetwork(network: Network): Boolean =
+        runCatching {
+            connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }.getOrDefault(false)
+
     /** 已核验 SSID 对应的 Network 句柄；只接受绑定网络或系统 active Wi-Fi。 */
-    override fun currentWifiNetwork(): Network? {
-        fun isWifi(network: Network): Boolean =
-            runCatching {
-                connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            }.getOrDefault(false)
-        return chooseWifiNetworkTarget(binding.current(), connectivityManager.activeNetwork, ::isWifi)
-    }
+    override fun currentWifiNetwork(): Network? =
+        chooseWifiNetworkTarget(binding.current(), connectivityManager.activeNetwork, ::isWifiNetwork)
 
     /**
-     * Reads the system default Wi-Fi independently from any process binding. The active
-     * network is the system default even after bindProcessToNetwork, while the process
-     * binding is exposed separately by boundNetworkForProcess.
+     * Reads system Wi-Fi state independently from any process-private binding.
+     * Inspects all non-bound `TRANSPORT_WIFI` networks rather than only `activeNetwork`,
+     * because an unvalidated car hotspot often leaves `CELLULAR` as `activeNetwork`.
      */
     override fun systemActiveWifiState(ssid: String): SystemWifiState {
-        val target = connectivityManager.activeNetwork ?: return SystemWifiState.NONE
-        val capabilities =
-            runCatching { connectivityManager.getNetworkCapabilities(target) }.getOrNull()
-                ?: return SystemWifiState.UNKNOWN
-        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return SystemWifiState.NONE
+        val targets =
+            runCatching {
+                systemWifiNetworks(
+                    bound = binding.current(),
+                    active = connectivityManager.activeNetwork,
+                    all = connectivityManager.allNetworks.toList(),
+                    isWifi = ::isWifiNetwork,
+                )
+            }.getOrElse { return SystemWifiState.UNKNOWN }
+        if (targets.isEmpty()) return SystemWifiState.NONE
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             return SystemWifiState.UNKNOWN
         }
-        val result = AtomicReference<String?>(null)
+        val targetSet = targets.toSet()
+        val observed = ConcurrentHashMap<Network, String>()
         val latch = CountDownLatch(1)
         val observer =
             object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
@@ -88,9 +96,12 @@ internal class WifiCarPlayConnector(
                     network: Network,
                     capabilities: NetworkCapabilities,
                 ) {
-                    if (network != target) return
+                    if (network !in targetSet) return
                     val actual = WifiIdentity.normalizeSsid((capabilities.transportInfo as? WifiInfo)?.ssid) ?: return
-                    if (result.compareAndSet(null, actual)) latch.countDown()
+                    observed[network] = actual
+                    if (WifiIdentity.matches(ssid, actual) || observed.size >= targetSet.size) {
+                        latch.countDown()
+                    }
                 }
             }
         val request =
@@ -102,8 +113,12 @@ internal class WifiCarPlayConnector(
         return try {
             connectivityManager.registerNetworkCallback(request, observer)
             latch.await(1_000, TimeUnit.MILLISECONDS)
-            val actual = result.get() ?: return SystemWifiState.UNKNOWN
-            if (WifiIdentity.matches(ssid, actual)) SystemWifiState.TARGET else SystemWifiState.OTHER
+            classifySystemWifiState(
+                targetSsid = ssid,
+                systemWifiCount = targetSet.size,
+                hasLocationPermission = true,
+                observedSsids = observed.values,
+            )
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             SystemWifiState.UNKNOWN
@@ -228,16 +243,12 @@ internal class WifiCarPlayConnector(
     override fun currentWifiSsid(): String? {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null
 
-        fun isWifi(network: Network): Boolean =
-            runCatching {
-                connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            }.getOrDefault(false)
         // 明确选择：优先本进程绑定的车机网络；未绑定（或绑定的网络已不在）时只接受系统 active Wi-Fi。
         // 不能取“任一 Wi-Fi 回调的第一个结果”——手机热点、P2P 与车机热点并存时会选错。
         // 已失效的绑定网络不会再有回调，选它只会白等满 1 s 的 latch。
         // minSdk 31：同步 getNetworkCapabilities 的 SSID 恒被脱敏，只能走下方带定位信息的回调。
         val target =
-            chooseWifiNetworkTarget(binding.current(), connectivityManager.activeNetwork, ::isWifi)
+            chooseWifiNetworkTarget(binding.current(), connectivityManager.activeNetwork, ::isWifiNetwork)
                 ?: return null
         val result = AtomicReference<String?>(null)
         val latch = CountDownLatch(1)
@@ -360,10 +371,10 @@ internal class WifiCarPlayConnector(
         // 也无法激活）——从 0x5703 起算的入网预算只有 ~9-14s。 specifier 挂起形态下
         // （「系统已保存该 SSID + 部分 ROM（Android 16/小米实测）」或 forget→request
         // 紧邻操作，请求**永久 pending** 零回调）各阶段的预算：
-        //  ① 首窗 5s（正常入网实测 0.03~3s；5s 零回调即挂起特征）；
+        //  ① 首窗 8s（实测 5GHz 161 信道正常入网可达 3.85~4.95s，8s 避免腰斩正常关联/DHCP）；
         //  ② 快速探测（quickFallback：系统已自己连上该 SSID 则直接绑定，≤3s）；
-        //  ③ 重发 specifier（实测挂起后 release→重发 1.6s 即入网——**被验证有效的
-        //     恢复手段，必须紧跟探测**），20s 窗；
+        //  ③ 撤回间隔 400ms 后重发 specifier（实测挂起后 release→重发 1.6s 即入网——**被验证
+        //     有效的恢复手段，必须紧跟探测**，避免同毫秒拆建触发 WifiNetworkFactory 竞态），20s 窗；
         //  ④ 深度兜底（deepFallback：connect-network 直连，10s 量级）——本轮窗口必然
         //     已过，价值是让手机先挂上热点，下一轮（车机 0.17s 即重连 BT）走「已连着」近路。
         // 旧 20s 首窗的教训：第 1 轮首窗没走完车机就拆链（15.2s），排在首窗**之后**的
@@ -371,14 +382,24 @@ internal class WifiCarPlayConnector(
         // 系统选择框正在等用户时不按首窗撤回：挂起形态没有选择框，重发才有意义；框在屏
         // 时重发只会撤掉用户正在看的框（提示「该应用已取消选择设备的请求」）再弹一次，
         // 2026-10-27 小米实测。此时首窗延长到用户选择或关闭框，最长 timeoutMillis。
-        val firstWindowMs = minOf(timeoutMillis, 5_000L)
-        val secondWindowMs = minOf(timeoutMillis - firstWindowMs, 20_000L).coerceAtLeast(0)
+        val joinStartedAt = SystemClock.uptimeMillis()
+        val windows = computeSpecifierWindows(timeoutMillis)
         val unavailable = AtomicBoolean(false)
         var network =
-            requestAndAwait(ssid, request, firstWindowMs, isCancelled, unavailable, userChoicePending, timeoutMillis, awaitLatch)
+            requestAndAwait(
+                ssid = ssid,
+                request = request,
+                timeoutMillis = windows.firstWindowMs,
+                isCancelled = isCancelled,
+                unavailable = unavailable,
+                windowLabel = "首窗",
+                userChoicePending = userChoicePending,
+                holdLimitMillis = timeoutMillis,
+                awaitLatch = awaitLatch,
+            )
         // 系统明确拒绝（onUnavailable：用户拒了授权框/热点不在范围）后重发无意义，
         // 只会再拒一次——与挂起（零回调）必须区分开。
-        if (network == null && !isCancelled() && !unavailable.get() && secondWindowMs > 0) {
+        if (network == null && !isCancelled() && !unavailable.get() && windows.secondWindowMs > 0) {
             release()
             if (!isCancelled()) {
                 // 快速兜底成功 = 已绑定到车机热点（系统自动重连的场景），直接返回；
@@ -390,8 +411,27 @@ internal class WifiCarPlayConnector(
                 }
             }
             if (!isCancelled()) {
-                log("WiFi: 首窗 ${firstWindowMs / 1000}s 零回调——specifier 可能挂起，重发网络请求（实测重发 1.6s 可入网）")
-                network = requestAndAwait(ssid, request, secondWindowMs, isCancelled, unavailable, awaitLatch = awaitLatch)
+                if (windows.settleDelayMs > 0L) {
+                    log("WiFi: 首窗 ${windows.firstWindowMs / 1000}s 零回调——specifier 可能挂起，${windows.settleDelayMs}ms 后重发网络请求")
+                } else {
+                    log("WiFi: 首窗 ${windows.firstWindowMs / 1000}s 零回调——specifier 可能挂起，重发网络请求")
+                }
+                if (awaitResendSettle(windows.settleDelayMs, isCancelled, awaitLatch)) {
+                    val remainingTotalMs =
+                        (timeoutMillis - (SystemClock.uptimeMillis() - joinStartedAt)).coerceAtLeast(windows.secondWindowMs)
+                    network =
+                        requestAndAwait(
+                            ssid = ssid,
+                            request = request,
+                            timeoutMillis = windows.secondWindowMs,
+                            isCancelled = isCancelled,
+                            unavailable = unavailable,
+                            windowLabel = "重发窗",
+                            userChoicePending = userChoicePending,
+                            holdLimitMillis = remainingTotalMs,
+                            awaitLatch = awaitLatch,
+                        )
+                }
             }
             if (network == null && !isCancelled() && !unavailable.get()) {
                 release()
@@ -404,7 +444,7 @@ internal class WifiCarPlayConnector(
             }
         }
         if (network == null) {
-            log("WiFi: 等待加入 \"$ssid\" 失败（首窗 ${firstWindowMs / 1000}s + 重发窗 ${secondWindowMs / 1000}s + 两级兜底）")
+            log("WiFi: 等待加入 \"$ssid\" 失败（首窗 ${windows.firstWindowMs / 1000}s + 重发窗 ${windows.secondWindowMs / 1000}s + 两级兜底）")
             release()
             return JoinResult.Unavailable
         }
@@ -418,12 +458,16 @@ internal class WifiCarPlayConnector(
         timeoutMillis: Long,
         isCancelled: () -> Boolean,
         unavailable: AtomicBoolean,
+        windowLabel: String = "首窗",
         userChoicePending: ((Long) -> Boolean)? = null,
         holdLimitMillis: Long = timeoutMillis,
         awaitLatch: (CountDownLatch, Long) -> Boolean = { latch, ms -> latch.await(ms, TimeUnit.MILLISECONDS) },
     ): Network? {
         val latch = CountDownLatch(1)
         val result = AtomicReference<Network?>(null)
+        val requestedAtMs = AtomicLong(SystemClock.uptimeMillis())
+
+        fun elapsedMs(): Long = (SystemClock.uptimeMillis() - requestedAtMs.get()).coerceAtLeast(0L)
         val newCallback =
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
@@ -436,14 +480,14 @@ internal class WifiCarPlayConnector(
                         return
                     }
                     result.set(network)
-                    log("WiFi: 已加入应用专属网络 \"$ssid\"（$network bindProcessToNetwork=true）——不影响其它应用联网")
+                    log("WiFi: 已加入应用专属网络 \"$ssid\"（$network bindProcessToNetwork=true $windowLabel+${elapsedMs()}ms）——不影响其它应用联网")
                     latch.countDown()
                 }
 
                 override fun onUnavailable() {
                     if (!binding.isCurrent(this)) return
                     unavailable.set(true)
-                    log("WiFi: 系统未允许加入 \"$ssid\"（用户拒绝或热点不在范围内）")
+                    log("WiFi: 系统未允许加入 \"$ssid\"（$windowLabel+${elapsedMs()}ms，用户拒绝或热点不在范围内）")
                     latch.countDown()
                 }
 
@@ -460,6 +504,7 @@ internal class WifiCarPlayConnector(
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
         val requestedAt = SystemClock.uptimeMillis()
+        requestedAtMs.set(requestedAt)
         val accepted =
             try {
                 connectivityManager.requestNetwork(request, newCallback)
@@ -697,13 +742,86 @@ internal class WifiCarPlayConnector(
         }
     }
 
+    private fun awaitResendSettle(
+        settleDelayMs: Long,
+        isCancelled: () -> Boolean,
+        awaitLatch: (CountDownLatch, Long) -> Boolean,
+    ): Boolean {
+        if (settleDelayMs <= 0L) return !isCancelled()
+        val deadline = SystemClock.uptimeMillis() + settleDelayMs
+        val settleLatch = CountDownLatch(1)
+        while (!isCancelled()) {
+            val remaining = deadline - SystemClock.uptimeMillis()
+            if (remaining <= 0L) return true
+            try {
+                awaitLatch(settleLatch, minOf(remaining, 200L))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return false
+    }
+
+    internal data class SpecifierWindows(
+        val firstWindowMs: Long,
+        val secondWindowMs: Long,
+        val settleDelayMs: Long,
+    )
+
     companion object {
+        internal const val SPECIFIER_FIRST_WINDOW_MS = 8_000L
+        internal const val SPECIFIER_SECOND_WINDOW_MS = 20_000L
+        internal const val SPECIFIER_RESEND_SETTLE_MS = 400L
+
+        /** 计算 specifier 首窗、撤回间隔与重发窗预算。 */
+        internal fun computeSpecifierWindows(timeoutMillis: Long): SpecifierWindows {
+            val first = minOf(timeoutMillis, SPECIFIER_FIRST_WINDOW_MS).coerceAtLeast(0L)
+            val remainingAfterFirst = (timeoutMillis - first).coerceAtLeast(0L)
+            val settle = if (remainingAfterFirst > SPECIFIER_RESEND_SETTLE_MS) SPECIFIER_RESEND_SETTLE_MS else 0L
+            val second = minOf((remainingAfterFirst - settle).coerceAtLeast(0L), SPECIFIER_SECOND_WINDOW_MS)
+            return SpecifierWindows(first, second, settle)
+        }
+
         /** 仍在的绑定 Wi-Fi 优先；否则使用 active Wi-Fi，绝不从多个 Wi-Fi 回调里任取第一个。 */
         internal fun <T> chooseWifiNetworkTarget(
             bound: T?,
             active: T?,
             isWifi: (T) -> Boolean,
         ): T? = bound?.takeIf(isWifi) ?: active?.takeIf(isWifi)
+
+        /** 收集除本进程绑定 [bound] 之外的系统 Wi-Fi 网络（优先 [active]，按出现顺序去重）。 */
+        internal fun <T> systemWifiNetworks(
+            bound: T?,
+            active: T?,
+            all: List<T>,
+            isWifi: (T) -> Boolean,
+        ): List<T> {
+            val result = ArrayList<T>()
+
+            fun addIfSystemWifi(network: T?) {
+                if (network != null && network != bound && network !in result && isWifi(network)) {
+                    result += network
+                }
+            }
+            addIfSystemWifi(active)
+            all.forEach(::addIfSystemWifi)
+            return result
+        }
+
+        /** 根据已观察到的系统 Wi-Fi 数量、定位权限及可读 SSID 归类系统 Wi-Fi 状态。 */
+        internal fun classifySystemWifiState(
+            targetSsid: String,
+            systemWifiCount: Int,
+            hasLocationPermission: Boolean,
+            observedSsids: Collection<String?>,
+        ): SystemWifiState {
+            if (systemWifiCount <= 0) return SystemWifiState.NONE
+            if (!hasLocationPermission) return SystemWifiState.UNKNOWN
+            val normalized = observedSsids.mapNotNull { WifiIdentity.normalizeSsid(it) }
+            if (normalized.any { WifiIdentity.matches(targetSsid, it) }) return SystemWifiState.TARGET
+            return if (normalized.size >= systemWifiCount) SystemWifiState.OTHER else SystemWifiState.UNKNOWN
+        }
 
         /** 窗口内继续等；窗口已过但选择框仍在等用户时，等到 [holdDeadline]。 */
         internal fun shouldKeepWaiting(

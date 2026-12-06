@@ -74,4 +74,17 @@ class HotspotDialogDismissTest {
             activity.contains("dialogRequestIds[spec.requestId] = dialog"),
         )
     }
+
+    @Test
+    fun dialogSinkDetachesWhenMainActivityStopsAndChecksStartedState() {
+        val activity = SourceTree.mainKotlinFiles.getValue("MainActivity.kt").readText()
+        val onStartBody = activity.substringAfter("override fun onStart()").substringBefore("override fun onResume()")
+        val onStopBody = activity.substringAfter("override fun onStop()").substringBefore("override fun onDestroy()")
+        assertTrue("MainActivity 必须在 onStart 注册 dialogSink", onStartBody.contains("SessionController.dialogSink = dialogSinkRef"))
+        assertTrue("MainActivity 必须在 onStop 解绑 dialogSink，避免后台自动重连卡死", onStopBody.contains("SessionController.dialogSink = null"))
+        assertTrue(
+            "dialogSinkRef 必须校验 Lifecycle.State.STARTED 才展示弹窗",
+            activity.contains("Lifecycle.State.STARTED"),
+        )
+    }
 }

@@ -380,8 +380,11 @@ It contains no SSID, BSSID, IP or device ID. `matches=unknown` means the default
 route cannot be confidently identified (for example redacted Wi-Fi identity or a VPN).
 Validation may change after this snapshot; the connected homepage refreshes advisory notices
 while visible. In phone mode, `NETWORK: phone-private-join-failed systemOnCar=true`
-means the private join failed and the system was observed on the car hotspot; it
-does not establish that the system connection caused the failure. The application
+means the private join failed and the system was observed on the car hotspot;
+`NETWORK: phone-private-join-failed systemOnCar=unknown systemWifiPresent=true`
+means the private join failed while another system Wi-Fi network was present whose
+SSID could not be confirmed (for example without location permission); neither
+establishes that the system connection caused the failure. The application
 does not forget saved Wi-Fi or adopt that system connection from this failure prompt.
 Bluetooth may close normally after the network iAP session takes over (WinPlay
 1.2.4 does this). An ACL disconnect must not stop a running Wi-Fi video sender.

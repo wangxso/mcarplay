@@ -1041,6 +1041,23 @@ class CarWifiJoinerTest {
     }
 
     @Test
+    fun unknownSystemWifiPresenceLogsDiagnosticMarkerInPhoneMode() {
+        val wifi = wifiConfig()
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.UNKNOWN
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Unavailable
+        h.dialogAnswers.addLast(null)
+
+        var joined = true
+        h.joiner.autoJoinCarWifi(wifi, onResult = { joined = it })
+
+        assertFalse(joined)
+        assertTrue(h.logs.contains("NETWORK: phone-private-join-failed systemOnCar=unknown systemWifiPresent=true"))
+        assertFalse(h.logs.contains("NETWORK: phone-private-join-failed systemOnCar=true"))
+    }
+
+    @Test
     fun j12_specifierDeepFallbackSavedNetworkThreeStateRegistration() {
         val wifi = wifiConfig()
 

@@ -31,4 +31,77 @@ class WifiNetworkSelectionTest {
         )
         assertNull(WifiCarPlayConnector.chooseWifiNetworkTarget("gone:car", null) { it.startsWith("wifi:") })
     }
+
+    @Test
+    fun systemWifiNetworksIncludeUnvalidatedCarWifiWhileCellularIsActive() {
+        assertEquals(
+            listOf("wifi:car"),
+            WifiCarPlayConnector.systemWifiNetworks(
+                bound = null,
+                active = "cell:5g",
+                all = listOf("cell:5g", "wifi:car"),
+            ) { it.startsWith("wifi:") },
+        )
+    }
+
+    @Test
+    fun systemWifiNetworksExcludeProcessBoundNetworkAndDeduplicateActive() {
+        assertEquals(
+            listOf("wifi:home", "wifi:car"),
+            WifiCarPlayConnector.systemWifiNetworks(
+                bound = "wifi:bound",
+                active = "wifi:home",
+                all = listOf("wifi:bound", "wifi:home", "wifi:car", "cell:5g"),
+            ) { it.startsWith("wifi:") },
+        )
+    }
+
+    @Test
+    fun classifySystemWifiStateHandlesEmptyPermissionTargetOtherAndPartialObservations() {
+        assertEquals(
+            CarWifiLink.SystemWifiState.NONE,
+            WifiCarPlayConnector.classifySystemWifiState(
+                "CarAP",
+                systemWifiCount = 0,
+                hasLocationPermission = false,
+                observedSsids = emptyList(),
+            ),
+        )
+        assertEquals(
+            CarWifiLink.SystemWifiState.UNKNOWN,
+            WifiCarPlayConnector.classifySystemWifiState(
+                "CarAP",
+                systemWifiCount = 1,
+                hasLocationPermission = false,
+                observedSsids = emptyList(),
+            ),
+        )
+        assertEquals(
+            CarWifiLink.SystemWifiState.TARGET,
+            WifiCarPlayConnector.classifySystemWifiState(
+                "CarAP",
+                systemWifiCount = 2,
+                hasLocationPermission = true,
+                observedSsids = listOf("\"HomeWiFi\"", "\"CarAP\""),
+            ),
+        )
+        assertEquals(
+            CarWifiLink.SystemWifiState.OTHER,
+            WifiCarPlayConnector.classifySystemWifiState(
+                "CarAP",
+                systemWifiCount = 2,
+                hasLocationPermission = true,
+                observedSsids = listOf("\"HomeWiFi\"", "\"OfficeWiFi\""),
+            ),
+        )
+        assertEquals(
+            CarWifiLink.SystemWifiState.UNKNOWN,
+            WifiCarPlayConnector.classifySystemWifiState(
+                "CarAP",
+                systemWifiCount = 2,
+                hasLocationPermission = true,
+                observedSsids = listOf("\"HomeWiFi\""),
+            ),
+        )
+    }
 }

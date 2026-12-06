@@ -231,6 +231,49 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { ssidInput.setText(ssid) }
     }
 
+    /** 仅在前台可见（STARTED）时接管确认弹窗；后台或锁屏状态下立刻回调 null 避免拖死后台连接线程。 */
+    private val dialogSinkRef: (SessionController.DialogSpec, (Boolean?) -> Unit) -> Unit = { spec, onChoice ->
+        runOnUiThread {
+            if (isFinishing ||
+                isDestroyed ||
+                !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+            ) {
+                onChoice(null)
+                return@runOnUiThread
+            }
+            var answered = false
+            // 取消（返回键/点外部/被 cancelConnecting 联动关闭）= null，流程据此中止。
+            // 弹窗只返回选择；是否打开 WLAN 设置由调用方决定，避免「继续等待」被误解成跳转。
+            val dialog =
+                DarkMessageDialog.show(
+                    activity = this,
+                    title = spec.title,
+                    message = spec.message,
+                    actions =
+                        listOf(
+                            DarkMessageDialog.Action(spec.negative) {
+                                answered = true
+                                onChoice(false)
+                            },
+                            DarkMessageDialog.Action(
+                                spec.positive,
+                                DarkMessageDialog.Emphasis.PRIMARY,
+                            ) {
+                                answered = true
+                                onChoice(true)
+                            },
+                        ),
+                    onCancel = { if (!answered) onChoice(null) },
+                )
+            wifiJoinDialog = dialog
+            dialogRequestIds[spec.requestId] = dialog
+            dialog.setOnDismissListener {
+                dialogRequestIds.remove(spec.requestId)
+                if (wifiJoinDialog === dialog) wifiJoinDialog = null
+            }
+        }
+    }
+
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             log("BLUETOOTH_CONNECT 授权: $granted")
@@ -1035,47 +1078,8 @@ class MainActivity : AppCompatActivity() {
         SessionController.logListener = logListener
         // 连接流程的重要提示（WiFi 未开启/热点加入限制等）以 Snackbar 长显
         SessionController.uiHintSink = uiHintSinkRef
-        // 加入热点确认弹窗：继续自动加入 / 打开 WLAN 设置手动连。
-        // 取消连接时 cancel() 联动关闭（触发 onChoice(null) → 流程检查取消标志中止）。
         // 流程侧提前退出（蓝牙链路断开等）也会按 requestId 关闭它，免得留下无人消费的确认框。
-        SessionController.dialogSink = { spec, onChoice ->
-            runOnUiThread {
-                if (isFinishing || isDestroyed) {
-                    onChoice(null)
-                    return@runOnUiThread
-                }
-                var answered = false
-                // 取消（返回键/点外部/被 cancelConnecting 联动关闭）= null，流程据此中止。
-                // 弹窗只返回选择；是否打开 WLAN 设置由调用方决定，避免「继续等待」被误解成跳转。
-                val dialog =
-                    DarkMessageDialog.show(
-                        activity = this,
-                        title = spec.title,
-                        message = spec.message,
-                        actions =
-                            listOf(
-                                DarkMessageDialog.Action(spec.negative) {
-                                    answered = true
-                                    onChoice(false)
-                                },
-                                DarkMessageDialog.Action(
-                                    spec.positive,
-                                    DarkMessageDialog.Emphasis.PRIMARY,
-                                ) {
-                                    answered = true
-                                    onChoice(true)
-                                },
-                            ),
-                        onCancel = { if (!answered) onChoice(null) },
-                    )
-                wifiJoinDialog = dialog
-                dialogRequestIds[spec.requestId] = dialog
-                dialog.setOnDismissListener {
-                    dialogRequestIds.remove(spec.requestId)
-                    if (wifiJoinDialog === dialog) wifiJoinDialog = null
-                }
-            }
-        }
+        // dialogSink 只在 onStart..onStop 前台可见期间注册，避免后台/锁屏自动连接弹窗死等。
         SessionController.dialogDismissSink = { requestId ->
             runOnUiThread { dialogRequestIds.remove(requestId)?.cancel() }
         }
@@ -2393,6 +2397,11 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    override fun onStart() {
+        super.onStart()
+        SessionController.dialogSink = dialogSinkRef
+    }
+
     override fun onResume() {
         super.onResume()
         updateWiredConnectEntry()
@@ -2518,6 +2527,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (SessionController.dialogSink === dialogSinkRef) SessionController.dialogSink = null
         SessionController.onMainUiStopped()
     }
 
@@ -2539,7 +2549,7 @@ class MainActivity : AppCompatActivity() {
         // 显式断开请用「断开连接」按钮（任意实例都能断到真管线）。
         if (SessionController.logListener === logListener) SessionController.logListener = null
         if (SessionController.uiHintSink === uiHintSinkRef) SessionController.uiHintSink = null
-        SessionController.dialogSink = null
+        if (SessionController.dialogSink === dialogSinkRef) SessionController.dialogSink = null
         SessionController.dialogDismissSink = null
         dialogRequestIds.clear()
         if (SessionController.ssidSink === ssidSink) SessionController.ssidSink = null
