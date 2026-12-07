@@ -114,10 +114,20 @@ object Iap2Csm {
         value: Int,
     ): ByteArray = param(id, byteArrayOf(value.toByte()))
 
+    fun bool(
+        id: Int,
+        value: Boolean,
+    ): ByteArray = u8(id, if (value) 1 else 0)
+
     fun u16(
         id: Int,
         value: Int,
     ): ByteArray = param(id, byteArrayOf((value ushr 8).toByte(), value.toByte()))
+
+    fun s16(
+        id: Int,
+        value: Short,
+    ): ByteArray = u16(id, value.toInt() and 0xFFFF)
 
     fun u32(
         id: Int,
@@ -133,6 +143,17 @@ object Iap2Csm {
             ),
         )
 
+    fun u64(
+        id: Int,
+        value: ULong,
+    ): ByteArray =
+        param(
+            id,
+            ByteArray(8) { index ->
+                ((value shr ((7 - index) * 8)) and 0xFFu).toByte()
+            },
+        )
+
     fun string(
         id: Int,
         value: String,
@@ -141,6 +162,11 @@ object Iap2Csm {
         require(nul !in value) { "NUL-terminated string must not contain U+0000" }
         return param(id, value.encodeToByteArray() + byteArrayOf(0))
     }
+
+    fun safeString(
+        id: Int,
+        value: String,
+    ): ByteArray = string(id, value.replace("\u0000", ""))
 
     fun u16List(
         id: Int,
@@ -163,12 +189,35 @@ object Iap2Csm {
         return param(id, output.toByteArray())
     }
 
+    fun group(
+        id: Int,
+        children: List<ByteArray>,
+    ): ByteArray {
+        val output = ByteArrayOutputStream()
+        children.forEach(output::write)
+        return param(id, output.toByteArray())
+    }
+
     fun parseParams(body: ByteArray): List<Param> {
         val params = ArrayList<Param>()
         var offset = 0
         while (offset + 4 <= body.size) {
             val length = readU16(body, offset)
             if (length < 4 || offset + length > body.size) break
+            params += Param(readU16(body, offset + 2), body.copyOfRange(offset + 4, offset + length))
+            offset += length
+        }
+        return params
+    }
+
+    /** Strict TLV parser: returns null if any trailing bytes or parameter length is malformed. */
+    fun parseParamsStrict(body: ByteArray): List<Param>? {
+        val params = ArrayList<Param>()
+        var offset = 0
+        while (offset < body.size) {
+            if (offset + 4 > body.size) return null
+            val length = readU16(body, offset)
+            if (length < 4 || offset + length > body.size) return null
             params += Param(readU16(body, offset + 2), body.copyOfRange(offset + 4, offset + length))
             offset += length
         }
@@ -196,6 +245,39 @@ fun Iap2Csm.Param.asString(): String? =
     } else {
         null
     }
+
+fun Iap2Csm.Param.asU8(): Int? = if (value.size == 1) value[0].toInt() and 0xFF else null
+
+fun Iap2Csm.Param.asBool(): Boolean? =
+    when {
+        value.size != 1 -> null
+        value[0] == 0.toByte() -> false
+        value[0] == 1.toByte() -> true
+        else -> null
+    }
+
+fun Iap2Csm.Param.asU16(): Int? = if (value.size == 2) ((value[0].toInt() and 0xFF) shl 8) or (value[1].toInt() and 0xFF) else null
+
+fun Iap2Csm.Param.asS16(): Short? = asU16()?.toShort()
+
+fun Iap2Csm.Param.asU32(): Long? =
+    if (value.size == 4) {
+        ((value[0].toLong() and 0xFFL) shl 24) or
+            ((value[1].toLong() and 0xFFL) shl 16) or
+            ((value[2].toLong() and 0xFFL) shl 8) or
+            (value[3].toLong() and 0xFFL)
+    } else {
+        null
+    }
+
+fun Iap2Csm.Param.asU64(): ULong? {
+    if (value.size != 8) return null
+    var result = 0uL
+    for (byte in value) {
+        result = (result shl 8) or (byte.toUByte().toULong())
+    }
+    return result
+}
 
 fun Iap2Csm.Param.asU16List(): List<Int> {
     require(value.size % 2 == 0) { "u16[] payload has odd length" }

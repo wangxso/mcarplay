@@ -1,10 +1,27 @@
 package com.mcarplay.app.airplay
 
+import com.mcarplay.app.iap2.DistanceUnits
+import com.mcarplay.app.iap2.FileTransferSender
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
+import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2Notifications
+import com.mcarplay.app.iap2.LaneGuidance
+import com.mcarplay.app.iap2.LaneGuidanceLane
+import com.mcarplay.app.iap2.LaneStatus
+import com.mcarplay.app.iap2.Maneuver
+import com.mcarplay.app.iap2.ManeuverType
 import com.mcarplay.app.iap2.MfiLengthMemory
+import com.mcarplay.app.iap2.NowPlayingCodec
+import com.mcarplay.app.iap2.NowPlayingMediaItem
+import com.mcarplay.app.iap2.NowPlayingPlayback
+import com.mcarplay.app.iap2.NowPlayingState
+import com.mcarplay.app.iap2.PlaybackStatus
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.iap2.RouteGuidance
+import com.mcarplay.app.iap2.RouteGuidanceCodec
+import com.mcarplay.app.iap2.RouteGuidanceStateCode
+import com.mcarplay.app.iap2.asU16
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -378,6 +395,47 @@ class VirtualIap2LinkTest {
     }
 
     @Test
+    fun mib3MalformedNowPlayingSubscriptionStillGetsIdleFallback() {
+        val h = Harness()
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        h.carSends(0x1D01, Iap2Csm.string(0, "MalformedSub"))
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+
+        assertEquals(listOf(Iap2MessageIds.NOW_PLAYING_UPDATE), h.carSends(0x5000, byteArrayOf(0x00, 0x05)))
+        assertEquals(
+            VirtualIap2Link.MIB3_NOW_PLAYING_UPDATE_IDLE.toList(),
+            h.lastRawFrameOf(Iap2MessageIds.NOW_PLAYING_UPDATE)!!.toList(),
+        )
+    }
+
+    @Test
+    fun mib3MediaOnlySubscriptionWithoutSnapshotStillGetsIdleFallback() {
+        val h = Harness()
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        h.carSends(0x1D01, Iap2Csm.string(0, "MediaOnlySub"))
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+
+        val body =
+            Iap2Csm.group(
+                NowPlayingCodec.GROUP_MEDIA_ITEM,
+                Iap2Csm.param(NowPlayingCodec.MEDIA_TITLE, ByteArray(0)),
+            )
+        assertEquals(listOf(Iap2MessageIds.NOW_PLAYING_UPDATE), h.carSends(0x5000, body))
+        assertEquals(
+            VirtualIap2Link.MIB3_NOW_PLAYING_UPDATE_IDLE.toList(),
+            h.lastRawFrameOf(Iap2MessageIds.NOW_PLAYING_UPDATE)!!.toList(),
+        )
+    }
+
+    @Test
     fun tunnelMfiUsesRememberedLengthPerCar() {
         // 与其它测试不同身份，避免进程内记忆串扰
         val identity = "MemCar MemModel MemMfr tunnel"
@@ -550,6 +608,299 @@ class VirtualIap2LinkTest {
         val body = byteArrayOf(0x00, 0x05, 0x00, 0x00, 0x08)
         val report = VirtualIap2Link.hidReportFromParams(Iap2Csm.parseParams(body))
         assertEquals(listOf<Byte>(0x08), report?.toList())
+    }
+
+    @Test
+    fun nowPlayingMetadataArtworkFileTransferAndSeekWorkEndToEnd() {
+        val h = Harness()
+        val seeks = ArrayList<Long>()
+        val ftFromPhone = ArrayList<ByteArray>()
+        h.link.onNowPlayingSeek = { seeks += it }
+        h.car.onFileTransferData = { ftFromPhone += it }
+
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        h.carSends(0x1D01, Iap2Csm.string(0, "Audi_MMI") + Iap2Csm.string(1, "MIB3"))
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+
+        val jpeg =
+            byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22, 0x33, 0x44, 0xFF.toByte(), 0xD9.toByte())
+        h.link.updateNowPlaying(
+            NowPlayingState(
+                media = NowPlayingMediaItem(persistentId = 1uL, title = "Song 1", artist = "Artist 1"),
+                playback = NowPlayingPlayback(status = PlaybackStatus.PLAYING, elapsedMs = 2_000u, canSetElapsedTime = true),
+            ),
+            artworkJpeg = jpeg,
+            artworkKey = "art-1",
+        )
+        h.linkToCar()
+
+        val subBody =
+            Iap2Csm.group(
+                NowPlayingCodec.GROUP_MEDIA_ITEM,
+                Iap2Csm.param(NowPlayingCodec.MEDIA_TITLE, ByteArray(0)),
+                Iap2Csm.param(NowPlayingCodec.MEDIA_ARTIST, ByteArray(0)),
+                Iap2Csm.param(NowPlayingCodec.MEDIA_ARTWORK_TRANSFER_ID, ByteArray(0)),
+            ) +
+                Iap2Csm.group(
+                    NowPlayingCodec.GROUP_PLAYBACK,
+                    Iap2Csm.param(NowPlayingCodec.PLAYBACK_STATUS, ByteArray(0)),
+                    Iap2Csm.param(NowPlayingCodec.PLAYBACK_ELAPSED_MS, ByteArray(0)),
+                    Iap2Csm.param(NowPlayingCodec.PLAYBACK_CAN_SET_ELAPSED_TIME, ByteArray(0)),
+                )
+        assertEquals(listOf(Iap2MessageIds.NOW_PLAYING_UPDATE), h.carSends(Iap2MessageIds.START_NOW_PLAYING_UPDATES, subBody))
+
+        // Phone sent SETUP datagram over File Transfer session
+        assertEquals(1, ftFromPhone.size)
+        val tid = ftFromPhone.single()[0]
+        assertEquals(FileTransferSender.CMD_SETUP, ftFromPhone.single()[1].toInt() and 0xFF)
+
+        // Car requests START -> phone sends JPEG DATA -> car responds SUCCESS
+        assertTrue(h.car.sendFileTransfer(byteArrayOf(tid, FileTransferSender.CMD_START.toByte()), h.now))
+        h.exchange()
+        assertEquals(2, ftFromPhone.size)
+        assertEquals(FileTransferSender.FLAG_FIRST_AND_LAST, ftFromPhone[1][1].toInt() and 0xFF)
+        assertEquals(jpeg.toList(), ftFromPhone[1].copyOfRange(2, ftFromPhone[1].size).toList())
+
+        assertTrue(h.car.sendFileTransfer(byteArrayOf(tid, FileTransferSender.CMD_SUCCESS.toByte()), h.now))
+        h.exchange()
+
+        // Car sends 0x5003 seek -> triggers onNowPlayingSeek outside lock
+        h.carSends(Iap2MessageIds.SET_NOW_PLAYING_INFORMATION, Iap2Csm.u32(0, 33_000L))
+        assertEquals(listOf(33_000L), seeks)
+    }
+
+    @Test
+    fun routeGuidanceHandshakeAndUpdatesWorkEndToEnd() {
+        val h = Harness()
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+
+        val identifyBody =
+            Iap2Csm.string(0, "ClusterCar") +
+                Iap2Csm.string(1, "ModelX") +
+                Iap2Csm.group(
+                    RouteGuidanceCodec.IDENTIFY_TLV_ROUTE_GUIDANCE_DISPLAY_COMPONENT,
+                    Iap2Csm.u16(RouteGuidanceCodec.COMP_ID, 3),
+                    Iap2Csm.string(RouteGuidanceCodec.COMP_NAME, "Cluster"),
+                )
+        h.carSends(0x1D01, identifyBody)
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+
+        // Push active guidance before 0x5200 arrives
+        h.link.updateRouteGuidance(
+            RouteGuidance(
+                componentIds = emptyList(),
+                state = RouteGuidanceStateCode.ROUTE_SET,
+                currentRoadName = "Main St",
+                distanceToManeuver = 150u,
+                distanceToManeuverUnits = DistanceUnits.METERS,
+                maneuvers = listOf(Maneuver(emptyList(), 0u, ManeuverType.RIGHT_TURN, afterRoadName = "2nd Ave")),
+                laneGuidance =
+                    listOf(
+                        LaneGuidance(
+                            emptyList(),
+                            0u,
+                            listOf(LaneGuidanceLane(0u, LaneStatus.PREFERRED.wireValue, listOf(90), 90)),
+                        ),
+                    ),
+            ),
+        )
+        h.linkToCar()
+
+        val sentOnStart = h.carSends(Iap2MessageIds.START_ROUTE_GUIDANCE_UPDATES, Iap2Csm.u16(0, 3))
+        assertEquals(
+            listOf(
+                Iap2MessageIds.ROUTE_GUIDANCE_UPDATE,
+                Iap2MessageIds.ROUTE_GUIDANCE_MANEUVER_UPDATE,
+                Iap2MessageIds.ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
+            ),
+            sentOnStart,
+        )
+
+        val rgFrame = Iap2Csm.Parser().offer(h.lastRawFrameOf(Iap2MessageIds.ROUTE_GUIDANCE_UPDATE)!!).single()
+        val compId = Iap2Csm.parseParams(rgFrame.body).first { it.id == RouteGuidanceCodec.RG_COMPONENT_IDS }.asU16()
+        assertEquals(3, compId)
+
+        // Stop updates -> subsequent guidance changes emit nothing
+        val beforeStop = h.controlFrames().size
+        h.carSends(Iap2MessageIds.STOP_ROUTE_GUIDANCE_UPDATES, Iap2Csm.u16(0, 3))
+        h.link.updateRouteGuidance(RouteGuidance(emptyList(), RouteGuidanceStateCode.ARRIVED))
+        h.linkToCar()
+        assertEquals(beforeStop, h.controlFrames().size)
+    }
+
+    @Test
+    fun oversizedOptionalNowPlayingIsDroppedWithoutConfirmedReassemblyAndChunksWhenConfirmed() {
+        fun setupSmallLink(
+            maxLength: Int,
+            probeOversized: Boolean,
+        ): Triple<Iap2LinkEngine, VirtualIap2Link, ArrayList<ByteArray>> {
+            val car = Iap2LinkEngine()
+            val controlOut = ArrayList<ByteArray>()
+            val link =
+                VirtualIap2Link(
+                    log = {},
+                    sendEventIap = { true },
+                    sendControlIap = { controlOut += it },
+                    tunnelWriter = { null },
+                    alive = { false },
+                    controlIapOutputIsSynchronous = probeOversized,
+                ).apply {
+                    probeOversizedCsm = probeOversized
+                }
+            link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+            link.armMib3()
+
+            val customSyn =
+                Iap2LinkEngine
+                    .SynchronizationPayload(
+                        maxOutgoing = 8,
+                        maxLength = maxLength,
+                        retransmissionTimeoutMillis = 4_000,
+                        acknowledgementTimeoutMillis = 500,
+                        maxRetransmissions = 4,
+                        maxAcknowledgements = 3,
+                        sessions = listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2)),
+                    ).encode()
+            val synPacket = ByteArray(9 + customSyn.size + 1)
+            synPacket[0] = 0xFF.toByte()
+            synPacket[1] = 0x5A
+            synPacket[2] = (synPacket.size ushr 8).toByte()
+            synPacket[3] = synPacket.size.toByte()
+            synPacket[4] = 0x80.toByte()
+            synPacket[5] = 99
+            synPacket[6] = 0
+            synPacket[7] = 0
+            var hsum = 0
+            for (i in 0 until 8) hsum += synPacket[i].toInt() and 0xFF
+            synPacket[8] = (-hsum and 0xFF).toByte()
+            customSyn.copyInto(synPacket, 9)
+            var psum = 0
+            for (b in customSyn) psum += b.toInt() and 0xFF
+            synPacket[synPacket.size - 1] = (-psum and 0xFF).toByte()
+
+            car.enterNegotiating()
+            link.onCarBytes(synPacket)
+            controlOut.forEach { car.feed(it, 10L) }
+            controlOut.clear()
+            car.advanceTime(600L)
+            link.onCarBytes(car.takeOutput())
+            return Triple(car, link, controlOut)
+        }
+
+        fun driveCarCsm(
+            car: Iap2LinkEngine,
+            link: VirtualIap2Link,
+            controlOut: ArrayList<ByteArray>,
+            id: Int,
+            body: ByteArray,
+            clockStart: Long,
+        ) {
+            assertTrue(car.sendControl(Iap2Csm.encode(id, body), clockStart))
+            var t = clockStart + 10L
+            for (step in 0 until 16) {
+                val carOut = car.takeOutput()
+                if (carOut.isNotEmpty()) link.onCarBytes(carOut)
+                val hadControlOut = controlOut.isNotEmpty()
+                if (hadControlOut) {
+                    controlOut.toList().forEach { car.feed(it, t) }
+                    controlOut.clear()
+                }
+                if (carOut.isEmpty() && !hadControlOut) break
+                t += 10L
+            }
+        }
+
+        val longTitle = "Very Long Song Title That Exceeds Small MTU Limit Easily 0123456789"
+        val mediaGroupSub =
+            Iap2Csm.group(
+                NowPlayingCodec.GROUP_MEDIA_ITEM,
+                Iap2Csm.param(NowPlayingCodec.MEDIA_TITLE, ByteArray(0)),
+                Iap2Csm.param(NowPlayingCodec.MEDIA_ARTIST, ByteArray(0)),
+            )
+
+        // 1) Without confirmed CSM reassembly, oversized optional 0x5001 is dropped without killing the link.
+        run {
+            val (car, link, controlOut) = setupSmallLink(maxLength = 64, probeOversized = false)
+            driveCarCsm(car, link, controlOut, 0x1D01, Iap2Csm.string(0, "UnconfirmedCar"), 700L)
+            driveCarCsm(car, link, controlOut, 0xAA01, Iap2Csm.param(0, ByteArray(32)), 800L)
+            driveCarCsm(car, link, controlOut, 0xAA03, Iap2Csm.param(0, ByteArray(32)), 900L)
+            link.updateNowPlaying(
+                NowPlayingState(
+                    media = NowPlayingMediaItem(persistentId = 1uL, title = longTitle, artist = "Long Artist Name"),
+                    playback = NowPlayingPlayback(status = PlaybackStatus.PLAYING),
+                ),
+            )
+            driveCarCsm(car, link, controlOut, Iap2MessageIds.START_NOW_PLAYING_UPDATES, mediaGroupSub, 1000L)
+            assertFalse(car.isDead)
+            val parser = Iap2Csm.Parser()
+            val frames = ArrayList<Iap2Csm.Frame>()
+            while (true) {
+                val ev = car.pollEvent() ?: break
+                if (ev is Iap2LinkEngine.Event.Control) frames += parser.offer(ev.bytes)
+            }
+            assertFalse(frames.any { it.messageId == Iap2MessageIds.NOW_PLAYING_UPDATE })
+        }
+
+        // 2) With CSM reassembly confirmed (via probed oversized first challenge), long 0x5001 chunks & reassembles.
+        run {
+            // maxLength=39 -> controlPayloadLimit=29B: 20B challenge is 30B (probes in 2 chunks), 16B fallback is 26B.
+            val (car, link, controlOut) = setupSmallLink(maxLength = 39, probeOversized = true)
+            driveCarCsm(car, link, controlOut, 0x1D01, Iap2Csm.string(0, "ConfirmedCar"), 700L)
+            driveCarCsm(car, link, controlOut, 0xAA01, Iap2Csm.param(0, ByteArray(16)), 800L)
+            driveCarCsm(car, link, controlOut, 0xAA03, Iap2Csm.param(0, ByteArray(16)), 900L)
+
+            link.updateNowPlaying(
+                NowPlayingState(
+                    media = NowPlayingMediaItem(persistentId = 1uL, title = longTitle, artist = "Long Artist Name"),
+                    playback = NowPlayingPlayback(status = PlaybackStatus.PLAYING),
+                ),
+            )
+            var t = 1000L
+            repeat(6) {
+                controlOut.toList().forEach { car.feed(it, t) }
+                controlOut.clear()
+                val ack = car.takeOutput()
+                if (ack.isNotEmpty()) link.onCarBytes(ack)
+                t += 10L
+            }
+            driveCarCsm(car, link, controlOut, Iap2MessageIds.START_NOW_PLAYING_UPDATES, mediaGroupSub, 1200L)
+
+            val csmParser = Iap2Csm.Parser()
+            val frames = ArrayList<Iap2Csm.Frame>()
+            while (true) {
+                val ev = car.pollEvent() ?: break
+                if (ev is Iap2LinkEngine.Event.Control) {
+                    frames += csmParser.offer(ev.bytes)
+                }
+            }
+            val npFrame = frames.last { it.messageId == Iap2MessageIds.NOW_PLAYING_UPDATE }
+            val mediaGroup = Iap2Csm.parseParams(npFrame.body).first { it.id == NowPlayingCodec.GROUP_MEDIA_ITEM }
+            val mediaMap = Iap2Csm.parseParams(mediaGroup.value).associateBy { it.id }
+            assertEquals(
+                longTitle,
+                mediaMap[NowPlayingCodec.MEDIA_TITLE]
+                    ?.value
+                    ?.dropLast(1)
+                    ?.toByteArray()
+                    ?.decodeToString(),
+            )
+            assertEquals(
+                "Long Artist Name",
+                mediaMap[NowPlayingCodec.MEDIA_ARTIST]
+                    ?.value
+                    ?.dropLast(1)
+                    ?.toByteArray()
+                    ?.decodeToString(),
+            )
+        }
     }
 
     @Test

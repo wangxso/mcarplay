@@ -110,6 +110,7 @@ class Iap2LinkEngine(
         val awaitAck: Boolean = true,
         val holdStopAndWaitSlot: Boolean = false,
         val onSent: ((Int) -> Unit)? = null,
+        val sessionId: Int? = null,
     )
 
     private data class OutputHandoff(
@@ -140,6 +141,8 @@ class Iap2LinkEngine(
      * 测试台 DiPlay/xcertplay 声明 10，采纳后与本表默认一致，行为不变。
      */
     private var adoptedPeerControlSessionId: Int? = null
+    private var adoptedPeerFileTransferSessionId: Int? = null
+    private var adoptedPeerFileTransferVersion: Int? = null
 
     /** 采纳的对端 sync 载荷（协商回显/诊断用）。 */
     private var adoptedSynchronization: SynchronizationPayload? = null
@@ -173,6 +176,9 @@ class Iap2LinkEngine(
      * 而是交由此回调（事件通道虚拟链路上的触摸 HID 载体）。
      */
     var onEaData: ((bytes: ByteArray) -> Unit)? = null
+
+    /** File Transfer 会话（sessionType=1）入站数据报回调（START/CANCEL/SUCCESS/FAILURE）。 */
+    var onFileTransferData: ((bytes: ByteArray) -> Unit)? = null
 
     /** 诊断：每个入向链路帧的摘要（control/seq/ack/sessionId/载荷长度），真车排查用。 */
     var onFrameReceived: ((control: Int, sequence: Int, ack: Int, sessionId: Int, size: Int) -> Unit)? = null
@@ -423,6 +429,33 @@ class Iap2LinkEngine(
         return true
     }
 
+    /** 当前链路可用的 File Transfer 会话 ID；对端会话表未声明类型 1 时返回 null。 */
+    fun fileTransferSessionId(): Int? =
+        if (peerSynchronization != null) {
+            adoptedPeerFileTransferSessionId
+        } else {
+            SESSION_FILE_TRANSFER
+        }
+
+    fun fileTransferVersion(): Int = adoptedPeerFileTransferVersion ?: 2
+
+    fun peerMaxPayload(): Int = ((peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1).coerceAtLeast(1)
+
+    /** 排入一帧 File Transfer 数据报；协商未包含 File Transfer 或超长时返回 false，不杀链。 */
+    fun sendFileTransfer(
+        bytes: ByteArray,
+        nowMillis: Long,
+        awaitAck: Boolean = true,
+    ): Boolean {
+        if (state == State.DEAD) return false
+        val sessionId = fileTransferSessionId() ?: return false
+        val limit = peerMaxPayload()
+        if (bytes.size > limit) return false
+        sendBacklog += Packet(0, bytes.copyOf(), awaitAck = awaitAck, sessionId = sessionId)
+        drainSendWindow(nowMillis)
+        return true
+    }
+
     // ---- 接收解析 ----
 
     private fun parseAvailable(nowMillis: Long): Boolean {
@@ -558,6 +591,10 @@ class Iap2LinkEngine(
                 sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.let {
                     adoptedPeerControlSessionId = it.id
                 }
+                sync.sessions.firstOrNull { it.kind == FILE_TRANSFER_KIND }?.let {
+                    adoptedPeerFileTransferSessionId = it.id
+                    adoptedPeerFileTransferVersion = it.version
+                }
                 lastReceivedInOrder = sequence
                 // **每次** SYN 都只回一帧 SYN|ACK（不回裸 ACK）：
                 //  ① 语义完整：SYN|ACK 自带确认位与 ack 字段，裸 ACK 是冗余的
@@ -587,6 +624,10 @@ class Iap2LinkEngine(
                 adoptedSynchronization = sync
                 sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.let {
                     adoptedPeerControlSessionId = it.id
+                }
+                sync.sessions.firstOrNull { it.kind == FILE_TRANSFER_KIND }?.let {
+                    adoptedPeerFileTransferSessionId = it.id
+                    adoptedPeerFileTransferVersion = it.version
                 }
                 // Watermark must also advance (the pure SYN branch does the same): when left at 0,
                 // the initiator treats the responder's first data frame as an "expired frame", only re-sending ack=0 —
@@ -620,11 +661,15 @@ class Iap2LinkEngine(
                 (control and CONTROL_SYNCHRONIZE) == 0 &&
                 (control and CONTROL_EXTENDED_ACKNOWLEDGEMENT) == 0
         if (isDataFrame) {
+            val ftSid = fileTransferSessionId()
             // 控制消息的会话 ID：本国表 10 或采纳表（Audi=1；测试台两者一致）
             if (sessionId == SESSION_CONTROL || sessionId == adoptedPeerControlSessionId) {
                 // 收到对端的数据即代表对端认为链路可用；ACK 帧若丢失/被跳过，这里兜底进入 NORMAL
                 completeNegotiationIfPending(nowMillis)
                 handleData(sequence, acknowledgedSequence, payload!!)
+            } else if (ftSid != null && sessionId == ftSid && onFileTransferData != null) {
+                completeNegotiationIfPending(nowMillis)
+                handleFileTransferData(sequence, payload!!)
             } else if (sessionId == SESSION_EA && onEaData != null) {
                 // EA 会话数据（含触摸 HID）：对端序号账法与控制会话独立，直接上抛
                 onEaData?.invoke(payload!!)
@@ -777,6 +822,22 @@ class Iap2LinkEngine(
         sendAcknowledgement()
     }
 
+    private fun handleFileTransferData(
+        sequence: Int,
+        payload: ByteArray,
+    ) {
+        val distance = sequenceDistance(sequence, lastReceivedInOrder)
+        val peerWindow = (peerSynchronization?.maxOutgoing ?: configuredMaxOutgoing).coerceAtLeast(1)
+        val acceptWindow = (peerWindow + ACK_SLACK).coerceAtMost(ACK_RETENTION_LIMIT)
+        if (distance == 0 || distance > acceptWindow) {
+            sendAcknowledgement()
+            return
+        }
+        lastReceivedInOrder = sequence
+        onFileTransferData?.invoke(payload)
+        sendAcknowledgement()
+    }
+
     // ---- 发送 ----
 
     private fun drainSendWindow(nowMillis: Long) {
@@ -812,7 +873,12 @@ class Iap2LinkEngine(
                 } else {
                     nowMillis + retransmissionTimeoutMillis
                 }
-            writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
+            writePacket(
+                packet.payload,
+                packet.sequence,
+                CONTROL_ACKNOWLEDGEMENT,
+                packet.sessionId ?: controlSessionId(),
+            )
             packet.onSent?.invoke(packet.sequence)
             if (!packet.awaitAck && !packet.holdStopAndWaitSlot) {
                 continue // 发后不管：不追踪、不重传（见 sendControl 注释）
@@ -856,7 +922,12 @@ class Iap2LinkEngine(
             die("packet ${next.sequence} not acknowledged")
             return
         }
-        writePacket(next.payload, next.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
+        writePacket(
+            next.payload,
+            next.sequence,
+            CONTROL_ACKNOWLEDGEMENT,
+            next.sessionId ?: controlSessionId(),
+        )
         retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
     }
 
@@ -1022,8 +1093,10 @@ class Iap2LinkEngine(
         const val SESSION_EA = 11
         const val SESSION_FILE_TRANSFER = 12
 
-        /** 会话描述符里的类型字段：0 = 控制会话（xcertplay/extractor/catplay 一致）。 */
+        /** 会话描述符里的类型字段：0 = 控制会话、1 = File Transfer、2 = EA。 */
         private const val CONTROL_KIND = 0
+        private const val FILE_TRANSFER_KIND = 1
+        private const val EA_KIND = 2
 
         val MARKER = byteArrayOf(0xFF.toByte(), 0x55, 0x02, 0x00, 0xEE.toByte(), 0x10)
         const val HEADER_BYTES = 9

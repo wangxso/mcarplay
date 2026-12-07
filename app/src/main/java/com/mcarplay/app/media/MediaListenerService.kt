@@ -10,6 +10,8 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.view.KeyEvent
 import com.mcarplay.app.carlife.CarWithNotificationProbe
+import com.mcarplay.app.iap2.FileTransferSender
+import java.io.ByteArrayOutputStream
 
 /**
  * 通知监听服务：借通知使用权枚举系统活跃媒体会话，向应用提供「正在播放」状态
@@ -37,12 +39,14 @@ class MediaListenerService : NotificationListenerService() {
         NotificationAccess.markConnected()
         MediaSessionsState.accessGranted = true
         CarWithNotificationProbe.onListenerConnected(runCatching { activeNotifications }.getOrNull())
+        NavigationNotificationObserver.onListenerConnected(runCatching { activeNotifications }.getOrNull())
         try {
             manager.addOnActiveSessionsChangedListener(
                 sessionListener,
                 componentName(this),
             )
             MediaSessionsState.resyncHook = { mainHandler.post { refresh() } }
+            MediaSessionsState.seekHook = { posMs -> mainHandler.post { seekActiveSession(posMs) } }
             update(manager.getActiveSessions(componentName(this)))
             mainHandler.post(periodicRefresh)
         } catch (_: SecurityException) {
@@ -54,30 +58,38 @@ class MediaListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         MediaSessionsState.accessGranted = false
+        MediaSessionsState.seekHook = null
         NotificationAccess.markDisconnected()
         CarWithNotificationProbe.onListenerDisconnected()
+        NavigationNotificationObserver.onListenerDisconnected()
         // 必须清空：否则卡片会保留断开前的歌名/播放状态，出现「正在播放 + 未在播放」
         // 甚至「正在播放 + 无法读取播放信息」的自相矛盾显示（2026-10-19 实测：
         // 重装后监听器未被系统绑定，卡片长时间停在旧状态）。
         MediaSessionsState.publish(null)
+        displayedSessionToken = null
         watched.clear()
     }
 
     override fun onNotificationPosted(notification: StatusBarNotification?) {
         super.onNotificationPosted(notification)
         CarWithNotificationProbe.onNotificationPosted(notification)
+        NavigationNotificationObserver.onNotificationPosted(notification)
     }
 
     override fun onNotificationRemoved(notification: StatusBarNotification?) {
         super.onNotificationRemoved(notification)
         CarWithNotificationProbe.onNotificationRemoved(notification)
+        NavigationNotificationObserver.onNotificationRemoved(notification)
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(periodicRefresh)
         runCatching { manager.removeOnActiveSessionsChangedListener(sessionListener) }
+        MediaSessionsState.seekHook = null
         CarWithNotificationProbe.onListenerDisconnected()
+        NavigationNotificationObserver.onListenerDisconnected()
         MediaSessionsState.publish(null)
+        displayedSessionToken = null
         super.onDestroy()
     }
 
@@ -92,6 +104,7 @@ class MediaListenerService : NotificationListenerService() {
 
     /** 已注册播放回调的会话（避免重复注册）。 */
     private val watched = HashSet<android.media.session.MediaSession.Token>()
+    private var displayedSessionToken: android.media.session.MediaSession.Token? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
@@ -109,6 +122,16 @@ class MediaListenerService : NotificationListenerService() {
 
     /** 封面位图缓存（键不变时复用同一实例，保证 NowPlaying 的 equals 判稳）。 */
     private var cachedArt: android.graphics.Bitmap? = null
+
+    /** 封面 JPEG 字节缓存（后台压缩，不阻塞主线程/音视频线程）。 */
+    @Volatile
+    private var cachedArtJpegKey: String? = null
+
+    @Volatile
+    private var cachedArtJpeg: ByteArray? = null
+
+    /** 应用显示名称缓存（按包名缓存，避免每次轮询查询 PackageManager）。 */
+    private val appLabelCache = HashMap<String, String>()
 
     /** 上次「键匹配但封面为空」的时刻：切歌瞬间 metadata 常不完整（歌名先到、
      *  封面字段滞后），空结果只保持 2 秒，之后重试直到封面就绪。 */
@@ -149,19 +172,30 @@ class MediaListenerService : NotificationListenerService() {
                 emptyList()
             }
         val picked =
-            controllers.firstOrNull {
-                it.playbackState?.state == PlaybackState.STATE_PLAYING
-            } ?: controllers.firstOrNull { it.metadata != null }
+            selectNowPlayingSession(
+                sessions = controllers,
+                isPlaying = { it.playbackState?.state == PlaybackState.STATE_PLAYING },
+                hasMetadata = { it.metadata != null },
+            )
+        displayedSessionToken = picked?.sessionToken
         val now =
             picked?.let { controller ->
                 val meta = controller.metadata
                 val state = controller.playbackState
-                val playing = state?.state == PlaybackState.STATE_PLAYING
+                val playbackStateCode = state?.state ?: PlaybackState.STATE_NONE
+                val playing = playbackStateCode == PlaybackState.STATE_PLAYING
                 val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
                 val packageName = controller.packageName
                 val positionMs = state?.position ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN
                 val playbackSpeed = if (playing) (state?.playbackSpeed ?: 1f) else 0f
                 val durationMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+                val canSetElapsed = ((state?.actions ?: 0L) and PlaybackState.ACTION_SEEK_TO) != 0L
+                val artUri =
+                    meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
+                        ?: meta?.getString(MediaMetadata.METADATA_KEY_ART_URI)
+                val artKey = "${controller.sessionToken}/$title/$artUri"
+                val artBitmap = artFor(controller, meta, title)
+                val artJpeg = cachedArtJpeg.takeIf { cachedArtJpegKey == artKey }
                 val sampledAtMs = android.os.SystemClock.elapsedRealtime()
                 val previousAnchor =
                     MediaSessionsState.nowPlaying
@@ -179,15 +213,56 @@ class MediaListenerService : NotificationListenerService() {
                         meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
                             ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
                     playing = playing,
-                    art = artFor(controller, meta, title),
+                    art = artBitmap,
                     pkg = packageName,
                     positionMs = positionMs,
                     playbackSpeed = playbackSpeed,
                     durationMs = durationMs,
                     anchoredAtMs = playbackPositionAnchor(state?.lastPositionUpdateTime, sampledAtMs, previousAnchor),
+                    album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM),
+                    albumArtist = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
+                    genre = meta?.getString(MediaMetadata.METADATA_KEY_GENRE),
+                    trackNumber = meta?.getLong(MediaMetadata.METADATA_KEY_TRACK_NUMBER)?.takeIf { it > 0L },
+                    trackCount = meta?.getLong(MediaMetadata.METADATA_KEY_NUM_TRACKS)?.takeIf { it > 0L },
+                    appName = appLabelFor(packageName),
+                    canSetElapsedTime = canSetElapsed,
+                    playbackStateCode = playbackStateCode,
+                    artKey = artKey,
+                    artJpeg = artJpeg,
                 )
             }
         MediaSessionsState.publish(now)
+    }
+
+    private fun seekActiveSession(positionMs: Long) {
+        val controllers =
+            try {
+                manager.getActiveSessions(componentName(this))
+            } catch (_: SecurityException) {
+                emptyList()
+            }
+        val currentToken = displayedSessionToken
+        val picked =
+            selectNowPlayingSession(
+                sessions = controllers,
+                isPlaying = { it.playbackState?.state == PlaybackState.STATE_PLAYING },
+                hasMetadata = { it.metadata != null },
+                isPreferred = { currentToken != null && it.sessionToken == currentToken },
+            )
+        picked?.let { controller ->
+            runCatching { controller.transportControls.seekTo(positionMs.coerceAtLeast(0L)) }
+            refresh()
+        }
+    }
+
+    private fun appLabelFor(packageName: String?): String? {
+        if (packageName.isNullOrBlank()) return null
+        return appLabelCache.getOrPut(packageName) {
+            runCatching {
+                val info = packageManager.getApplicationInfo(packageName, 0)
+                packageManager.getApplicationLabel(info).toString()
+            }.getOrDefault(packageName)
+        }
     }
 
     /**
@@ -212,17 +287,28 @@ class MediaListenerService : NotificationListenerService() {
         }
         lastArtKey = key
         cachedArt = null
+        cachedArtJpeg = null
+        cachedArtJpegKey = null
         val direct =
             meta
                 ?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
                 ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
         if (direct != null) {
-            cachedArt = scaleArt(direct)
+            val scaled = scaleArt(direct)
+            cachedArt = scaled
+            artExecutor.execute {
+                val jpeg = encodeJpeg(scaled)
+                if (jpeg != null && key == lastArtKey) {
+                    cachedArtJpeg = jpeg
+                    cachedArtJpegKey = key
+                    mainHandler.post { refresh() }
+                }
+            }
             return cachedArt
         }
         artEmptyAt = now
         if (artUri != null) {
-            // 解码在专用线程；就绪后不主动 refresh——periodicRefresh 下一轮（≤1s）拉取
+            // 解码与 JPEG 压缩在专用线程；就绪后通知主线程刷新快照
             artExecutor.execute {
                 val bmp =
                     runCatching {
@@ -235,12 +321,27 @@ class MediaListenerService : NotificationListenerService() {
                         input?.use { android.graphics.BitmapFactory.decodeStream(it) }
                     }.getOrNull()
                 if (bmp != null && key == lastArtKey) {
-                    cachedArt = scaleArt(bmp)
+                    val scaled = scaleArt(bmp)
+                    val jpeg = encodeJpeg(scaled)
+                    if (key == lastArtKey) {
+                        cachedArt = scaled
+                        cachedArtJpeg = jpeg
+                        cachedArtJpegKey = key
+                        mainHandler.post { refresh() }
+                    }
                 }
             }
         }
         return null
     }
+
+    private fun encodeJpeg(bitmap: android.graphics.Bitmap): ByteArray? =
+        runCatching {
+            val out = ByteArrayOutputStream()
+            if (!bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)) return null
+            val bytes = out.toByteArray()
+            if (bytes.size in 4..FileTransferSender.MAX_FILE_BYTES) bytes else null
+        }.getOrNull()
 
     /** 封面缩到 ≤512px（卡片显示 ~120dp，控制内存）。 */
     private fun scaleArt(src: android.graphics.Bitmap): android.graphics.Bitmap {
@@ -252,6 +353,17 @@ class MediaListenerService : NotificationListenerService() {
             .createScaledBitmap(src, src.width / sample, src.height / sample, true)
     }
 }
+
+/** Selects the active Now Playing controller using a single shared priority order across metadata display and seek. */
+internal fun <T> selectNowPlayingSession(
+    sessions: List<T>,
+    isPlaying: (T) -> Boolean,
+    hasMetadata: (T) -> Boolean,
+    isPreferred: (T) -> Boolean = { false },
+): T? =
+    sessions.firstOrNull(isPreferred)
+        ?: sessions.firstOrNull(isPlaying)
+        ?: sessions.firstOrNull(hasMetadata)
 
 /** Reuse the local anchor for an unchanged sample from players that do not report a monotonic timestamp. */
 internal fun playbackPositionAnchor(
@@ -370,6 +482,16 @@ object MediaSessionsState {
         val durationMs: Long = 0L,
         /** 位置采样的 SystemClock.elapsedRealtime 锚点。 */
         val anchoredAtMs: Long = 0L,
+        val album: String? = null,
+        val albumArtist: String? = null,
+        val genre: String? = null,
+        val trackNumber: Long? = null,
+        val trackCount: Long? = null,
+        val appName: String? = null,
+        val canSetElapsedTime: Boolean = false,
+        val playbackStateCode: Int = PlaybackState.STATE_NONE,
+        val artKey: String? = null,
+        val artJpeg: ByteArray? = null,
     ) {
         /** 渲染时刻的推算播放位置（播放中按速度外推，钳制在时长内）。 */
         fun displayPositionAt(elapsedRealtimeMs: Long): Long {
@@ -430,7 +552,17 @@ object MediaSessionsState {
                 old?.positionMs != value?.positionMs ||
                 old?.anchoredAtMs != value?.anchoredAtMs ||
                 old?.playbackSpeed != value?.playbackSpeed ||
-                old?.durationMs != value?.durationMs
+                old?.durationMs != value?.durationMs ||
+                old?.album != value?.album ||
+                old?.albumArtist != value?.albumArtist ||
+                old?.genre != value?.genre ||
+                old?.trackNumber != value?.trackNumber ||
+                old?.trackCount != value?.trackCount ||
+                old?.appName != value?.appName ||
+                old?.canSetElapsedTime != value?.canSetElapsedTime ||
+                old?.playbackStateCode != value?.playbackStateCode ||
+                old?.artKey != value?.artKey ||
+                old?.artJpeg !== value?.artJpeg
         if (!contentChanged && !progressChanged) return
         listeners.forEach { runCatching { it() } }
     }
@@ -439,8 +571,16 @@ object MediaSessionsState {
     @Volatile
     var resyncHook: (() -> Unit)? = null
 
+    /** 进度跳转钩子（车机 0x5003 SetNowPlayingInformation 触发）。 */
+    @Volatile
+    var seekHook: ((Long) -> Unit)? = null
+
     fun requestResync() {
         resyncHook?.invoke()
+    }
+
+    fun requestSeek(positionMs: Long) {
+        seekHook?.invoke(positionMs)
     }
 
     /**

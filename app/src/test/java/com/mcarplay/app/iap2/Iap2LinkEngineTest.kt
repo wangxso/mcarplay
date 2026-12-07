@@ -540,6 +540,33 @@ class Iap2LinkEngineTest {
         val frameLength: Int,
     )
 
+    @Test
+    fun fileTransferSessionRoutesOutboundAndInboundDatagramsOnAdoptedSessionId() {
+        val h = normalHandshake()
+        assertEquals(Iap2LinkEngine.SESSION_FILE_TRANSFER, h.phone.fileTransferSessionId())
+        assertEquals(Iap2LinkEngine.SESSION_FILE_TRANSFER, h.accessory.fileTransferSessionId())
+
+        val receivedByPhone = ArrayList<ByteArray>()
+        val receivedByAccessory = ArrayList<ByteArray>()
+        h.phone.onFileTransferData = { receivedByPhone += it }
+        h.accessory.onFileTransferData = { receivedByAccessory += it }
+
+        val setupDatagram = byteArrayOf(0x80.toByte(), FileTransferSender.CMD_SETUP.toByte(), 0, 0, 0, 0, 0, 0, 0, 10, 0, 2)
+        assertTrue(h.phone.sendFileTransfer(setupDatagram, tick()))
+        exchange(h.phone, h.accessory)
+
+        assertEquals(1, receivedByAccessory.size)
+        assertArrayEquals(setupDatagram, receivedByAccessory.single())
+
+        val startDatagram = byteArrayOf(0x80.toByte(), FileTransferSender.CMD_START.toByte())
+        assertTrue(h.accessory.sendFileTransfer(startDatagram, tick()))
+        exchange(h.accessory, h.phone)
+
+        assertEquals(1, receivedByPhone.size)
+        assertArrayEquals(startDatagram, receivedByPhone.single())
+    }
+
+    /** 解析一段输出里的所有 FF5A 帧（跳过前置 marker）。 */
     private fun ParsedFrame.messageId(bytes: ByteArray): Int {
         var frameOffset = 0
         while (frameOffset + 9 <= bytes.size) {

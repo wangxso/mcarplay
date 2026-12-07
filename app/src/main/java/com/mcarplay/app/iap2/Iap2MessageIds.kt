@@ -61,9 +61,16 @@ object Iap2MessageIds {
     const val MFI_AUTHENTICATION_FAILED = 0xAA04 // 配件 → 手机（车机拒绝本次挑战）
     const val MFI_AUTHENTICATION_SUCCEEDED = 0xAA05 // 手机 → 配件（自报结果）
 
-    // ---- 配件 bring-up 期间发来的订阅请求（接收并忽略即可）----
-    const val START_NOW_PLAYING_UPDATES = 0x5000
-    const val START_ROUTE_GUIDANCE_UPDATES = 0x5200
+    // ---- Now Playing / Route Guidance（媒体卡与仪表盘导航）----
+    const val START_NOW_PLAYING_UPDATES = 0x5000 // 配件 → 手机
+    const val NOW_PLAYING_UPDATE = 0x5001 // 手机 → 配件
+    const val STOP_NOW_PLAYING_UPDATES = 0x5002 // 配件 → 手机
+    const val SET_NOW_PLAYING_INFORMATION = 0x5003 // 配件 → 手机
+    const val START_ROUTE_GUIDANCE_UPDATES = 0x5200 // 配件 → 手机
+    const val ROUTE_GUIDANCE_UPDATE = 0x5201 // 手机 → 配件
+    const val ROUTE_GUIDANCE_MANEUVER_UPDATE = 0x5202 // 手机 → 配件
+    const val STOP_ROUTE_GUIDANCE_UPDATES = 0x5203 // 配件 → 手机
+    const val ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION = 0x5204 // 手机 → 配件
     const val START_POWER_UPDATES = 0xAE00
     const val START_COMMUNICATIONS_UPDATES = 0x4157
     const val START_CALL_STATE_UPDATES = 0x4154
@@ -101,7 +108,14 @@ object Iap2MessageIds {
             MFI_AUTHENTICATION_FAILED,
             MFI_AUTHENTICATION_SUCCEEDED,
             START_NOW_PLAYING_UPDATES,
+            NOW_PLAYING_UPDATE,
+            STOP_NOW_PLAYING_UPDATES,
+            SET_NOW_PLAYING_INFORMATION,
             START_ROUTE_GUIDANCE_UPDATES,
+            ROUTE_GUIDANCE_UPDATE,
+            ROUTE_GUIDANCE_MANEUVER_UPDATE,
+            STOP_ROUTE_GUIDANCE_UPDATES,
+            ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
             START_POWER_UPDATES,
             START_COMMUNICATIONS_UPDATES,
             START_CALL_STATE_UPDATES,
@@ -140,7 +154,14 @@ object Iap2MessageIds {
             EA_CLOSE_SESSION -> "StopEASession"
             EA_SESSION_STATUS -> "EASessionStatus"
             START_NOW_PLAYING_UPDATES -> "StartNowPlayingUpdates"
+            NOW_PLAYING_UPDATE -> "NowPlayingUpdate"
+            STOP_NOW_PLAYING_UPDATES -> "StopNowPlayingUpdates"
+            SET_NOW_PLAYING_INFORMATION -> "SetNowPlayingInformation"
             START_ROUTE_GUIDANCE_UPDATES -> "StartRouteGuidanceUpdates"
+            ROUTE_GUIDANCE_UPDATE -> "RouteGuidanceUpdate"
+            ROUTE_GUIDANCE_MANEUVER_UPDATE -> "RouteGuidanceManeuverUpdate"
+            STOP_ROUTE_GUIDANCE_UPDATES -> "StopRouteGuidanceUpdates"
+            ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION -> "RouteGuidanceLaneGuidanceInformation"
             START_POWER_UPDATES -> "StartPowerUpdates"
             START_COMMUNICATIONS_UPDATES -> "StartCommunicationsUpdates"
             START_CALL_STATE_UPDATES -> "StartCallStateUpdates"
