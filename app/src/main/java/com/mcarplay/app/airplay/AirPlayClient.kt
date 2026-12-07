@@ -572,6 +572,8 @@ class AirPlayClient(
                 advertisedFeatures = newEndpoint.advertisedFeatures ?: old.advertisedFeatures,
                 sourceVersion = newEndpoint.sourceVersion ?: old.sourceVersion,
                 peerAddress = newEndpoint.peerAddress ?: old.peerAddress,
+                deviceIdentifierSource =
+                    if (newEndpoint.deviceIdentifier != null) newEndpoint.deviceIdentifierSource else old.deviceIdentifierSource,
                 receiverSignals =
                     if (newEndpoint.receiverSignals == ReceiverProfile.Signals()) old.receiverSignals else newEndpoint.receiverSignals,
             )
@@ -738,13 +740,18 @@ class AirPlayClient(
         }
     }
 
-    /** iPhone 同款客户端头（策略 [ReceiverCompatibility.Policy.sendAppleClientHeaders]）；不需要时为空串。 */
-    private fun appleClientHeaders(): String =
+    /** iPhone 同款客户端头（策略 [ReceiverCompatibility.Policy.sendAppleClientHeaders]）；不需要时为空。 */
+    private fun appleClientHeadersMap(): Map<String, String> =
         if (receiverCompatibility().sendAppleClientHeaders) {
-            "X-Apple-Client-Name: $SENDER_CLIENT_NAME\r\nX-Apple-ProtocolVersion: 1\r\n"
+            linkedMapOf(
+                "X-Apple-Client-Name" to SENDER_CLIENT_NAME,
+                "X-Apple-ProtocolVersion" to "1",
+            )
         } else {
-            ""
+            emptyMap()
         }
+
+    private fun appleClientHeaders(): String = appleClientHeadersMap().entries.joinToString("") { "${it.key}: ${it.value}\r\n" }
 
     /** 拉取并解析 /info（注意：接收端在活跃会话期间可能不应答）。 */
     fun fetchInfo(timeoutMillis: Int = 5_000): Map<*, *>? {
@@ -3574,7 +3581,9 @@ class AirPlayClient(
                 log("AIRPLAY: 候选竞速不可用（${plan.blockedReason ?: "no-candidate"}）——保持原单路径逻辑")
                 return CandidateRaceOutcome.Fallback(emptySet(), plan.blockedReason ?: "not-raceable")
             }
-            val budgetMillis = endpointCandidateRaceBudgetMillisOverride ?: ENDPOINT_CANDIDATE_RACE_BUDGET_MS
+            val budgetMillis =
+                endpointCandidateRaceBudgetMillisOverride
+                    ?: minOf(ENDPOINT_CANDIDATE_RACE_BUDGET_MS, timeoutMillis.toLong().coerceAtLeast(1L))
             val clock = endpointCandidateRaceClockOverride ?: SystemClock::uptimeMillis
             log(
                 "AIRPLAY: 候选竞速开始（${plan.candidates.joinToString("、") { it.label }}），" +
@@ -3645,6 +3654,7 @@ class AirPlayClient(
                 readTimeoutMillis = 700,
                 userAgent = "AirPlay/$SENDER_SOURCE_VERSION",
                 infoRequest = infoRequest,
+                extraHeaders = appleClientHeadersMap(),
             ).start(candidate)
         val thread =
             Thread(
@@ -3682,7 +3692,7 @@ class AirPlayClient(
         if (!guard.isCurrent()) return AdoptOutcome.BindingLost
         val newSocket = Socket()
         try {
-            // 身份探测 socket 已在 probe 中关闭；这里必须新建控制连接，配对首请求才是干净的 CSeq=1。
+            // 身份探测 socket 已在 probe 中关闭；这里必须新建控制连接，不能把 probe 的连接状态或请求带进配对。
             newSocket.connect(InetSocketAddress(verified.address, verified.candidate.port), timeoutMillis)
             newSocket.soTimeout = 0
             TcpLiveness.configure(newSocket, "控制通道", log)

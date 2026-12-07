@@ -54,10 +54,11 @@ internal fun interface EndpointCandidateStarter {
 internal sealed interface EndpointCandidateRaceResult {
     val attempts: List<EndpointCandidateOutcome>
 
-    /** 只有身份比对明确失败的 host 才允许从回退中排除。 */
+    /** 只有可核对的 Wi-Fi 身份明确失败的 host 才允许从回退中排除。 */
     fun confirmedWrongHosts(): Set<String> =
         attempts
             .filterIsInstance<EndpointCandidateOutcome.Rejected>()
+            .filter { it.candidate.identitySource == EndpointCandidateIdentitySource.WIFI }
             .map { it.candidate.host }
             .toSet()
 

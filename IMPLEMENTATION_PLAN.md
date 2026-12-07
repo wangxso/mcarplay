@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-04。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-08。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -30,7 +30,7 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 | --- | --- | --- |
 | C0 | iAP2 zero-retry 回归审计 | P0；已有实现若覆盖，记录证据后关闭 |
 | C1 | SYN 参数、ACK/回绕、CSM 分段、识别拒绝与幂等 | C1-1 真值表先行，未确认前不改发送窗口算法 |
-| C2 | 分通道存活、KeepAlive、IPv4/IPv6、候选竞速与 Wi-Fi 身份 | 先做只观察 Liveness Monitor |
+| C2 | 分通道存活、KeepAlive、IPv4/IPv6、候选竞速与 Wi-Fi 身份 | Liveness Monitor 已合入；C2-2 候选竞速为默认关闭实验，待 L3 实车边界验证 |
 | C3 | 能力声明、MFi、隧道、主屏接管与有界自适应 | 保留现有策略，统一 `receiverKey`，限制探测和记忆 |
 | C4 | 显示能力采集、纯函数几何、shadow、HID 映射和回滚 | 先观察和 shadow，不得直接默认开启 |
 
@@ -82,6 +82,16 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 阶段状态变化时先更新 #164，再同步本文件与架构文档；不得各自维护一套矛盾的 Phase 状态。
 
 ## 实施记录（倒序）
+
+- **12 月 8 日 C2-2 IPv4/IPv6 候选竞速（默认关闭实验，待 L3）：**
+  Draft PR #224 的候选竞速 rebase 到 `dev@ef12e3b2`，保留 #234 屏幕让出/`changeModes`、#235 媒体与导航、
+  #242 HUD 会话桥行为。`CompatibilityPrefs.ENDPOINT_CANDIDATE_RACE_DEFAULT` 仍为 `false`；开启后仅在当前
+  进程 Wi-Fi 绑定有效、链路本地 scope 可核对且身份来自 mDNS `deviceid` 时，才对同一接收端的多个地址做
+  有界 `/info` 竞速。0x4301 参数 3 因命名空间未证实不授权身份排除；无胜者或预算耗尽完整回退旧单路径。
+  回滚为保持 `compat_endpoint_candidate_race=false`。probe 身份确认到控制连接采用之间的 TOCTOU、真实多地址
+  车机和错误身份优先场景尚未实车验证，不构成车型兼容声明。实验边界与启用方式见
+  [`docs/RECEIVER-COMPATIBILITY.md`](docs/RECEIVER-COMPATIBILITY.md) 的 C2-2 小节。
+  本地完整门禁、EndpointCandidate 回放、`ArchitectureRulesTest` 与 `LogContractTest` 结果记录在 PR #224 正文。
 
 - **12 月 4 日 standard / remote-debug 双包蓝牙争抢保护（离线通过，待双包实车复测）：**
   艾瑞泽 8 回连时，standard `0.1.7` 与 remote-debug `0.1.8-rd-debug` 同时注册相同 iAP2/CarPlay UUID；
@@ -174,7 +184,7 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 - **11 月 28 日 OrangeCar（有线 CarPlay 发射端）洁净室调研与离线诊断增强（未改 APK 生产代码，无新增设备或实车验证）：**
   对 `sbuysse/orangecar`（GPL-3.0，只做公开协议现象与机制对照，不克隆仓库、不复制代码/注释/文档原文）完成逐层评估并归档于
   `docs/ORANGECAR-RESEARCH-2026-11-28.md`：明确有线 USB OTG 角色翻转与内核 `cdc_ncm`/LPM 补丁不适用于免 root 安卓手机；梳理本仓库已覆盖的共享层机制（`0xAA05` 免芯片自报、`et=1` + AES-128-CTR 零密钥连续流、已存信任优先 `pair-verify` 与 `MAX_PEERS` 熔断、RTSP 按 `CSeq` 异步派发、`TimingServer` 早于 `SETUP` 启动、`ModeArbiter` 资源仲裁、HID 描述符动态解析及大端 PCM）以及不可照搬到无线场景的 4 条单车/有线结论（仅走 `fe80::`、`_carplay-ctrl` `srcvers=566.25.21` 与不等邀请、`0x0007` 硬门控、固定 32B MFi 挑战）。
-  离线改进评估与落地：① `Iap2LinkEngine` 在可靠流（RFCOMM / TCP）且与慢 MFi/慢 RTSP `SETUP` 共用写锁的架构下不能照搬对端 SYN 的 `500 ms` 短重传预算，保持 `4_000 ms × 4` 不变，并在 `Iap2LinkEngineTest` 新增 3 项回归单测锁死边界；② `tools/analyze_diagnostics.py` 新增 `--align-end` 多报告断链反向对齐与最小方差分析（默认剔除 `USER_STOP`/`SUPERSEDED`/`NONE`/`ENDPOINT_PENDING`，单报告无参数输出结构不变），同步更新 `tools/test_analyze_diagnostics.py`（+3 项）与 `docs/DIAGNOSTICS.md`；③ 多地址 Happy Eyeballs 竞速与非 MIB3 额外订阅应答留待自有支持报告确认同款现象后再评估。
+  离线改进评估与落地：① `Iap2LinkEngine` 在可靠流（RFCOMM / TCP）且与慢 MFi/慢 RTSP `SETUP` 共用写锁的架构下不能照搬对端 SYN 的 `500 ms` 短重传预算，保持 `4_000 ms × 4` 不变，并在 `Iap2LinkEngineTest` 新增 3 项回归单测锁死边界；② `tools/analyze_diagnostics.py` 新增 `--align-end` 多报告断链反向对齐与最小方差分析（默认剔除 `USER_STOP`/`SUPERSEDED`/`NONE`/`ENDPOINT_PENDING`，单报告无参数输出结构不变），同步更新 `tools/test_analyze_diagnostics.py`（+3 项）与 `docs/DIAGNOSTICS.md`；③ 多地址 Happy Eyeballs 竞速后续由 C2-2 默认关闭实验承接，未以 OrangeCar 观察扩大默认适用性；非 MIB3 额外订阅应答仍留待自有支持报告确认同款现象后再评估。
   本地门禁通过：standard JVM 单测 1,968 项、remote bridge 单测 25 项、Python 工具 90 项，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 全部 0 失败 / 0 错误 / 0 跳过；外部项目实车观察不作为本项目兼容性证据。
 
 - **11 月 27 日自绘车机 UI（实验，移植至含 #140 的 `dev`）：** 复用媒体进度和混音，接入触控、返回车机及会话收尾；补上双虚拟屏释放、启动失败诊断和独立导航静音回退。1920×1080 分屏保留此前分支验证的调整；本次移植仍待实车复测。两种画面来源沿用 `dev` 的手机流量默认值。

@@ -30,6 +30,14 @@ enum class WifiCredentialSource {
 }
 
 /**
+ * `deviceIdentifier` 的命名空间来源。
+ *
+ * mDNS TXT `deviceid` 明确描述 Wi-Fi/AirPlay 身份；0x4301 参数 3 的语义没有公开证据，
+ * 只能作为连接提示，不能单独授权对其它地址做硬身份排除。
+ */
+enum class CarPlayDeviceIdentifierSource { UNKNOWN, IAP2, MDNS }
+
+/**
  * iAP2 发送端（iPhone 角色）控制会话：完整走通无线 CarPlay 的 bring-up 序列，
  * 最终从 0x5703 / 0x4301 解析出接收端热点与 AirPlay 端点 —— Phase 1 的 Go/No-Go 交付。
  *
@@ -131,6 +139,8 @@ class Iap2SenderSession(
          * null = 未知（例如合成端点）。
          */
         val peerAddress: String? = null,
+        /** [deviceIdentifier] 的来源；只允许 [CarPlayDeviceIdentifierSource.MDNS] 进入候选身份竞速。 */
+        val deviceIdentifierSource: CarPlayDeviceIdentifierSource = CarPlayDeviceIdentifierSource.UNKNOWN,
         /**
          * Wi-Fi 信息来源。旧字段 [ssid]/[passphrase]/[securityType] 保留给既有解析与日志；
          * 是否允许“加入网络”只能由本字段判定。
@@ -1564,16 +1574,23 @@ class Iap2SenderSession(
                 log("iap2 0x4301 无线组只有 SSID，缺少安全类型/密码——按 KNOWN_SSID 交给主控核对")
             }
         }
+        val deviceIdentifier = params[3]?.value?.asStringOrEmpty()
         return CarPlayEndpoint(
             ssid = knownSsid ?: "",
             passphrase = ap?.passphrase ?: "",
             channel = ap?.channel ?: 0,
             securityType = ap?.securityType ?: 0,
             airPlayPort = params[2]?.value?.asU32() ?: 0,
-            deviceIdentifier = params[3]?.value?.asStringOrEmpty(),
+            deviceIdentifier = deviceIdentifier,
             publicKey = params[4]?.value?.asStringOrEmpty(),
             sourceVersion = params[5]?.value?.asStringOrEmpty(),
             ipAddresses = addresses,
+            deviceIdentifierSource =
+                if (deviceIdentifier.isNullOrBlank()) {
+                    CarPlayDeviceIdentifierSource.UNKNOWN
+                } else {
+                    CarPlayDeviceIdentifierSource.IAP2
+                },
             receiverSignals = receiverSignals,
             wifiCredentialSource =
                 if (ap != null && ap.ssid.isNotBlank()) {

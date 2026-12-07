@@ -77,6 +77,27 @@ class EndpointCandidateProbeTest {
     }
 
     @Test
+    fun receiverCompatibilityHeadersAreSentWithInfoProbe() {
+        InfoServer(identity = "AA:BB:CC:DD:EE:FF").use { server ->
+            val outcome =
+                EndpointCandidateProbe(
+                    resolveAddress = { InetAddress.getByName(it) },
+                    connectTimeoutMillis = 500,
+                    readTimeoutMillis = 500,
+                    extraHeaders =
+                        mapOf(
+                            "X-Apple-Client-Name" to "mcarplay",
+                            "X-Apple-ProtocolVersion" to "1",
+                        ),
+                ).start(candidate(server.port(), "AA:BB:CC:DD:EE:FF"))
+                    .connectAndVerify()
+            assertTrue("expected headers probe to verify: $outcome", outcome is EndpointCandidateOutcome.Verified)
+            assertEquals("mcarplay", server.requestHeaders.get()["x-apple-client-name"])
+            assertEquals("1", server.requestHeaders.get()["x-apple-protocolversion"])
+        }
+    }
+
+    @Test
     fun nonExactStatusLineIsNotAccepted() {
         InfoServer(identity = "AA:BB:CC:DD:EE:FF", statusLine = "RTSP/1.0 2001 Not-OK").use { server ->
             val outcome =
@@ -225,6 +246,7 @@ class EndpointCandidateProbeTest {
         val accepted = CountDownLatch(1)
         val peerClosed = CountDownLatch(1)
         val requestMethod = AtomicReference<String?>(null)
+        val requestHeaders = AtomicReference<Map<String, String>>(emptyMap())
         private val thread =
             Thread({
                 runCatching {
@@ -281,6 +303,20 @@ class EndpointCandidateProbeTest {
                     if (index >= 0) {
                         headerEnd = index + 4
                         requestMethod.set(text.substringBefore(' ').trim())
+                        requestHeaders.set(
+                            text
+                                .substring(0, index)
+                                .lineSequence()
+                                .drop(1)
+                                .mapNotNull { line ->
+                                    val separator = line.indexOf(':')
+                                    if (separator <= 0) {
+                                        null
+                                    } else {
+                                        line.substring(0, separator).trim().lowercase() to line.substring(separator + 1).trim()
+                                    }
+                                }.toMap(),
+                        )
                         contentLength =
                             Regex("Content-Length:\\s*(\\d+)", RegexOption.IGNORE_CASE)
                                 .find(text)

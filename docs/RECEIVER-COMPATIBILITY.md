@@ -154,6 +154,15 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 - **刷新边界：** #235 只发送变化内容，本实验不复制 #227 的 4 秒重复帧；同一转向静止至少两分钟是 HUD 台架必测项，不是已验证保证。
 - **证据边界：** 2026-12-04 的 WinPlay HUD Bench 结果来自 #227 前置实现的另一套发布器，不是本收敛版复测；本版只有 JVM/架构门禁证据。真实车机是否订阅、显示位置和显示结果仍未知，不新增任何车辆兼容声明。详见 [`CARWITH-HUD-EXPERIMENT.md`](CARWITH-HUD-EXPERIMENT.md)。
 
+### C2-2 IPv4/IPv6 候选竞速实验（2026-12-08）
+
+本实验**不是接收端例外，也不按车机身份分支**。它是默认关闭的 G2 运行时实验：同一轮端点若有多个 IPv4/全局 IPv6/链路本地 IPv6 候选，在有限预算内并行发送一次无副作用的 `/info`，用当前进程 Wi-Fi 绑定和接收端身份筛出胜者；配对、SETUP、RECORD 仍在胜者上重新建立的控制连接执行。
+
+- **启用与回退：** `CompatibilityPrefs.endpointCandidateRace()` 默认 `false`；关闭时 `ensureConnected` 完全保持原单路径解析、scope 补全和端口回退。回退方式是保持或写回 `compat_endpoint_candidate_race=false` 后重连。本轮不增加用户界面开关，L3 调试验证通过调试构建的共享偏好注入，不把实验暴露为普通用户选项。
+- **身份边界：** 只有 mDNS TXT `deviceid` 且与本轮蓝牙 ACL peer 不同的期望身份才允许把 `/info` 的 MAC `MISMATCH` 转成硬排除。0x4301 参数 3 的命名空间没有公开证据，应保守阻断竞速；peer 缺失、占位 MAC、非 MAC 和无法核对的链路本地 scope 同样阻断或只跳过竞速候选，不改变旧路径。
+- **预算与回退：** 竞速预算取 `min(2 s, ensureConnected(timeoutMillis))`；无胜者、预算耗尽、guard 不可用或胜者采用失败时回到原候选列表。只有 mDNS 来源身份全部明确不匹配时，才不进入旧路径，避免连到另一台 AirPlay 设备。
+- **验证边界：** `EndpointCandidate*` JVM/回放、`EndpointCandidateBindingGuardTest`、`ArchitectureRulesTest` 与 `LogContractTest` 只证明本机算法和依赖边界。probe 身份确认到新建控制连接之间仍有 TOCTOU；真实多地址车机、错误身份优先、双栈断开与重连均未实车验收，不构成任何车型兼容声明。
+
 ### L7 蓝牙默认关闭实验
 
 「车机设置 → 蓝牙连接增强（L7）」中的 8 个开关全部默认关闭。它们不是接收端身份例外，也不改变默认策略矩阵：

@@ -77,7 +77,8 @@ object CompatibilityPrefs {
      * 只有 `/info` 身份与当前 Wi-Fi 绑定都核对通过的通道才能胜出。
      *
      * 关闭时保持既有单路径解析与连接顺序；开启后失败仍回退到原单路径候选。
-     * 该路径尚需目标车机的 L3 证据，不能据此宣称通用兼容。
+     * 只有 mDNS `deviceid` 来源允许硬身份排除，0x4301 参数 3 仅作连接提示。
+     * 该路径尚需目标车机的 L3 证据；回滚方式是保持或写回本开关为 `false`。
      */
     fun endpointCandidateRace(context: Context): Boolean =
         context

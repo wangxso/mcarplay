@@ -1,13 +1,14 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.iap2.CarPlayDeviceIdentifierSource
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.util.DeviceIdentity
 
 /**
  * 一次有界候选竞速中的单个接收端地址。
  *
- * [expectedIdentity] 只取本轮车机端点自带的身份（0x4301 或 mDNS 的 `deviceIdentifier`）；
- * 没有可比较的 Wi-Fi/AirPlay 身份时不能仅凭 socket 连通确认胜者，调用方应保持原单路径逻辑。
+ * [expectedIdentity] 只取本轮车机端点自带且来源可核对的身份（mDNS 的 `deviceIdentifier`）；
+ * 0x4301 参数 3 的命名空间没有公开证据，不能单独授权候选排除或确认胜者。
  */
 internal data class EndpointCandidate(
     val host: String,
@@ -67,7 +68,8 @@ internal object EndpointCandidateRacePolicy {
                 EndpointCandidateIdentity.isPlaceholderMac(expectedMac) -> EndpointCandidateIdentitySource.UNKNOWN
                 !transportComparable -> EndpointCandidateIdentitySource.UNKNOWN
                 transportMac == expectedMac -> EndpointCandidateIdentitySource.TRANSPORT
-                else -> EndpointCandidateIdentitySource.WIFI
+                endpoint.deviceIdentifierSource == CarPlayDeviceIdentifierSource.MDNS -> EndpointCandidateIdentitySource.WIFI
+                else -> EndpointCandidateIdentitySource.UNKNOWN
             }
         val identityBlocked =
             when {
@@ -146,9 +148,9 @@ internal enum class EndpointCandidateIdentityVerdict { MATCH, MISMATCH, UNKNOWN 
  * 非 MAC 文本、蓝牙 MAC（等于 ACL peer）、蓝牙占位/不可用地址和无法规范化的值一律
  * UNKNOWN，让调用方保留旧单路径而不是永久排除可能有效的车机地址。
  *
- * 当前 `CarPlayEndpoint` 不携带 `deviceIdentifier` 的来源（mDNS/AirPlay/0x4301）；peer
- * 缺失或与蓝牙同 MAC 时只能保守判 UNKNOWN/TRANSPORT，实验对这些接收端不生效。这是已知
- * under-generalization，只有拿到 L3/L4 证据并新增来源元数据后才考虑放宽。
+ * 只有 `CarPlayEndpoint.deviceIdentifierSource == MDNS` 且与蓝牙 peer 不同的身份才允许排除。
+ * 0x4301 参数 3、peer 缺失、蓝牙占位地址和无法规范化的值一律保守判 UNKNOWN/TRANSPORT；
+ * 该 under-generalization 是默认关闭实验的安全边界，只有 L3/L4 证据才能放宽。
  */
 internal object EndpointCandidateIdentity {
     fun verdict(

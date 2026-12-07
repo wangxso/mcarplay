@@ -24,6 +24,7 @@ internal class EndpointCandidateProbe(
     private val readTimeoutMillis: Int = 800,
     private val userAgent: String = "AirPlay/566.25.21",
     private val infoRequest: InfoRequest = InfoRequest.GET_EMPTY_PLIST,
+    private val extraHeaders: Map<String, String> = emptyMap(),
     private val socketFactory: () -> Socket = { Socket() },
 ) {
     fun start(candidate: EndpointCandidate): EndpointCandidateProbeAttempt =
@@ -34,6 +35,7 @@ internal class EndpointCandidateProbe(
             readTimeoutMillis = readTimeoutMillis,
             userAgent = userAgent,
             infoRequest = infoRequest,
+            extraHeaders = extraHeaders,
             socketFactory = socketFactory,
         )
 
@@ -51,6 +53,7 @@ internal class EndpointCandidateProbeAttempt(
     private val readTimeoutMillis: Int,
     private val userAgent: String,
     private val infoRequest: InfoRequest,
+    private val extraHeaders: Map<String, String>,
     private val socketFactory: () -> Socket,
 ) {
     private var socket: Socket? = null
@@ -153,6 +156,7 @@ internal class EndpointCandidateProbeAttempt(
             "$method /info RTSP/1.0\r\n" +
                 "CSeq: 1\r\n" +
                 "User-Agent: $userAgent\r\n" +
+                extraHeaders.entries.joinToString("") { "${it.key}: ${it.value}\r\n" } +
                 "Content-Type: application/x-apple-binary-plist\r\n" +
                 "Content-Length: ${payload.size}\r\n\r\n"
         probe.getOutputStream().apply {

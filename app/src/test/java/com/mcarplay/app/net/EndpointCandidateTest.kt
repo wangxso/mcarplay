@@ -1,6 +1,7 @@
 package com.mcarplay.app.net
 
 import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.iap2.CarPlayDeviceIdentifierSource
 import com.mcarplay.app.iap2.Iap2SenderSession.CarPlayEndpoint
 import com.mcarplay.app.util.DeviceIdentity
 import org.junit.Assert.assertEquals
@@ -279,6 +280,21 @@ class EndpointCandidateTest {
     }
 
     @Test
+    fun iap2DeviceIdentifierCannotAuthorizeHardMismatchExclusion() {
+        val plan =
+            EndpointCandidateRacePolicy.plan(
+                endpoint(
+                    listOf("10.0.0.2", "10.0.0.3"),
+                    deviceIdentifierSource = CarPlayDeviceIdentifierSource.IAP2,
+                ),
+                enabled = true,
+            )
+        assertFalse(plan.raceable)
+        assertEquals("identity-source-unknown", plan.blockedReason)
+        assertTrue(plan.candidates.isEmpty())
+    }
+
+    @Test
     fun bluetoothPeerIdentityBlocksRaceInsteadOfRejectingFallback() {
         val plan =
             EndpointCandidateRacePolicy.plan(
@@ -332,6 +348,7 @@ class EndpointCandidateTest {
         addresses: List<String>,
         deviceIdentifier: String? = "AA:BB:CC:DD:EE:FF",
         peerAddress: String? = "11:22:33:44:55:66",
+        deviceIdentifierSource: CarPlayDeviceIdentifierSource = CarPlayDeviceIdentifierSource.MDNS,
         port: Int = 7000,
     ): CarPlayEndpoint =
         CarPlayEndpoint(
@@ -345,5 +362,6 @@ class EndpointCandidateTest {
             sourceVersion = null,
             ipAddresses = addresses,
             peerAddress = peerAddress,
+            deviceIdentifierSource = deviceIdentifierSource,
         )
 }

@@ -3,6 +3,7 @@ package com.mcarplay.app.net
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.compat.InfoRequest
+import com.mcarplay.app.iap2.CarPlayDeviceIdentifierSource
 import com.mcarplay.app.iap2.Iap2SenderSession.CarPlayEndpoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -361,6 +362,32 @@ class EndpointCandidateAirPlayWiringTest {
     }
 
     @Test
+    fun allRejectedMdnsHostsFailWithoutReplayingLegacyCandidates() {
+        val legacyLists = ArrayList<List<String>>()
+        val first = candidate("10.0.0.2")
+        val second = candidate("10.0.0.3")
+        val client = client(port = 7000, guardFactory = { _ -> wifiGuard() })
+        client.endpointCandidateRaceEnabledOverride = true
+        client.endpointCandidateLegacyConnectOverride = { candidates ->
+            legacyLists += candidates
+            true
+        }
+        client.updateEndpoint(endpoint(listOf(first.host, second.host)), "test")
+        client.endpointCandidateRaceResultOverride =
+            EndpointCandidateRaceResult.NoWinner(
+                reason = "all-candidates-failed",
+                attempts =
+                    listOf(
+                        EndpointCandidateOutcome.Rejected(first, "11:22:33:44:55:66", "identity-mismatch"),
+                        EndpointCandidateOutcome.Rejected(second, "11:22:33:44:55:67", "identity-mismatch"),
+                    ),
+            )
+
+        assertFalse(client.ensureConnectedForTest(1_000))
+        assertTrue(legacyLists.isEmpty())
+    }
+
+    @Test
     fun bindingLossBetweenVerifiedAndPublishClosesWinnerAndFallsBack() {
         MultiAirPlayServer(identity = "AA:BB:CC:DD:EE:FF").use { server ->
             val source = CountingBindingSource(current = "wifi-a", wifi = setOf("wifi-a"), interfaceName = "wlan0")
@@ -428,6 +455,7 @@ class EndpointCandidateAirPlayWiringTest {
             sourceVersion = null,
             ipAddresses = addresses,
             peerAddress = peerAddress,
+            deviceIdentifierSource = CarPlayDeviceIdentifierSource.MDNS,
         )
 
     private class CountingBindingSource(

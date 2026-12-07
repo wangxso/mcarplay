@@ -1,6 +1,7 @@
 package com.mcarplay.app.net
 
 import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.iap2.CarPlayDeviceIdentifierSource
 import com.mcarplay.app.iap2.Iap2SenderSession.CarPlayEndpoint
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.WifiCredentialSource
@@ -259,6 +260,7 @@ class EndpointResolverTest {
         observation: ReceiverObservation? = null,
         portIsFallback: Boolean = false,
         peerAddress: String? = null,
+        deviceIdentifierSource: CarPlayDeviceIdentifierSource = CarPlayDeviceIdentifierSource.UNKNOWN,
         wifiCredentialSource: WifiCredentialSource = WifiCredentialSource.ACCESSORY,
     ): CarPlayEndpoint =
         CarPlayEndpoint(
@@ -276,6 +278,7 @@ class EndpointResolverTest {
             observation = observation,
             portIsFallback = portIsFallback,
             peerAddress = peerAddress,
+            deviceIdentifierSource = deviceIdentifierSource,
             wifiCredentialSource = wifiCredentialSource,
         )
 
@@ -439,6 +442,7 @@ class EndpointResolverTest {
             endpoint(
                 publicKey = "pk-fallback",
                 deviceIdentifier = "dev-fallback",
+                deviceIdentifierSource = CarPlayDeviceIdentifierSource.MDNS,
                 sourceVersion = "365.10.2",
                 advertisedFeatures = 0x61_5653aee2L,
                 receiverSignals = fallbackSignals,
@@ -448,6 +452,7 @@ class EndpointResolverTest {
         val mergedFromFallback = EndpointResolver.preferEndpoint(allNullLate, richFallback)
         assertEquals("pk-fallback", mergedFromFallback.publicKey)
         assertEquals("dev-fallback", mergedFromFallback.deviceIdentifier)
+        assertEquals(CarPlayDeviceIdentifierSource.MDNS, mergedFromFallback.deviceIdentifierSource)
         assertEquals("365.10.2", mergedFromFallback.sourceVersion)
         assertEquals(0x61_5653aee2L, mergedFromFallback.advertisedFeatures)
         assertEquals(fallbackSignals, mergedFromFallback.receiverSignals)
@@ -592,6 +597,7 @@ class EndpointResolverTest {
         val filled = harness.resolver.mergeBrowserEndpoint(emptyMeta, validInfo, "BT", needPort = false)
         assertEquals("pk-from-mdns", filled.publicKey)
         assertEquals("AA:BB:CC:DD:EE:FF", filled.deviceIdentifier)
+        assertEquals(CarPlayDeviceIdentifierSource.MDNS, filled.deviceIdentifierSource)
         assertEquals("366.0", filled.sourceVersion)
         assertEquals((0x61L shl 32) or 0x5653aee2L, filled.advertisedFeatures)
         assertEquals(listOf("pk", "deviceid", "srcvers", "features"), validInfo.accessedKeys)
