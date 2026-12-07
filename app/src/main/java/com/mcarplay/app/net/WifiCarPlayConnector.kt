@@ -371,7 +371,7 @@ internal class WifiCarPlayConnector(
         // 也无法激活）——从 0x5703 起算的入网预算只有 ~9-14s。 specifier 挂起形态下
         // （「系统已保存该 SSID + 部分 ROM（Android 16/小米实测）」或 forget→request
         // 紧邻操作，请求**永久 pending** 零回调）各阶段的预算：
-        //  ① 首窗 8s（实测 5GHz 161 信道正常入网可达 3.85~4.95s，8s 避免腰斩正常关联/DHCP）；
+        //  ① 首窗 5s（2026-10-23 真机证实 5s 足以覆盖正常关联；挂起时尽快撤回以留足重发预算）；
         //  ② 快速探测（quickFallback：系统已自己连上该 SSID 则直接绑定，≤3s）；
         //  ③ 撤回间隔 400ms 后重发 specifier（实测挂起后 release→重发 1.6s 即入网——**被验证
         //     有效的恢复手段，必须紧跟探测**，避免同毫秒拆建触发 WifiNetworkFactory 竞态），20s 窗；
@@ -382,73 +382,37 @@ internal class WifiCarPlayConnector(
         // 系统选择框正在等用户时不按首窗撤回：挂起形态没有选择框，重发才有意义；框在屏
         // 时重发只会撤掉用户正在看的框（提示「该应用已取消选择设备的请求」）再弹一次，
         // 2026-10-27 小米实测。此时首窗延长到用户选择或关闭框，最长 timeoutMillis。
-        val joinStartedAt = SystemClock.uptimeMillis()
-        val windows = computeSpecifierWindows(timeoutMillis)
-        val unavailable = AtomicBoolean(false)
-        var network =
-            requestAndAwait(
-                ssid = ssid,
-                request = request,
-                timeoutMillis = windows.firstWindowMs,
-                isCancelled = isCancelled,
-                unavailable = unavailable,
-                windowLabel = "首窗",
-                userChoicePending = userChoicePending,
-                holdLimitMillis = timeoutMillis,
-                awaitLatch = awaitLatch,
-            )
-        // 系统明确拒绝（onUnavailable：用户拒了授权框/热点不在范围）后重发无意义，
-        // 只会再拒一次——与挂起（零回调）必须区分开。
-        if (network == null && !isCancelled() && !unavailable.get() && windows.secondWindowMs > 0) {
-            release()
-            if (!isCancelled()) {
-                // 快速兜底成功 = 已绑定到车机热点（系统自动重连的场景），直接返回；
-                // 对「系统已保存并连着热点」的车型重发 specifier 只会再挂（已保存
-                // SSID 正是挂起条件之一），短路是正确行为。
-                quickFallback?.invoke()?.let { fallback ->
-                    log("WiFi: 快速兜底入网成功（$fallback）——跳过 specifier 重发")
-                    return JoinResult.Joined(fallback)
-                }
-            }
-            if (!isCancelled()) {
-                if (windows.settleDelayMs > 0L) {
-                    log("WiFi: 首窗 ${windows.firstWindowMs / 1000}s 零回调——specifier 可能挂起，${windows.settleDelayMs}ms 后重发网络请求")
-                } else {
-                    log("WiFi: 首窗 ${windows.firstWindowMs / 1000}s 零回调——specifier 可能挂起，重发网络请求")
-                }
-                if (awaitResendSettle(windows.settleDelayMs, isCancelled, awaitLatch)) {
-                    val remainingTotalMs =
-                        (timeoutMillis - (SystemClock.uptimeMillis() - joinStartedAt)).coerceAtLeast(windows.secondWindowMs)
-                    network =
-                        requestAndAwait(
-                            ssid = ssid,
-                            request = request,
-                            timeoutMillis = windows.secondWindowMs,
-                            isCancelled = isCancelled,
-                            unavailable = unavailable,
-                            windowLabel = "重发窗",
-                            userChoicePending = userChoicePending,
-                            holdLimitMillis = remainingTotalMs,
-                            awaitLatch = awaitLatch,
-                        )
-                }
-            }
-            if (network == null && !isCancelled() && !unavailable.get()) {
-                release()
-                if (!isCancelled()) {
-                    deepFallback?.invoke()?.let { fallback ->
-                        log("WiFi: 深度兜底入网成功（$fallback）")
-                        return JoinResult.Joined(fallback)
-                    }
-                }
-            }
-        }
-        if (network == null) {
-            log("WiFi: 等待加入 \"$ssid\" 失败（首窗 ${windows.firstWindowMs / 1000}s + 重发窗 ${windows.secondWindowMs / 1000}s + 两级兜底）")
-            release()
-            return JoinResult.Unavailable
-        }
-        return JoinResult.Joined(network)
+        return runSpecifierJoin(
+            ssid = ssid,
+            timeoutMillis = timeoutMillis,
+            nowMs = SystemClock::uptimeMillis,
+            isCancelled = isCancelled,
+            requestWindow = { windowLabel, windowMs, holdLimitMs, unavailable ->
+                requestAndAwait(
+                    ssid = ssid,
+                    request = request,
+                    timeoutMillis = windowMs,
+                    isCancelled = isCancelled,
+                    unavailable = unavailable,
+                    windowLabel = windowLabel,
+                    userChoicePending = userChoicePending,
+                    holdLimitMillis = holdLimitMs,
+                    awaitLatch = awaitLatch,
+                )
+            },
+            release = ::release,
+            quickFallback = quickFallback,
+            awaitSettle = { settleDelayMs ->
+                awaitResendSettle(
+                    settleDelayMs = settleDelayMs,
+                    nowMs = SystemClock::uptimeMillis,
+                    isCancelled = isCancelled,
+                    awaitLatch = awaitLatch,
+                )
+            },
+            deepFallback = deepFallback,
+            log = log,
+        )
     }
 
     /** 发起一次 requestNetwork 并等待到窗口结束/成功/取消；调用方负责 release。 */
@@ -742,27 +706,6 @@ internal class WifiCarPlayConnector(
         }
     }
 
-    private fun awaitResendSettle(
-        settleDelayMs: Long,
-        isCancelled: () -> Boolean,
-        awaitLatch: (CountDownLatch, Long) -> Boolean,
-    ): Boolean {
-        if (settleDelayMs <= 0L) return !isCancelled()
-        val deadline = SystemClock.uptimeMillis() + settleDelayMs
-        val settleLatch = CountDownLatch(1)
-        while (!isCancelled()) {
-            val remaining = deadline - SystemClock.uptimeMillis()
-            if (remaining <= 0L) return true
-            try {
-                awaitLatch(settleLatch, minOf(remaining, 200L))
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
-            }
-        }
-        return false
-    }
-
     internal data class SpecifierWindows(
         val firstWindowMs: Long,
         val secondWindowMs: Long,
@@ -770,9 +713,100 @@ internal class WifiCarPlayConnector(
     )
 
     companion object {
-        internal const val SPECIFIER_FIRST_WINDOW_MS = 8_000L
+        internal const val SPECIFIER_FIRST_WINDOW_MS = 5_000L
         internal const val SPECIFIER_SECOND_WINDOW_MS = 20_000L
         internal const val SPECIFIER_RESEND_SETTLE_MS = 400L
+
+        /** 可取消的撤回间隔等待；用于让系统 WifiNetworkFactory 完成旧请求清理后再重发。 */
+        internal fun awaitResendSettle(
+            settleDelayMs: Long,
+            nowMs: () -> Long,
+            isCancelled: () -> Boolean,
+            awaitLatch: (CountDownLatch, Long) -> Boolean,
+        ): Boolean {
+            if (settleDelayMs <= 0L) return !isCancelled()
+            val deadline = nowMs() + settleDelayMs
+            val settleLatch = CountDownLatch(1)
+            while (!isCancelled()) {
+                val remaining = deadline - nowMs()
+                if (remaining <= 0L) return true
+                try {
+                    awaitLatch(settleLatch, minOf(remaining, 200L))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return false
+        }
+
+        /** 执行首窗 → 撤回 → 快速兜底 → settle → 重发窗 → 深度兜底的状态编排（可单测驱动）。 */
+        internal fun <T : Any> runSpecifierJoin(
+            ssid: String,
+            timeoutMillis: Long,
+            nowMs: () -> Long,
+            isCancelled: () -> Boolean,
+            requestWindow: (
+                windowLabel: String,
+                windowMs: Long,
+                holdLimitMs: Long,
+                unavailable: AtomicBoolean,
+            ) -> T?,
+            release: () -> Unit,
+            quickFallback: (() -> T?)?,
+            awaitSettle: (Long) -> Boolean,
+            deepFallback: (() -> T?)?,
+            log: (String) -> Unit,
+        ): JoinResult<T> {
+            val joinStartedAt = nowMs()
+            val windows = computeSpecifierWindows(timeoutMillis)
+            val unavailable = AtomicBoolean(false)
+            var network = requestWindow("首窗", windows.firstWindowMs, timeoutMillis, unavailable)
+            // 系统明确拒绝（onUnavailable：用户拒了授权框/热点不在范围）后重发无意义，
+            // 只会再拒一次——与挂起（零回调）必须区分开。
+            if (network == null && !isCancelled() && !unavailable.get() && windows.secondWindowMs > 0) {
+                release()
+                if (!isCancelled()) {
+                    quickFallback?.invoke()?.let { fallback ->
+                        log("WiFi: 快速兜底入网成功（$fallback）——跳过 specifier 重发")
+                        return JoinResult.Joined(fallback)
+                    }
+                }
+                if (!isCancelled()) {
+                    if (windows.settleDelayMs > 0L) {
+                        log(
+                            "WiFi: 首窗 ${windows.firstWindowMs / 1000}s 零回调——specifier 可能挂起，" +
+                                "${windows.settleDelayMs}ms 后重发网络请求",
+                        )
+                    } else {
+                        log("WiFi: 首窗 ${windows.firstWindowMs / 1000}s 零回调——specifier 可能挂起，重发网络请求")
+                    }
+                    if (awaitSettle(windows.settleDelayMs)) {
+                        val remainingTotalMs =
+                            (timeoutMillis - (nowMs() - joinStartedAt)).coerceAtLeast(windows.secondWindowMs)
+                        network = requestWindow("重发窗", windows.secondWindowMs, remainingTotalMs, unavailable)
+                    }
+                }
+                if (network == null && !isCancelled() && !unavailable.get()) {
+                    release()
+                    if (!isCancelled()) {
+                        deepFallback?.invoke()?.let { fallback ->
+                            log("WiFi: 深度兜底入网成功（$fallback）")
+                            return JoinResult.Joined(fallback)
+                        }
+                    }
+                }
+            }
+            if (network == null) {
+                log(
+                    "WiFi: 等待加入 \"$ssid\" 失败（首窗 ${windows.firstWindowMs / 1000}s + " +
+                        "重发窗 ${windows.secondWindowMs / 1000}s + 两级兜底）",
+                )
+                release()
+                return JoinResult.Unavailable
+            }
+            return JoinResult.Joined(network)
+        }
 
         /** 计算 specifier 首窗、撤回间隔与重发窗预算。 */
         internal fun computeSpecifierWindows(timeoutMillis: Long): SpecifierWindows {
