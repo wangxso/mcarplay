@@ -395,6 +395,47 @@ class VirtualIap2LinkTest {
     }
 
     @Test
+    fun mib3MalformedNowPlayingSubscriptionStillGetsIdleFallback() {
+        val h = Harness()
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        h.carSends(0x1D01, Iap2Csm.string(0, "MalformedSub"))
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+
+        assertEquals(listOf(Iap2MessageIds.NOW_PLAYING_UPDATE), h.carSends(0x5000, byteArrayOf(0x00, 0x05)))
+        assertEquals(
+            VirtualIap2Link.MIB3_NOW_PLAYING_UPDATE_IDLE.toList(),
+            h.lastRawFrameOf(Iap2MessageIds.NOW_PLAYING_UPDATE)!!.toList(),
+        )
+    }
+
+    @Test
+    fun mib3MediaOnlySubscriptionWithoutSnapshotStillGetsIdleFallback() {
+        val h = Harness()
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        h.carSends(0x1D01, Iap2Csm.string(0, "MediaOnlySub"))
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+
+        val body =
+            Iap2Csm.group(
+                NowPlayingCodec.GROUP_MEDIA_ITEM,
+                Iap2Csm.param(NowPlayingCodec.MEDIA_TITLE, ByteArray(0)),
+            )
+        assertEquals(listOf(Iap2MessageIds.NOW_PLAYING_UPDATE), h.carSends(0x5000, body))
+        assertEquals(
+            VirtualIap2Link.MIB3_NOW_PLAYING_UPDATE_IDLE.toList(),
+            h.lastRawFrameOf(Iap2MessageIds.NOW_PLAYING_UPDATE)!!.toList(),
+        )
+    }
+
+    @Test
     fun tunnelMfiUsesRememberedLengthPerCar() {
         // 与其它测试不同身份，避免进程内记忆串扰
         val identity = "MemCar MemModel MemMfr tunnel"
@@ -860,6 +901,7 @@ class VirtualIap2LinkTest {
                     ?.decodeToString(),
             )
         }
+    }
 
     @Test
     fun multiComponentStartHidPreservesConsumerDescriptorWhenTouchRegistersLater() {

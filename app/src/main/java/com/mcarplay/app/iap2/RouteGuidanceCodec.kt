@@ -118,15 +118,15 @@ object RouteGuidanceCodec {
                 }
 
                 START_RG_SOURCE_NAME -> {
-                    sourceName = param.asString() ?: return null
+                    sourceName = param.asString()
                 }
 
                 START_RG_SOURCE_SUPPORTS_RG -> {
-                    sourceSupportsRg = param.asBool() ?: return null
+                    sourceSupportsRg = param.asBool()
                 }
 
                 START_RG_SUPPORTS_EXIT_INFO -> {
-                    supportsExitInfo = param.asBool() ?: return null
+                    supportsExitInfo = param.asBool()
                 }
             }
         }

@@ -123,7 +123,7 @@ class AirPlayClient(
     private val detecting: Boolean = false,
     /** 用户明确启动所形成的一次性主屏接管意图租约；首个 modesChanged 成功后才确认消费。 */
     private val explicitStartScreenClaim: ExplicitStartScreenClaim.Lease? = null,
-) {
+) : MediaNavigationTarget {
     internal val explicitStartScreenClaimLease: ExplicitStartScreenClaim.Lease?
         get() = explicitStartScreenClaim
 
@@ -2276,20 +2276,20 @@ class AirPlayClient(
     private var latestRouteGuidance: RouteGuidance? = null
 
     /** 车机通过 `0x5003 SetNowPlayingInformation` 请求调整播放进度（毫秒）。 */
-    var onNowPlayingSeek: ((Long) -> Unit)? = null
+    override var onNowPlayingSeek: ((Long) -> Unit)? = null
 
     /** 更新当前正在播放的媒体状态与封面，供 iAP2 媒体管线推送。 */
-    fun updateNowPlaying(
+    override fun updateNowPlaying(
         state: NowPlayingState?,
-        artworkJpeg: ByteArray? = null,
-        artworkKey: String? = null,
+        artworkJpeg: ByteArray?,
+        artworkKey: String?,
     ) {
         latestNowPlaying = NowPlayingSnapshot(state, artworkJpeg, artworkKey)
         iapLink?.updateNowPlaying(state, artworkJpeg, artworkKey)
     }
 
     /** 更新当前导航引导信息，供 iAP2 导航管线推送。 */
-    fun updateRouteGuidance(guidance: RouteGuidance?) {
+    override fun updateRouteGuidance(guidance: RouteGuidance?) {
         latestRouteGuidance = guidance
         iapLink?.updateRouteGuidance(guidance)
     }

@@ -154,4 +154,68 @@ class NowPlayingCodecTest {
         assertNull(NowPlayingCodec.parseSetNowPlayingInformation(Iap2Csm.u16(0, 123)))
         assertFalse(NowPlayingState().isEmpty().not())
     }
+
+    @Test
+    fun failedCanceledOrTimedOutArtworkTransferRetriesWithNewTransferIdOnNextUpdate() {
+        val session = NowPlayingSession()
+        val subBody =
+            Iap2Csm.group(
+                NowPlayingCodec.GROUP_MEDIA_ITEM,
+                Iap2Csm.param(NowPlayingCodec.MEDIA_TITLE, ByteArray(0)),
+                Iap2Csm.param(NowPlayingCodec.MEDIA_ARTWORK_TRANSFER_ID, ByteArray(0)),
+            )
+        session.onStartUpdates(subBody, nowMs = 0L)
+
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22, 0xFF.toByte(), 0xD9.toByte())
+        val state = NowPlayingState(media = NowPlayingMediaItem(title = "Cover Song"))
+
+        val first = session.onStateUpdate(state, artworkJpeg = jpeg, artworkKey = "cover-1", nowMs = 100L)
+        assertEquals(1, first.fileTransferDatagrams.size)
+        val tid1 = first.fileTransferDatagrams.single()[0].toUByte()
+        assertEquals(FileTransferSender.CMD_SETUP, first.fileTransferDatagrams.single()[1].toInt() and 0xFF)
+
+        // While transfer is active or after CMD_SUCCESS, same key reuses cached tid1 without new SETUP
+        val whileActive = session.onStateUpdate(state, artworkJpeg = jpeg, artworkKey = "cover-1", nowMs = 200L)
+        assertTrue(whileActive.fileTransferDatagrams.isEmpty())
+
+        // Simulate receiver FAILURE on tid1
+        session.fileTransfer.onCarDatagram(byteArrayOf(tid1.toByte(), FileTransferSender.CMD_START.toByte()), 210L, 64)
+        session.fileTransfer.onCarDatagram(byteArrayOf(tid1.toByte(), FileTransferSender.CMD_FAILURE.toByte()), 220L, 64)
+
+        val retryAfterFailure = session.onStateUpdate(state, artworkJpeg = jpeg, artworkKey = "cover-1", nowMs = 300L)
+        assertEquals(1, retryAfterFailure.fileTransferDatagrams.size)
+        assertEquals(1, retryAfterFailure.csmFrames.size)
+        val tid2 = retryAfterFailure.fileTransferDatagrams.single()[0].toUByte()
+        assertTrue(tid2 != tid1)
+        val retryFrame = Iap2Csm.Parser().offer(retryAfterFailure.csmFrames.single()).single()
+        val retryMedia = Iap2Csm.parseParams(Iap2Csm.parseParams(retryFrame.body).single().value).associateBy { it.id }
+        assertEquals(tid2.toInt(), retryMedia[NowPlayingCodec.MEDIA_ARTWORK_TRANSFER_ID]?.asU8())
+
+        // Simulate CANCEL on tid2 -> next update also retries with fresh tid3
+        session.fileTransfer.onCarDatagram(byteArrayOf(tid2.toByte(), FileTransferSender.CMD_CANCEL.toByte()), 310L, 64)
+        val retryAfterCancel = session.onStateUpdate(state, artworkJpeg = jpeg, artworkKey = "cover-1", nowMs = 400L)
+        assertEquals(1, retryAfterCancel.fileTransferDatagrams.size)
+        val tid3 = retryAfterCancel.fileTransferDatagrams.single()[0].toUByte()
+        assertTrue(tid3 != tid2)
+
+        // Simulate pollTimeout on tid3 -> next update also retries with fresh tid4
+        val timedOut = session.fileTransfer.pollTimeout(400L + FileTransferSender.DEFAULT_TRANSFER_TIMEOUT_MS + 1L)
+        assertEquals(1, timedOut.size)
+        val retryAfterTimeout =
+            session.onStateUpdate(
+                state,
+                artworkJpeg = jpeg,
+                artworkKey = "cover-1",
+                nowMs = 400L + FileTransferSender.DEFAULT_TRANSFER_TIMEOUT_MS + 2L,
+            )
+        assertEquals(1, retryAfterTimeout.fileTransferDatagrams.size)
+        val tid4 = retryAfterTimeout.fileTransferDatagrams.single()[0].toUByte()
+        assertTrue(tid4 != tid3)
+
+        // Once CMD_SUCCESS commits tid4, same key reuses tid4 and does not resend SETUP
+        session.fileTransfer.onCarDatagram(byteArrayOf(tid4.toByte(), FileTransferSender.CMD_START.toByte()), 20_000L, 64)
+        session.fileTransfer.onCarDatagram(byteArrayOf(tid4.toByte(), FileTransferSender.CMD_SUCCESS.toByte()), 20_010L, 64)
+        val afterCommit = session.onStateUpdate(state, artworkJpeg = jpeg, artworkKey = "cover-1", nowMs = 20_100L)
+        assertTrue(afterCommit.fileTransferDatagrams.isEmpty())
+    }
 }

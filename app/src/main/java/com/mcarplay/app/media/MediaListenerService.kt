@@ -66,6 +66,7 @@ class MediaListenerService : NotificationListenerService() {
         // 甚至「正在播放 + 无法读取播放信息」的自相矛盾显示（2026-10-19 实测：
         // 重装后监听器未被系统绑定，卡片长时间停在旧状态）。
         MediaSessionsState.publish(null)
+        displayedSessionToken = null
         watched.clear()
     }
 
@@ -88,6 +89,7 @@ class MediaListenerService : NotificationListenerService() {
         CarWithNotificationProbe.onListenerDisconnected()
         NavigationNotificationObserver.onListenerDisconnected()
         MediaSessionsState.publish(null)
+        displayedSessionToken = null
         super.onDestroy()
     }
 
@@ -102,6 +104,7 @@ class MediaListenerService : NotificationListenerService() {
 
     /** 已注册播放回调的会话（避免重复注册）。 */
     private val watched = HashSet<android.media.session.MediaSession.Token>()
+    private var displayedSessionToken: android.media.session.MediaSession.Token? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
@@ -169,9 +172,12 @@ class MediaListenerService : NotificationListenerService() {
                 emptyList()
             }
         val picked =
-            controllers.firstOrNull {
-                it.playbackState?.state == PlaybackState.STATE_PLAYING
-            } ?: controllers.firstOrNull { it.metadata != null }
+            selectNowPlayingSession(
+                sessions = controllers,
+                isPlaying = { it.playbackState?.state == PlaybackState.STATE_PLAYING },
+                hasMetadata = { it.metadata != null },
+            )
+        displayedSessionToken = picked?.sessionToken
         val now =
             picked?.let { controller ->
                 val meta = controller.metadata
@@ -235,12 +241,14 @@ class MediaListenerService : NotificationListenerService() {
             } catch (_: SecurityException) {
                 emptyList()
             }
+        val currentToken = displayedSessionToken
         val picked =
-            controllers.firstOrNull {
-                it.playbackState?.state == PlaybackState.STATE_PLAYING
-            } ?: controllers.firstOrNull {
-                it.playbackState?.state == PlaybackState.STATE_PAUSED
-            } ?: controllers.firstOrNull { it.metadata != null }
+            selectNowPlayingSession(
+                sessions = controllers,
+                isPlaying = { it.playbackState?.state == PlaybackState.STATE_PLAYING },
+                hasMetadata = { it.metadata != null },
+                isPreferred = { currentToken != null && it.sessionToken == currentToken },
+            )
         picked?.let { controller ->
             runCatching { controller.transportControls.seekTo(positionMs.coerceAtLeast(0L)) }
             refresh()
@@ -345,6 +353,17 @@ class MediaListenerService : NotificationListenerService() {
             .createScaledBitmap(src, src.width / sample, src.height / sample, true)
     }
 }
+
+/** Selects the active Now Playing controller using a single shared priority order across metadata display and seek. */
+internal fun <T> selectNowPlayingSession(
+    sessions: List<T>,
+    isPlaying: (T) -> Boolean,
+    hasMetadata: (T) -> Boolean,
+    isPreferred: (T) -> Boolean = { false },
+): T? =
+    sessions.firstOrNull(isPreferred)
+        ?: sessions.firstOrNull(isPlaying)
+        ?: sessions.firstOrNull(hasMetadata)
 
 /** Reuse the local anchor for an unchanged sample from players that do not report a monotonic timestamp. */
 internal fun playbackPositionAnchor(

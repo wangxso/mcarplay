@@ -240,11 +240,29 @@ object NavigationNotificationObserver {
     fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         if (sbn.packageName !in NavigationNotificationParser.SUPPORTED_PACKAGES) return
-        val guidance = parseNotification(sbn) ?: return
-        synchronized(lock) {
-            activeKeys[sbn.key] = guidance
+        handleParsedNotification(sbn.key, parseNotification(sbn))
+    }
+
+    internal fun handleParsedNotification(
+        key: String,
+        guidance: RouteGuidance?,
+    ) {
+        if (guidance != null) {
+            synchronized(lock) {
+                activeKeys[key] = guidance
+            }
+            NavigationGuidanceState.publish(NavigationGuidanceState.Source.NOTIFICATION, guidance)
+            return
         }
-        NavigationGuidanceState.publish(NavigationGuidanceState.Source.NOTIFICATION, guidance)
+        val latest: RouteGuidance?
+        val removed: Boolean
+        synchronized(lock) {
+            removed = activeKeys.remove(key) != null
+            latest = activeKeys.values.lastOrNull()
+        }
+        if (removed) {
+            NavigationGuidanceState.publish(NavigationGuidanceState.Source.NOTIFICATION, latest)
+        }
     }
 
     fun onNotificationRemoved(sbn: StatusBarNotification?) {

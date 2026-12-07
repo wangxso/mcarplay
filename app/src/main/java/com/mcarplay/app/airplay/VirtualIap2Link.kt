@@ -1044,10 +1044,14 @@ class VirtualIap2Link(
                         fileTransferSupported = engine.fileTransferSessionId() != null,
                         fileTransferVersion = engine.fileTransferVersion(),
                     )
-                val queuedCount = out.csmFrames.count { sendRawCsmLocked(it) }
+                val fallbackToIdle = mib3 && out.csmFrames.isEmpty()
+                val frames = if (fallbackToIdle) listOf(MIB3_NOW_PLAYING_UPDATE_IDLE) else out.csmFrames
+                val queuedCount = frames.count { sendRawCsmLocked(it) }
                 sendFileTransferDatagramsLocked(out.fileTransferDatagrams)
-                if (queuedCount > 0) {
-                    if (mib3 && out.csmFrames.size == 1 && out.csmFrames[0] === MIB3_NOW_PLAYING_UPDATE_IDLE) {
+                if (fallbackToIdle) {
+                    log("IAPLINK: MIB3 0x5000 订阅无可用字段——回退 0x5001 固定空态")
+                } else if (queuedCount > 0) {
+                    if (mib3 && frames.size == 1 && frames[0] === MIB3_NOW_PLAYING_UPDATE_IDLE) {
                         log("IAPLINK: MIB3 0x5000 → 0x5001（空态）——仪表盘媒体数据待接")
                     } else {
                         log(

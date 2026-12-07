@@ -14,6 +14,7 @@ class RouteGuidanceSession {
     private var lastSentRouteFrame: ByteArray? = null
     private var lastSentManeuvers = LinkedHashMap<UShort, ByteArray>()
     private var lastSentLanes = LinkedHashMap<UShort, ByteArray>()
+    private var hadVisibleLanes: Boolean = false
 
     fun registeredComponents(): List<RouteGuidanceDisplayComponent> = registeredComponents.values.toList()
 
@@ -85,6 +86,9 @@ class RouteGuidanceSession {
                 guidance.laneGuidance
             }
 
+        if (lanes.isNotEmpty()) hadVisibleLanes = true
+        val emitLaneState = lanes.isNotEmpty() || hadVisibleLanes
+
         val out = ArrayList<ByteArray>(1 + maneuvers.size + lanes.size)
 
         val routeFrame =
@@ -94,8 +98,8 @@ class RouteGuidanceSession {
                 components = components,
                 maneuverIds = maneuvers.map { it.index },
                 laneGuidanceIndex = lanes.firstOrNull()?.index,
-                laneGuidanceTotal = lanes.size.takeIf { it > 0 }?.toUShort(),
-                laneGuidanceShowing = lanes.isNotEmpty().takeIf { it },
+                laneGuidanceTotal = if (emitLaneState) lanes.size.toUShort() else null,
+                laneGuidanceShowing = if (emitLaneState) lanes.isNotEmpty() else null,
             )
         if (fullSnapshot || lastSentRouteFrame == null || !lastSentRouteFrame!!.contentEquals(routeFrame)) {
             out += routeFrame
@@ -142,5 +146,6 @@ class RouteGuidanceSession {
         lastSentRouteFrame = null
         lastSentManeuvers.clear()
         lastSentLanes.clear()
+        hadVisibleLanes = false
     }
 }

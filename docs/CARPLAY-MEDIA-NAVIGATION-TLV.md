@@ -595,25 +595,25 @@ data class RouteGuidance(
 
 ## 6. mcarplay 实现边界
 
-当前 `db7b797` 状态：
+PR #235 的实现落点：
 
-- 已定义 `0x5000`、`0x5200` 和空的 `0x5001` 应答，但没有真实 Now Playing 状态编码。
-- 只对 MIB3 的 `0x5000` 发送固定空态，不发送歌曲标题、艺术家、专辑、时长、进度或封面。
-- 没有 `0x5201/0x5202/0x5204` 编码器，也没有从 CarLife/CarWith 或 Android 导航源提取 maneuver 和车道字段。
-- 主屏视频已经包含的地图和箭头不需要补 iAP2 消息。
-- 原生仪表盘箭头需要新增 `NowPlayingState`、`RouteGuidanceState`、`FileTransferSender` 和显示组件能力。
-
-建议代码落点：
-
-| 功能 | 建议位置 |
+| 功能 | 位置 |
 | --- | --- |
 | Now Playing 状态与增量 | `iap2/NowPlayingState.kt` |
-| Now Playing CSM 编码 | `iap2/NowPlayingCodec.kt` |
-| 封面 File Transfer | `iap2/FileTransferSender.kt` |
+| Now Playing 订阅、增量与 CSM 编码 | `iap2/NowPlayingSession.kt`、`iap2/NowPlayingCodec.kt` |
+| 封面 File Transfer | `iap2/FileTransferSender.kt`、`Iap2LinkEngine` 的 `sessionType=1` 路由 |
 | Route Guidance 状态 | `iap2/RouteGuidanceState.kt` |
-| Route Guidance CSM 编码 | `iap2/RouteGuidanceCodec.kt` |
-| 控制消息分发 | `VirtualIap2Link` 或独立 `Iap2SessionRouter` |
-| 状态来源接入 | `SessionController` / 媒体、导航桥 |
+| Route Guidance 订阅、增量和 CSM 编码 | `iap2/RouteGuidanceSession.kt`、`iap2/RouteGuidanceCodec.kt` |
+| 控制消息分发 | `airplay/VirtualIap2Link.kt` |
+| Android 媒体与导航来源 | `media/MediaListenerService.kt`、`media/MediaToNowPlaying.kt`、`media/NavigationNotificationParser.kt`、`media/AmapBroadcastParser.kt` |
+| 会话桥接 | `session/MediaNavigationBridge.kt`、`SessionController` |
+
+当前边界：
+
+- Android 媒体会话提供 Now Playing 字段、播放状态和已压缩的 JPEG 封面；导航来源支持高德广播和导航通知。
+- MIB3 的 `0x5000` 在订阅解析失败或没有可发送字段时仍回退到既有固定空态，保持仪表盘媒体通道存活。
+- 主屏视频中已有的地图和箭头不重复通过 iAP2 发送；iAP2 路线引导用于车机原生仪表盘/HUD。
+- JPEG 尺寸、字段省略和增量更新仍以车机实际接受情况为准，尚未形成统一车辆兼容性结论。
 
 ## 7. 验证清单
 

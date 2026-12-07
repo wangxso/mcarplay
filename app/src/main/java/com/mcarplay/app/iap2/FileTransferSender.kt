@@ -46,6 +46,15 @@ class FileTransferSender(
             bytes[bytes.size - 2] == 0xFF.toByte() &&
             bytes[bytes.size - 1] == 0xD9.toByte()
 
+    fun isActiveOrCommitted(
+        transferId: UByte,
+        key: String?,
+    ): Boolean {
+        if (state != State.IDLE && activeTransferId == transferId && activeKey == key) return true
+        val committed = lastCommitted ?: return false
+        return committed.transferId == transferId && committed.key == key
+    }
+
     /**
      * Begins a new JPEG artwork transfer. Cancels any currently active transfer first.
      * Invalid, incomplete, or oversized JPEGs are rejected without modifying [lastCommitted].

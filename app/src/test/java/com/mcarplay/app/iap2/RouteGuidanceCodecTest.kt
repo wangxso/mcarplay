@@ -2,10 +2,27 @@ package com.mcarplay.app.iap2
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RouteGuidanceCodecTest {
+    @Test
+    fun malformedOptionalRouteGuidanceFieldsDoNotRejectComponentSubscription() {
+        val body =
+            Iap2Csm.u16(RouteGuidanceCodec.START_RG_COMPONENT_IDS, 7) +
+                Iap2Csm.param(RouteGuidanceCodec.START_RG_SOURCE_NAME, byteArrayOf(0x4D)) +
+                Iap2Csm.param(RouteGuidanceCodec.START_RG_SOURCE_SUPPORTS_RG, byteArrayOf(0x02)) +
+                Iap2Csm.param(RouteGuidanceCodec.START_RG_SUPPORTS_EXIT_INFO, byteArrayOf(0x00, 0x01))
+        val subscription = RouteGuidanceCodec.parseStartRouteGuidance(body)
+        assertNotNull(subscription)
+        assertEquals(listOf(7.toUShort()), subscription!!.componentIds)
+        assertNull(subscription.sourceName)
+        assertNull(subscription.sourceSupportsRg)
+        assertNull(subscription.supportsExitInfo)
+    }
+
     @Test
     fun startEmitsRouteManeuverAndLaneInOrderWithComponentIdsAndTruncation() {
         val identifyBody =
@@ -165,5 +182,57 @@ class RouteGuidanceCodecTest {
                 ).isEmpty(),
         )
         assertFalse(session.onStopUpdates(byteArrayOf(0x00)))
+    }
+
+    @Test
+    fun disappearingLaneGuidanceExplicitlyClearsLaneTotalAndShowing() {
+        val session = RouteGuidanceSession()
+        session.onStartUpdates(Iap2Csm.u16(RouteGuidanceCodec.START_RG_COMPONENT_IDS, 1))
+
+        val withLanes =
+            RouteGuidance(
+                componentIds = listOf(1u),
+                state = RouteGuidanceStateCode.ROUTE_SET,
+                currentRoadName = "Main St",
+                laneGuidance =
+                    listOf(
+                        LaneGuidance(
+                            componentIds = listOf(1u),
+                            index = 0u,
+                            lanes =
+                                listOf(
+                                    LaneGuidanceLane(
+                                        index = 0u,
+                                        status = LaneStatus.PREFERRED.wireValue,
+                                        angles = listOf(0),
+                                        angleHighlight = 0,
+                                    ),
+                                ),
+                        ),
+                    ),
+            )
+        val firstFrames = session.onGuidanceUpdate(withLanes).map { Iap2Csm.Parser().offer(it).single() }
+        assertTrue(firstFrames.any { it.messageId == Iap2MessageIds.ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION })
+        val firstRg =
+            Iap2Csm
+                .parseParams(
+                    firstFrames.first { it.messageId == Iap2MessageIds.ROUTE_GUIDANCE_UPDATE }.body,
+                ).associateBy { it.id }
+        assertEquals(1, firstRg[RouteGuidanceCodec.RG_LANE_GUIDANCE_TOTAL]?.asU16())
+        assertEquals(true, firstRg[RouteGuidanceCodec.RG_LANE_GUIDANCE_SHOWING]?.asBool())
+
+        // Subsequent update has no lanes -> 0x5201 must explicitly send total=0 and showing=false
+        val withoutLanes = withLanes.copy(currentRoadName = "2nd Ave", laneGuidance = emptyList())
+        val clearedFrames = session.onGuidanceUpdate(withoutLanes).map { Iap2Csm.Parser().offer(it).single() }
+        assertFalse(clearedFrames.any { it.messageId == Iap2MessageIds.ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION })
+        val clearedRg =
+            Iap2Csm
+                .parseParams(clearedFrames.first { it.messageId == Iap2MessageIds.ROUTE_GUIDANCE_UPDATE }.body)
+                .associateBy { it.id }
+        assertEquals(0, clearedRg[RouteGuidanceCodec.RG_LANE_GUIDANCE_TOTAL]?.asU16())
+        assertEquals(false, clearedRg[RouteGuidanceCodec.RG_LANE_GUIDANCE_SHOWING]?.asBool())
+
+        // Repeating identical empty-lane update is deduplicated cleanly
+        assertTrue(session.onGuidanceUpdate(withoutLanes).isEmpty())
     }
 }

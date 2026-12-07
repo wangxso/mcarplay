@@ -201,9 +201,14 @@ class NowPlayingSession(
             }
             return state to ftOut
         }
-        if (key == lastSentArtworkKey && lastSentTransferId != null) {
-            val tid = media.artworkTransferId ?: lastSentTransferId
-            return state.copy(media = media.copy(artworkTransferId = tid)) to emptyList()
+        val cachedTid = lastSentTransferId
+        if (key == lastSentArtworkKey && cachedTid != null) {
+            if (fileTransfer.isActiveOrCommitted(cachedTid, key)) {
+                val tid = media.artworkTransferId ?: cachedTid
+                return state.copy(media = media.copy(artworkTransferId = tid)) to emptyList()
+            }
+            lastSentArtworkKey = null
+            lastSentTransferId = null
         }
         val transferId = media.artworkTransferId ?: allocateTransferId()
         val ftOut =

@@ -150,4 +150,62 @@ class MediaAndNavigationPipelineTest {
             NavigationGuidanceState.clearAll()
         }
     }
+
+    @Test
+    fun navigationNotificationObserverClearsCachedGuidanceWhenNotificationBecomesNonNavigation() {
+        NavigationGuidanceState.clearAll()
+        NavigationNotificationObserver.onListenerDisconnected()
+        try {
+            val route1 = RouteGuidance(emptyList(), RouteGuidanceStateCode.ROUTE_SET, currentRoadName = "Road 1")
+            val route2 = RouteGuidance(emptyList(), RouteGuidanceStateCode.ROUTE_SET, currentRoadName = "Road 2")
+
+            NavigationNotificationObserver.handleParsedNotification("k1", route1)
+            assertEquals("Road 1", NavigationGuidanceState.current?.currentRoadName)
+
+            // Updating k1 in place with non-navigation content (null) removes stale k1 guidance
+            NavigationNotificationObserver.handleParsedNotification("k1", null)
+            assertNull(NavigationGuidanceState.current)
+
+            // With k2 active, a non-navigation update on k1 falls back to k2; uncached k3 leaves k2 untouched
+            NavigationNotificationObserver.handleParsedNotification("k2", route2)
+            NavigationNotificationObserver.handleParsedNotification("k1", route1)
+            NavigationNotificationObserver.handleParsedNotification("k1", null)
+            assertEquals("Road 2", NavigationGuidanceState.current?.currentRoadName)
+
+            NavigationNotificationObserver.handleParsedNotification("k3", null)
+            assertEquals("Road 2", NavigationGuidanceState.current?.currentRoadName)
+        } finally {
+            NavigationNotificationObserver.onListenerDisconnected()
+            NavigationGuidanceState.clearAll()
+        }
+    }
+
+    @Test
+    fun selectNowPlayingSessionMatchesDisplayedAndSeekTargetsWhenNoSessionIsPlaying() {
+        data class FakeSession(
+            val id: String,
+            val playing: Boolean,
+            val hasMetadata: Boolean,
+        )
+
+        val bufferingWithMeta = FakeSession("buffering", playing = false, hasMetadata = true)
+        val pausedWithMeta = FakeSession("paused", playing = false, hasMetadata = true)
+        val sessions = listOf(bufferingWithMeta, pausedWithMeta)
+
+        val displayed =
+            selectNowPlayingSession(
+                sessions = sessions,
+                isPlaying = { it.playing },
+                hasMetadata = { it.hasMetadata },
+            )
+        val seekTarget =
+            selectNowPlayingSession(
+                sessions = sessions,
+                isPlaying = { it.playing },
+                hasMetadata = { it.hasMetadata },
+                isPreferred = { it.id == displayed?.id },
+            )
+        assertEquals(bufferingWithMeta, displayed)
+        assertEquals(displayed, seekTarget)
+    }
 }

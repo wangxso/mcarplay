@@ -3,11 +3,15 @@ package com.mcarplay.app.session
 import android.content.Context
 import android.content.IntentFilter
 import androidx.core.content.ContextCompat
-import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.MediaNavigationTarget
 import com.mcarplay.app.media.AmapBroadcastReceiver
 import com.mcarplay.app.media.MediaSessionsState
 import com.mcarplay.app.media.MediaToNowPlaying
 import com.mcarplay.app.media.NavigationGuidanceState
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Connects [MediaSessionsState] and [NavigationGuidanceState] (including dynamic AMap broadcast
@@ -19,15 +23,17 @@ internal class MediaNavigationBridge(
     private val log: (String) -> Unit = {},
 ) {
     private val lock = Any()
-    private var attachedClient: AirPlayClient? = null
+    private var attachedClient: MediaNavigationTarget? = null
     private var attachedContext: Context? = null
     private var mediaListener: (() -> Unit)? = null
     private var navListener: (() -> Unit)? = null
     private var amapReceiver: AmapBroadcastReceiver? = null
+    private var mediaExecutor: ExecutorService? = null
+    private var navExecutor: ExecutorService? = null
 
     fun attach(
         context: Context,
-        client: AirPlayClient,
+        client: MediaNavigationTarget,
     ) {
         val appContext = context.applicationContext
         val mListener: () -> Unit
@@ -38,8 +44,12 @@ internal class MediaNavigationBridge(
             attachedContext = appContext
             client.onNowPlayingSeek = { posMs -> MediaSessionsState.requestSeek(posMs) }
 
-            mListener = { pushMedia(client) }
-            nListener = { pushNavigation(client) }
+            val mediaDispatcher = newDispatcher("media-nav-media")
+            val navDispatcher = newDispatcher("media-nav-nav")
+            mediaExecutor = mediaDispatcher
+            navExecutor = navDispatcher
+            mListener = { mediaDispatcher.executePush("媒体") { pushMedia(client) } }
+            nListener = { navDispatcher.executePush("导航") { pushNavigation(client) } }
             mediaListener = mListener
             navListener = nListener
 
@@ -58,9 +68,9 @@ internal class MediaNavigationBridge(
 
             MediaSessionsState.addListener(mListener)
             NavigationGuidanceState.addListener(nListener)
+            mediaDispatcher.executePush("媒体") { pushMedia(client) }
+            navDispatcher.executePush("导航") { pushNavigation(client) }
         }
-        pushMedia(client)
-        pushNavigation(client)
     }
 
     fun detach() {
@@ -80,19 +90,50 @@ internal class MediaNavigationBridge(
         attachedContext = null
         if (receiver != null && ctx != null) {
             runCatching { ctx.unregisterReceiver(receiver) }
+            NavigationGuidanceState.clearSource(NavigationGuidanceState.Source.AMAP_BROADCAST)
         }
         attachedClient?.onNowPlayingSeek = null
         attachedClient = null
+        mediaExecutor?.shutdownNow()
+        navExecutor?.shutdownNow()
+        mediaExecutor = null
+        navExecutor = null
     }
 
-    private fun pushMedia(client: AirPlayClient) {
+    private fun pushMedia(client: MediaNavigationTarget) {
         if (synchronized(lock) { attachedClient !== client }) return
         val converted = MediaToNowPlaying.convert(MediaSessionsState.nowPlaying)
         client.updateNowPlaying(converted.state, converted.artworkJpeg, converted.artworkKey)
     }
 
-    private fun pushNavigation(client: AirPlayClient) {
+    private fun pushNavigation(client: MediaNavigationTarget) {
         if (synchronized(lock) { attachedClient !== client }) return
         client.updateRouteGuidance(NavigationGuidanceState.current)
+    }
+
+    private fun newDispatcher(name: String): ExecutorService =
+        ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(1),
+            { runnable -> Thread(runnable, name).apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardOldestPolicy(),
+        )
+
+    private fun ExecutorService.executePush(
+        kind: String,
+        task: () -> Unit,
+    ) {
+        executeSafely {
+            runCatching(task).onFailure { err ->
+                log("NAV: ${kind}推送异常：${err.message}")
+            }
+        }
+    }
+
+    private fun ExecutorService.executeSafely(task: () -> Unit) {
+        runCatching { execute(Runnable(task)) }
     }
 }
