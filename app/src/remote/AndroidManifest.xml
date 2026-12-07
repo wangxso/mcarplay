@@ -57,6 +57,15 @@
             </intent-filter>
         </activity>
 
+        <!-- Pre-install / ADB graceful stop entry point for remote debugging builds:
+             allows `adb shell am startservice -n com.mcarplay.app.rd/com.mcarplay.app.service.CarPlayService -a com.mcarplay.app.action.GRACEFUL_STOP`
+             while blocking unprivileged third-party apps via DUMP permission (held by shell). -->
+        <service
+            android:name="com.mcarplay.app.service.CarPlayService"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            tools:replace="android:exported" />
+
         <!-- PackageInstaller 状态回收：**必须声明 intent-filter**——自定义 action
              没有过滤器时广播永远投递不到本接收器，安装确认（PENDING_USER_ACTION）
              无人拉起、闭环断在第一环（2026-10-21 实测「点了没效果」根因）；

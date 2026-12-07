@@ -42,6 +42,10 @@ import com.mcarplay.app.util.DebugFileLog
 class CarPlayService : Service() {
     private var wakeLock: android.os.PowerManager.WakeLock? = null
 
+    internal var contextForTest: Context? = null
+
+    private fun effectiveContext(): Context = contextForTest ?: applicationContext ?: this
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     /**
@@ -70,6 +74,20 @@ class CarPlayService : Service() {
         startId: Int,
     ): Int {
         val action = intent?.action
+        if (action == ACTION_GRACEFUL_STOP) {
+            val active =
+                SessionController.isSessionRunning() ||
+                    SessionController.hasActiveAirPlaySession() ||
+                    SessionController.isDisconnecting()
+            fileLog("SVC: 收到优雅停止（GRACEFUL_STOP，active=$active）")
+            if (active) {
+                SessionController.disconnect(effectiveContext(), DiagnosticCode.USER_STOP)
+                SessionController.awaitDisconnect(GRACEFUL_STOP_AWAIT_MS)
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         // ACL 断开不一定是下车：WinPlay 在网络 iAP 接入后会释放蓝牙。
         // 已启动的 Wi-Fi 视频由媒体通道结束/网络失效负责收尾，不能被蓝牙交接误停。
         if (action == ACTION_AUTO_STOP_SESSION) {
@@ -379,7 +397,7 @@ class CarPlayService : Service() {
             projection?.registerCallback(
                 object : android.media.projection.MediaProjection.Callback() {
                     override fun onStop() {
-                        mediaProjection = null
+                        if (mediaProjection === projection) mediaProjection = null
                         // 关键诊断：授权丢失会导致音频/镜像不可用（此前只写 logcat，HKS 加密看不到）
                         fileLog("SVC: MediaProjection 被系统停止（onStop）——音频/镜像需重新授权")
                     }
@@ -416,6 +434,10 @@ class CarPlayService : Service() {
         // follow-up command. Release its sockets and lease before the process
         // can be recreated and treated as a stale formal session.
         CarLifeDiagnostics.stop()
+        if (!SessionController.isDisconnecting() && SessionController.hasActiveAirPlaySession()) {
+            fileLog("SVC: onDestroy 时仍有活跃 AirPlay 会话——执行有界优雅断开")
+            SessionController.boundedGracefulTeardown(effectiveContext())
+        }
         releaseLocks()
         // Android 14+：MediaProjection 与前台的 mediaProjection 类型绑定——
         // 保活服务停止（如用户点「断开连接」）时系统会连带停止投影。
@@ -453,6 +475,11 @@ class CarPlayService : Service() {
         const val ACTION_START_DIAGNOSTIC = "com.mcarplay.app.action.START_CARLIFE_DIAGNOSTIC"
 
         const val ACTION_STOP_DIAGNOSTIC = "com.mcarplay.app.action.STOP_CARLIFE_DIAGNOSTIC"
+
+        /** Pre-install / ADB graceful stop entry point: triggers clean disconnect before process replacement. */
+        const val ACTION_GRACEFUL_STOP = "com.mcarplay.app.action.GRACEFUL_STOP"
+
+        private const val GRACEFUL_STOP_AWAIT_MS = 800L
 
         /** 镜像模式：授权后由 MainActivity 写入；服务重声明 FGS 类型后方可创建虚拟屏。 */
         @Volatile
@@ -522,12 +549,20 @@ class CarPlayService : Service() {
                 },
                 android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
             )
+        val stopIntent =
+            android.app.PendingIntent.getService(
+                this,
+                0,
+                Intent(this, CarPlayService::class.java).setAction(ACTION_GRACEFUL_STOP),
+                android.app.PendingIntent.FLAG_IMMUTABLE,
+            )
         return NotificationCompat
             .Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle(text.getString(R.string.notif_running_title))
             .setContentText(text.getString(R.string.notif_running_text))
             .setContentIntent(contentIntent)
+            .addAction(0, text.getString(R.string.ma_cta_disconnect), stopIntent)
             .setAutoCancel(false)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)

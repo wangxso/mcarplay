@@ -31,6 +31,8 @@ internal interface AttemptMediaStartupPort {
 
     fun onRecordUnconfirmed()
 
+    fun onRecordConfirmed(client: AirPlayClient) {}
+
     fun failMediaStartup(
         client: AirPlayClient,
         code: DiagnosticCode,
@@ -149,6 +151,7 @@ internal class AttemptMediaStartup {
             port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
             return false
         }
+        port.onRecordConfirmed(client)
 
         // 像 iPhone 一样请车机关蓝牙（真 iPhone 会话开始约 0.1 s 即发，早于屏幕流）
         if (client.receiverCompatibility().releaseBluetoothAfterSetup) client.releaseReceiverBluetooth()
@@ -179,7 +182,6 @@ internal class AttemptMediaStartup {
             port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
             return false
         }
-
         val host = client.activeHost ?: EndpointHosts.candidates(client.currentEndpoint.ipAddresses).firstOrNull()
         if (host != null && setup.keepAlivePort != null) {
             client.startKeepAlive(host, setup.keepAlivePort!!)
@@ -189,7 +191,6 @@ internal class AttemptMediaStartup {
             port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
             return false
         }
-
         var carLife: CarLifeSession? = null
         val builtPlan =
             port.buildScreenPlan(
