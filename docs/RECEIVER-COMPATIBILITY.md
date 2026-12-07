@@ -125,6 +125,15 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 - **用户兜底开关**（默认关，`compat/CompatibilityPrefs`，界面在「车机设置 → 显示」）：「配对失败后尝试明文」在已连上 RTSP 的普通配对失败后恢复明文降级，403 与未连通 RTSP 仍禁止，且不影响断蓝牙重试许可；「音频格式未声明时仍尝试」在清单为空或无可用媒体格式时恢复协议基线与非媒体 PCM 档；「实验：源画面尺寸不符时直接转码」（`compat.transcode-on-geometry-mismatch`）在本轮取得合法 `/info displays[0]` 几何且 CarWith 首个 SPS 尺寸仍与车机流尺寸不符时，不等待 `forceKeyFrame` 风暴即启动手机端转码（手动「通用」预设显式关闭）。三者均为用户按需排查开关，不改变默认策略矩阵。
 - **定点恢复**：用户选择开启声音而旧记忆已禁用音频时，仅复位当前作用域；不清除其他接收端的记录。
 
+### L7 蓝牙默认关闭实验
+
+「车机设置 → 蓝牙连接增强（L7）」中的 8 个开关全部默认关闭。它们不是接收端身份例外，也不改变默认策略矩阵：
+
+- **G1 弱先验**：增强识别只在用户开启且未选目标时，对 CoD 未知/未分类设备增加带词边界的净室车机名称与公开 IEEE 车载 OUI 兜底；耳机、手表类别仍先被排除。`CarDeviceClassifierTest` 覆盖跨品牌正例、未知设备负例，以及 `Nokia`/`MiBand`/`Oxford`/`SyncMaster` 等短词碰撞负例。名称/OUI 命中只用于自动拉起候选，不替代协议能力或接收端画像，也不进入 `ReceiverCompatibility.Policy`。
+- **G2 运行时保护**：出站拨号风暴 Denylist 只在主动建连快速失败后累计并按地址冷却；本地 peer 记忆最多保存 16 个已识别为车机的地址；BT/Wi-Fi 共存检查只取消应用可见的经典发现；BLE 探测最长 15 秒并在推流开始、停止或超时结束。
+- **权限分层**：Shizuku 只在用户开启后临时抑制 HFP/A2DP 连接策略；Root 只在用户确认后调用可逆运行时命令。策略恢复标记先落盘，恢复失败会保留并在 Shizuku 就绪时重试；Root 蓝牙策略兜底只能恢复系统 `CONNECTION_POLICY_ALLOWED (100)`，不能推断或恢复任意原策略，因此仅作为实验兜底。
+- **证据边界**：以上只有 JVM 回归、Lint、Spotless 和 APK 构建证据；真实车机上的 Shizuku/Root 策略、BLE `0xFC94` PSM、伴随设备在场监听和车机 UI 仍需按 `AGENTS.md` 记录设备与版本后单独验证。
+
 `COMPAT:` 日志与连接时间线只写固定的家族、策略和规则编号，不增加原始 SSID、MAC、序列号或配对材料。策略识别与实际验证分开记录，命中一条规则不代表视频、声音、触控均已验收。
 
 ## 例外证据与版本边界
@@ -154,6 +163,7 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 2026-11-28：根据奇瑞 `1280×720`/`1920×720` 报告，新增 HID 描述符逻辑坐标范围映射与源画面明显更宽时自动转码。仅离线验证：standard 单测 2005 个、remote bridge 单测 25 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；未做实车复测。
 2026-12-05：issue #223 将事件通道控制探测改为“只对已核验画像主动 detect，其余等待车机 marker”，并登记 CarLetter 475.8.2 的 type-130 G3 例外。离线门禁：standard 单测 2333 个、remote 单测 114 个，均 0 失败 / 0 跳过，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过；独立 Claude reviewer 复核后无 P0–P2。同日 MRKOO 实车两轮通过：报告 APK SHA 与本构建一致，734 s / 10,405 帧与 105 s / 1,262 帧无重启，`1200×1672` 画面、触控、日夜模式正常；接收端仍无 marker。音频仍无声，属于单独的原车蓝牙路由问题。
 2026-12-05：issue #230 增加 MFi 全静默跨连接轮换，并把 Volkswagen/`VWdddd` 的 20B 首试登记进 `ReceiverCompatibility`。standard 单测 2332 个、remote 过滤单测 114 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；同身份的修复后实车两轮见 `CARWITH-ENTRY-FINDINGS.md`，不构成其它 Volkswagen/MEB 车型的兼容声明。
+2026-12-07：PR #238 的 L7 蓝牙默认关闭实验 rebase 到 `dev@e212cb50`，补齐短品牌词边界负例、恢复标记重试和 BLE 生命周期防护。离线门禁：standard 单测 2398 个、remote 过滤单测 114 个，均 0 失败 / 0 跳过，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过；未做 Shizuku/Root/BLE/伴随设备的实车验收，不构成设备兼容声明。
 
 ## 2026-12-04：C3-G 接收端规则盘点（#200；候选，不是设备验收）
 

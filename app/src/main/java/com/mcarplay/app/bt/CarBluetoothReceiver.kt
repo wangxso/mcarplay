@@ -70,7 +70,14 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         val deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull()
 
         val target = TargetDevicePrefs.get(app)
-        val isCarDevice = CarDeviceClassifier.isCarDevice(target?.address, address, name, deviceClass)
+        val isCarDevice =
+            CarDeviceClassifier.isCarDevice(
+                target?.address,
+                address,
+                name,
+                deviceClass,
+                enhancedMatching = BtEnhancementPrefs.enhancedRecognition(app),
+            )
         when (decideAclBroadcastAction(action, autoConnectEnabled, isCarDevice)) {
             AclBroadcastAction.IGNORE -> return
             AclBroadcastAction.IGNORE_NON_CAR_LOG -> {

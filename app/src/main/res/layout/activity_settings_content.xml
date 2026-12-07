@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 手机侧设置内容页：头部 + 车机显示设置面板容器 -->
+<!-- 手机侧设置内容页：头部（48dp 返回热区 + 标题）+ 设置面板容器 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
@@ -11,34 +11,40 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
+        android:minHeight="56dp"
         android:orientation="horizontal"
-        android:paddingStart="12dp"
-        android:paddingTop="10dp"
+        android:paddingStart="8dp"
+        android:paddingTop="8dp"
         android:paddingEnd="20dp"
-        android:paddingBottom="10dp">
+        android:paddingBottom="8dp">
 
         <ImageView
             android:id="@+id/btnBack"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="@drawable/bg_ripple_circle"
+            android:clickable="true"
             android:contentDescription="@string/cd_back"
-            android:padding="8dp"
-            app:tint="@color/ui_text"
-            android:src="@drawable/ic_chev_left" />
+            android:focusable="true"
+            android:padding="12dp"
+            android:src="@drawable/ic_chev_left"
+            app:tint="@color/ui_text" />
 
         <TextView
             android:id="@+id/contentTitle"
-            android:layout_width="wrap_content"
+            style="@style/TextAppearance.Ui.Title"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="10dp"
-            android:textColor="@color/ui_text"
-            android:textSize="18sp"
-            android:textStyle="bold" />
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/car_settings" />
     </LinearLayout>
 
     <FrameLayout
         android:id="@+id/settingsContainer"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="0dp"
+        android:layout_weight="1" />
 </LinearLayout>

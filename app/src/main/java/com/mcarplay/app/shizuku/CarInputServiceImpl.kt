@@ -836,6 +836,110 @@ class CarInputServiceImpl(
 
     override fun pid(): Int = android.os.Process.myPid()
 
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi", "MissingPermission")
+    override fun getBluetoothProfilePolicy(
+        address: String,
+        profile: Int,
+    ): Int {
+        if (Binder.getCallingUid() != context.applicationInfo.uid) return BT_POLICY_PERMISSION_DENIED
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            withBluetoothProfileProxy(profile, address) { proxy, device ->
+                val method = proxy.javaClass.getMethod("getConnectionPolicy", android.bluetooth.BluetoothDevice::class.java)
+                (method.invoke(proxy, device) as? Int) ?: BT_POLICY_UNAVAILABLE
+            }
+        } catch (error: Throwable) {
+            classifyBluetoothPolicyError(error)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi", "MissingPermission")
+    override fun setBluetoothProfilePolicy(
+        address: String,
+        profile: Int,
+        policy: Int,
+    ): Int {
+        if (Binder.getCallingUid() != context.applicationInfo.uid) return BT_POLICY_PERMISSION_DENIED
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            withBluetoothProfileProxy(profile, address) { proxy, device ->
+                val method =
+                    proxy.javaClass.getMethod(
+                        "setConnectionPolicy",
+                        android.bluetooth.BluetoothDevice::class.java,
+                        Int::class.javaPrimitiveType,
+                    )
+                val ok = method.invoke(proxy, device, policy) as? Boolean
+                if (ok == true) BT_POLICY_OK else BT_POLICY_UNAVAILABLE
+            }
+        } catch (error: Throwable) {
+            classifyBluetoothPolicyError(error)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun withBluetoothProfileProxy(
+        profile: Int,
+        address: String = "",
+        block: (android.bluetooth.BluetoothProfile, android.bluetooth.BluetoothDevice) -> Int,
+    ): Int {
+        if (profile != android.bluetooth.BluetoothProfile.HEADSET &&
+            profile != android.bluetooth.BluetoothProfile.A2DP
+        ) {
+            return BT_POLICY_UNAVAILABLE
+        }
+        val managerAdapter =
+            runCatching {
+                (context.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
+            }.getOrNull()
+
+        @Suppress("DEPRECATION")
+        val adapter =
+            managerAdapter ?: runCatching { android.bluetooth.BluetoothAdapter.getDefaultAdapter() }.getOrNull()
+                ?: return BT_POLICY_UNAVAILABLE
+        val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull() ?: return BT_POLICY_UNAVAILABLE
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val proxyRef =
+            java.util.concurrent.atomic
+                .AtomicReference<android.bluetooth.BluetoothProfile?>(null)
+        val ok =
+            adapter.getProfileProxy(
+                context,
+                object : android.bluetooth.BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(
+                        p: Int,
+                        service: android.bluetooth.BluetoothProfile,
+                    ) {
+                        proxyRef.set(service)
+                        latch.countDown()
+                    }
+
+                    override fun onServiceDisconnected(p: Int) {
+                        latch.countDown()
+                    }
+                },
+                profile,
+            )
+        if (!ok || !latch.await(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            return BT_POLICY_UNAVAILABLE
+        }
+        val proxy = proxyRef.get() ?: return BT_POLICY_UNAVAILABLE
+        return try {
+            block(proxy, device)
+        } finally {
+            runCatching { adapter.closeProfileProxy(profile, proxy) }
+        }
+    }
+
+    private fun classifyBluetoothPolicyError(error: Throwable): Int {
+        val cause = (error as? java.lang.reflect.InvocationTargetException)?.targetException ?: error
+        return if (cause is SecurityException) BT_POLICY_PERMISSION_DENIED else BT_POLICY_UNAVAILABLE
+    }
+
     companion object {
         private const val TAG = "CarInputSvc"
         private const val INJECT_ASYNC = 0
@@ -870,6 +974,10 @@ class CarInputServiceImpl(
         /** SurfaceControl 显示电源模式：OFF=硬件断电，NORMAL=正常点亮。 */
         private const val POWER_MODE_OFF = 0
         private const val POWER_MODE_NORMAL = 2
+
+        private const val BT_POLICY_OK = 0
+        private const val BT_POLICY_UNAVAILABLE = -1
+        private const val BT_POLICY_PERMISSION_DENIED = -2
 
         /** SurfaceControl 显示电源模式（@hide；AOSP 定义 OFF=0 / NORMAL=2，反射失败时兜底用）。 */
     }

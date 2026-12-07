@@ -539,9 +539,26 @@ class Iap2BluetoothClient(
                 val selectedTarget = targetProvider() != null
                 // 配对记录包含入站成功，只限制单次拨号时长，不豁免回连等待策略。
                 val boundedDial = Iap2Pairings.current(context).canRespond(device.address, device.bondState)
+                val enhancedRecognition = BtEnhancementPrefs.enhancedRecognition(context)
+                val peerQuirk = if (enhancedRecognition) BtPeerQuirkMemory.get(context, device.address) else null
+                val deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull()
+                val enhancedCarPeer =
+                    enhancedRecognition &&
+                        !selectedTarget &&
+                        CarDeviceClassifier.isCarDevice(
+                            targetAddress = null,
+                            address = device.address,
+                            name = runCatching { device.name }.getOrNull(),
+                            deviceClass = deviceClass,
+                            enhancedMatching = true,
+                        )
                 if (!selectedTarget && !awaitIap2Service(device, diagnosticEpoch)) {
-                    val deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull()
-                    val remembered = Iap2ReceiverMemory.contains(context, device.address)
+                    if (enhancedCarPeer) {
+                        BtPeerQuirkMemory.recordSdpResult(context, device.address, hasAccessoryIap2 = false)
+                    }
+                    val remembered =
+                        Iap2ReceiverMemory.contains(context, device.address) ||
+                            (peerQuirk != null && (peerQuirk.inboundOnly || peerQuirk.lastSdpHasAccessoryIap2 == true))
                     val services = cachedUuids(device)
                     when (
                         sdpGateDecision(
@@ -574,9 +591,23 @@ class Iap2BluetoothClient(
                                 )
                             }
                     }
+                } else if (enhancedCarPeer) {
+                    BtPeerQuirkMemory.recordSdpResult(context, device.address, hasAccessoryIap2 = true)
                 }
                 // SDP 等待期间用户可能已停止或重启；旧轮不能再创建一个无法被 stop() 关闭的新 socket。
                 if (!running || generation.get() != myGeneration) return
+                // L7 统一风暴保护：冷却期内跳过出站拨号，留出无竞争恢复窗口
+                if (BtEnhancementPrefs.unifiedStormDenyList(context)) {
+                    val stormBlock = BtStormGuard.isBlocked(device.address, BtConnectionDenyList.Direction.OUTBOUND)
+                    if (stormBlock != null) {
+                        val nowMs = android.os.SystemClock.uptimeMillis()
+                        if (nowMs - lastFailureLogAt > FAILURE_LOG_THROTTLE_MILLIS) {
+                            lastFailureLogAt = nowMs
+                            log("BT-C: L7 风暴保护冷却中（近 ${stormBlock.failuresInWindow} 次失败，剩余 ${stormBlock.remainingSeconds} 秒）")
+                        }
+                        continue
+                    }
+                }
                 // 已确认只接受车机回连，或刚被对端连续秒断出站：暂停每 3 秒重拨，给入站监听留出无竞争窗口
                 if (inboundWait.skipOutbound(device.address, boundedDial = boundedDial)) continue
                 // 未知设备先保留 HFP/A2DP；只有已保存的本地策略或用户发起的一次对照才断开。
@@ -586,7 +617,11 @@ class Iap2BluetoothClient(
                 ) {
                     val trialEpoch = ReceiverDetectionRuntime.profileTrialStarting(device.address)
                     // 主动断 HFP/A2DP 可能连带 ACL 断开：标记为自己引起，不能据此停止重试
-                    val result = selfLinkChange { BtProfiles.disconnectChecked(context, device) }
+                    val result =
+                        selfLinkChange {
+                            BtProfilePolicySuppressor.suppress(context, device.address, log)
+                            BtProfiles.disconnectChecked(context, device)
+                        }
                     ReceiverDetectionRuntime.profileTrialCompleted(
                         trialEpoch,
                         result.known,
@@ -814,8 +849,28 @@ class Iap2BluetoothClient(
         error: IOException,
         elapsedMs: Long,
     ) {
+        if (BtEnhancementPrefs.unifiedStormDenyList(context)) {
+            val decision = BtStormGuard.recordFailure(device.address, BtConnectionDenyList.Direction.OUTBOUND)
+            if (decision.justTripped) {
+                log("BT-C: L7 风暴保护触发，暂停对「$name」主动拨号 ${decision.remainingMillis / 1000} 秒")
+            }
+        }
         val services = cachedUuids(device)
         if (!inboundWait.failed(device.address, services, BluetoothFailure.reason(error), elapsedMs)) return
+        if (BtEnhancementPrefs.enhancedRecognition(context)) {
+            val deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull()
+            val enhancedCarPeer =
+                CarDeviceClassifier.isCarDevice(
+                    targetAddress = null,
+                    address = device.address,
+                    name = runCatching { device.name }.getOrNull(),
+                    deviceClass = deviceClass,
+                    enhancedMatching = true,
+                )
+            if (enhancedCarPeer) {
+                BtPeerQuirkMemory.recordInboundOnly(context, device.address, inboundOnly = true)
+            }
+        }
         log(
             "BT-C: 「$name」不接受手机主动连入（SDP 无 …caff，${elapsedMs}ms 即 READ_FAILED" +
                 (if (InboundWaitPolicy.INBOUND_ONLY_SIGNATURE in services) "，带艾瑞泽 8 同款厂商服务" else "") +
@@ -850,7 +905,10 @@ class Iap2BluetoothClient(
                 log,
                 {
                     endpointDelivered.set(true)
-                    if (peerAddress != null) inboundWait.connected(peerAddress)
+                    if (peerAddress != null) {
+                        inboundWait.connected(peerAddress)
+                        BtStormGuard.recordHealthy(peerAddress)
+                    }
                     pairing.complete()
                     onEndpoint(it)
                 },
@@ -881,14 +939,18 @@ class Iap2BluetoothClient(
                     sameGeneration = generation.get() == myGeneration,
                 ) &&
                 !endpointDelivered.get() &&
-                peerAddress != null &&
-                inboundWait.postConnectDroppedBeforeEndpoint(peerAddress, sessionElapsedMs)
+                peerAddress != null
             ) {
-                log(
-                    "BT-C: 连续 ${InboundWaitPolicy.POST_CONNECT_DROP_THRESHOLD} 次主动连接在端点交付前被对端快速关闭" +
-                        "（${sessionElapsedMs}ms）——暂停主动拨号 ${InboundWaitPolicy.POST_CONNECT_WAIT_MILLIS / 1000} 秒，" +
-                        "保持入站监听等待接收端回连",
-                )
+                if (BtEnhancementPrefs.unifiedStormDenyList(context)) {
+                    BtStormGuard.recordFailure(peerAddress, BtConnectionDenyList.Direction.OUTBOUND)
+                }
+                if (inboundWait.postConnectDroppedBeforeEndpoint(peerAddress, sessionElapsedMs)) {
+                    log(
+                        "BT-C: 连续 ${InboundWaitPolicy.POST_CONNECT_DROP_THRESHOLD} 次主动连接在端点交付前被对端快速关闭" +
+                            "（${sessionElapsedMs}ms）——暂停主动拨号 ${InboundWaitPolicy.POST_CONNECT_WAIT_MILLIS / 1000} 秒，" +
+                            "保持入站监听等待接收端回连",
+                    )
+                }
             }
             log("BT-C: 本轮会话结束（客户端仍在运行，将自动重连）")
         }

@@ -51,14 +51,118 @@ object CarDeviceClassifier {
         )
 
     /**
+     * 等级 1 增强识别用的净室车企/车机常用命名（仅在类别未知或未分类且开启增强识别时作为兜底，
+     * 音频耳机与手表仍严格被类别排除）。
+     */
+    val ENHANCED_CAR_KEYWORDS =
+        listOf(
+            "CAR MULTIMEDIA",
+            "HANDSFREELINK",
+            "UCONNECT",
+            "MYLINK",
+            "SYNC",
+            "MY-CAR",
+            "MIB",
+            "CARLINK",
+            "CARLETTER",
+            "OTTOCAST",
+            "AIBOX",
+            "HONDA",
+            "TOYOTA",
+            "LEXUS",
+            "NISSAN",
+            "MAZDA",
+            "SUBARU",
+            "FORD",
+            "CHEVY",
+            "CADILLAC",
+            "BUICK",
+            "HYUNDAI",
+            "KIA",
+            "GEELY",
+            "BYD",
+            "HAVAL",
+            "CHERY",
+            "CHANGAN",
+            "ROEWE",
+            "LYNK",
+            "ZEEKR",
+            "TESLA",
+        )
+
+    private val ENHANCED_CAR_PATTERNS =
+        ENHANCED_CAR_KEYWORDS.map { keyword ->
+            Regex("(?<![\\p{L}])${Regex.escape(keyword)}(?![\\p{L}])", RegexOption.IGNORE_CASE)
+        }
+
+    internal fun matchesEnhancedCarName(label: String): Boolean = ENHANCED_CAR_PATTERNS.any { it.containsMatchIn(label) }
+
+    /**
+     * 公开 IEEE 注册的常见车载 Tier-1 方案商 OUI 前缀（净室整理，用于无名称或未分类 CoD 时的弱先验）。
+     */
+    val AUTOMOTIVE_OUIS =
+        setOf(
+            // Harman / Becker Automotive
+            "00:0A:08",
+            "00:18:6B",
+            "9C:DF:03",
+            // Alpine Electronics
+            "00:08:7C",
+            "00:1B:C1",
+            // Robert Bosch
+            "00:1C:C0",
+            "44:4E:6D",
+            // Denso
+            "00:1A:7D",
+            "38:C0:96",
+            // Continental Automotive
+            "00:26:B4",
+            "A4:08:EA",
+            // Clarion
+            "00:18:13",
+            // Alps Alpine
+            "00:0D:18",
+            "00:21:4F",
+            // Panasonic Automotive
+            "00:17:C8",
+            "B4:EC:02",
+            // Visteon
+            "00:0E:9F",
+            // Aptiv / Delphi
+            "00:14:9A",
+            // Magneti Marelli
+            "00:24:33",
+            // Desay SV Automotive
+            "E4:95:6E",
+        )
+
+    /** 提取标准大写 OUI 前缀（`XX:XX:XX`）；格式非法返回 null。 */
+    fun normalizeOui(address: String?): String? {
+        if (address.isNullOrBlank()) return null
+        val cleaned = address.trim().uppercase(java.util.Locale.ROOT)
+        val parts = cleaned.split(':')
+        if (parts.size < 3) return null
+        val oui = parts.take(3).joinToString(":")
+        if (oui.length != 8) return null
+        return oui.takeIf { token ->
+            token.all { ch -> ch == ':' || ch in '0'..'9' || ch in 'A'..'F' }
+        }
+    }
+
+    /** 是否命中公开注册的车载 Tier-1 OUI 前缀。 */
+    fun isKnownAutomotiveOui(address: String?): Boolean = normalizeOui(address) in AUTOMOTIVE_OUIS
+
+    /**
      * @param targetAddress 用户选定的目标车机地址；null = 未选定
      * @param deviceClass `BluetoothClass.getDeviceClass()`；null = 系统未给出/无权限
+     * @param enhancedMatching 是否启用等级 1 增强识别（扩展净室关键词 + 车载 OUI 兜底）
      */
     fun isCarDevice(
         targetAddress: String?,
         address: String,
         name: String?,
         deviceClass: Int?,
+        enhancedMatching: Boolean = false,
     ): Boolean {
         if (targetAddress != null) return address.equals(targetAddress, ignoreCase = true)
         if (deviceClass != null) {
@@ -67,8 +171,11 @@ object CarDeviceClassifier {
             val major = cls and MAJOR_MASK
             if (major == MAJOR_AUDIO_VIDEO || major == MAJOR_WEARABLE) return false
         }
-        val label = name ?: return false
-        return CAR_KEYWORDS.any { label.contains(it, ignoreCase = true) }
+        val label = name?.takeIf { it.isNotBlank() }
+        if (label != null && CAR_KEYWORDS.any { label.contains(it, ignoreCase = true) }) return true
+        if (!enhancedMatching) return false
+        if (label != null && matchesEnhancedCarName(label)) return true
+        return isKnownAutomotiveOui(address)
     }
 
     /** 日志用：`0x0420` 形式。 */

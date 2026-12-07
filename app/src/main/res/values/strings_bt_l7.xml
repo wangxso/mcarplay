@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="zh-rCN">
+    <!-- 车机设置页改版（信息分组、步进微调、兼容开关折叠） -->
+    <string name="car_summary_pill">%1$d%% · %2$dfps · %3$s</string>
+    <string name="car_summary_bt_off">蓝牙增强默认关</string>
+    <string name="car_summary_bt_on">蓝牙增强 %1$d 项</string>
+
+    <string name="car_sec_connection">连接与蓝牙</string>
+    <string name="car_sec_display">画面与显示</string>
+    <string name="car_sec_audio">音频平衡</string>
+    <string name="car_sec_compat">兼容兜底与实验开关</string>
+    <string name="car_sec_compat_desc">仅在默认策略遇到异常车机时按需开启；平时建议保持全部默认。</string>
+    <string name="car_compat_all_default">全部默认</string>
+    <string name="car_compat_active_count">已开 %1$d 项</string>
+
+    <string name="cd_step_minus">减小</string>
+    <string name="cd_step_plus">增大</string>
+    <string name="car_step_minus_glyph" translatable="false">−</string>
+    <string name="car_step_plus_glyph" translatable="false">+</string>
+    <string name="car_scale_percent">%1$d%%</string>
+
+    <!-- 蓝牙连接增强（L7）入口与子页面 -->
+    <string name="bt_l7_title">蓝牙连接增强</string>
+    <string name="bt_l7_entry_title">蓝牙连接增强（L7）</string>
+    <string name="bt_l7_entry_desc">三档权限分层：标准识别与风暴保护 · Shizuku 音频防抢占 · Root 实验</string>
+    <string name="bt_l7_badge_off">默认关闭</string>
+    <string name="bt_l7_badge_active">已启 %1$d 项</string>
+
+    <string name="bt_l7_overview_desc">全部分层选项默认关闭。可按当前设备权限按需开启：先用免特权标准层，若车机频繁被系统通话/音乐抢占再开启 Shizuku 层，Root 层仅作高级实验。</string>
+    <string name="bt_l7_chip_std_ok">标准 · 就绪</string>
+    <string name="bt_l7_chip_shizuku_ready">Shizuku · 已就绪</string>
+    <string name="bt_l7_chip_shizuku_unauth">Shizuku · 待授权</string>
+    <string name="bt_l7_chip_shizuku_off">Shizuku · 未运行</string>
+    <string name="bt_l7_chip_shizuku_none">Shizuku · 未安装</string>
+    <string name="bt_l7_chip_root_probing">Root · 检测中…</string>
+    <string name="bt_l7_chip_root_ready">Root · 已就绪</string>
+    <string name="bt_l7_chip_root_none">Root · 未检测到</string>
+    <string name="bt_l7_reset_all">恢复全部默认</string>
+    <string name="bt_l7_reset_done">已将全部 L7 蓝牙增强恢复为默认关闭</string>
+
+    <!-- 等级 1：标准层 -->
+    <string name="bt_l7_tier1_badge">等级 1 · 推荐</string>
+    <string name="bt_l7_tier1_title">标准应用层（免特权）</string>
+    <string name="bt_l7_tier1_desc">不依赖 Shizuku 或 Root，基于净室协议逻辑与本地实测行为学习。</string>
+
+    <string name="bt_l7_enhanced_rec_title">预握手车机识别与行为记忆</string>
+    <string name="bt_l7_enhanced_rec_desc">在类别未知时补充净室车载命名/公开 OUI 兜底，并按车机记录 SDP 与回连习性。</string>
+    <string name="bt_l7_learned_summary">已学习 %1$d 台车机的 L7 习性</string>
+    <string name="bt_l7_clear_learned">清空记忆</string>
+    <string name="bt_l7_cleared_learned">已清空本地 L7 车机行为记忆</string>
+
+    <string name="bt_l7_storm_title">统一连接风暴保护（Denylist）</string>
+    <string name="bt_l7_storm_desc">按地址记录主动拨号快速失败的滑动窗口，触发后指数退避冷却，防止车机反复弹连接失败；手动点连接立即重置。</string>
+    <string name="bt_l7_storm_clear_row">当前有 %1$d 台设备处于风暴冷却中</string>
+    <string name="bt_l7_storm_clear_btn">立即解除</string>
+    <string name="bt_l7_storm_cleared">已解除全部 L7 蓝牙冷却限制</string>
+
+    <string name="bt_l7_coex_title">蓝牙 / Wi-Fi 共存缓解</string>
+    <string name="bt_l7_coex_desc">推流开始时立即停掉经典蓝牙发现扫描，并检测 2.4GHz / 5GHz 频段隔离情况写入诊断日志。</string>
+
+    <string name="bt_l7_ble_title">BLE CarPlay 发现与 L2CAP 探测（实验）</string>
+    <string name="bt_l7_ble_desc">仅在建连初期开启有界 15 秒扫描（93200A65 / 0xFC94 读取 PSM），连上或超时即刻停扫。</string>
+
+    <string name="bt_l7_cdm_title">系统伴随设备在场监听（Android 12+）</string>
+    <string name="bt_l7_cdm_desc">若目标车机已在系统伴随设备关联，利用系统级低功耗在场通知辅助拉起服务。</string>
+    <string name="bt_l7_cdm_status_unsupported">当前系统不支持 CompanionDevice 在场监听</string>
+    <string name="bt_l7_cdm_status_no_target">请先在主页「目标车机」选定一台设备</string>
+    <string name="bt_l7_cdm_status_unassociated">目标车机尚未在系统伴随设备列表关联（仅记录偏好，生效需先完成关联）</string>
+    <string name="bt_l7_cdm_status_ready">目标车机已关联，连接时将同步启用系统在场监听</string>
+
+    <!-- 等级 2：Shizuku 层 -->
+    <string name="bt_l7_tier2_badge">等级 2 · Shizuku</string>
+    <string name="bt_l7_tier2_title">Shizuku 增强层（免 Root）</string>
+    <string name="bt_l7_tier2_desc">借助常驻 shell 进程临时介入系统蓝牙连接策略；会话结束或异常重启后自动还原。</string>
+    <string name="bt_l7_shizuku_banner">Shizuku 当前未就绪：开关状态仍可保存，但实际介入需先启动并授权 Shizuku。</string>
+    <string name="bt_l7_shizuku_action_auth">请求授权</string>
+    <string name="bt_l7_shizuku_action_open">打开 Shizuku</string>
+
+    <string name="bt_l7_shizuku_policy_title">会话期抑制 HFP / A2DP 自动回连</string>
+    <string name="bt_l7_shizuku_policy_desc">针对断蓝牙前需抑制系统自动抢占的车机，临时设置连接策略为禁止并在断开后自动恢复；若 ROM 拒绝则回退普通断开或 Root 兜底。</string>
+
+    <!-- 等级 3：Root 层 -->
+    <string name="bt_l7_tier3_badge">等级 3 · Root 实验</string>
+    <string name="bt_l7_tier3_title">Root 实验层</string>
+    <string name="bt_l7_tier3_desc">仅做运行时可逆调节（不修改系统分区）；所有修改在断开连接和进程重启时自动还原。</string>
+    <string name="bt_l7_root_banner">未检测到 Root（su 不可用）。如果你确认设备已 Root 并授权，可点击上方「Root · 未检测到」重新探测。</string>
+
+    <string name="bt_l7_root_policy_title">Root 级 HFP / A2DP 策略抑制兜底</string>
+    <string name="bt_l7_root_policy_desc">当 Shizuku 缺少系统蓝牙特权时，尝试通过 su 调用系统蓝牙策略命令临时抑制 HFP/A2DP 回连；结束时只能恢复为系统允许策略（100），不能推断任意历史策略值。</string>
+
+    <string name="bt_l7_root_ble_title">推流期临时关闭系统后台 BLE 扫描</string>
+    <string name="bt_l7_root_ble_desc">记录全局 ble_scan_always_enabled 原值后在推流期临时置 0，断开或重启立即恢复原值，减少 2.4GHz 干扰。</string>
+
+    <string name="bt_l7_root_diag_title">采集脱敏蓝牙栈诊断快照</string>
+    <string name="bt_l7_root_diag_desc">通过 su 只读采集 dumpsys bluetooth_manager 结构摘要并自动脱敏，写入本次运行日志。</string>
+    <string name="bt_l7_root_diag_running">正在采集脱敏蓝牙栈摘要…</string>
+    <string name="bt_l7_root_diag_result_title">蓝牙栈脱敏诊断摘要</string>
+
+    <string name="bt_l7_root_confirm_title">启用 Root 实验能力？</string>
+    <string name="bt_l7_root_confirm_body">本功能会在连接期间通过 su 执行可逆的系统运行时设置（如临时抑制蓝牙策略或后台 BLE 扫描），并在断开连接或应用重启时自动恢复原值，不改动系统分区。</string>
+    <string name="bt_l7_root_confirm_enable">确认开启</string>
+    <string name="bt_l7_root_confirm_cancel">暂不开启</string>
+    <string name="bt_l7_saved_on">已开启：%1$s</string>
+    <string name="bt_l7_saved_off">已关闭：%1$s</string>
+</resources>

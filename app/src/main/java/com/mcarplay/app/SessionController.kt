@@ -43,10 +43,17 @@ import com.mcarplay.app.audio.Mib3LinkWatchdog
 import com.mcarplay.app.bt.AutoConnectPrefs
 import com.mcarplay.app.bt.AutoConnectRequests
 import com.mcarplay.app.bt.AutoReconnectGuard
+import com.mcarplay.app.bt.BleCarPlayDiscovery
 import com.mcarplay.app.bt.BluetoothDiagnostics
 import com.mcarplay.app.bt.BluetoothListenerStartPolicy
+import com.mcarplay.app.bt.BtCoexGuard
+import com.mcarplay.app.bt.BtEnhancementPrefs
+import com.mcarplay.app.bt.BtProfilePolicySuppressor
 import com.mcarplay.app.bt.BtProfiles
+import com.mcarplay.app.bt.BtRootEnhancements
 import com.mcarplay.app.bt.BtSessionGate
+import com.mcarplay.app.bt.BtStormGuard
+import com.mcarplay.app.bt.CompanionPresenceHelper
 import com.mcarplay.app.bt.DashboardA2dpGuard
 import com.mcarplay.app.bt.Iap2BluetoothClient
 import com.mcarplay.app.bt.Iap2BluetoothServer
@@ -584,6 +591,9 @@ object SessionController {
     @Volatile
     private var bluetoothServer: Iap2BluetoothServer? = null
     private var bluetoothClient: Iap2BluetoothClient? = null
+
+    @Volatile
+    private var bleCarPlayDiscovery: BleCarPlayDiscovery? = null
     private var ctrlAdvertiser: CarPlayCtrlAdvertiser? = null
 
     /**
@@ -1865,6 +1875,7 @@ object SessionController {
                     .getAndSet(null)
                     ?.let(explicitStartScreenClaim::cancel)
                 explicitStartScreenClaim.manualStart()
+                BtStormGuard.clearAll()
             }
             sessionCancelSignal.reset()
             connectCancelled = false
@@ -1941,7 +1952,22 @@ object SessionController {
                 return@run
             }
             if (!cancelled()) bluetoothClient?.start()
+            if (!cancelled() && BtEnhancementPrefs.bleCarPlayDiscovery(context)) {
+                val discovery =
+                    bleCarPlayDiscovery
+                        ?: BleCarPlayDiscovery(
+                            context = context.applicationContext,
+                            log = ::appendLog,
+                            targetAddressProvider = { appContext?.let { TargetDevicePrefs.get(it)?.address } },
+                        ).also { bleCarPlayDiscovery = it }
+                discovery.startIfEnabled()
+            }
+            if (!cancelled() && BtEnhancementPrefs.companionPresence(context)) {
+                val targetAddr = appContext?.let { TargetDevicePrefs.get(it)?.address }
+                CompanionPresenceHelper.syncObservation(context, targetAddr, enabled = true, log = ::appendLog)
+            }
             if (cancelled()) {
+                bleCarPlayDiscovery?.stop()
                 bluetoothClient?.stop()
                 bluetoothServer?.stop()
             }
@@ -2048,6 +2074,11 @@ object SessionController {
                 ),
                 disconnectLive,
             )
+            bleCarPlayDiscovery?.stop()
+            BtRootEnhancements.requestBleScanRestore(context, ::appendLog)
+            Bg.run("bt-l7-restore") {
+                BtProfilePolicySuppressor.restore(context, ::appendLog)
+            }
         }
         val endAction = if (reason == DiagnosticCode.USER_STOP) "手动断开" else "自动断开（${reason.name}）"
         if (hadProjection) {
@@ -2073,6 +2104,16 @@ object SessionController {
         )
         if (cancelled != null) {
             appendLog("AUTO: 上车自动连接已关闭——取消待执行的自动启动")
+        }
+    }
+
+    /** L7 设置恢复默认时同步撤销当前进程内仍生效的可逆增强。 */
+    fun onBtEnhancementsReset() {
+        val context = appContext ?: return
+        bleCarPlayDiscovery?.stop()
+        BtRootEnhancements.requestBleScanRestore(context, ::appendLog)
+        Bg.run("bt-l7-reset-restore") {
+            BtProfilePolicySuppressor.restore(context, ::appendLog)
         }
     }
 
@@ -5029,6 +5070,7 @@ object SessionController {
                                                 return false
                                             }
                                             StreamingWifiLock.acquire(context)
+                                            onStreamingBtCoexStarted(context)
                                             streamingDiagnosticAttempt = diagnosticAttempt
                                             ScreenLockMonitor.start(
                                                 context,
@@ -5069,6 +5111,7 @@ object SessionController {
                                     ) {
                                         // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
                                         StreamingWifiLock.acquire(context)
+                                        onStreamingBtCoexStarted(context)
                                         streamingDiagnosticAttempt = diagnosticAttempt
                                         // 锁屏/息屏/Doze 迁移写进日志与时间线（锁屏退出的定位依据，只读不改状态）
                                         ScreenLockMonitor.start(
@@ -5421,6 +5464,16 @@ object SessionController {
 
     @Volatile
     private var iapEventMessageCount = 0
+
+    private fun onStreamingBtCoexStarted(context: Context) {
+        bleCarPlayDiscovery?.stop()
+        if (BtEnhancementPrefs.btWifiCoexGuard(context)) {
+            BtCoexGuard.onStreamingStarted(context, ::appendLog)
+        }
+        if (BtEnhancementPrefs.rootBleScanThrottle(context)) {
+            BtRootEnhancements.requestBleScanSuppression(context, ::appendLog)
+        }
+    }
 }
 
 /** 配对失败后的兜底路径决策（纯函数，真机抓包场景由 PairingFallbackTest 钉死）。 */
