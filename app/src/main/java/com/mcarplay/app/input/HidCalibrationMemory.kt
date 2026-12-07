@@ -20,25 +20,40 @@ object HidCalibrationMemory {
         fun ruleFor(action: CalibratedAction): HidKeyRule? = rules.firstOrNull { it.action == action }
     }
 
+    const val UNKNOWN_RECEIVER_KEY = "unknown"
+
     private const val FILE = "hid_key_calibration_v1"
     private const val KEY_PROFILE = "profile_"
     private const val SCHEMA_VERSION = 1
+    private val NON_PERSISTABLE_KEYS = setOf(UNKNOWN_RECEIVER_KEY, "default")
 
     private val memory = HashMap<String, Profile>()
 
-    fun receiverKey(identityText: String): String =
+    private fun normalizeKey(identityText: String): String =
         identityText
             .lowercase()
             .replace(Regex("[^a-z0-9]+"), "_")
             .trim('_')
             .take(64)
-            .ifBlank { "default" }
+
+    fun receiverKey(identityText: String): String = normalizeKey(identityText).ifBlank { UNKNOWN_RECEIVER_KEY }
+
+    /**
+     * 可持久化的车机存储键；未知或默认身份（`""` / `"unknown"` / `"default"`）返回 `null`，
+     * 防止不同未识别车机共享同一套 HID 按键校准规则。
+     */
+    fun persistableReceiverKey(identityText: String?): String? {
+        val normalized = identityText?.let(::normalizeKey)?.takeIf { it.isNotBlank() } ?: return null
+        return normalized.takeUnless { it in NON_PERSISTABLE_KEYS }
+    }
+
+    fun isPersistableIdentity(identityText: String?): Boolean = persistableReceiverKey(identityText) != null
 
     fun load(
         context: Context?,
         receiverIdentity: String,
     ): Profile {
-        val key = receiverKey(receiverIdentity)
+        val key = persistableReceiverKey(receiverIdentity) ?: return Profile()
         synchronized(memory) {
             memory[key]?.let { return it }
             val loaded =
@@ -56,7 +71,7 @@ object HidCalibrationMemory {
         receiverIdentity: String,
         rule: HidKeyRule,
     ): Profile {
-        val key = receiverKey(receiverIdentity)
+        val key = persistableReceiverKey(receiverIdentity) ?: return Profile()
         synchronized(memory) {
             val current = load(context, receiverIdentity)
             val updatedRules = current.rules.filterNot { it.action == rule.action } + rule
@@ -71,7 +86,7 @@ object HidCalibrationMemory {
         receiverIdentity: String,
         action: CalibratedAction,
     ): Profile {
-        val key = receiverKey(receiverIdentity)
+        val key = persistableReceiverKey(receiverIdentity) ?: return Profile()
         synchronized(memory) {
             val current = load(context, receiverIdentity)
             val next = Profile(rules = current.rules.filterNot { it.action == action })
@@ -84,7 +99,7 @@ object HidCalibrationMemory {
         context: Context?,
         receiverIdentity: String,
     ) {
-        val key = receiverKey(receiverIdentity)
+        val key = persistableReceiverKey(receiverIdentity) ?: return
         synchronized(memory) {
             memory.remove(key)
             prefs(context)?.edit()?.remove(KEY_PROFILE + key)?.apply()

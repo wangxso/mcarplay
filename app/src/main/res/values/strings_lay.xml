@@ -54,7 +54,7 @@
     <string name="lay_hid_calibration_count">当前车机已校准 %1$d 个按键</string>
     <string name="lay_hid_calibration_none">当前车机尚未设置自定义按键校准</string>
     <string name="hid_cal_title">方向盘与按键校准</string>
-    <string name="hid_cal_default_receiver">默认车机</string>
+    <string name="hid_cal_connected_unidentified">当前已连接未知身份车机：可实时监测 HID 帧，暂不支持保存自定义校准（避免不同车机规则串用）</string>
     <string name="hid_cal_connected">当前已连接：%1$s（按下方向盘即可实时识别）</string>
     <string name="hid_cal_disconnected">当前未连接车机：仅可查看或清除历史校准；连上车机后即可按方向盘学习</string>
     <string name="hid_cal_frames">实时 HID 帧数：AirPlay %1$d · iAP2 %2$d</string>

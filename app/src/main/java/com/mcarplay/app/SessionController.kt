@@ -542,17 +542,32 @@ object SessionController {
 
     fun isCalibrationConnected(): Boolean = currentClient != null
 
-    fun currentCalibrationIdentity(): String =
-        currentClient?.receiverIdentity()?.takeIf { it.isNotBlank() }?.also { lastCalibrationIdentity = it }
-            ?: lastCalibrationIdentity
+    internal fun resolveCalibrationIdentity(
+        connected: Boolean,
+        connectedIdentity: String?,
+    ): String {
+        if (!connected) return lastCalibrationIdentity
+        val identity = connectedIdentity?.trim().orEmpty()
+        if (identity.isNotBlank()) {
+            lastCalibrationIdentity = identity
+        }
+        return identity
+    }
+
+    internal fun resetCalibrationIdentityForTest() {
+        lastCalibrationIdentity = ""
+    }
+
+    fun currentCalibrationIdentity(): String {
+        val client = currentClient
+        return resolveCalibrationIdentity(connected = client != null, connectedIdentity = client?.receiverIdentity())
+    }
 
     private fun handleHidCalibrationFrame(
         client: AirPlayClient,
         frame: RawHidFrame,
     ): HidCalibrationResult {
-        val identity =
-            client.receiverIdentity().takeIf { it.isNotBlank() }?.also { lastCalibrationIdentity = it }
-                ?: lastCalibrationIdentity
+        val identity = resolveCalibrationIdentity(connected = true, connectedIdentity = client.receiverIdentity())
         return HidCalibrationSession.onFrame(appContext, identity, frame)
     }
 
@@ -4127,6 +4142,7 @@ object SessionController {
             // 旋钮/四向拨杆（iAP2 0x6802 通路）：转发 CarWith 硬按键。
             created.onNavKey = { keyCode -> routeCarNavigationKey(keyCode) }
             created.onVoiceKey = { triggerCarVoiceKey("iAP2 0x6802") }
+            HidCalibrationSession.clearEdges()
             created.onHidFrame = { frame -> handleHidCalibrationFrame(created, frame) }
             // MIB3 控制会话完成 → modesChanged 资源重申 burst（082446 定谳：
             // 只在会话早期声明过一次的话，第二控制会话把车机资源仲裁重置，

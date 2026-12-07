@@ -500,4 +500,61 @@ class HidKeyCalibrationTest {
             ),
         )
     }
+
+    @Test
+    fun memoryAndSessionRejectNonPersistableIdentitiesWithoutSharingSlots() {
+        for (raw in listOf(null, "", "   ", "unknown", "Unknown", "default", "---")) {
+            assertNull("expected null persistableReceiverKey for '$raw'", HidCalibrationMemory.persistableReceiverKey(raw))
+        }
+        assertNotNull(HidCalibrationMemory.persistableReceiverKey("Trumpchi GM8"))
+
+        val press = frame(descriptorHash = "abc123", bytes = byteArrayOf(0x05), uptimeMs = 100L)
+        val rule = HidKeyCalibration.inferRule(CalibratedAction.NEXT, press, byteArrayOf(0x00))!!
+        HidCalibrationMemory.saveRule(null, "Trumpchi GM8", rule)
+
+        assertTrue(HidCalibrationMemory.load(null, "").isEmpty)
+        assertTrue(HidCalibrationMemory.load(null, "unknown").isEmpty)
+        assertTrue(HidCalibrationMemory.load(null, "default").isEmpty)
+
+        assertTrue(HidCalibrationMemory.saveRule(null, "", rule).isEmpty)
+        assertTrue(HidCalibrationMemory.saveRule(null, "unknown", rule).isEmpty)
+        assertTrue(HidCalibrationMemory.saveRule(null, "default", rule).isEmpty)
+        assertTrue(HidCalibrationMemory.load(null, "").isEmpty)
+
+        var learnedCallbacks = 0
+        val listener =
+            object : HidCalibrationSession.Listener {
+                override fun onSnapshot(snapshot: HidCalibrationSession.LiveSnapshot) = Unit
+
+                override fun onRuleLearned(rule: HidKeyRule) {
+                    learnedCallbacks++
+                }
+            }
+        HidCalibrationSession.startMonitoring(listener)
+        try {
+            HidCalibrationSession.beginLearning(CalibratedAction.NEXT, nowMs = 50L)
+            HidCalibrationSession.onFrame(null, "", frame(descriptorHash = "abc123", bytes = byteArrayOf(0x05), uptimeMs = 100L))
+            HidCalibrationSession.onFrame(null, "", frame(descriptorHash = "abc123", bytes = byteArrayOf(0x00), uptimeMs = 150L))
+            assertEquals(0, learnedCallbacks)
+            assertTrue(HidCalibrationMemory.load(null, "").isEmpty)
+            assertEquals(
+                HidCalibrationResult.PassThrough,
+                HidCalibrationSession.onFrame(null, "", frame(descriptorHash = "abc123", bytes = byteArrayOf(0x05), uptimeMs = 200L)),
+            )
+
+            HidCalibrationSession.beginLearning(CalibratedAction.VOICE, nowMs = 300L)
+            HidCalibrationSession.onFrame(null, "unknown", frame(descriptorHash = "abc123", bytes = byteArrayOf(0x09), uptimeMs = 350L))
+            assertNull(
+                HidCalibrationSession.pollLearningTimeout(
+                    null,
+                    "unknown",
+                    nowMs = 350L + HidCalibrationSession.PULSE_FINALIZE_MS + 10L,
+                ),
+            )
+            assertEquals(0, learnedCallbacks)
+            assertTrue(HidCalibrationMemory.load(null, "unknown").isEmpty)
+        } finally {
+            HidCalibrationSession.stopMonitoring(listener)
+        }
+    }
 }

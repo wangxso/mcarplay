@@ -54,7 +54,7 @@
     <string name="lay_hid_calibration_count">%1$d custom key rule(s) saved for this head unit</string>
     <string name="lay_hid_calibration_none">No custom key calibration saved for this head unit</string>
     <string name="hid_cal_title">Steering-wheel &amp; button calibration</string>
-    <string name="hid_cal_default_receiver">Default head unit</string>
+    <string name="hid_cal_connected_unidentified">Connected to an unidentified head unit: live HID monitoring works, but saving custom calibration is disabled to avoid cross-receiver leakage</string>
     <string name="hid_cal_connected">Connected: %1$s (press any physical button to detect)</string>
     <string name="hid_cal_disconnected">Disconnected: you can view or clear saved rules; connect to the car to learn buttons</string>
     <string name="hid_cal_frames">Live HID frames: AirPlay %1$d · iAP2 %2$d</string>

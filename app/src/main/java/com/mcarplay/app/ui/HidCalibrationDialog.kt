@@ -52,9 +52,6 @@ object HidCalibrationDialog {
 
         fun dp(value: Int): Int = (value * density).toInt()
 
-        val identity = SessionController.currentCalibrationIdentity()
-        val displayIdentity = identity.ifBlank { activity.getString(R.string.hid_cal_default_receiver) }
-
         val body =
             LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -79,17 +76,7 @@ object HidCalibrationDialog {
             }
 
         makeText(body, activity.getString(R.string.hid_cal_title), 17f, R.color.m3_on_surface, bold = true, topDp = 0)
-        makeText(
-            body,
-            if (SessionController.isCalibrationConnected()) {
-                activity.getString(R.string.hid_cal_connected, displayIdentity)
-            } else {
-                activity.getString(R.string.hid_cal_disconnected)
-            },
-            12.5f,
-            R.color.m3_on_var,
-            topDp = 6,
-        )
+        val subtitleView = makeText(body, "", 12.5f, R.color.m3_on_var, topDp = 6)
 
         val monitorBox =
             LinearLayout(activity).apply {
@@ -195,6 +182,16 @@ object HidCalibrationDialog {
 
         fun render(snapshot: HidCalibrationSession.LiveSnapshot) {
             latestSnapshot = snapshot
+            val connected = SessionController.isCalibrationConnected()
+            val identity = SessionController.currentCalibrationIdentity()
+            val persistable = HidCalibrationMemory.isPersistableIdentity(identity)
+            val canLearn = connected && persistable
+            subtitleView.text =
+                when {
+                    connected && persistable -> activity.getString(R.string.hid_cal_connected, identity)
+                    connected -> activity.getString(R.string.hid_cal_connected_unidentified)
+                    else -> activity.getString(R.string.hid_cal_disconnected)
+                }
             val profile = HidCalibrationMemory.load(activity, identity)
             frameCounterView.text =
                 activity.getString(R.string.hid_cal_frames, snapshot.airplayFrames, snapshot.iap2Frames)
@@ -249,13 +246,23 @@ object HidCalibrationDialog {
                 row.statusView.setTextColor(activity.getColor(if (rule != null) R.color.m3_primary else R.color.m3_on_var))
                 row.clearBtn.visibility = if (rule != null && !isLearningThis) android.view.View.VISIBLE else android.view.View.GONE
                 if (isLearningThis) {
+                    row.learnBtn.isEnabled = true
+                    row.learnBtn.alpha = 1f
                     row.learnBtn.text = activity.getString(R.string.hid_cal_btn_cancel)
                     row.learnBtn.setBackgroundResource(R.drawable.bg_tbtn)
                     row.learnBtn.setTextColor(activity.getColor(R.color.m3_error))
-                } else {
+                } else if (canLearn) {
+                    row.learnBtn.isEnabled = true
+                    row.learnBtn.alpha = 1f
                     row.learnBtn.text = activity.getString(R.string.hid_cal_btn_learn)
                     row.learnBtn.setBackgroundResource(R.drawable.bg_cta_fill)
                     row.learnBtn.setTextColor(activity.getColor(R.color.m3_on_primary))
+                } else {
+                    row.learnBtn.isEnabled = false
+                    row.learnBtn.alpha = 0.45f
+                    row.learnBtn.text = activity.getString(R.string.hid_cal_btn_learn)
+                    row.learnBtn.setBackgroundResource(R.drawable.bg_tbtn)
+                    row.learnBtn.setTextColor(activity.getColor(R.color.m3_on_var))
                 }
             }
         }
@@ -284,12 +291,14 @@ object HidCalibrationDialog {
             row.learnBtn.setOnClickListener {
                 if (latestSnapshot.learningAction == row.action) {
                     HidCalibrationSession.cancelLearning()
-                } else {
+                } else if (SessionController.isCalibrationConnected() &&
+                    HidCalibrationMemory.isPersistableIdentity(SessionController.currentCalibrationIdentity())
+                ) {
                     HidCalibrationSession.beginLearning(row.action, SystemClock.uptimeMillis())
                 }
             }
             row.clearBtn.setOnClickListener {
-                HidCalibrationMemory.removeAction(activity, identity, row.action)
+                HidCalibrationMemory.removeAction(activity, SessionController.currentCalibrationIdentity(), row.action)
                 HidCalibrationSession.clearEdges()
                 render(latestSnapshot)
                 onChanged()
@@ -305,7 +314,7 @@ object HidCalibrationDialog {
         addFooterButton(activity.getString(R.string.hid_cal_btn_clear_all), primary = false) {
             HidCalibrationSession.cancelLearning()
             HidCalibrationSession.clearEdges()
-            HidCalibrationMemory.clear(activity, identity)
+            HidCalibrationMemory.clear(activity, SessionController.currentCalibrationIdentity())
             Toast.makeText(activity, R.string.hid_cal_cleared_toast, Toast.LENGTH_SHORT).show()
             render(latestSnapshot)
             onChanged()
@@ -316,7 +325,11 @@ object HidCalibrationDialog {
             object : Runnable {
                 override fun run() {
                     if (!dialog.isShowing) return
-                    HidCalibrationSession.pollLearningTimeout(activity, identity, SystemClock.uptimeMillis())
+                    HidCalibrationSession.pollLearningTimeout(
+                        activity,
+                        SessionController.currentCalibrationIdentity(),
+                        SystemClock.uptimeMillis(),
+                    )
                     render(latestSnapshot)
                     handler.postDelayed(this, TICK_INTERVAL_MS)
                 }

@@ -137,10 +137,12 @@ object HidCalibrationSession {
             if (nowMs - press.uptimeMs < PULSE_FINALIZE_MS) return null
 
             val base = idleByScope[press.reportScopeKey()] ?: syntheticIdleBaseline(press)
-            learned = HidKeyCalibration.inferRule(action, press, base)
-            if (learned != null) {
-                HidCalibrationMemory.saveRule(context, receiverIdentity, learned!!)
-                lastMatchedActions = listOf(action)
+            if (HidCalibrationMemory.isPersistableIdentity(receiverIdentity)) {
+                learned = HidKeyCalibration.inferRule(action, press, base)
+                if (learned != null) {
+                    HidCalibrationMemory.saveRule(context, receiverIdentity, learned!!)
+                    lastMatchedActions = listOf(action)
+                }
             }
             clearLearningLocked()
             snapshot = buildSnapshotLocked()
@@ -192,10 +194,12 @@ object HidCalibrationSession {
                 } else if (press.reportScopeKey() == scope && !frame.bytes.contentEquals(press.bytes)) {
                     // 收到同一（设备源 + 长度 + Report ID）的释放/变化帧，以此作为基线推断精确规则并立即完成学习。
                     idleByScope[scope] = frame.bytes.copyOf()
-                    learnedRule = HidKeyCalibration.inferRule(currentLearn, press, frame.bytes)
-                    if (learnedRule != null) {
-                        HidCalibrationMemory.saveRule(context, receiverIdentity, learnedRule!!)
-                        lastMatchedActions = listOf(currentLearn)
+                    if (HidCalibrationMemory.isPersistableIdentity(receiverIdentity)) {
+                        learnedRule = HidKeyCalibration.inferRule(currentLearn, press, frame.bytes)
+                        if (learnedRule != null) {
+                            HidCalibrationMemory.saveRule(context, receiverIdentity, learnedRule!!)
+                            lastMatchedActions = listOf(currentLearn)
+                        }
                     }
                     clearLearningLocked()
                 }
