@@ -37,7 +37,7 @@ object HidCalibrationSession {
     private val listeners = LinkedHashSet<Listener>()
     private val idleByScope = HashMap<String, ByteArray>()
     private val activeCalibratedScopes = HashSet<String>()
-    private val residualActiveScopes = HashSet<String>()
+    private val defaultDecoderActiveScopes = HashSet<String>()
     private val edgesByScope = HashMap<String, MediaKeyEdge>()
 
     private var monitoring = false
@@ -74,7 +74,7 @@ object HidCalibrationSession {
                 clearLearningLocked()
                 edgesByScope.clear()
                 activeCalibratedScopes.clear()
-                residualActiveScopes.clear()
+                defaultDecoderActiveScopes.clear()
             }
         }
     }
@@ -93,7 +93,7 @@ object HidCalibrationSession {
             lastMatchedActions = emptyList()
             edgesByScope.clear()
             activeCalibratedScopes.clear()
-            residualActiveScopes.clear()
+            defaultDecoderActiveScopes.clear()
             snapshot = buildSnapshotLocked()
             targets = listeners.toList()
         }
@@ -115,7 +115,7 @@ object HidCalibrationSession {
         synchronized(lock) {
             edgesByScope.clear()
             activeCalibratedScopes.clear()
-            residualActiveScopes.clear()
+            defaultDecoderActiveScopes.clear()
         }
     }
 
@@ -225,25 +225,34 @@ object HidCalibrationSession {
                     result = HidCalibrationResult.Handled(firedActions, residualReport)
                 } else if (activeCalibratedScopes.remove(scope)) {
                     edgesByScope[scope]?.onReport(emptyList(), frame.uptimeMs)
-                    val hadResidual = residualActiveScopes.remove(scope)
+                    val hadDefault = defaultDecoderActiveScopes.remove(scope)
                     if (shouldRecordStats) {
                         lastMatchedActions = emptyList()
                     }
                     // 只有确认为空闲/释放帧（全 0 或 Report ID + 全 0 负载）时才吞掉释放沿；
-                    // 若紧接着收到未校准按键报文，清除旧边沿后仍返回 PassThrough 交给默认解析器；
-                    // 若上一帧还有未校准残留 bit 处于按下态，透传一帧释放让默认边沿同步松开。
+                    // 若紧接着收到未校准按键报文，记录默认活跃作用域后返回 PassThrough 交给默认解析器；
+                    // 若默认解码器此前曾收到未校准/残留按住帧，透传一帧释放让默认边沿同步松开。
                     result =
                         if (idleFrame) {
-                            if (hadResidual) {
+                            if (hadDefault) {
                                 HidCalibrationResult.Handled(emptyList(), frame.bytes.copyOf())
                             } else {
                                 HidCalibrationResult.Handled(emptyList())
                             }
                         } else {
+                            if (!profile.isEmpty && !frame.isTouchDevice) {
+                                defaultDecoderActiveScopes += scope
+                            }
                             HidCalibrationResult.PassThrough
                         }
                 } else {
-                    if (idleFrame) residualActiveScopes.remove(scope)
+                    if (!profile.isEmpty && !frame.isTouchDevice) {
+                        if (idleFrame) {
+                            defaultDecoderActiveScopes.remove(scope)
+                        } else {
+                            defaultDecoderActiveScopes += scope
+                        }
+                    }
                     if (shouldRecordStats) {
                         lastMatchedActions = emptyList()
                     }
@@ -271,7 +280,7 @@ object HidCalibrationSession {
             listeners.clear()
             idleByScope.clear()
             activeCalibratedScopes.clear()
-            residualActiveScopes.clear()
+            defaultDecoderActiveScopes.clear()
             edgesByScope.clear()
             monitoring = false
             clearLearningLocked()
@@ -288,8 +297,7 @@ object HidCalibrationSession {
         scope: String,
     ): ByteArray? {
         if (matchedRules.any { it.matchType != HidMatchType.BIT_MASK }) {
-            residualActiveScopes.remove(scope)
-            return null
+            return if (defaultDecoderActiveScopes.remove(scope)) idleReportForLocked(frame, scope) else null
         }
         val masked = frame.bytes.copyOf()
         for (rule in matchedRules) {
@@ -299,14 +307,19 @@ object HidCalibrationSession {
         }
         val maskedIsIdle = isIdleBytes(masked, frame.hasReportIdPrefix, idleByScope[scope])
         return if (!maskedIsIdle) {
-            residualActiveScopes += scope
+            defaultDecoderActiveScopes += scope
             masked
-        } else if (residualActiveScopes.remove(scope)) {
+        } else if (defaultDecoderActiveScopes.remove(scope)) {
             masked
         } else {
             null
         }
     }
+
+    private fun idleReportForLocked(
+        frame: RawHidFrame,
+        scope: String,
+    ): ByteArray = idleByScope[scope]?.copyOf() ?: syntheticIdleBaseline(frame) ?: ByteArray(frame.bytes.size)
 
     private fun isIdleFrame(
         frame: RawHidFrame,

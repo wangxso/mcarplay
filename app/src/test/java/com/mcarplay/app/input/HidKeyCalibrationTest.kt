@@ -315,9 +315,9 @@ class HidKeyCalibrationTest {
                 frame(bytes = byteArrayOf(0x02, 0x06), uptimeMs = 300L, hasReportIdPrefix = true),
             ),
         )
-        // Next `02 04` fires cleanly because `02 06` cleared the active calibrated edge
+        // Next `02 04` fires cleanly (and resets default edge from `02 06` via [0x02, 0x00])
         assertEquals(
-            HidCalibrationResult.Handled(listOf(CalibratedAction.NEXT)),
+            HidCalibrationResult.Handled(listOf(CalibratedAction.NEXT), residualReport = byteArrayOf(0x02, 0x00)),
             HidCalibrationSession.onFrame(
                 null,
                 "CarComposite",
@@ -444,6 +444,60 @@ class HidKeyCalibrationTest {
         assertEquals(
             HidCalibrationResult.Handled(emptyList(), residualReport = null),
             HidCalibrationSession.onFrame(null, "CarBitmap", frame(isBitmap = true, bytes = byteArrayOf(0x04), uptimeMs = 300L)),
+        )
+    }
+
+    @Test
+    fun calibratedOnlyReportAfterPassedThroughKeyResetsDefaultEdge() {
+        val bitRule =
+            HidKeyCalibration.inferRule(
+                CalibratedAction.VOICE,
+                frame(isBitmap = true, bytes = byteArrayOf(0x04), uptimeMs = 100L),
+                byteArrayOf(0x00),
+            )!!
+        HidCalibrationMemory.saveRule(null, "CarBitTransition", bitRule)
+
+        // Uncalibrated `0x02` passes through -> transition directly to calibrated `0x04` must emit [0x00] to clear default edge
+        assertEquals(
+            HidCalibrationResult.PassThrough,
+            HidCalibrationSession.onFrame(null, "CarBitTransition", frame(isBitmap = true, bytes = byteArrayOf(0x02), uptimeMs = 200L)),
+        )
+        assertEquals(
+            HidCalibrationResult.Handled(listOf(CalibratedAction.VOICE), residualReport = byteArrayOf(0x00)),
+            HidCalibrationSession.onFrame(null, "CarBitTransition", frame(isBitmap = true, bytes = byteArrayOf(0x04), uptimeMs = 250L)),
+        )
+        assertEquals(
+            HidCalibrationResult.Handled(emptyList(), residualReport = null),
+            HidCalibrationSession.onFrame(null, "CarBitTransition", frame(isBitmap = true, bytes = byteArrayOf(0x00), uptimeMs = 300L)),
+        )
+        assertEquals(
+            HidCalibrationResult.PassThrough,
+            HidCalibrationSession.onFrame(null, "CarBitTransition", frame(isBitmap = true, bytes = byteArrayOf(0x02), uptimeMs = 350L)),
+        )
+
+        // Same transition for Report-ID Array (`BYTE_VALUE`) rule: `02 06` -> `02 05` emits idle `02 00`
+        val arrayRule =
+            HidKeyCalibration.inferRule(
+                CalibratedAction.VOICE,
+                frame(isBitmap = false, bytes = byteArrayOf(0x02, 0x05), uptimeMs = 100L, hasReportIdPrefix = true),
+                byteArrayOf(0x02, 0x00),
+            )!!
+        HidCalibrationMemory.saveRule(null, "CarArrayTransition", arrayRule)
+        assertEquals(
+            HidCalibrationResult.PassThrough,
+            HidCalibrationSession.onFrame(
+                null,
+                "CarArrayTransition",
+                frame(isBitmap = false, bytes = byteArrayOf(0x02, 0x06), uptimeMs = 400L, hasReportIdPrefix = true),
+            ),
+        )
+        assertEquals(
+            HidCalibrationResult.Handled(listOf(CalibratedAction.VOICE), residualReport = byteArrayOf(0x02, 0x00)),
+            HidCalibrationSession.onFrame(
+                null,
+                "CarArrayTransition",
+                frame(isBitmap = false, bytes = byteArrayOf(0x02, 0x05), uptimeMs = 450L, hasReportIdPrefix = true),
+            ),
         )
     }
 }
