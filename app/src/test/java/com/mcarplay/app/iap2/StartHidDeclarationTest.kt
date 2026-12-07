@@ -86,9 +86,9 @@ class StartHidDeclarationTest {
     @Test
     fun undeclaredStartHidSkipsTheWindowEntirely() {
         val logs = Collections.synchronizedList(ArrayList<String>())
-        val startedAt = System.nanoTime()
-        val endpoint = bringUp(ShapeWithHid.UNDECLARED, logs)
-        val elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000L
+        val clock = SessionTestClock()
+        val endpoint = bringUp(ShapeWithHid.UNDECLARED, logs, clock)
+        val elapsedMillis = clock.nowNanos() / 1_000_000L
         assertTrue("应记录跳过等待：$logs", logs.any { it.contains("未声明会发 0x6800") && it.contains("跳过") })
         assertFalse(
             "未声明时不该等 StartHID 窗口：$logs",
@@ -113,6 +113,7 @@ class StartHidDeclarationTest {
     private fun bringUp(
         shape: ShapeWithHid,
         logs: MutableList<String>,
+        clock: SessionTestClock = SessionTestClock(),
     ): Iap2SenderSession.CarPlayEndpoint {
         val pair = InMemoryStreamPair()
         val phone = Iap2LinkChannel(pair.sideA, name = "phone-start-hid-${shape.name}")
@@ -129,6 +130,8 @@ class StartHidDeclarationTest {
                 log = { line -> logs.add(line) },
                 bluetoothMac = "02:00:00:00:00:02",
                 deviceName = "test-device",
+                nowNanos = clock::nowNanos,
+                recvControlPacket = { clock.receive(phone, it) },
             ).run(timeoutMillis = 15_000L)
         } finally {
             phone.close()

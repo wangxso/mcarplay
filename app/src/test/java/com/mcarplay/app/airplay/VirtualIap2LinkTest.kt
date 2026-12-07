@@ -116,7 +116,11 @@ class VirtualIap2LinkTest {
         fun exchangeUntilNormal(rounds: Int = 8) {
             repeat(rounds) {
                 exchange()
-                if (car.state == Iap2LinkEngine.State.NORMAL) return
+                if (car.state == Iap2LinkEngine.State.NORMAL) {
+                    carToLink()
+                    linkToCar()
+                    return
+                }
             }
         }
 
@@ -421,7 +425,7 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(20), h.challengeLengths())
         // 20B 静默：推进时钟越过 6s 窗口，喂一个 marker 触发节拍检查（drainLocked）
         h.clock += 7_000
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.link.onCarBytes(ByteArray(0))
         assertEquals(listOf(20, 32), h.challengeLengths())
         // 32B 得到应答 → 0xAA05 + 突发照常
         val after = h.controlFrames().size
@@ -506,10 +510,10 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(32), h.challengeLengths())
         // 20B 档的 6 s 窗口早已过去也不换档
         h.clock += 7_000
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.link.onCarBytes(ByteArray(0))
         assertEquals(listOf(32), h.challengeLengths())
         h.clock += VirtualIap2Link.PINNED_MFI_WINDOW_MS
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.link.onCarBytes(ByteArray(0))
         assertEquals(listOf(32), h.challengeLengths())
         assertTrue(h.controlFrames().any { it.second == 0xAA05 })
     }
@@ -545,7 +549,7 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(20), h.challengeLengths())
 
         h.clock += 7_000
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.link.onCarBytes(ByteArray(0))
         assertEquals(listOf(20, 32), h.challengeLengths())
 
         h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))

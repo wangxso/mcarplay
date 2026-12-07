@@ -258,6 +258,29 @@ class ScreenOwnershipTest {
     }
 
     @Test
+    fun inlineReplyKeepsResourceReturnRecoveryAndDoesNotReplaceRequestUi() {
+        val rig = Rig()
+        rig.runtime.receiverPolicyValue = rig.runtime.receiverPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        rig.client.needsScreenRebuild = true
+        rig.runtime.recoveryValue = {
+            rig.client.needsScreenRebuild = false
+            RecoveryOutcome.RESTORED
+        }
+
+        rig.ownership.enqueueModesAssert(rig.client, "changeModes", requestKeyFrame = false, modesAlreadyReported = true)
+        rig.scheduling.runNextControl()
+
+        assertEquals(1, rig.runtime.recoveryCalls)
+        assertTrue(rig.client.assertCalls.isEmpty())
+
+        rig.ownership.enqueueModesAssert(rig.client, "changeModes", requestKeyFrame = false, modesAlreadyReported = true)
+        rig.ownership.enqueueModesAssert(rig.client, "requestUI", requestKeyFrame = true)
+        rig.scheduling.runNextControl()
+
+        assertEquals(listOf(false to 1L), rig.client.assertCalls)
+    }
+
+    @Test
     fun mergedRequestKeepsFirstTakeBackRetriedForRetryDecision() {
         val firstFalse = Rig()
         firstFalse.runtime.screenReturnPolicyValue = samplePolicy(ScreenReturnStrategy.REBUILD_RETRY)
@@ -813,6 +836,23 @@ class ScreenOwnershipTest {
         r.ownership.resetTakeBackFailures()
         r.takeBackCycle(touches = 0, keyFrames = 0)
         assertTrue("reset 后计数从头开始", r.logs.contains("PASSAT: 策略 no_rebuild：拿回主屏车机没反应（连续 1 次）"))
+    }
+
+    @Test
+    fun claimScreenWhenVideoReadySkipsReleaseBeforeReclaimOnRequestUi() {
+        val r = Rig()
+        r.runtime.receiverPolicyValue = samplePolicy().copy(claimScreenWhenVideoReady = true)
+        r.ownership.enqueueModesAssert(
+            client = r.client,
+            reason = "车机 requestUI",
+            requestKeyFrame = true,
+            retakeScreen = true,
+        )
+        r.scheduling.runNextControl()
+
+        assertEquals(listOf(false to 1L), r.client.assertCalls)
+        assertTrue("不应为让出主屏插入 200ms 等待", r.scheduling.sleeps.isEmpty())
+        assertEquals(1, r.runtime.localKeyFrameCalls)
     }
 }
 

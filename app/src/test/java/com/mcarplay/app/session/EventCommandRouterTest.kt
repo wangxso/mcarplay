@@ -638,35 +638,38 @@ class EventCommandRouterTest {
     }
 
     @Test
-    fun m1ChangeModesAlwaysEnqueuesThenConsumesRealPendingClaim() {
+    fun changeModesRepliesWithArbitratedStateBeforeRecovery() {
         listOf(null, "not-a-map").forEach { params ->
-            val modes = ModeArbiter()
-            val harness = Harness(modes = modes)
-            harness.send(linkedMapOf("type" to "changeModes", "params" to params))
-            val expectedNote = "无资源请求，保持 ${ModeArbiter().describe()}"
-            assertEquals(
-                "车机请求 changeModes（→ $expectedNote）",
-                harness.output.enqueues
-                    .single()
-                    .reason,
-            )
-            assertFalse(
-                harness.output.enqueues
-                    .single()
-                    .requestKeyFrame,
-            )
-            assertFalse(
-                harness.output.enqueues
-                    .single()
-                    .retakeScreen,
-            )
-            assertFalse(
-                harness.output.enqueues
-                    .single()
-                    .rebuildStream,
-            )
+            val harness = Harness()
+            val reply = checkNotNull(harness.send(linkedMapOf("type" to "changeModes", "params" to params)))
+            assertEquals(mapOf("status" to -16720L), reply.body)
+            assertTrue(harness.output.enqueues.isEmpty())
             assertTrue(harness.output.backgrounds.isEmpty())
         }
+
+        val harness = Harness()
+        val invalidReply =
+            checkNotNull(
+                harness.reply(
+                    mapOf("type" to "changeModes", "params" to resources(resource(1L, 99L, 500L, 500L))),
+                ),
+            )
+        assertEquals(mapOf("status" to -16731L), invalidReply.body)
+        invalidReply.afterSend()
+        assertTrue(harness.output.enqueues.isEmpty())
+
+        val request = mapOf("type" to "changeModes", "params" to resources(screenTake(constraint = 500)))
+        val reply = checkNotNull(harness.reply(request))
+        assertEquals(0L, reply.body["status"])
+        val state = reply.body["params"] as Map<*, *>
+        val screen = (state["resources"] as List<*>).filterIsInstance<Map<*, *>>().single { it["resourceID"] == 1L }
+        assertEquals(2L, screen["entity"])
+        assertTrue(harness.output.enqueues.isEmpty())
+        reply.afterSend()
+        val recovery = harness.output.enqueues.single()
+        assertFalse(recovery.requestKeyFrame)
+        assertFalse(recovery.retakeScreen)
+        assertFalse(recovery.rebuildStream)
 
         val pendingModes = ModeArbiter()
         pendingModes.onChangeModes(resources(audioTake(constraint = 1_000)))
@@ -1261,7 +1264,9 @@ class EventCommandRouterTest {
                 inputs = inputs,
             )
 
-        fun send(command: Map<*, *>) = router.onCommand(command)
+        fun reply(command: Map<*, *>) = router.onCommand(command)
+
+        fun send(command: Map<*, *>) = reply(command).also { it?.afterSend?.invoke() }
     }
 
     private class FakeScope : AttemptScope {
@@ -1405,6 +1410,8 @@ class EventCommandRouterTest {
             trace.add("siri")
             siriCommands += 1L
         }
+
+        override fun onModesReplied(reason: String) = enqueueModesAssert(reason, false, false, false)
 
         override fun enqueueModesAssert(
             reason: String,

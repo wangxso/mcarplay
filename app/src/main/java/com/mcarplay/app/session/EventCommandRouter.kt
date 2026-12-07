@@ -57,8 +57,8 @@ internal class EventCommandRouter(
             )
         }
 
-    fun onCommand(command: Map<*, *>) {
-        if (isStaleClient() || !scope.isActive) return
+    fun onCommand(command: Map<*, *>): AirPlayClient.EventReply? {
+        if (isStaleClient() || !scope.isActive) return null
         when (command["type"]) {
             "hidSendReport" -> {
                 val uuid = command["uuid"]?.toString()
@@ -261,18 +261,19 @@ internal class EventCommandRouter(
             }
 
             "changeModes" -> {
-                // 车机请求资源（如用户回原车主界面时 take 主屏）：按请求更新归属后如实回 modesChanged。
-                // 旧实现一律回「手机持有」，帕萨特回主界面后再点图标就切不回 CarPlay（2026-11-01 22:47）
-                val note = client.modes.onChangeModes(command["params"] as? Map<*, *>)
-                output.enqueueModesAssert(
-                    reason = "车机请求 changeModes（→ $note）",
-                    requestKeyFrame = false,
-                    retakeScreen = false,
-                    rebuildStream = false,
-                )
-                if (client.modes.consumeAudioClaimRetry()) {
-                    output.appendLog("AUDIO: 车机已归还主音频——后台重试建立音频流")
-                    output.runBackground("audio-claim-retry") { output.retryAudioAfterClaimReturned() }
+                val params = command["params"] as? Map<*, *> ?: return AirPlayClient.EventReply(mapOf("status" to -16720L))
+                val invalidStatus = client.modes.validateChangeModes(params)
+                if (invalidStatus != 0L) return AirPlayClient.EventReply(mapOf("status" to invalidStatus))
+                val state = client.modes.applyChangeAndSnapshot(params)
+                val note = client.modes.describe()
+                return AirPlayClient.EventReply(mapOf("status" to 0L, "params" to state)) {
+                    if (!isStaleClient() && scope.isActive) {
+                        output.onModesReplied("车机请求 changeModes（→ $note）")
+                        if (client.modes.consumeAudioClaimRetry()) {
+                            output.appendLog("AUDIO: 车机已归还主音频——后台重试建立音频流")
+                            output.runBackground("audio-claim-retry") { output.retryAudioAfterClaimReturned() }
+                        }
+                    }
                 }
             }
 
@@ -334,6 +335,7 @@ internal class EventCommandRouter(
                             }.take(600),
                 )
         }
+        return null
     }
 
     internal interface EventClient {
@@ -361,6 +363,8 @@ internal class EventCommandRouter(
         fun injectNavigationKey(keyCode: Int)
 
         fun onSiriButtonPressed() {}
+
+        fun onModesReplied(reason: String) {}
 
         fun enqueueModesAssert(
             reason: String,

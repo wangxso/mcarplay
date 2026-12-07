@@ -436,6 +436,12 @@ class AirPlayClient(
     private var networkIapAuthenticated = false
 
     @Volatile
+    private var activeControllerPairingId: String? = null
+
+    @Volatile
+    private var activeReceiverIdentity: PairSetupClient.ReceiverIdentity? = null
+
+    @Volatile
     private var connectionEpoch = 0L
 
     /** 只在停止本轮或关闭连接时置位；下一条新连接建立后恢复。 */
@@ -556,26 +562,41 @@ class AirPlayClient(
         return true
     }
 
-    fun runPairing(windowMillis: Long = PAIRING_WINDOW_MILLIS): PairVerifyClient.ControlKeys? {
+    fun runPairing(
+        windowMillis: Long = PAIRING_WINDOW_MILLIS,
+        retry: Boolean = true,
+    ): PairVerifyClient.ControlKeys? = runPairing(windowMillis, retry, System::currentTimeMillis, Thread::sleep)
+
+    internal fun runPairing(
+        windowMillis: Long,
+        retry: Boolean,
+        nowMillis: () -> Long,
+        sleep: (Long) -> Unit,
+    ): PairVerifyClient.ControlKeys? {
         pairingInProgress = true
         try {
-            return runPairingLoop(windowMillis)
+            return runPairingLoop(windowMillis, retry, nowMillis, sleep)
         } finally {
             pairingInProgress = false
         }
     }
 
-    private fun runPairingLoop(windowMillis: Long): PairVerifyClient.ControlKeys? {
+    private fun runPairingLoop(
+        windowMillis: Long,
+        retry: Boolean,
+        nowMillis: () -> Long,
+        sleep: (Long) -> Unit,
+    ): PairVerifyClient.ControlKeys? {
         val identity = loadOrCreateIdentity()
         val pairings = ReceiverPairingStore(context)
         log("AIRPLAY: 控制器身份 pairingId=${identity.pairingId}")
         // 车机 AirPlay 窗口是「用户点车机上的手机图标 / 收到 ctrl 邀请后才开」的
         // （Audi 实测：端口从 Connection refused 变为开放）。因此重试采用时限制：
         // 默认 120s 内每 2s 试一次——用户在车机上点一下的等待不会被提前放弃。
-        val deadline = System.currentTimeMillis() + windowMillis
+        val deadline = nowMillis() + windowMillis
         var attempt = 0
         pairingRejection = null
-        while (System.currentTimeMillis() < deadline && !cancelled) {
+        while (nowMillis() < deadline && !cancelled) {
             attempt++
             var trustInvalidated = false
             // 每轮重试前吸收一次 mDNS 新结果：网关兜底地址连不通时，车机的
@@ -589,10 +610,11 @@ class AirPlayClient(
             }
             close()
             if (!ensureConnected(2_000)) {
+                if (!retry) break
                 if (attempt == 1 || attempt % 5 == 0) {
                     log("AIRPLAY: 车机 AirPlay 端口未开（等待你点车机上的手机图标 / 车机发 ctrl 邀请）…第 $attempt 次重试")
                 }
-                Thread.sleep(2_000)
+                sleep(2_000)
                 continue
             }
             attemptedPairing = true
@@ -617,12 +639,15 @@ class AirPlayClient(
                             pairings.remove(pairingEndpoint, identity.pairingId)
                         },
                         onSetupComplete = { milestone(ConnectionMilestone.PAIR_SETUP) },
+                        retry = retry,
                     )
                 val remembered = pairings.load(pairingEndpoint, identity.pairingId)
                 val result = handshake.run(remembered, pairingEndpoint.publicKey?.let(::hexToBytes))
                 if (cancelled) return null
                 result.receiver?.let { pairings.save(pairingEndpoint, identity.pairingId, it) }
                 val keys = result.keys
+                activeControllerPairingId = identity.pairingId
+                activeReceiverIdentity = result.receiver ?: remembered
                 // pair-verify 之后双方立即启用加密（接收端在 M4 应答后开启）
                 cipher = ControlCipher(keys.phoneReadKey, keys.phoneWriteKey)
                 log("AIRPLAY: 控制通道加密已启用")
@@ -659,7 +684,8 @@ class AirPlayClient(
                 // 403 退避（真机抓包：车机首连被拒后需 18~20s 才进入可接受状态，
                 // 期间高频重试除徒增车机负载外可能一直重置其就绪状态机）；
                 // 其余失败维持快速轮询等端口开放
-                Thread.sleep(pairingRetryDelayMs(error))
+                if (!retry) break
+                sleep(pairingRetryDelayMs(error))
             }
         }
         close()
@@ -964,6 +990,8 @@ class AirPlayClient(
             runCatching { closing.first?.close() }
             activeHost = null
             activeAddress = null
+            activeControllerPairingId = null
+            activeReceiverIdentity = null
             // 新连接总是从明文开始；旧 cipher 不得带到新连接。
             cipher = null
             val waiting =
@@ -1162,28 +1190,52 @@ class AirPlayClient(
      * 回出畸形行 "OK 200 OK"；我们再回 → 无限回声，日志雪崩且空耗加密通道。
      * 通道写与 postEventCommand 共用一把锁，避免两线程加密帧交叉。
      */
-    private fun respondEventRequest(cseq: String?) {
-        val socket = eventCommandSocket ?: return
-        val cipher = eventCommandCipher
+    private fun respondEventRequest(
+        socket: Socket,
+        cseq: String?,
+        body: ByteArray = ByteArray(0),
+        protocol: String = "RTSP/1.0",
+    ): Boolean {
         try {
             synchronized(eventCommandLock) {
-                if (eventCommandSocket !== socket) return
+                if (eventCommandSocket !== socket) return false
                 val head =
-                    "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n" +
-                        (cseq?.let { "CSeq: $it\r\n" } ?: "") + "\r\n"
-                val plaintext = head.toByteArray(Charsets.US_ASCII)
+                    "$protocol 200 OK\r\nContent-Length: ${body.size}\r\n" +
+                        (cseq?.let { "CSeq: $it\r\n" } ?: "") +
+                        (if (body.isNotEmpty()) "Content-Type: application/x-apple-binary-plist\r\n" else "") + "\r\n"
+                val plaintext = head.toByteArray(Charsets.US_ASCII) + body
                 socket.getOutputStream().apply {
-                    write(cipher?.encrypt(plaintext) ?: plaintext)
+                    write(eventCommandCipher?.encrypt(plaintext) ?: plaintext)
                     flush()
                 }
+                return true
             }
         } catch (_: IOException) {
+            return false
         }
     }
+
+    private fun eventHeaderNames(head: String): List<String> =
+        head
+            .lineSequence()
+            .drop(1)
+            .mapNotNull { line ->
+                val colon = line.indexOf(':')
+                if (colon > 0) line.substring(0, colon).trim() else null
+            }.toList()
+
+    class EventReply(
+        val body: Map<String, Any?>,
+        val afterSend: () -> Unit = {},
+    )
 
     /** 本会话的资源仲裁状态：/info modes 初始化，事件通道的 changeModes / requestUI 更新。 */
     internal val modes = ModeArbiter()
     private val initialScreenClaimAwaitingAck = AtomicBoolean(false)
+
+    internal fun armInitialScreenClaimAck() {
+        initialScreenClaimAwaitingAck.set(true)
+    }
 
     fun assertModes(
         releaseScreen: Boolean = false,
@@ -1198,16 +1250,7 @@ class AirPlayClient(
             BinaryPlist.encode(
                 linkedMapOf(
                     "type" to "modesChanged",
-                    "params" to
-                        linkedMapOf(
-                            "appStates" to
-                                listOf(
-                                    linkedMapOf<String, Any?>("appStateID" to 2L, "entity" to 0L),
-                                    linkedMapOf<String, Any?>("appStateID" to 3L, "entity" to 0L),
-                                    linkedMapOf<String, Any?>("appStateID" to 1L, "entity" to 0L, "speechMode" to -1L),
-                                ),
-                            "resources" to resources,
-                        ),
+                    "params" to modes.statePayload(resources),
                 ),
             )
         return try {
@@ -1314,24 +1357,33 @@ class AirPlayClient(
      * 车机走异常路径，20 s 后原厂 `_PerformPeriodTasks` 崩溃（同日复现）。
      * 必须在后台线程调用（[request] 拒绝主线程）。返回整会话 TEARDOWN 是否得到 200。
      */
-    fun stopLikeIphone(): Boolean {
+    fun stopLikeIphone(): Boolean = stopLikeIphone(ORDERLY_STOP_STEP_MILLIS, TEARDOWN_TIMEOUT_MILLIS)
+
+    internal fun stopLikeIphone(
+        stepPauseMillis: Long,
+        requestTimeoutMillis: Int,
+    ): Boolean {
         if (!sessionActive) return false
         beginOrderlyStop()
-        val announced = sendOrderlyIapAnnouncement { iapLink?.announceWirelessUnavailable() == true }
+        val announced =
+            sendOrderlyIapAnnouncement(requestTimeoutMillis.toLong()) {
+                iapLink?.announceWirelessUnavailable() == true
+            }
         log("AIRPLAY: 有序断开——0x4E0D 无线不可用${if (announced) "已尝试投递" else "未确认投递"}")
-        if (announced) pauseQuietly(ORDERLY_STOP_STEP_MILLIS)
+        if (announced && stepPauseMillis > 0) pauseQuietly(stepPauseMillis)
         val screenBody =
             BinaryPlist.encode(
                 linkedMapOf("streams" to listOf(linkedMapOf<String, Any?>("type" to SCREEN_STREAM_TYPE))),
             )
-        teardown(screenBody, "屏幕流")
-        pauseQuietly(ORDERLY_STOP_STEP_MILLIS)
-        return teardown(ByteArray(0), "会话")
+        teardown(screenBody, "屏幕流", requestTimeoutMillis)
+        if (stepPauseMillis > 0) pauseQuietly(stepPauseMillis)
+        return teardown(ByteArray(0), "会话", requestTimeoutMillis)
     }
 
     private fun teardown(
         body: ByteArray,
         label: String,
+        timeoutMillis: Int = TEARDOWN_TIMEOUT_MILLIS,
     ): Boolean =
         try {
             val (statusLine, _) =
@@ -1339,7 +1391,7 @@ class AirPlayClient(
                     "TEARDOWN",
                     "/",
                     body,
-                    timeoutMillis = TEARDOWN_TIMEOUT_MILLIS,
+                    timeoutMillis = timeoutMillis,
                     contentType = "application/x-apple-binary-plist",
                     allowDuringStop = true,
                 )
@@ -2220,6 +2272,7 @@ class AirPlayClient(
                             }
                         },
                         alive = { isSessionAlive(epoch) },
+                        compatibility = ::receiverCompatibility,
                         deviceUuid = { DeviceIdentity.iap2DeviceUuid(setupDeviceId()) },
                     ).also { created ->
                         created.pinnedMfiLength = receiverCompatibility().pinnedMfiChallengeLength
@@ -2284,7 +2337,13 @@ class AirPlayClient(
     /** 仅允许有序断开的 iAP 帧穿过 STOPPING，普通迟到帧仍被拒绝。 */
     private val stopIapTransmissions = ThreadLocal<MutableList<java.util.concurrent.Future<Boolean>>>()
 
-    internal fun sendOrderlyIapAnnouncement(send: () -> Boolean): Boolean {
+    internal fun sendOrderlyIapAnnouncement(send: () -> Boolean): Boolean =
+        sendOrderlyIapAnnouncement(TEARDOWN_TIMEOUT_MILLIS.toLong(), send)
+
+    internal fun sendOrderlyIapAnnouncement(
+        timeoutMillis: Long,
+        send: () -> Boolean,
+    ): Boolean {
         val pending = mutableListOf<java.util.concurrent.Future<Boolean>>()
         stopIapTransmissions.set(pending)
         val submitted =
@@ -2296,7 +2355,7 @@ class AirPlayClient(
         if (!submitted) return false
         return pending.all { future ->
             try {
-                future.get(TEARDOWN_TIMEOUT_MILLIS.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+                future.get(timeoutMillis.coerceAtLeast(1L), java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 future.cancel(true)
                 Thread.currentThread().interrupt()
@@ -3111,7 +3170,7 @@ class AirPlayClient(
     fun connectEventChannel(
         sessionKey: ByteArray?,
         setup: SetupInfo,
-        onCommand: (Map<*, *>) -> Unit = {},
+        onCommand: (Map<*, *>) -> EventReply? = { null },
     ) {
         if (setup.eventPort == 0) {
             log("EVENT: SETUP 未提供 eventPort，跳过")
@@ -3190,10 +3249,13 @@ class AirPlayClient(
                             val tokens = firstLine.split(" ")
                             val isRequest = tokens.size >= 2 && tokens[1].startsWith("/")
                             if (!isRequest) continue
-                            // 车机请求：立即回 200（echo 请求 CSeq）；/command 走分发，其余节流留痕
+                            val protocol =
+                                tokens.getOrNull(2)?.trim()?.takeIf {
+                                    it.startsWith("HTTP/", ignoreCase = true) || it.startsWith("RTSP/", ignoreCase = true)
+                                } ?: "RTSP/1.0"
                             val cseq = CSEQ_REGEX.find(message.head)?.groupValues?.get(1)
-                            respondEventRequest(cseq)
                             if (!firstLine.contains("/command")) {
+                                respondEventRequest(socket, cseq, protocol = protocol)
                                 unknownEventRequests++
                                 if (unknownEventRequests <= 10) {
                                     log("EVENT: 未知请求 [$firstLine] body=${message.body.size}B")
@@ -3216,6 +3278,7 @@ class AirPlayClient(
                                 }
                             val command = parsed as? Map<*, *>
                             if (command == null) {
+                                respondEventRequest(socket, cseq, protocol = protocol)
                                 // 车机每秒都会 POST 一条解不出来的 /command——按「体型指纹」
                                 // 去重，每种体型留一次全文（原因 + 报文头 + 完整 hex），其余只计数。
                                 badEventCommands++
@@ -3238,13 +3301,32 @@ class AirPlayClient(
                                 continue
                             }
                             val type = command["type"]?.toString() ?: "?"
+                            val changeModes = type == "changeModes"
+                            if (!changeModes) respondEventRequest(socket, cseq, protocol = protocol)
                             if (eventCommandCounts.merge(type, 1, Int::plus) == 1) {
                                 log("EVENT: 首次收到车机命令 type=$type 形状=${PlistShape.describe(command.filterKeys { it != "type" })}")
                             }
-                            try {
-                                onCommand(command)
-                            } catch (error: Exception) {
-                                log("EVENT: 命令处理异常 - ${error.message}")
+                            val reply =
+                                try {
+                                    onCommand(command)?.let { it to BinaryPlist.encode(it.body) }
+                                } catch (error: Exception) {
+                                    log("EVENT: 命令处理异常 - ${error.message}")
+                                    null
+                                }
+                            if (changeModes) {
+                                if (reply == null) {
+                                    respondEventRequest(socket, cseq, protocol = protocol)
+                                } else {
+                                    val sent = respondEventRequest(socket, cseq, reply.second, protocol = protocol)
+                                    log(
+                                        "EVENT: changeModes 原请求回复 proto=$protocol CSeq=${cseq ?: "none"} " +
+                                            "headers=${eventHeaderNames(message.head)} status=${reply.first.body["status"]} sent=$sent",
+                                    )
+                                    if (sent) {
+                                        runCatching { reply.first.afterSend() }
+                                            .onFailure { log("EVENT: changeModes 回复后处理异常 - ${it.message}") }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3800,6 +3882,29 @@ class AirPlayClient(
             .orEmpty()
 
     // ---- 身份持久化 ----
+
+    internal data class ActiveSessionInfo(
+        val host: String?,
+        val port: Int,
+        val pairingId: String?,
+        val receiverPairingId: String?,
+        val receiverPublicKey: ByteArray?,
+        val controlEncrypted: Boolean,
+        val hkpHeader: String,
+        val sessionUri: String?,
+    )
+
+    internal fun activeSessionInfo(): ActiveSessionInfo =
+        ActiveSessionInfo(
+            host = receiverHost(),
+            port = endpoint.airPlayPort,
+            pairingId = activeReceiverIdentity?.pairingId ?: endpoint.deviceIdentifier ?: activeControllerPairingId,
+            receiverPairingId = activeReceiverIdentity?.pairingId,
+            receiverPublicKey = activeReceiverIdentity?.publicKey ?: endpoint.publicKey?.let(::hexToBytes),
+            controlEncrypted = cipher != null,
+            hkpHeader = pairingTypeHeader(),
+            sessionUri = sessionUri,
+        )
 
     private fun loadOrCreateIdentity(): ControllerIdentity {
         val preferences = context?.getSharedPreferences("airplay_identity", Context.MODE_PRIVATE)

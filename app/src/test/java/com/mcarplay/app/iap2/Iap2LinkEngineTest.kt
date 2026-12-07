@@ -70,6 +70,8 @@ class Iap2LinkEngineTest {
         val reply = parseFrames(phone.takeOutput()).single()
         assertEquals(0xC0, reply.control)
         assertEquals(191, reply.ack)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, phone.state)
+        phone.feed(ackFrame(ack = reply.sequence), 21)
         assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
     }
 
@@ -96,8 +98,10 @@ class Iap2LinkEngineTest {
 
         // 车机侧收到「marker + 本表 SYN」→ 回 SYN|ACK（这就是日志里应当出现的推进）
         accessory.feed(out, tick())
-        assertEquals("车机侧收到我们的会话表后必须进入 NORMAL", Iap2LinkEngine.State.NORMAL, accessory.state)
+        assertEquals("响应方等待最终 ACK", Iap2LinkEngine.State.NEGOTIATING, accessory.state)
         phone.feed(accessory.takeOutput(), tick())
+        accessory.feed(phone.takeOutput(), tick())
+        assertEquals(Iap2LinkEngine.State.NORMAL, accessory.state)
         assertEquals("实际 phone=${phone.state}", Iap2LinkEngine.State.NORMAL, phone.state)
         assertTrue(
             "双方都必须采纳对方的会话表",
@@ -221,6 +225,31 @@ class Iap2LinkEngineTest {
         assertArrayEquals(echo, phone.takeOutput())
         phone.feed(ackFrame(ack = frame.sequence), 7_005)
         assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    @Test
+    fun eventResponderQueuesControlUntilMatchingHandshakeAck() {
+        val phone = Iap2LinkEngine()
+        phone.enterNegotiating()
+        phone.feed(synFrame(peerSequence = 42), 1)
+        val echo = parseFrames(phone.takeOutput()).single()
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, phone.state)
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x1D00), 2))
+        assertTrue(phone.takeOutput().isEmpty())
+
+        phone.feed(ackFrame(ack = echo.sequence + 1), 3)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, phone.state)
+        assertTrue(phone.takeOutput().isEmpty())
+        phone.feed(ackFrame(ack = echo.sequence), 4)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+        assertEquals(
+            0x1D00,
+            Iap2Csm
+                .Parser()
+                .offer(phone.takeOutput().let { it.copyOfRange(Iap2LinkEngine.HEADER_BYTES, it.size - 1) })
+                .single()
+                .messageId,
+        )
     }
 
     @Test
@@ -797,6 +826,8 @@ class Iap2LinkEngineTest {
         peerSynAck[8] = (-sum and 0xFF).toByte()
         initiator.feed(peerSynAck, 5)
         assertEquals(Iap2LinkEngine.State.NORMAL, initiator.state)
+        // 排空协商完成时立即发出的最终 ACK
+        assertEquals(1, parseFrames(initiator.takeOutput()).size)
 
         repeat(10) { index -> assertTrue(initiator.sendControl(Iap2Csm.encode(0x5100 + index), 10)) }
         assertEquals(10, parseFrames(initiator.takeOutput()).size)

@@ -1,6 +1,7 @@
 package com.mcarplay.app.airplay
 
 import android.content.Context
+import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.iap2.Iap2ControlStream
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
@@ -52,21 +53,14 @@ class VirtualIap2Link(
     /** true 表示控制 iAP 写回调在返回前已同步交给传输层；异步 POST 路径必须保持 false。 */
     private val controlIapOutputIsSynchronous: Boolean = false,
     notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
+    private val compatibility: () -> ReceiverCompatibility.Policy = { ReceiverCompatibility.resolve(ReceiverProfile.Signals()) },
     private val deviceUuid: () -> String? = { null },
 ) {
     private val notifications = Iap2Notifications(notificationIdempotence)
     private val lock = Any()
-    private val engine = Iap2LinkEngine()
+    private var engine = newEngine()
     private var invalidCsmLengthLogged = false
-    private val parser =
-        Iap2ControlStream(
-            Iap2Csm.Parser { length ->
-                if (!invalidCsmLengthLogged) {
-                    invalidCsmLengthLogged = true
-                    log("IAPLINK: 丢弃非法 CSM 长度 $length（含头应为 ${Iap2Csm.HEADER_BYTES}..${Iap2Csm.MAX_FRAME_BYTES}）")
-                }
-            },
-        )
+    private var parser = newParser()
     private var frameCount = 0
     private var eaCount = 0
     private var started = false
@@ -127,6 +121,7 @@ class VirtualIap2Link(
     private var mib3DeferredLogs = 0
     private var mib3WirelessSessionId: String? = null
     private var mib3ControlSessionNotified = false
+    private var loggedControlFrames = 0
 
     /**
      * MIB3 突发发出后车机订阅/后续消息的到达情况（issue #62 观测点）。
@@ -136,7 +131,7 @@ class VirtualIap2Link(
      * 画面、点 CarPlay 图标无反应。真机（奥迪 MIB3）在突发后立即回这批订阅；缺失说明车机
      * 可能不认为这是有效 CarPlay 会话。这里只记录「突发后多久、收到哪些订阅」，不改变时序。
      */
-    private val mib3Subscriptions = Mib3SubscriptionWatchdog(Mib3SubscriptionWatchdog.WINDOW_MILLIS)
+    private var mib3Subscriptions = Mib3SubscriptionWatchdog(Mib3SubscriptionWatchdog.WINDOW_MILLIS)
 
     /**
      * 事件通道链路模式（2026-10-20 Honda HFT 实测新增）。
@@ -197,6 +192,7 @@ class VirtualIap2Link(
      */
     @Volatile
     var pinnedMfiLength: Int? = null
+    private var mfiCertPreferredLength: Int? = null
     private var mfiPosition = -1
     private var mfiCurrentLength = 0
     private var mfiWindowMillis = 0L
@@ -204,9 +200,82 @@ class VirtualIap2Link(
     private var mfiFinished = false
     private var authenticationNotified = false
 
+    private fun newParser(): Iap2ControlStream =
+        Iap2ControlStream(
+            Iap2Csm.Parser { length ->
+                if (!invalidCsmLengthLogged) {
+                    invalidCsmLengthLogged = true
+                    log("IAPLINK: 丢弃非法 CSM 长度 $length（含头应为 ${Iap2Csm.HEADER_BYTES}..${Iap2Csm.MAX_FRAME_BYTES}）")
+                }
+            },
+        )
+
+    private fun newEngine(): Iap2LinkEngine {
+        var received = 0
+        var sent = 0
+        return Iap2LinkEngine().apply {
+            piggybackDataAck = true
+            onEaData = { bytes -> handleEaData(bytes) }
+            onSynchronizationEchoSent = { pendingEchoFlush = true }
+            onPeerSynchronizationAdopted = { sync ->
+                log(
+                    "IAPLINK: 协商会话表 " +
+                        sync.sessions.joinToString(",") { "${it.id}/k${it.kind}/v${it.version}" } +
+                        " maxOut=${sync.maxOutgoing} maxLen=${sync.maxLength} " +
+                        "retrans=${sync.retransmissionTimeoutMillis}ms maxRetrans=${sync.maxRetransmissions}",
+                )
+            }
+            onFrameReceived = { control, seq, ack, sessionId, size ->
+                if (++received <= 20 || (control and 0x80) != 0) {
+                    log(
+                        "IAPLINK: ← 帧 #$received ctrl=0x${control.toString(16)} " +
+                            "seq=$seq ack=$ack sid=$sessionId len=$size",
+                    )
+                }
+            }
+            onFrameSent = { control, seq, ack, sessionId, size ->
+                if (++sent <= 20 || (control and 0x80) != 0) {
+                    log(
+                        "IAPLINK: → 帧 #$sent ctrl=0x${control.toString(16)} " +
+                            "seq=$seq ack=$ack sid=$sessionId len=$size",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Detect 终止旧链路。保留 AirPlay 传输与接收端配置，等待新 SYN 建立控制会话。 */
+    private fun resetControlLinkLocked() {
+        engine = newEngine()
+        parser = newParser()
+        deferredCsms.clear()
+        csmReassembly = CsmReassembly.UNKNOWN
+        csmProbeLastSequence = null
+        csmProbeTailFlushed = false
+        pendingEchoFlush = false
+        mib3SynAckQueued = false
+        mib3CsmStarted = false
+        eventCsmStarted = false
+        mib3Identified = false
+        mib3AuthStage = 0
+        mib3WirelessSessionId = null
+        mib3ControlSessionNotified = false
+        mib3WifiConfigurationSupported = false
+        mfiIdentity = null
+        mfiOrder = emptyList()
+        mfiMemory = MfiLengthMemory.Entry()
+        mfiCertPreferredLength = null
+        mfiPosition = -1
+        mfiCurrentLength = 0
+        mfiFinished = false
+        authenticationNotified = false
+        mib3Subscriptions = Mib3SubscriptionWatchdog(Mib3SubscriptionWatchdog.WINDOW_MILLIS)
+        controlSynRounds = 0
+        controlSynGaveUp = false
+        noteLinkStateLocked()
+    }
+
     init {
-        engine.onEaData = { bytes -> handleEaData(bytes) }
-        engine.onSynchronizationEchoSent = { pendingEchoFlush = true }
         Thread(
             {
                 while (alive()) {
@@ -326,10 +395,17 @@ class VirtualIap2Link(
         synchronized(lock) {
             // 隧道存在时切换「回显先行」协商语义（DiPlay 对端引擎硬性期望）
             engine.echoFirst = tunnelWriter() != null
-            val isMarker =
-                bytes.size == 6 &&
-                    bytes[0] == 0xFF.toByte() &&
-                    bytes[1] == 0x55.toByte()
+            val isMarker = bytes.contentEquals(Iap2LinkEngine.MARKER)
+            if (isMarker &&
+                tunnelWriter() == null &&
+                mib3Armed &&
+                (engine.state == Iap2LinkEngine.State.NORMAL || engine.state == Iap2LinkEngine.State.IDLE)
+            ) {
+                if (engine.state == Iap2LinkEngine.State.NORMAL) resetControlLinkLocked()
+                sendControlIap(Iap2LinkEngine.MARKER.copyOf())
+                log("IAPLINK: 已连接链路收到 Detect → 回显 Detect，等待车机 SYN")
+                return
+            }
             if (isMarker && tunnelWriter() == null) {
                 if (mib3Armed) {
                     mib3MarkerIgnores++
@@ -344,7 +420,12 @@ class VirtualIap2Link(
                         ReceiverProfile.LinkGeneration.CLASSIC_MIB3,
                         ReceiverProfile.LinkGeneration.EVENT_LINK,
                         -> {
-                            if (!eventLinkArmed && mib3MarkerIgnores >= EVENT_LINK_MARKER_THRESHOLD) {
+                            // 已连接状态收到 Detect 时只回显 Detect 并等待对端重发 SYN，
+                            // 不得主动补发 marker+SYN 轮次（避免 RECORD 后触发链路重置）。
+                            if (!eventLinkArmed &&
+                                mib3MarkerIgnores >= EVENT_LINK_MARKER_THRESHOLD &&
+                                engine.state != Iap2LinkEngine.State.NORMAL
+                            ) {
                                 eventLinkArmed = true
                                 log(
                                     "IAPLINK: 车机连续发 SYN marker ×$mib3MarkerIgnores" +
@@ -394,6 +475,7 @@ class VirtualIap2Link(
                     return
                 }
             }
+            if (engine.state == Iap2LinkEngine.State.IDLE && mib3Armed) engine.enterNegotiating()
             engine.feed(bytes, System.nanoTime() / 1_000_000L, sentSequenceAtArrival)
             drainLocked()
         }
@@ -415,6 +497,31 @@ class VirtualIap2Link(
             eventLinkArmed -> sendControlIap(bytes)
             mib3Armed -> sendControlIap(bytes)
             else -> sendEventIap(bytes)
+        }
+    }
+
+    /** 引擎输出只包含完整 Detect 或 FF5A 帧；每帧单独封装为 iAPSendMessage。 */
+    private fun sendControlFrames(bytes: ByteArray) {
+        val frames = ArrayList<ByteArray>()
+        var offset = 0
+        while (offset < bytes.size) {
+            val length =
+                if (bytes[offset + 1] == 0x55.toByte()) {
+                    Iap2LinkEngine.MARKER.size
+                } else {
+                    ((bytes[offset + 2].toInt() and 0xFF) shl 8) or (bytes[offset + 3].toInt() and 0xFF)
+                }
+            frames += bytes.copyOfRange(offset, offset + length)
+            offset += length
+        }
+        if (frames.size > 1) {
+            log("IAPLINK: 出站链路帧拆分 bytes=${bytes.size} sizes=${frames.joinToString(",") { it.size.toString() }}")
+        }
+        frames.forEach { frame ->
+            if (++loggedControlFrames <= 16) {
+                log("IAPLINK: 出站帧 #$loggedControlFrames ${frame.size}B hex=${frame.joinToString(" ") { "%02x".format(it) }}")
+            }
+            sendControlIap(frame)
         }
     }
 
@@ -440,7 +547,7 @@ class VirtualIap2Link(
 
             eventLinkArmed -> {
                 // 入站事件通道 / 出站控制通道：应答、同步包、CSM 一律写控制通道
-                sendControlIap(out)
+                sendControlFrames(out)
                 if (pendingEchoFlush) {
                     pendingEchoFlush = false
                     log("IAPLINK: ✓ SYN|ACK 已投递控制通道——链路协商完成，启动控制会话")
@@ -448,7 +555,7 @@ class VirtualIap2Link(
             }
 
             mib3Armed -> {
-                sendControlIap(out)
+                sendControlFrames(out)
                 if (pendingEchoFlush) {
                     pendingEchoFlush = false
                     mib3SynAckQueued = true
@@ -492,6 +599,7 @@ class VirtualIap2Link(
             }
         }
         noteLinkStateLocked()
+        engine.flushPendingAck()
         // 先冲刷（回显必须先行送达对端），再启动 CSM；超时换档可能新排队帧，最后再冲一次
         flushOutputLocked()
         maybeStartControlCsmLocked()
@@ -537,10 +645,11 @@ class VirtualIap2Link(
         val identity = mfiIdentity
         if (mfiOrder.isEmpty()) {
             mfiMemory = identity?.let { MfiLengthMemory.load(mfiContext, it) } ?: MfiLengthMemory.Entry()
-            val pinned = pinnedMfiLength
+            val pinned = pinnedMfiLength ?: mfiCertPreferredLength
             mfiOrder = if (pinned != null) listOf(pinned) else MfiLengthMemory.orderAttempts(TUNNEL_MFI_BASELINE, mfiMemory)
             if (pinned != null) {
-                log("IAPLINK: 隧道 MFi 固定 ${pinned}B（接收端策略）——只发一次，窗口 ${PINNED_MFI_WINDOW_MS}ms")
+                val source = if (pinnedMfiLength != null) "接收端策略" else "Auth 3.0 证书识别"
+                log("IAPLINK: 隧道 MFi 固定 ${pinned}B（$source）——只发一次，窗口 ${PINNED_MFI_WINDOW_MS}ms")
             } else if (!mfiMemory.isEmpty) {
                 log(
                     "IAPLINK: 隧道 MFi 按车机记忆：${MfiLengthMemory.describe(mfiMemory)}" +
@@ -844,7 +953,10 @@ class VirtualIap2Link(
             ids.MFI_CERTIFICATE -> {
                 if (csmReassembly == CsmReassembly.PROBING) return
                 if (mib3) {
-                    // 长度按车机记忆（冷启动 20B 优先，Frida 真机值；详见 startNextMfiChallengeLocked）
+                    if (pinnedMfiLength == null && isAuth3Certificate(frame.body)) {
+                        mfiCertPreferredLength = 32
+                    }
+                    // 长度按车机记忆（Auth 3.0 证书固定 32B；其余冷启动 20B 优先，Frida 真机值）
                     startNextMfiChallengeLocked()
                 } else {
                     // DiPlay CARLINKIT 身份只接受精确 32B（长度不符直接断链）
@@ -903,7 +1015,17 @@ class VirtualIap2Link(
 
             START_COMMUNICATIONS_UPDATES -> {
                 if (!mib3) return
-                if (sendRawCsmLocked(MIB3_COMMUNICATIONS_UPDATE_IDLE)) log("IAPLINK: MIB3 0x4157 → 0x4158（空态）")
+                val requested = Iap2Csm.parseParams(frame.body).map { it.id }.toSet()
+                val response =
+                    if (requested.isEmpty()) {
+                        MIB3_COMMUNICATIONS_UPDATE_IDLE
+                    } else {
+                        val idleBody = MIB3_COMMUNICATIONS_UPDATE_IDLE.copyOfRange(6, MIB3_COMMUNICATIONS_UPDATE_IDLE.size)
+                        val filtered = Iap2Csm.parseParams(idleBody).filter { it.id in requested }
+                        val body = filtered.fold(byteArrayOf()) { acc, p -> acc + Iap2Csm.param(p.id, p.value) }
+                        Iap2Csm.encode(0x4158, body)
+                    }
+                if (sendRawCsmLocked(response)) log("IAPLINK: MIB3 0x4157 → 0x4158（空态）")
             }
 
             START_CALL_STATE_UPDATES -> {
@@ -1034,8 +1156,8 @@ class VirtualIap2Link(
             DEVICE_UUID_OR_SESSION,
             Iap2Csm.string(0, sessionId),
         )
-        // Wi-Fi 配置交换按当前 iAP2 端点的能力清单启用；0x5703 由链路确认。
-        if (mib3WifiConfigurationSupported) {
+        // Wi-Fi 配置交换按当前 iAP2 端点的能力清单与兼容性策略启用；0x5703 由链路确认。
+        if (mib3WifiConfigurationSupported && compatibility().refreshWifiConfiguration) {
             sendCsmLocked(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
         }
         sendCsmLocked(AUX_STATUS_NOTIFICATION, Iap2Csm.param(0x0006, ByteArray(0)))
@@ -1114,7 +1236,7 @@ class VirtualIap2Link(
         val frames = parser.offer(bytes, acknowledgement)
         for (message in frames) {
             val frame = message.frame
-            if (frameCount <= 30 || frameCount % 100 == 0) {
+            if (frame.messageId != LOCATION_INFORMATION && (frameCount <= 30 || frameCount % 100 == 0)) {
                 val hex = frame.body.take(54).joinToString(" ") { "%02x".format(it) }
                 log(
                     "IAPLINK: rx 0x${frame.messageId.toString(16)} " +
@@ -1226,6 +1348,33 @@ class VirtualIap2Link(
 
         // ---- MIB3 消息号（无正式名/未入 Iap2MessageIds 的小集合） ----
         const val MFI_AUTH_SERIAL = 0xAA06
+
+        /** PKCS#7 signedData OID (1.2.840.113549.1.7.2) —— Apple MFi Auth 3.0 证书封套。 */
+        private val OID_PKCS7_SIGNED_DATA =
+            byteArrayOf(0x06, 0x09, 0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x07, 0x02)
+
+        /** ECDSA id-ecPublicKey OID (1.2.840.10045.2.1) —— Auth 3.0 P-256 芯片，要求 32B SHA-256 挑战。 */
+        private val OID_EC_PUBLIC_KEY =
+            byteArrayOf(0x06, 0x07, 0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x02, 0x01)
+
+        internal fun isAuth3Certificate(body: ByteArray): Boolean =
+            containsSequence(body, OID_PKCS7_SIGNED_DATA) || containsSequence(body, OID_EC_PUBLIC_KEY)
+
+        private fun containsSequence(
+            haystack: ByteArray,
+            needle: ByteArray,
+        ): Boolean {
+            if (needle.isEmpty() || haystack.size < needle.size) return false
+            outer@ for (i in 0..(haystack.size - needle.size)) {
+                for (j in needle.indices) {
+                    if (haystack[i + j] != needle[j]) continue@outer
+                }
+                return true
+            }
+            return false
+        }
+
+        const val LOCATION_INFORMATION = 0xFFFB
 
         // 隧道侧载荷是随机值，与 Iap2MessageIds.DEVICE_UUID_UPDATE（MAC 派生 UUID）语义是否相同未确认。
         const val DEVICE_UUID_OR_SESSION = 0x4E0C

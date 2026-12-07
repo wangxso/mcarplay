@@ -164,6 +164,13 @@ object ReceiverCompatibility {
          */
         val claimScreenOnExplicitStart: Boolean = true,
         /**
+         * 画面准备就绪后主动声明主屏归属（`modesChanged`）。
+         * BMW MGU-44 在视频启动就绪后需要手机侧主动声明主屏，避免维持在车机原生界面。
+         */
+        val claimScreenWhenVideoReady: Boolean = false,
+        /** AirPlay 认证后是否再次请求热点配置；BMW MGU-44 沿用蓝牙阶段取得的配置。 */
+        val refreshWifiConfiguration: Boolean = true,
+        /**
          * 会话建立后主动请求车机切到 CarPlay UI。
          *
          * Bicv MICA3A01 的 `/info` 把主屏的 `initialPermanentEntity` 固定报为车机（resourceID=1），
@@ -266,6 +273,7 @@ object ReceiverCompatibility {
                     waitForIap2PeerMarker = false,
                     keepNetworkSessionDuringSetupHandoffOnBluetoothLoss = false,
                     claimScreenOnExplicitStart = false,
+                    claimScreenWhenVideoReady = false,
                     autoRequestCarplayUi = false,
                     transcodeFromStart = false,
                     transcodeOnGeometryMismatch = false,
@@ -503,6 +511,7 @@ object ReceiverCompatibility {
             (normalizedManufacturer == "saic" || normalizedManufacturer.startsWith("saicmotor")) &&
                 normalize(signals.model) == "roewe" &&
                 normalize(signals.srcvers) == "490.0"
+        val bmwMgu44 = normalizedManufacturer == "bmw group" && normalize(signals.model) == "mgu-44"
         // 大众车机型号自报 VWxxxx（ID7 VW4131、帕萨特 2025 VW4211），厂商字段并不统一（帕萨特报 Toppower）
         val normalizedModel = normalize(signals.model)
         val vwStreamingInvite = VW_MODEL.matches(normalizedModel)
@@ -532,6 +541,8 @@ object ReceiverCompatibility {
                 if (bicvGseEv3) add("bicv.gse-ev3.475.8.3.auto-request-ui")
                 if (roewe490) add("saic.roewe.490.0.transcode-from-start")
                 if (roewe490) add("saic.roewe.490.0.no-screen-rebuild")
+                if (bmwMgu44) add("bmw.mgu-44.claim-screen-when-video-ready")
+                if (bmwMgu44) add("bmw.mgu-44.reuse-wifi-configuration")
                 if (transcodeOnGeometryMismatch) add("compat.transcode-on-geometry-mismatch")
             }
         return Policy(
@@ -548,11 +559,13 @@ object ReceiverCompatibility {
             skipIapTunnel = chery,
             sendAppleClientHeaders = chery,
             iphoneAuthSequence = chery,
-            pinnedMfiChallengeLength = if (chery) 32 else null,
+            pinnedMfiChallengeLength = if (chery || bmwMgu44) 32 else null,
             preferLegacyMfi20First = legacyMfi20First,
             arrizo8ConnectWindowHint = arrizo8ConnectWindowHint,
             reconnectOnStreamingInvite = vwStreamingInvite,
             claimScreenOnExplicitStart = true,
+            claimScreenWhenVideoReady = bmwMgu44,
+            refreshWifiConfiguration = !bmwMgu44,
             // issue #127：出画协商不再限定 WinPlay/奔驰例外。任何接收端都可能出现主屏几何
             // 超出默认 1920 长边上限（2560x1200 等），统一打开策略；实际是否声明由流程按
             // 本轮 /info displays[0] 的合法几何门控（CarWithVideoNegotiation）。
