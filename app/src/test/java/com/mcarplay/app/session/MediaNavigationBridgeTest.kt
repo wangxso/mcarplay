@@ -2,13 +2,17 @@ package com.mcarplay.app.session
 
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.MediaNavigationTarget
+import com.mcarplay.app.carlife.CarLifeHudCue
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.iap2.ManeuverType
 import com.mcarplay.app.iap2.NowPlayingState
 import com.mcarplay.app.iap2.RouteGuidance
 import com.mcarplay.app.iap2.RouteGuidanceStateCode
+import com.mcarplay.app.media.CarLifeHudState
 import com.mcarplay.app.media.NavigationGuidanceState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -20,6 +24,7 @@ class MediaNavigationBridgeTest {
     private class RecordingTarget : MediaNavigationTarget {
         override var onNowPlayingSeek: ((Long) -> Unit)? = null
         val updateThreads = CopyOnWriteArrayList<String>()
+        val guidance = CopyOnWriteArrayList<RouteGuidance?>()
 
         override fun updateNowPlaying(
             state: NowPlayingState?,
@@ -31,6 +36,7 @@ class MediaNavigationBridgeTest {
 
         override fun updateRouteGuidance(guidance: RouteGuidance?) {
             updateThreads += Thread.currentThread().name
+            this.guidance += guidance
         }
 
         fun awaitUpdates(count: Int) {
@@ -38,6 +44,14 @@ class MediaNavigationBridgeTest {
             while (updateThreads.size < count && System.nanoTime() < deadline) {
                 Thread.sleep(5)
             }
+        }
+
+        fun awaitGuidance(predicate: (RouteGuidance?) -> Boolean): Boolean {
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (!predicate(guidance.lastOrNull()) && System.nanoTime() < deadline) {
+                Thread.sleep(5)
+            }
+            return predicate(guidance.lastOrNull())
         }
     }
 
@@ -56,6 +70,7 @@ class MediaNavigationBridgeTest {
     @Test
     fun mediaAndNavigationPushesRunOnDispatcherThread() {
         NavigationGuidanceState.clearAll()
+        CarLifeHudState.clear()
         val app = RuntimeEnvironment.getApplication()
         val target = RecordingTarget()
         val bridge = MediaNavigationBridge()
@@ -74,15 +89,17 @@ class MediaNavigationBridgeTest {
         } finally {
             bridge.detach()
             NavigationGuidanceState.clearAll()
+            CarLifeHudState.clear()
         }
     }
 
     @Test
     fun dispatcherContainsMediaAndNavigationTargetExceptions() {
         NavigationGuidanceState.clearAll()
+        CarLifeHudState.clear()
         val app = RuntimeEnvironment.getApplication()
         val logs = CopyOnWriteArrayList<String>()
-        val bridge = MediaNavigationBridge { logs += it }
+        val bridge = MediaNavigationBridge(log = { logs += it })
         try {
             bridge.attach(app, ThrowingTarget())
             val deadline = System.nanoTime() + 2_000_000_000L
@@ -93,12 +110,72 @@ class MediaNavigationBridgeTest {
         } finally {
             bridge.detach()
             NavigationGuidanceState.clearAll()
+            CarLifeHudState.clear()
+        }
+    }
+
+    @Test
+    fun carLifeHudIsThirdInputAndFallsBackToAndroidNavigationWhenCleared() {
+        NavigationGuidanceState.clearAll()
+        CarLifeHudState.clear()
+        val app = RuntimeEnvironment.getApplication()
+        val target = RecordingTarget()
+        val bridge = MediaNavigationBridge(enableCarLifeHud = true)
+        try {
+            NavigationGuidanceState.publish(
+                NavigationGuidanceState.Source.NOTIFICATION,
+                RouteGuidance(emptyList(), RouteGuidanceStateCode.ROUTE_SET, currentRoadName = "NotifRoad"),
+            )
+            bridge.attach(app, target)
+            target.awaitUpdates(2)
+
+            CarLifeHudState.publish(CarLifeHudCue(turn = 7, meters = 35))
+            assertTrue(
+                target.awaitGuidance { guidance ->
+                    guidance != null &&
+                        guidance.currentRoadName == null &&
+                        guidance.maneuvers.singleOrNull()?.type == ManeuverType.LEFT_TURN &&
+                        guidance.distanceToManeuver == 35u
+                },
+            )
+
+            CarLifeHudState.clear()
+            assertTrue(
+                target.awaitGuidance { guidance ->
+                    guidance?.currentRoadName == "NotifRoad" && guidance.maneuvers.isEmpty()
+                },
+            )
+        } finally {
+            bridge.detach()
+            NavigationGuidanceState.clearAll()
+            CarLifeHudState.clear()
+        }
+    }
+
+    @Test
+    fun carLifeHudIsIgnoredWhenBuildGateIsDisabled() {
+        NavigationGuidanceState.clearAll()
+        CarLifeHudState.clear()
+        val app = RuntimeEnvironment.getApplication()
+        val target = RecordingTarget()
+        val bridge = MediaNavigationBridge()
+        try {
+            bridge.attach(app, target)
+            target.awaitUpdates(2)
+            CarLifeHudState.publish(CarLifeHudCue(turn = 7, meters = 35))
+            Thread.sleep(100)
+            assertEquals(listOf<RouteGuidance?>(null), target.guidance.toList())
+        } finally {
+            bridge.detach()
+            NavigationGuidanceState.clearAll()
+            CarLifeHudState.clear()
         }
     }
 
     @Test
     fun detachClearsStaleAmapBroadcastGuidanceWhilePreservingNotificationSource() {
         NavigationGuidanceState.clearAll()
+        CarLifeHudState.clear()
         val app = RuntimeEnvironment.getApplication()
         val endpoint =
             Iap2SenderSession.CarPlayEndpoint(
@@ -142,6 +219,7 @@ class MediaNavigationBridgeTest {
         } finally {
             client.close()
             NavigationGuidanceState.clearAll()
+            CarLifeHudState.clear()
         }
     }
 }

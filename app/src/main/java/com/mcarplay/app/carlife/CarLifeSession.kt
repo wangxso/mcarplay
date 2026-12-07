@@ -21,7 +21,7 @@ import kotlin.concurrent.thread
  * command/video disconnect tears down the media session so stale frames are
  * never submitted.
  */
-class CarLifeSession(
+class CarLifeSession internal constructor(
     application: Application,
     private val onAccessUnit: (CarLifeVideoAccessUnit) -> Unit,
     private val onAudioEvent: (CarLifeChannel, CarLifeAudioEvent) -> Unit = { _, _ -> },
@@ -44,6 +44,9 @@ class CarLifeSession(
     private val notificationSnapshot: () -> CarWithNotificationSnapshot = CarWithNotificationProbe::snapshot,
     /** CarWith 发来「返回车机」时回调（命令读取线程）。 */
     private val onReturnToCar: () -> Unit = {},
+    /** Experimental CarWith structured navigation forwarding (default off at the build layer). */
+    enableCarLifeHud: Boolean = false,
+    private val onHudGuidance: (CarLifeHudCue?) -> Unit = {},
 ) {
     private val appContext: Application = application
     internal val lease = CarLifeSessionLease()
@@ -56,6 +59,8 @@ class CarLifeSession(
             preferVehicleResolution = preferVehicleResolution && requestedVideoSize != null,
         )
     private val commandRouter = CarLifeCommandRouter(stateMachine)
+    private val hudSource = if (enableCarLifeHud) CarLifeHudSource() else null
+    private val hudLock = Any()
     private val videoParser = CarLifeVideoParser()
     private val audioParsers =
         listOf(CarLifeChannel.MEDIA, CarLifeChannel.TTS, CarLifeChannel.VOICE)
@@ -252,6 +257,12 @@ class CarLifeSession(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        synchronized(hudLock) {
+            if (hudSource != null) {
+                hudSource.close()
+                onHudGuidance(null)
+            }
+        }
         if (endedAtMs == null) endedAtMs = monotonicMs()
         releaseActiveTouch()
         connector?.let {
@@ -420,6 +431,7 @@ class CarLifeSession(
     }
 
     private fun handleCommand(frame: CarLifeFrame) {
+        if (handleHudFrame(frame)) return
         val result = commandRouter.route(frame)
         result.log?.let { message -> log(message) }
         result.actions.forEach(::sendAction)
@@ -455,6 +467,11 @@ class CarLifeSession(
                 )
             }
             nightModeRelay.onVideoReady()
+            if (stateMachine.state == CarLifeStateMachine.State.VIDEO_RUNNING && hudSource?.beginQuery() == true) {
+                if (sendCommand(CarLifeHudSource.QUERY, CarLifeHudSource.moduleRequest())) {
+                    log("HUD: CarWith 已查询转向导航能力")
+                }
+            }
         }
     }
 
@@ -468,6 +485,8 @@ class CarLifeSession(
                     val frame = readCarLifeSocket(input, channel.port)
                     if (channel == CarLifeChannel.VIDEO) {
                         handleVideo(frame)
+                    } else if (channel == CarLifeChannel.DATA) {
+                        handleHudFrame(frame)
                     } else if (channel != CarLifeChannel.COMMAND) {
                         handleAudio(frame)
                     }
@@ -482,6 +501,34 @@ class CarLifeSession(
                 connectionClosed(channel)
             }
         }
+    }
+
+    /** Decrypt optional navigation frames only inside a live, authenticated video session. */
+    internal fun handleHudFrame(frame: CarLifeFrame): Boolean {
+        val hud = hudSource ?: return false
+        val capability = frame.channel == CarLifeProtocol.PORT_COMMAND && frame.kind == CarLifeHudSource.CAPABILITIES
+        if (!capability && frame.kind != CarLifeHudSource.NEXT_TURN) return false
+        if (!running.get() || stateMachine.state != CarLifeStateMachine.State.VIDEO_RUNNING) return true
+        val cipher = stateMachine.payloadCipher ?: return true
+        val body = runCatching { cipher.decrypt(frame.payload) }.getOrNull()
+        if (capability) {
+            when (hud.acceptCapabilities(body)) {
+                true -> {
+                    if (sendCommand(CarLifeHudSource.SUBSCRIBE, CarLifeHudSource.moduleRequest())) {
+                        log("HUD: CarWith 转向导航已订阅")
+                    }
+                }
+
+                false -> log("HUD: CarWith 未确认支持转向导航，不订阅")
+                null -> Unit
+            }
+        } else {
+            synchronized(hudLock) {
+                val cue = hud.receiveTurn(body)
+                if (running.get()) onHudGuidance(cue)
+            }
+        }
+        return true
     }
 
     internal fun handleVideo(frame: CarLifeFrame) {
@@ -713,6 +760,12 @@ class CarLifeSession(
         if (channel == CarLifeChannel.COMMAND || channel == CarLifeChannel.VIDEO) {
             fail("CarLife 关键通道 ${channel.name} 已断开")
         } else {
+            if (channel == CarLifeChannel.DATA) {
+                synchronized(hudLock) {
+                    hudSource?.clear()
+                    if (hudSource != null) onHudGuidance(null)
+                }
+            }
             log("CARLIFE: 非关键通道 ${channel.name} 已断开")
         }
     }

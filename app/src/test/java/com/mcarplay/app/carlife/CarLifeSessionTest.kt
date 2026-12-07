@@ -3,13 +3,18 @@ package com.mcarplay.app.carlife
 import android.app.ActivityManager
 import android.app.Application
 import com.mcarplay.app.diagnostics.DiagnosticCode
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.net.ConnectException
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -151,6 +156,133 @@ class CarLifeSessionTest {
     fun newSessionEndsWithGenericCarWithCode() {
         val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
         assertEquals(DiagnosticCode.CARWITH_FAILED, session.endDiagnosticCode)
+    }
+
+    @Test
+    fun disabledRouteGuidanceDoesNotConstructOrClearTheHudSource() {
+        var cues = 0
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                onHudGuidance = { cues++ },
+            )
+        assertNull(field("hudSource").get(session))
+        assertFalse(session.handleHudFrame(hudFrame(CarLifeChannel.COMMAND, CarLifeHudSource.CAPABILITIES, ByteArray(0))))
+        (field("running").get(session) as AtomicBoolean).set(true)
+        session.stop()
+        assertEquals(0, cues)
+    }
+
+    @Test
+    fun enabledRouteGuidanceClearsTheHudStateWhenTheSessionStops() {
+        val cues = mutableListOf<CarLifeHudCue?>()
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                enableCarLifeHud = true,
+                onHudGuidance = { cues += it },
+            )
+        assertTrue(field("hudSource").get(session) is CarLifeHudSource)
+        (field("running").get(session) as AtomicBoolean).set(true)
+        session.stop()
+        assertEquals(listOf<CarLifeHudCue?>(null), cues)
+    }
+
+    @Test
+    fun hudCapabilityIsSwallowedBeforeVideoAndSubscribesOnlyAfterConfirmation() {
+        val sent = ByteArrayOutputStream()
+        val session = hudSession()
+        val cipher = CarLifePayloadCipher(ByteArray(16))
+        attachHudConnector(session, sent)
+        val hud = field("hudSource").get(session) as CarLifeHudSource
+        assertTrue(hud.beginQuery())
+        try {
+            assertTrue(
+                session.handleHudFrame(
+                    hudFrame(CarLifeChannel.COMMAND, CarLifeHudSource.CAPABILITIES, cipher.encrypt(capability())),
+                ),
+            )
+            assertEquals("No capability response may be consumed before VIDEO_RUNNING", 0, sent.size())
+
+            setVideoRunning(session, cipher)
+            assertTrue(
+                session.handleHudFrame(
+                    hudFrame(CarLifeChannel.COMMAND, CarLifeHudSource.CAPABILITIES, cipher.encrypt(capability())),
+                ),
+            )
+            val subscribe = readCarLifeSocket(ByteArrayInputStream(sent.toByteArray()), CarLifeChannel.COMMAND.port)
+            assertEquals(CarLifeHudSource.SUBSCRIBE, subscribe.kind)
+            assertArrayEquals(CarLifeHudSource.moduleRequest(), cipher.decrypt(subscribe.payload))
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    fun hudCapabilityDecryptFailureDoesNotSubscribeOrRetryTheSameQuery() {
+        val sent = ByteArrayOutputStream()
+        val session = hudSession()
+        val cipher = CarLifePayloadCipher(ByteArray(16))
+        attachHudConnector(session, sent)
+        setVideoRunning(session, cipher)
+        val hud = field("hudSource").get(session) as CarLifeHudSource
+        assertTrue(hud.beginQuery())
+        try {
+            assertTrue(
+                session.handleHudFrame(
+                    hudFrame(CarLifeChannel.COMMAND, CarLifeHudSource.CAPABILITIES, byteArrayOf(1, 2, 3)),
+                ),
+            )
+            assertEquals(0, sent.size())
+
+            assertTrue(
+                session.handleHudFrame(
+                    hudFrame(CarLifeChannel.COMMAND, CarLifeHudSource.CAPABILITIES, cipher.encrypt(capability())),
+                ),
+            )
+            assertEquals("A failed capability response must fail closed for this session", 0, sent.size())
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    fun hudTurnPublishesValidatedCueAndDataCloseClearsIt() {
+        val sent = ByteArrayOutputStream()
+        val cues = mutableListOf<CarLifeHudCue?>()
+        val session = hudSession(cues)
+        val cipher = CarLifePayloadCipher(ByteArray(16))
+        attachHudConnector(session, sent)
+        setVideoRunning(session, cipher)
+        val hud = field("hudSource").get(session) as CarLifeHudSource
+        assertTrue(hud.beginQuery())
+        try {
+            assertTrue(
+                session.handleHudFrame(
+                    hudFrame(CarLifeChannel.COMMAND, CarLifeHudSource.CAPABILITIES, cipher.encrypt(capability())),
+                ),
+            )
+            assertTrue(
+                session.handleHudFrame(
+                    hudFrame(CarLifeChannel.DATA, CarLifeHudSource.NEXT_TURN, cipher.encrypt(turn())),
+                ),
+            )
+            assertEquals(CarLifeHudCue(turn = 7, meters = 35), cues.last())
+
+            CarLifeSession::class.java
+                .getDeclaredMethod("connectionClosed", CarLifeChannel::class.java)
+                .apply { isAccessible = true }
+                .invoke(session, CarLifeChannel.DATA)
+            assertNull(cues.last())
+        } finally {
+            session.stop()
+        }
     }
 
     @Test
@@ -379,6 +511,67 @@ class CarLifeSessionTest {
             reserved = 0,
             payload = payload,
         )
+
+    private fun hudSession(cues: MutableList<CarLifeHudCue?> = mutableListOf()): CarLifeSession =
+        CarLifeSession(
+            Application(),
+            onAccessUnit = {},
+            onEnded = {},
+            log = {},
+            enableCarLifeHud = true,
+            onHudGuidance = { cues += it },
+        )
+
+    private fun attachHudConnector(
+        session: CarLifeSession,
+        sent: ByteArrayOutputStream,
+    ) {
+        val command =
+            object : Socket() {
+                override fun getOutputStream(): OutputStream = sent
+            }
+        val connector =
+            CarLifeChannelConnector(
+                connect = { port -> if (port == CarLifeChannel.COMMAND.port) command else Socket() },
+            )
+        connector.connectAll(timeoutMs = 1_000)
+        field("connector").set(session, connector)
+        (field("running").get(session) as AtomicBoolean).set(true)
+    }
+
+    private fun setVideoRunning(
+        session: CarLifeSession,
+        cipher: CarLifePayloadCipher,
+    ) {
+        val state = field("stateMachine").get(session) as CarLifeStateMachine
+        state.javaClass
+            .getDeclaredField("state")
+            .apply { isAccessible = true }
+            .set(state, CarLifeStateMachine.State.VIDEO_RUNNING)
+        state.javaClass
+            .getDeclaredField("payloadCipher")
+            .apply { isAccessible = true }
+            .set(state, cipher)
+    }
+
+    private fun hudFrame(
+        channel: CarLifeChannel,
+        kind: Int,
+        payload: ByteArray,
+    ): CarLifeFrame =
+        CarLifeFrame(
+            channel = channel.port,
+            kind = kind,
+            timestamp = 1,
+            reserved = 0,
+            payload = payload,
+        )
+
+    private fun capability() = byteArrayOf(8, 1, 18, 4, 8, 0, 16, 1)
+
+    private fun turn() =
+        CarLifeProtocol.pbInt(1, 2) + CarLifeProtocol.pbInt(2, 7) +
+            CarLifeProtocol.pbInt(4, 300) + CarLifeProtocol.pbInt(5, 35)
 
     private fun field(name: String) = CarLifeSession::class.java.getDeclaredField(name).apply { isAccessible = true }
 }

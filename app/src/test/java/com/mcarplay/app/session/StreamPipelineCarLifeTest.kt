@@ -3,7 +3,9 @@ package com.mcarplay.app.session
 import android.app.Application
 import com.mcarplay.app.carlife.CarLifeAudioEvent
 import com.mcarplay.app.carlife.CarLifeChannel
+import com.mcarplay.app.carlife.CarLifeHudCue
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
+import com.mcarplay.app.media.CarLifeHudState
 import com.mcarplay.app.session.StreamPipelineTestSupport.accessUnit
 import com.mcarplay.app.session.StreamPipelineTestSupport.annexB
 import com.mcarplay.app.session.StreamPipelineTestSupport.idr
@@ -27,6 +29,28 @@ import org.junit.Test
 class StreamPipelineCarLifeTest {
     private val ports = FakeStreamPorts()
     private val pipeline = StreamPipeline(ports)
+
+    @Test
+    fun hudCueBelongsToTheCurrentFormalSessionAndIsClearedOnRelease() {
+        val stale = pipeline.newFormalSession(Application())
+        val current = pipeline.newFormalSession(Application())
+        try {
+            CarLifeHudState.publish(CarLifeHudCue(turn = 3, meters = 90))
+            assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, current))
+            assertNull("A new formal source must clear the previous HUD snapshot", CarLifeHudState.current)
+
+            pipeline.handleHudGuidance(stale, CarLifeHudCue(turn = 7, meters = 35))
+            assertNull(CarLifeHudState.current)
+
+            pipeline.handleHudGuidance(current, CarLifeHudCue(turn = 7, meters = 35))
+            assertEquals(CarLifeHudCue(turn = 7, meters = 35), CarLifeHudState.current)
+
+            assertTrue(pipeline.release(current))
+            assertNull(CarLifeHudState.current)
+        } finally {
+            CarLifeHudState.clear()
+        }
+    }
 
     @Test
     fun accessUnitJoinsOnIdrAndForwardsToSender() {

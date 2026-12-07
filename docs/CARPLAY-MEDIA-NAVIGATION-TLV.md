@@ -605,12 +605,12 @@ PR #235 的实现落点：
 | Route Guidance 状态 | `iap2/RouteGuidanceState.kt` |
 | Route Guidance 订阅、增量和 CSM 编码 | `iap2/RouteGuidanceSession.kt`、`iap2/RouteGuidanceCodec.kt` |
 | 控制消息分发 | `airplay/VirtualIap2Link.kt` |
-| Android 媒体与导航来源 | `media/MediaListenerService.kt`、`media/MediaToNowPlaying.kt`、`media/NavigationNotificationParser.kt`、`media/AmapBroadcastParser.kt` |
+| Android 媒体与导航来源 | `media/MediaListenerService.kt`、`media/MediaToNowPlaying.kt`、`media/NavigationNotificationParser.kt`、`media/AmapBroadcastParser.kt`；可选的 CarWith 结构化来源见 `carlife/CarLifeHudSource.kt`、`media/CarLifeHudState.kt` |
 | 会话桥接 | `session/MediaNavigationBridge.kt`、`SessionController` |
 
 当前边界：
 
-- Android 媒体会话提供 Now Playing 字段、播放状态和已压缩的 JPEG 封面；导航来源支持高德广播和导航通知。
+- Android 媒体会话提供 Now Playing 字段、播放状态和已压缩的 JPEG 封面；导航来源支持高德广播和导航通知。实验构建可在 CarWith 视频会话内确认并订阅 CarLife 导航模块，把同一权威会话的转向和距下一步作为第三路输入；该路径默认关闭，未实车验证。
 - MIB3 的 `0x5000` 在订阅解析失败或没有可发送字段时仍回退到既有固定空态，保持仪表盘媒体通道存活。
 - 主屏视频中已有的地图和箭头不重复通过 iAP2 发送；iAP2 路线引导用于车机原生仪表盘/HUD。
 - JPEG 尺寸、字段省略和增量更新仍以车机实际接受情况为准，尚未形成统一车辆兼容性结论。
