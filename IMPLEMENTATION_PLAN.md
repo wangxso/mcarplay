@@ -661,6 +661,15 @@ CarWith 硬按键，其余交手机媒体会话）；补 0xCD 播放/暂停、0x
 未豁免电池优化的 mcarplay 在锁屏约 9 秒后整进程无输出、亮屏时全部套接字已被系统关闭，与 HyperOS 冻结断网一致；
 连接前改为在未豁免时提示一次并打开系统豁免页（HyperOS 4 重定向到单应用省电策略），待「无限制」后锁屏复测验收。
 
+进展（2026-12-07，PR #237 变基到含 #238 的 dev，仅代码与单测，未上车）：方向盘/中控物理键新增按车机身份隔离的
+自助校准共享引擎，AirPlay `hidSendReport` 与 iAP2 0x6802 都可在不触发切歌的情况下学习按下/释放（脉冲键 0.8 秒
+超时），支持位掩码、字节值和精确报文规则；多组件 StartHID 按 component id 隔离，Consumer 描述符支持 Report ID、
+LogicalMin、UsageMin/Max、Push/Pop、嵌套集合与 4 字节扩展 Usage。对声明 Report ID 但发送无前缀报文的非规范
+接收端，仅在 Consumer Report ID 唯一时回退；设置页以整行校准入口嵌入 #238 的分组卡片。校准规则按接收端身份摘要
+持久化，未知身份只监测不保存。离线门禁：standard 单测 2432 个、remote 过滤单测 114 个，均 0 失败 / 0 跳过；
+`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。实车按键上报、保存和重连后回放仍未验证，
+不构成任何车型兼容声明。
+
 进展（2026-10-31 晚，仅代码与单测，未上车）：大众车机诊断报告显示蓝牙 iAP2 认证完成、车机经 WiFi 发出 ctrl 邀请，
 但（首次 AirPlay 配对前）不回 0x5703/0x4301，旧实现因「无热点凭据」拆链。现改为收到邀请即不拆链、按手机当前 WiFi 接邀请；自动模式 SDP 闸门
 不再跳过车载音频类别或曾成功建链的设备。详见 `docs/CARWITH-ENTRY-FINDINGS.md`，待同车复测。

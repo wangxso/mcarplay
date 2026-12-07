@@ -551,4 +551,285 @@ class VirtualIap2LinkTest {
         val report = VirtualIap2Link.hidReportFromParams(Iap2Csm.parseParams(body))
         assertEquals(listOf<Byte>(0x08), report?.toList())
     }
+
+    @Test
+    fun multiComponentStartHidPreservesConsumerDescriptorWhenTouchRegistersLater() {
+        val h = Harness()
+        val firedKeys = ArrayList<Int>()
+        h.link.onMediaKey = { firedKeys += it }
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        assertEquals(Iap2LinkEngine.State.NORMAL, h.car.state)
+
+        val consumerDescriptor =
+            byteArrayOf(
+                0x05,
+                0x0C,
+                0x09,
+                0x01,
+                0xA1.toByte(),
+                0x01,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x04,
+                0x09,
+                0xB0.toByte(),
+                0x09,
+                0xB1.toByte(),
+                0x09,
+                0xB5.toByte(),
+                0x09,
+                0xB6.toByte(),
+                0x81.toByte(),
+                0x02,
+                0x75,
+                0x04,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x03,
+                0xC0.toByte(),
+            )
+        val touchDescriptor =
+            byteArrayOf(
+                0x05,
+                0x0D,
+                0x09,
+                0x04,
+                0xA1.toByte(),
+                0x01,
+                0x09,
+                0x22,
+                0xA1.toByte(),
+                0x02,
+                0x09,
+                0x33,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x02,
+                0xC0.toByte(),
+                0xC0.toByte(),
+            )
+
+        // 先注册 componentId=1（媒体键），再注册 componentId=2（触摸屏）
+        h.carSends(0x6800, Iap2Csm.param(0, byteArrayOf(0x00, 0x01)) + Iap2Csm.param(4, consumerDescriptor))
+        h.carSends(0x6800, Iap2Csm.param(0, byteArrayOf(0x00, 0x02)) + Iap2Csm.param(4, touchDescriptor))
+
+        // componentId=1 按下「下一首」(0x04) → 触发 NEXT；componentId=2 触摸报文不影响边沿状态
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x01)) + Iap2Csm.param(1, byteArrayOf(0x04)))
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x02)) + Iap2Csm.param(1, byteArrayOf(0x00)))
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x01)) + Iap2Csm.param(1, byteArrayOf(0x04)))
+        assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_NEXT), firedKeys)
+
+        // componentId=1 松开后再按「暂停」(0x02) → 触发 PAUSE
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x01)) + Iap2Csm.param(1, byteArrayOf(0x00)))
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x01)) + Iap2Csm.param(1, byteArrayOf(0x02)))
+        assertEquals(
+            listOf(android.view.KeyEvent.KEYCODE_MEDIA_NEXT, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE),
+            firedKeys,
+        )
+    }
+
+    @Test
+    fun iap2HidCalibrationHookOverridesDefaultParserWhenHandledOrIntercepted() {
+        val h = Harness()
+        val firedMedia = ArrayList<Int>()
+        var voiceTriggered = 0
+        val seenFrames = ArrayList<com.mcarplay.app.input.RawHidFrame>()
+        h.link.onMediaKey = { firedMedia += it }
+        h.link.onVoiceKey = { voiceTriggered++ }
+        h.link.onHidFrame = { frame ->
+            seenFrames += frame
+            when {
+                frame.bytes.contentEquals(byteArrayOf(0x7F)) ->
+                    com.mcarplay.app.input.HidCalibrationResult.Handled(
+                        listOf(com.mcarplay.app.input.CalibratedAction.PLAY_PAUSE),
+                    )
+                frame.bytes.contentEquals(byteArrayOf(0x7E)) ->
+                    com.mcarplay.app.input.HidCalibrationResult.Handled(
+                        listOf(com.mcarplay.app.input.CalibratedAction.VOICE),
+                    )
+                frame.bytes.contentEquals(byteArrayOf(0x7D)) ->
+                    com.mcarplay.app.input.HidCalibrationResult.Intercepted
+                else -> com.mcarplay.app.input.HidCalibrationResult.PassThrough
+            }
+        }
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x7F)))
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x7E)))
+        // 0x7D 被 Intercepted 消费，即使没有描述符也不走旧回退
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x7D)))
+        assertEquals(3, seenFrames.size)
+        assertEquals("3", seenFrames[0].sourceId)
+        assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE), firedMedia)
+        assertEquals(1, voiceTriggered)
+    }
+
+    @Test
+    fun iap2ResidualBitmapReportContinuesToDefaultDecoder() {
+        val h = Harness()
+        val firedMedia = ArrayList<Int>()
+        var voiceTriggered = 0
+        h.link.onMediaKey = { firedMedia += it }
+        h.link.onVoiceKey = { voiceTriggered++ }
+        val consumerDescriptor =
+            byteArrayOf(
+                0x05,
+                0x0C,
+                0x09,
+                0x01,
+                0xA1.toByte(),
+                0x01,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x04,
+                0x09,
+                0xB0.toByte(),
+                0x09,
+                0xB1.toByte(),
+                0x09,
+                0xB5.toByte(),
+                0x09,
+                0xB6.toByte(),
+                0x81.toByte(),
+                0x02,
+                0x75,
+                0x04,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x03,
+                0xC0.toByte(),
+            )
+        h.link.onHidFrame = { frame ->
+            if ((frame.bytes[0].toInt() and 0x04) != 0) {
+                com.mcarplay.app.input.HidCalibrationResult.Handled(
+                    actions = listOf(com.mcarplay.app.input.CalibratedAction.VOICE),
+                    residualReport = byteArrayOf((frame.bytes[0].toInt() and 0x04.inv()).toByte()),
+                )
+            } else {
+                com.mcarplay.app.input.HidCalibrationResult.PassThrough
+            }
+        }
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+
+        h.carSends(0x6800, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(4, consumerDescriptor))
+        // Bit 0x04 handled as VOICE, remaining bit 0x02 decoded by default ConsumerKeys as PAUSE
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x06)))
+        assertEquals(1, voiceTriggered)
+        assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_PAUSE), firedMedia)
+    }
+
+    @Test
+    fun iap2DefaultMediaKeyEdgeIsolatedByReportId() {
+        val h = Harness()
+        val firedMedia = ArrayList<Int>()
+        h.link.onMediaKey = { firedMedia += it }
+        // Report ID 1 = Keypad; Report ID 2 = Consumer bitmap (B0, B1, B5, B6)
+        val compositeDescriptor =
+            byteArrayOf(
+                0x05,
+                0x01,
+                0x09,
+                0x06,
+                0xA1.toByte(),
+                0x01,
+                0x85.toByte(),
+                0x01,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x08,
+                0x09,
+                0x30,
+                0x81.toByte(),
+                0x02,
+                0xC0.toByte(),
+                0x05,
+                0x0C,
+                0x09,
+                0x01,
+                0xA1.toByte(),
+                0x01,
+                0x85.toByte(),
+                0x02,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x04,
+                0x09,
+                0xB0.toByte(),
+                0x09,
+                0xB1.toByte(),
+                0x09,
+                0xB5.toByte(),
+                0x09,
+                0xB6.toByte(),
+                0x81.toByte(),
+                0x02,
+                0x75,
+                0x04,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x03,
+                0xC0.toByte(),
+            )
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+
+        h.carSends(0x6800, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(4, compositeDescriptor))
+        // Note: Harness.exchange() advances clock by 600ms per carSends(), wait: two steps is 1200ms (<1500ms)
+        h.clock = 10_000L
+        // Report ID 2 NEXT pressed (02 04) -> fires once
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x02, 0x04)))
+        // Unrelated Report ID 1 (01 00) interleaved while clock hasn't hit 1500ms -> must NOT reset Report ID 2's edge
+        h.clock = 10_100L
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x01, 0x00)))
+        h.clock = 10_200L
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x02, 0x04)))
+        assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_NEXT), firedMedia)
+
+        // Report ID 2 idle (02 00) then press (02 04) -> fires second time
+        h.clock = 10_300L
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x02, 0x00)))
+        h.clock = 10_400L
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x02, 0x04)))
+        assertEquals(
+            listOf(android.view.KeyEvent.KEYCODE_MEDIA_NEXT, android.view.KeyEvent.KEYCODE_MEDIA_NEXT),
+            firedMedia,
+        )
+    }
 }

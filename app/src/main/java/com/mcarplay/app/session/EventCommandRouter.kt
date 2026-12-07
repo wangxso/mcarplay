@@ -5,9 +5,15 @@ import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayNightMode
 import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.carlife.mapCarLifeTouch
+import com.mcarplay.app.input.CalibratedAction
 import com.mcarplay.app.input.ConsumerKeys
+import com.mcarplay.app.input.HidActionKind
+import com.mcarplay.app.input.HidCalibrationResult
+import com.mcarplay.app.input.HidChannel
+import com.mcarplay.app.input.HidKeyCalibration
 import com.mcarplay.app.input.HidNavigation
 import com.mcarplay.app.input.MediaKeyEdge
+import com.mcarplay.app.input.RawHidFrame
 import com.mcarplay.app.input.SiriButtonEdge
 import com.mcarplay.app.input.TouchReports
 import com.mcarplay.app.requestUiAudioDecision
@@ -32,6 +38,7 @@ internal class EventCommandRouter(
     private val audioStreamRunning: () -> Boolean,
     private val resolveScreenReturnRebuild: (Boolean) -> Boolean,
     private val inputs: EventInputs = DefaultEventInputs,
+    private val hidCalibration: ((RawHidFrame) -> HidCalibrationResult)? = null,
 ) {
     /** 每台媒体键 HID 设备一个边沿判定器；随本条 event 通道重建，旧轮按住状态不残留。 */
     private val mediaKeyEdges = HashMap<String, MediaKeyEdge>()
@@ -73,23 +80,51 @@ internal class EventCommandRouter(
                 val descriptor = uuid?.let { setup.hidDescriptors[it] }
                 val keyMap =
                     descriptor?.let(ConsumerKeys::parseDescriptor)
+                var cachedUptimeMs: Long? = null
+
+                fun reportUptimeMs(): Long = cachedUptimeMs ?: nowUptimeMillis().also { cachedUptimeMs = it }
+                var effectiveReport = report
+                if (effectiveReport != null && hidCalibration != null) {
+                    val isTouch = descriptor?.let { touchDescriptor(uuid, it).format != null } == true
+                    val rawFrame =
+                        RawHidFrame(
+                            channel = HidChannel.AIRPLAY,
+                            sourceId = uuid.orEmpty(),
+                            descriptorHash = HidKeyCalibration.descriptorHash(descriptor),
+                            descriptorIsVariableBitmap = keyMap?.let { !it.isArray } == true,
+                            bytes = effectiveReport,
+                            isTouchDevice = isTouch,
+                            uptimeMs = reportUptimeMs(),
+                            hasReportIdPrefix = HidKeyCalibration.descriptorHasReportIds(descriptor),
+                            consumerKeyMap = keyMap,
+                        )
+                    when (val cal = hidCalibration(rawFrame)) {
+                        HidCalibrationResult.Intercepted -> return
+                        is HidCalibrationResult.Handled -> {
+                            dispatchCalibratedActions(cal.actions, uuid)
+                            effectiveReport = cal.residualReport ?: return
+                        }
+
+                        HidCalibrationResult.PassThrough -> Unit
+                    }
+                }
                 // 本帧处于按下状态的 Consumer Usage；null = 不是媒体键设备。
                 // 位图（Variable，`81 02`）与 Array（`81 00`）都按描述符展开——
                 // 只读首字节当下标会让位图车机的「下一首 0x04」解码成无键。
                 val mediaUsages =
                     when {
-                        report == null -> null
+                        effectiveReport == null -> null
                         // 有描述符：只有 Consumer 设备才解析（非 Consumer → null）
-                        descriptor != null -> keyMap?.usagesFor(report)
+                        descriptor != null -> keyMap?.usagesFor(effectiveReport)
                         // 描述符缺失（未知车机）：保守回退——仅 1 字节报告，
                         // 值当 Usage ID 直读
-                        report.size == 1 -> listOf(report[0].toInt() and 0xFF).filter { it != 0 }
+                        effectiveReport.size == 1 -> listOf(effectiveReport[0].toInt() and 0xFF).filter { it != 0 }
                         else -> null
                     }
                 val backMask = consoleBackMasks[uuid]
                 val consumerUsages =
-                    if (uuid != null && backMask != null && report?.size == 1) {
-                        if (report[0].toInt() and backMask == 0) {
+                    if (uuid != null && backMask != null && effectiveReport?.size == 1) {
+                        if (effectiveReport[0].toInt() and backMask == 0) {
                             pressedBackDevices.remove(uuid)
                         } else if (pressedBackDevices.add(uuid) && client.modes.phoneOwnsScreen) {
                             output.injectNavigationKey(KeyEvent.KEYCODE_BACK)
@@ -101,24 +136,24 @@ internal class EventCommandRouter(
                 // 旋钮/四向拨杆（Generic Desktop 页的 Wheel/Hat）：
                 // 不是 Consumer 设备才走这里；输出 DPAD_* 注入虚拟屏。
                 val navKeys =
-                    if (consumerUsages == null && report != null) {
+                    if (consumerUsages == null && effectiveReport != null) {
                         if (inputs.rawLogEnabled()) {
                             output.appendLog(
                                 "HID-RAW: uuid=$uuid bytes=" +
-                                    report.joinToString(" ") { "%02X".format(it) } +
+                                    effectiveReport.joinToString(" ") { "%02X".format(it) } +
                                     " desc=${descriptor?.size ?: 0}B",
                             )
                         }
-                        inputs.handleNavigation(uuid.orEmpty(), descriptor, report)
+                        inputs.handleNavigation(uuid.orEmpty(), descriptor, effectiveReport)
                     } else {
                         emptyList()
                     }
                 val contacts =
-                    if (consumerUsages == null && navKeys.isEmpty() && report != null) {
+                    if (consumerUsages == null && navKeys.isEmpty() && effectiveReport != null) {
                         // 触摸格式按设备描述符判定（Digitizer 页 + 单指/多槽），
                         // 描述符不可用时按报文长度回退——不依赖车机型号或 uuid
                         val touchFormat = descriptor?.let { touchDescriptor(uuid, it).format }
-                        inputs.parseTouch(report, touchFormat)
+                        inputs.parseTouch(effectiveReport, touchFormat)
                     } else {
                         null
                     }
@@ -130,11 +165,25 @@ internal class EventCommandRouter(
                             "（uuid=$uuid）",
                     )
                 } else if (consumerUsages != null) {
+                    if (inputs.rawLogEnabled() && effectiveReport != null) {
+                        output.appendLog(
+                            "HID-RAW: consumer uuid=$uuid bytes=" +
+                                effectiveReport.joinToString(" ") { "%02X".format(it) } +
+                                " desc=${descriptor?.size ?: 0}B",
+                        )
+                    }
                     // Consumer 设备的「无按键」/释放报文（值为 0 或下标越界）：
                     // 静默计数，避免释放事件刷屏
                     if (consumerUsages.isEmpty()) counters.consumerReleaseCount++
-                    val edge = mediaKeyEdges.getOrPut(uuid.orEmpty()) { MediaKeyEdge() }
-                    for (usage in edge.onReport(consumerUsages, nowUptimeMillis())) {
+                    val reportId =
+                        if (keyMap?.hasReportIds == true && effectiveReport != null && effectiveReport.isNotEmpty()) {
+                            effectiveReport[0].toInt() and 0xFF
+                        } else {
+                            0
+                        }
+                    val edgeKey = if (reportId != 0) "${uuid.orEmpty()}#$reportId" else uuid.orEmpty()
+                    val edge = mediaKeyEdges.getOrPut(edgeKey) { MediaKeyEdge() }
+                    for (usage in edge.onReport(consumerUsages, reportUptimeMs())) {
                         if (usage == ConsumerKeys.USAGE_AC_BACK) {
                             output.injectNavigationKey(KeyEvent.KEYCODE_BACK)
                             continue
@@ -198,10 +247,10 @@ internal class EventCommandRouter(
                             }
                         }
                     }
-                } else if (report != null) {
+                } else if (effectiveReport != null) {
                     output.appendLog(
-                        "EVENT: 其他 HID 报告 uuid=$uuid bytes=${report.size}" +
-                            " hex=${report.joinToString(" ") { "%02x".format(it) }}",
+                        "EVENT: 其他 HID 报告 uuid=$uuid bytes=${effectiveReport.size}" +
+                            " hex=${effectiveReport.joinToString(" ") { "%02x".format(it) }}",
                     )
                 }
             }
@@ -333,6 +382,19 @@ internal class EventCommandRouter(
                                     }
                             }.take(600),
                 )
+        }
+    }
+
+    private fun dispatchCalibratedActions(
+        actions: List<CalibratedAction>,
+        uuid: String?,
+    ) {
+        for (action in actions) {
+            when (action.kind) {
+                HidActionKind.MEDIA -> output.routeCarMediaKey(action.keyCode, "校准:${action.key} uuid=$uuid")
+                HidActionKind.NAVIGATION -> output.injectNavigationKey(action.keyCode)
+                HidActionKind.VOICE -> output.onSiriButtonPressed()
+            }
         }
     }
 

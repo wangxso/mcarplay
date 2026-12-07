@@ -18,6 +18,8 @@ import com.mcarplay.app.bt.AutoConnectPrefs
 import com.mcarplay.app.bt.BtEnhancementPrefs
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ScreenReturnStrategy
+import com.mcarplay.app.input.HidCalibrationMemory
+import com.mcarplay.app.ui.HidCalibrationDialog
 
 /**
  * 「车机设置」主面板：按车载交互频率分层（连接与蓝牙 → 画面与显示 → 音频平衡 →
@@ -27,6 +29,8 @@ class DisplayPanelFragment : SettingsPanelFragment() {
     private var summaryPill: TextView? = null
     private var btBadge: TextView? = null
     private var compatBadge: TextView? = null
+    private var hidCalibrationSummary: TextView? = null
+    private var hidCalibrationRefreshSerial = 0
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -37,6 +41,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
     override fun onResume() {
         super.onResume()
         refreshSummaryAndBadges()
+        refreshHidCalibrationSummary()
     }
 
     override fun onViewCreated(view: View) {
@@ -69,6 +74,14 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             hostToast(getString(if (enabled) R.string.sf_auto_connect_on else R.string.sf_auto_connect_off))
         }
         autoConnectRow.setOnClickListener { applyAutoConnect(!autoConnectSwitch.isChecked) }
+
+        // 方向盘与按键自助校准（无需开发者看日志即可学习每台车机的物理按键）
+        hidCalibrationSummary = view.findViewById(R.id.hidCalibrationSummary)
+        refreshHidCalibrationSummary()
+        view.findViewById<View>(R.id.rowHidCalibration).setOnClickListener { row ->
+            row.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            HidCalibrationDialog.show(requireActivity()) { refreshHidCalibrationSummary() }
+        }
 
         // 连接时真息屏（物理面板断电）：会话中切换立即生效
         bindSwitchRow(
@@ -387,6 +400,28 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         }
 
         refreshSummaryAndBadges()
+    }
+
+    private fun refreshHidCalibrationSummary() {
+        val summary = hidCalibrationSummary ?: return
+        val appContext = context?.applicationContext ?: return
+        val identity = SessionController.currentCalibrationIdentity()
+        val serial = ++hidCalibrationRefreshSerial
+        Thread(
+            {
+                val count = HidCalibrationMemory.load(appContext, identity).rules.size
+                summary.post {
+                    if (serial != hidCalibrationRefreshSerial || !isAdded) return@post
+                    summary.text =
+                        if (count > 0) {
+                            getString(R.string.lay_hid_calibration_count, count)
+                        } else {
+                            getString(R.string.lay_hid_calibration_none)
+                        }
+                }
+            },
+            "hid-calibration-summary",
+        ).apply { isDaemon = true }.start()
     }
 
     private fun refreshSummaryAndBadges() {

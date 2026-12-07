@@ -325,6 +325,224 @@ class EventCommandRouterTest {
     }
 
     @Test
+    fun consumerHidRawLoggingAndMixedSteeringWheelReportRouteMediaKeys() {
+        val mixedDescriptor =
+            hex(
+                "05 01 09 06 a1 01 75 08 95 01 81 03 " +
+                    "05 0c 15 00 25 01 75 01 95 03 09 cd 09 b5 09 b6 81 02 75 05 95 01 81 03 c0",
+            )
+        val previousRaw = com.mcarplay.app.input.HidNavigation.rawLogEnabled
+        com.mcarplay.app.input.HidNavigation.rawLogEnabled = true
+        try {
+            val h =
+                Harness(
+                    descriptors = mapOf("wheel" to mixedDescriptor),
+                    inputs = EventCommandRouter.DefaultEventInputs,
+                )
+            h.send(hidCommand("wheel", byteArrayOf(0x00, 0x01)))
+            h.send(hidCommand("wheel", byteArrayOf(0x00, 0x00)))
+            h.send(hidCommand("wheel", byteArrayOf(0x00, 0x02)))
+            assertEquals(
+                listOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_NEXT),
+                h.output.mediaKeys.map { it.keyCode },
+            )
+            assertTrue(
+                h.output.logs.any {
+                    it == "HID-RAW: consumer uuid=wheel bytes=00 01 desc=${mixedDescriptor.size}B"
+                },
+            )
+        } finally {
+            com.mcarplay.app.input.HidNavigation.rawLogEnabled = previousRaw
+        }
+    }
+
+    @Test
+    fun calibratedHidReportOverridesDefaultParserAndInterceptsLearning() {
+        val seen = ArrayList<com.mcarplay.app.input.RawHidFrame>()
+        val h =
+            Harness(
+                descriptors = mapOf("k" to AUDI_ARRAY_DESCRIPTOR),
+                inputs = EventCommandRouter.DefaultEventInputs,
+                hidCalibration = { frame ->
+                    seen += frame
+                    when (
+                        frame.bytes
+                            .firstOrNull()
+                            ?.toInt()
+                            ?.and(0xFF)
+                    ) {
+                        0x02 ->
+                            com.mcarplay.app.input.HidCalibrationResult.Handled(
+                                listOf(com.mcarplay.app.input.CalibratedAction.VOICE),
+                            )
+                        0x05 -> com.mcarplay.app.input.HidCalibrationResult.Intercepted
+                        else -> com.mcarplay.app.input.HidCalibrationResult.PassThrough
+                    }
+                },
+            )
+        // 0x02 -> Handled(VOICE): dispatches Siri without invoking default Pause media key
+        h.send(hidCommand("k", byteArrayOf(0x02)))
+        // 0x05 -> Intercepted during learning: suppresses default Next track
+        h.send(hidCommand("k", byteArrayOf(0x05)))
+        // 0x06 -> PassThrough: falls back to default Audi Array -> PREVIOUS
+        h.send(hidCommand("k", byteArrayOf(0x06)))
+
+        assertEquals(3, seen.size)
+        assertEquals(com.mcarplay.app.input.HidChannel.AIRPLAY, seen[0].channel)
+        assertEquals(1, h.output.siriCommands.size)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PREVIOUS), h.output.mediaKeys.map { it.keyCode })
+    }
+
+    @Test
+    fun partiallyMatchedBitmapReportDispatchesCalibratedAndDefaultBitWithoutDuplication() {
+        com.mcarplay.app.input.HidCalibrationSession
+            .resetForTest()
+        com.mcarplay.app.input.HidCalibrationMemory
+            .resetForTest()
+        try {
+            val h =
+                Harness(
+                    descriptors = mapOf("honda" to HONDA_BITMAP_DESCRIPTOR),
+                    inputs = EventCommandRouter.DefaultEventInputs,
+                    hidCalibration = { frame ->
+                        com.mcarplay.app.input.HidCalibrationSession
+                            .onFrame(null, "TestCar", frame)
+                    },
+                )
+            val rule =
+                com.mcarplay.app.input.HidKeyCalibration.inferRule(
+                    com.mcarplay.app.input.CalibratedAction.VOICE,
+                    com.mcarplay.app.input.RawHidFrame(
+                        channel = com.mcarplay.app.input.HidChannel.AIRPLAY,
+                        sourceId = "honda",
+                        descriptorHash =
+                            com.mcarplay.app.input.HidKeyCalibration
+                                .descriptorHash(HONDA_BITMAP_DESCRIPTOR),
+                        descriptorIsVariableBitmap = true,
+                        bytes = byteArrayOf(0x04),
+                        isTouchDevice = false,
+                        uptimeMs = 100L,
+                    ),
+                    byteArrayOf(0x00),
+                )!!
+            com.mcarplay.app.input.HidCalibrationMemory
+                .saveRule(null, "TestCar", rule)
+
+            // Simultaneous calibrated bit 0x04 (VOICE) + uncalibrated bit 0x02 (HONDA Pause)
+            h.send(hidCommand("honda", byteArrayOf(0x06)))
+            assertEquals(1, h.output.siriCommands.size)
+            assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), h.output.mediaKeys.map { it.keyCode })
+
+            // Release 0x02 (keep 0x04 held) then press 0x02 again -> default decoder cleanly re-triggers Pause
+            h.send(hidCommand("honda", byteArrayOf(0x04)))
+            h.send(hidCommand("honda", byteArrayOf(0x06)))
+            assertEquals(1, h.output.siriCommands.size)
+            assertEquals(
+                listOf(KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_PAUSE),
+                h.output.mediaKeys.map { it.keyCode },
+            )
+        } finally {
+            com.mcarplay.app.input.HidCalibrationSession
+                .resetForTest()
+            com.mcarplay.app.input.HidCalibrationMemory
+                .resetForTest()
+        }
+    }
+
+    @Test
+    fun uncalibratedToCalibratedTransitionResetsDefaultMediaKeyEdge() {
+        com.mcarplay.app.input.HidCalibrationSession
+            .resetForTest()
+        com.mcarplay.app.input.HidCalibrationMemory
+            .resetForTest()
+        try {
+            var now = 1_000L
+            val h =
+                Harness(
+                    descriptors = mapOf("honda" to HONDA_BITMAP_DESCRIPTOR),
+                    inputs = EventCommandRouter.DefaultEventInputs,
+                    hidCalibration = { frame ->
+                        com.mcarplay.app.input.HidCalibrationSession
+                            .onFrame(null, "TestCar", frame)
+                    },
+                )
+            h.nowProvider = {
+                now += 100L
+                now
+            }
+            val rule =
+                com.mcarplay.app.input.HidKeyCalibration.inferRule(
+                    com.mcarplay.app.input.CalibratedAction.VOICE,
+                    com.mcarplay.app.input.RawHidFrame(
+                        channel = com.mcarplay.app.input.HidChannel.AIRPLAY,
+                        sourceId = "honda",
+                        descriptorHash =
+                            com.mcarplay.app.input.HidKeyCalibration
+                                .descriptorHash(HONDA_BITMAP_DESCRIPTOR),
+                        descriptorIsVariableBitmap = true,
+                        bytes = byteArrayOf(0x04),
+                        isTouchDevice = false,
+                        uptimeMs = 100L,
+                    ),
+                    byteArrayOf(0x00),
+                )!!
+            com.mcarplay.app.input.HidCalibrationMemory
+                .saveRule(null, "TestCar", rule)
+
+            // Uncalibrated `0x02` -> calibrated-only `0x04` -> idle `0x00` -> `0x02` all within <1.5s
+            h.send(hidCommand("honda", byteArrayOf(0x02)))
+            h.send(hidCommand("honda", byteArrayOf(0x04)))
+            h.send(hidCommand("honda", byteArrayOf(0x00)))
+            h.send(hidCommand("honda", byteArrayOf(0x02)))
+
+            assertEquals(1, h.output.siriCommands.size)
+            assertEquals(
+                listOf(KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_PAUSE),
+                h.output.mediaKeys.map { it.keyCode },
+            )
+        } finally {
+            com.mcarplay.app.input.HidCalibrationSession
+                .resetForTest()
+            com.mcarplay.app.input.HidCalibrationMemory
+                .resetForTest()
+        }
+    }
+
+    @Test
+    fun airplayDefaultMediaKeyEdgeIsolatedByReportId() {
+        val compositeDescriptor =
+            hex(
+                "05 01 09 06 a1 01 85 01 15 00 25 01 75 01 95 08 09 30 81 02 c0 " +
+                    "05 0c 09 01 a1 01 85 02 15 00 25 01 75 01 95 04 " +
+                    "09 b0 09 b1 09 b5 09 b6 81 02 75 04 95 01 81 03 c0",
+            )
+        var now = 1_000L
+        val h =
+            Harness(
+                descriptors = mapOf("combo" to compositeDescriptor),
+                inputs = EventCommandRouter.DefaultEventInputs,
+            )
+        h.nowProvider = {
+            now += 100L
+            now
+        }
+
+        // Report ID 2 NEXT held (`02 04`), interleaved with Report ID 1 (`01 00`), then repeated `02 04` < 1.5s
+        h.send(hidCommand("combo", byteArrayOf(0x02, 0x04)))
+        h.send(hidCommand("combo", byteArrayOf(0x01, 0x00)))
+        h.send(hidCommand("combo", byteArrayOf(0x02, 0x04)))
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_NEXT), h.output.mediaKeys.map { it.keyCode })
+
+        // Genuine Report ID 2 release (`02 00`) followed by `02 04` -> fires second NEXT
+        h.send(hidCommand("combo", byteArrayOf(0x02, 0x00)))
+        h.send(hidCommand("combo", byteArrayOf(0x02, 0x04)))
+        assertEquals(
+            listOf(KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_NEXT),
+            h.output.mediaKeys.map { it.keyCode },
+        )
+    }
+
+    @Test
     fun h6RealTouchReportsSelectSlotZeroAndMapToCapturedTargetDimensions() {
         val target = FakeTouchTarget(width = 200, height = 400)
         val harness = Harness(inputs = EventCommandRouter.DefaultEventInputs)
@@ -500,6 +718,27 @@ class EventCommandRouterTest {
         assertEquals(0, throwing.counters.touchLogCount)
         assertTrue(throwing.output.logs.isEmpty())
         assertEquals(0, throwing.output.touchSentCalls)
+    }
+
+    @Test
+    fun h9CalibrationResidualIsUsedByTheOtherHidFallbackLog() {
+        val harness =
+            Harness(
+                descriptors = mapOf("other" to byteArrayOf(0x06, 0x00)),
+                hidCalibration = {
+                    com.mcarplay.app.input.HidCalibrationResult.Handled(
+                        emptyList(),
+                        byteArrayOf(0x03, 0x00),
+                    )
+                },
+            )
+
+        harness.send(hidCommand("other", byteArrayOf(0x99.toByte(), 0x00)))
+
+        assertEquals(
+            listOf("EVENT: 其他 HID 报告 uuid=other bytes=2 hex=03 00"),
+            harness.output.logs,
+        )
     }
 
     @Test
@@ -1198,6 +1437,7 @@ class EventCommandRouterTest {
         descriptors: Map<String, ByteArray> = emptyMap(),
         modes: ModeArbiter = ModeArbiter(),
         inputs: EventCommandRouter.EventInputs = FakeInputs(),
+        hidCalibration: ((com.mcarplay.app.input.RawHidFrame) -> com.mcarplay.app.input.HidCalibrationResult)? = null,
     ) {
         val modeArbiter = modes
         val trace = Trace()
@@ -1259,6 +1499,7 @@ class EventCommandRouterTest {
                     rebuildResult
                 },
                 inputs = inputs,
+                hidCalibration = hidCalibration,
             )
 
         fun send(command: Map<*, *>) = router.onCommand(command)

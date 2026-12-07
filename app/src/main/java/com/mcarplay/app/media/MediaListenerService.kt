@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.view.KeyEvent
@@ -265,6 +266,91 @@ internal fun playbackPositionAnchor(
 /** 全局「正在播放」状态（本进程内共享）。 */
 internal enum class PlayerResumeStatus { PLAY_SENT, NO_SESSION, NOT_READY, NO_ACCESS }
 
+/** [MediaSessionsState.controlCurrentPlayer] 解析后的目标传输控制动作。 */
+internal enum class MediaControlAction {
+    PLAY,
+    PAUSE,
+    TOGGLE_PLAY_PAUSE,
+    SKIP_TO_NEXT,
+    SKIP_TO_PREVIOUS,
+    STOP,
+}
+
+/**
+ * 根据目标媒体按键、当前播放态及播放器声明的 `PlaybackState.actions` 掩码决定控制动作。
+ *
+ * - 兼容仅声明 [PlaybackState.ACTION_PLAY_PAUSE] 而未单独声明 PLAY/PAUSE 的播放器；
+ * - 兼容 `actions == 0L`（部分音频应用未填写支持动作掩码）的播放器，直接放行控制尝试；
+ * - 不接受当前按键或按键不支持时返回 `null`，交由上层退回系统 `AudioManager.dispatchMediaKeyEvent`。
+ */
+internal fun selectMediaControlAction(
+    keyCode: Int,
+    isPlaying: Boolean,
+    actions: Long,
+): MediaControlAction? =
+    when (keyCode) {
+        KeyEvent.KEYCODE_MEDIA_PLAY -> {
+            if (actions == 0L || (actions and (PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE)) != 0L) {
+                MediaControlAction.PLAY
+            } else {
+                null
+            }
+        }
+
+        KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+            if (actions == 0L || (actions and (PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)) != 0L) {
+                MediaControlAction.PAUSE
+            } else {
+                null
+            }
+        }
+
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+            val canToggle = actions == 0L || (actions and PlaybackState.ACTION_PLAY_PAUSE) != 0L
+            if (isPlaying) {
+                when {
+                    actions == 0L || (actions and PlaybackState.ACTION_PAUSE) != 0L -> MediaControlAction.PAUSE
+                    canToggle -> MediaControlAction.TOGGLE_PLAY_PAUSE
+                    else -> null
+                }
+            } else {
+                when {
+                    actions == 0L || (actions and PlaybackState.ACTION_PLAY) != 0L -> MediaControlAction.PLAY
+                    canToggle -> MediaControlAction.TOGGLE_PLAY_PAUSE
+                    else -> null
+                }
+            }
+        }
+
+        KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+            if (actions == 0L || (actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS) != 0L) {
+                MediaControlAction.SKIP_TO_PREVIOUS
+            } else {
+                null
+            }
+        }
+
+        KeyEvent.KEYCODE_MEDIA_NEXT -> {
+            if (actions == 0L || (actions and PlaybackState.ACTION_SKIP_TO_NEXT) != 0L) {
+                MediaControlAction.SKIP_TO_NEXT
+            } else {
+                null
+            }
+        }
+
+        KeyEvent.KEYCODE_MEDIA_STOP -> {
+            if (actions == 0L || (actions and PlaybackState.ACTION_STOP) != 0L) {
+                MediaControlAction.STOP
+            } else if ((actions and (PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)) != 0L) {
+                MediaControlAction.PAUSE
+            } else {
+                null
+            }
+        }
+
+        else -> null
+    }
+
 object MediaSessionsState {
     /** 日志出口（界面启动时接到主界面日志）。 */
     @Volatile
@@ -393,43 +479,54 @@ object MediaSessionsState {
         }
     }
 
-    /** Send controls to the session whose track is shown in the dashboard card. */
+    /**
+     * 向当前活跃媒体会话直接下发播放控制；优先命中 [nowPlaying] 对应包名，
+     * 并在同一包名存在多个 Controller 时优先选择正在播放/缓冲的会话。
+     *
+     * `nowPlaying` 尚未同步或对应 Controller 暂时不可见时，回退到其他活跃会话；
+     * 这是车机媒体键直控路径的既定行为，避免元数据滞后时整个按键失效。
+     */
     internal fun controlCurrentPlayer(
         context: Context,
         keyCode: Int,
     ): Boolean {
-        val playerPackage = nowPlaying?.pkg ?: return false
+        val targetPackage = nowPlaying?.pkg
         return runCatching {
             val sessions = context.getSystemService(MediaSessionManager::class.java) ?: return false
+            val active = sessions.getActiveSessions(MediaListenerService.componentName(context))
+            if (active.isEmpty()) return false
+            val pkgMatches = if (targetPackage != null) active.filter { it.packageName == targetPackage } else emptyList()
+            val pool = if (pkgMatches.isNotEmpty()) pkgMatches else active
             val controller =
-                sessions.getActiveSessions(MediaListenerService.componentName(context)).firstOrNull { it.packageName == playerPackage }
+                pool.firstOrNull {
+                    val state = it.playbackState?.state
+                    state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
+                } ?: pool.firstOrNull()
                     ?: return false
-            val actions = controller.playbackState?.actions ?: return false
+            val playbackState = controller.playbackState
+            val isPlaying =
+                playbackState?.state == PlaybackState.STATE_PLAYING ||
+                    playbackState?.state == PlaybackState.STATE_BUFFERING
+            val actions = playbackState?.actions ?: 0L
+            val action = selectMediaControlAction(keyCode, isPlaying = isPlaying, actions = actions) ?: return false
             val controls = controller.transportControls
-            when (keyCode) {
-                KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                    if (actions and PlaybackState.ACTION_PLAY == 0L) return false
-                    controls.play()
+            when (action) {
+                MediaControlAction.PLAY -> controls.play()
+                MediaControlAction.PAUSE -> controls.pause()
+                MediaControlAction.TOGGLE_PLAY_PAUSE -> {
+                    val now = SystemClock.uptimeMillis()
+                    controller.dispatchMediaButtonEvent(
+                        KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0),
+                    )
+                    controller.dispatchMediaButtonEvent(
+                        KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0),
+                    )
                 }
-
-                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                    if (actions and PlaybackState.ACTION_PAUSE == 0L) return false
-                    controls.pause()
-                }
-
-                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                    if (actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS == 0L) return false
-                    controls.skipToPrevious()
-                }
-
-                KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                    if (actions and PlaybackState.ACTION_SKIP_TO_NEXT == 0L) return false
-                    controls.skipToNext()
-                }
-
-                else -> return false
+                MediaControlAction.SKIP_TO_PREVIOUS -> controls.skipToPrevious()
+                MediaControlAction.SKIP_TO_NEXT -> controls.skipToNext()
+                MediaControlAction.STOP -> controls.stop()
             }
-            logSink?.invoke("MEDIA: 车机音乐卡片指令 key=$keyCode → $playerPackage")
+            logSink?.invoke("MEDIA: 车机音乐卡片指令 key=$keyCode action=${action.name} → ${controller.packageName}")
             true
         }.getOrDefault(false)
     }

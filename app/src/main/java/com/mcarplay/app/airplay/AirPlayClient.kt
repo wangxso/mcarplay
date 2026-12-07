@@ -19,6 +19,11 @@ import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.input.ConsumerKeys
+import com.mcarplay.app.input.HidCalibrationResult
+import com.mcarplay.app.input.HidNavigation
+import com.mcarplay.app.input.RawHidFrame
+import com.mcarplay.app.input.TouchReports
 import com.mcarplay.app.net.EndpointHosts
 import com.mcarplay.app.net.TcpLiveness
 import com.mcarplay.app.net.WifiMacResolver
@@ -1605,6 +1610,13 @@ class AirPlayClient(
                             }
                         if (uuid != null) parsedHidUuids += uuid
                         (h["hidDescriptor"] as? ByteArray)?.let { descriptor ->
+                            val consumerDesc = ConsumerKeys.parseDescriptor(descriptor)?.describe() ?: "none"
+                            val isNav = HidNavigation.isNavigationDevice(descriptor)
+                            val touchFmt = TouchReports.formatFromDescriptor(descriptor)?.name ?: "none"
+                            log(
+                                "AIRPLAY: hidDescriptor[$index] summary size=${descriptor.size} " +
+                                    "consumer=$consumerDesc nav=$isNav touch=$touchFmt",
+                            )
                             log(
                                 "AIRPLAY: hidDescriptor[$index] ${descriptor.size}B hex=" +
                                     descriptor.take(96).joinToString(" ") { "%02x".format(it) },
@@ -2181,6 +2193,12 @@ class AirPlayClient(
     /** 导航键（iDrive 旋钮/四向拨杆）：需要虚拟屏焦点，由会话层注入 DPAD。 */
     var onNavKey: ((Int) -> Unit)? = null
 
+    /** 语音键（由自定义 HID 校准触发）。 */
+    var onVoiceKey: (() -> Unit)? = null
+
+    /** iAP2 0x6802 原始 HID 报文学习与自定义规则旁路。 */
+    var onHidFrame: ((RawHidFrame) -> HidCalibrationResult)? = null
+
     /**
      * MIB3 隧道控制会话完成（auth+burst 已发）回调：宿主据此调度 modesChanged
      * 资源重申 burst（AADisplay r17 时序 +1.5/4/12/30s）。082446 定谳：不重申的
@@ -2246,6 +2264,16 @@ class AirPlayClient(
                         }
                         created.onNavKey = { keyCode ->
                             if (iapLink === created && isSessionAlive(epoch)) onNavKey?.invoke(keyCode)
+                        }
+                        created.onVoiceKey = {
+                            if (iapLink === created && isSessionAlive(epoch)) onVoiceKey?.invoke()
+                        }
+                        created.onHidFrame = { frame ->
+                            if (iapLink === created && isSessionAlive(epoch)) {
+                                onHidFrame?.invoke(frame) ?: HidCalibrationResult.PassThrough
+                            } else {
+                                HidCalibrationResult.PassThrough
+                            }
                         }
                         created.onControlLinkStarted = {
                             synchronized(this) {
@@ -2926,10 +2954,34 @@ class AirPlayClient(
         return declaredMs?.coerceAtLeast(AUDIO_LATENCY_FALLBACK_MS) ?: AUDIO_LATENCY_FALLBACK_MS
     }
 
+    private data class ReceiverIdentityMemo(
+        val value: String,
+        val info: Map<*, *>?,
+        val endpoint: Iap2SenderSession.CarPlayEndpoint,
+    )
+
+    @Volatile
+    private var receiverIdentityMemo: ReceiverIdentityMemo? = null
+
     /**
      * 按型号、制造商、固件、AirPlay 栈和音频能力隔离记忆；未知身份不持久化。
+     *
+     * HID 触摸帧可达约 100 Hz，身份在一次连接内稳定，因此缓存首个非空摘要，避免每帧重算
+     * 完整兼容策略与 SHA-256。未识别身份保持空串，后续信息补全后仍可重新计算。
      */
-    fun receiverIdentity(): String = receiverCompatibility().memoryKey.orEmpty()
+    fun receiverIdentity(): String {
+        val info = negotiatedInfo
+        val currentEndpoint = endpoint
+        val memo = receiverIdentityMemo
+        if (memo != null && memo.info === info && memo.endpoint === currentEndpoint) {
+            return memo.value
+        }
+        val identity = receiverCompatibility().memoryKey.orEmpty()
+        if (identity.isNotEmpty()) {
+            receiverIdentityMemo = ReceiverIdentityMemo(identity, info, currentEndpoint)
+        }
+        return identity
+    }
 
     /**
      * SETUP #2：协商主屏视频流（type 110）。streamConnectionID 由客户端指定，

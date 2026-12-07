@@ -86,7 +86,10 @@ import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.WifiCredentialCache
 import com.mcarplay.app.iap2.WifiCredentialSource
 import com.mcarplay.app.iap2.rememberEndpoint
+import com.mcarplay.app.input.HidCalibrationResult
+import com.mcarplay.app.input.HidCalibrationSession
 import com.mcarplay.app.input.HidNavigation
+import com.mcarplay.app.input.RawHidFrame
 import com.mcarplay.app.media.AutoPlaySuppressor
 import com.mcarplay.app.media.MediaSessionsState
 import com.mcarplay.app.net.AirPlayFeatures
@@ -349,8 +352,9 @@ object SessionController {
     fun dispatchMediaKey(keyCode: Int) {
         val ctx = appContext ?: return
         val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
-        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        val now = SystemClock.uptimeMillis()
+        audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
     }
 
     /** 上车自动播放抑制状态；只在设置关闭时启用，见 [armAutoPlaySuppression]。 */
@@ -504,7 +508,8 @@ object SessionController {
      *
      * 上一首/下一首在 CarWith 出画时作为 CarLife 硬按键交给 CarWith，由它决定控制哪个
      * 播放器（与原厂 CarLife 车机一致）；CarWith 未在出画或其余按键（播放/暂停/停止/快进）
-     * 走系统媒体键，AudioManager 派发给当前活跃的媒体会话——锁屏时同样生效。
+     * 优先直控当前 MediaSession，兼容只声明 ACTION_PLAY/PLAY_PAUSE 或 actions=0 的播放器；
+     * 无法确定目标会话时再交给 AudioManager。两条路都必须保持锁屏时可用。
      *
      * @param source 日志用来源（通路 + 按键名）
      */
@@ -524,8 +529,52 @@ object SessionController {
             appendLog("EVENT: 车机媒体键（$source）→ CarWith 硬按键 $hardKey")
             return
         }
+        val ctx = appContext
+        if (ctx != null && MediaSessionsState.controlCurrentPlayer(ctx, keyCode)) {
+            appendLog("EVENT: 车机媒体键（$source）→ MediaSession 直接控制 keyCode=$keyCode")
+            return
+        }
         dispatchMediaKey(keyCode)
         appendLog("EVENT: 车机媒体键（$source）→ 系统媒体键 keyCode=$keyCode")
+    }
+
+    @Volatile
+    private var lastCalibrationIdentity: String = ""
+
+    fun isCalibrationConnected(): Boolean = currentClient != null
+
+    internal fun resolveCalibrationIdentity(
+        connected: Boolean,
+        connectedIdentity: String?,
+    ): String {
+        if (!connected) return lastCalibrationIdentity
+        val identity = connectedIdentity?.trim().orEmpty()
+        if (identity.isNotBlank()) {
+            lastCalibrationIdentity = identity
+        }
+        return identity
+    }
+
+    internal fun resetCalibrationIdentityForTest() {
+        lastCalibrationIdentity = ""
+    }
+
+    fun currentCalibrationIdentity(): String {
+        val client = currentClient
+        return resolveCalibrationIdentity(connected = client != null, connectedIdentity = client?.receiverIdentity())
+    }
+
+    private fun handleHidCalibrationFrame(
+        client: AirPlayClient,
+        frame: RawHidFrame,
+    ): HidCalibrationResult {
+        val identity = resolveCalibrationIdentity(connected = true, connectedIdentity = client.receiverIdentity())
+        return HidCalibrationSession.onFrame(appContext, identity, frame)
+    }
+
+    private fun triggerCarVoiceKey(source: String) {
+        val sent = currentCarLifeSession?.sendHardKey(CarLifeProtocol.HARD_KEY_VR_START) == true
+        appendLog("EVENT: 方向盘语音键（$source）→ CarLife VR_START " + if (sent) "已发送" else "未发送")
     }
 
     private fun routeCarNavigationKey(keyCode: Int) {
@@ -4093,6 +4142,9 @@ object SessionController {
             created.onMediaKey = { keyCode -> routeCarMediaKey(keyCode, "iAP2 0x6802") }
             // 旋钮/四向拨杆（iAP2 0x6802 通路）：转发 CarWith 硬按键。
             created.onNavKey = { keyCode -> routeCarNavigationKey(keyCode) }
+            created.onVoiceKey = { triggerCarVoiceKey("iAP2 0x6802") }
+            HidCalibrationSession.clearEdges()
+            created.onHidFrame = { frame -> handleHidCalibrationFrame(created, frame) }
             // MIB3 控制会话完成 → modesChanged 资源重申 burst（082446 定谳：
             // 只在会话早期声明过一次的话，第二控制会话把车机资源仲裁重置，
             // 车机全程健康却永不切 CarPlay 画面）。
@@ -4784,6 +4836,7 @@ object SessionController {
                                             appendLog = ::appendLog,
                                             routeCarMediaKey = ::routeCarMediaKey,
                                             routeCarNavigationKey = ::routeCarNavigationKey,
+                                            hidCalibration = { frame -> handleHidCalibrationFrame(client, frame) },
                                             enqueueModesAssert = { reason, requestKeyFrame, retakeScreen, rebuildStream ->
                                                 this@SessionController.enqueueModesAssert(
                                                     client,
