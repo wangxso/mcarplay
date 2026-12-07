@@ -33,6 +33,12 @@ internal interface CarWifiLink<N : Any> {
 
     val currentNetwork: N?
 
+    /** 车机给出信道时，核验现有网络是否在该频段。 */
+    fun matchesReceiverBand(
+        network: N,
+        channel: Int,
+    ): Boolean
+
     /** 已核验 SSID 对应的网络句柄；只接受绑定网络或系统 active Wi-Fi。 */
     fun currentWifiNetwork(): N?
 
@@ -51,12 +57,31 @@ internal interface CarWifiLink<N : Any> {
     /** 在同一次网络回调中同时取得目标网络句柄与其 SSID。 */
     fun verifiedWifiNetwork(ssid: String): N?
 
+    /**
+     * 通过系统网络建议（`WifiNetworkSuggestion`，无需 Shizuku）注册车机热点，
+     * 使系统以按 SSID 持久固定的 MAC 加入热点（区别于 `WifiNetworkSpecifier` 的每次随机 MAC）。
+     * [localOnly] 要求网络不参与系统默认互联网路由，同时保持建议网络的持久 MAC。
+     * 返回 true 表示系统已接受建议，调用方可短等关联并核验绑定。
+     */
+    fun suggestCarPlayNetwork(
+        ssid: String,
+        passphrase: String,
+        securityType: Int,
+        channel: Int = 0,
+        localOnly: Boolean = false,
+    ): Boolean = false
+
+    /** 主动触发一次全信道扫描（绕过部分厂商 ROM 的 partial scan 跳过 5G 高信道）。 */
+    fun triggerWifiScan(): Boolean = false
+
     /** 用应用专属网络（`WifiNetworkSpecifier`）加入车机热点并绑定到本进程。 */
     fun joinCarPlayNetwork(
         ssid: String,
         passphrase: String,
         securityType: Int,
+        channel: Int = 0,
         timeoutMillis: Long = 120_000L,
+        requireReceiverBand: Boolean = false,
         isCancelled: () -> Boolean = { false },
         quickFallback: (() -> N?)? = null,
         deepFallback: (() -> N?)? = null,

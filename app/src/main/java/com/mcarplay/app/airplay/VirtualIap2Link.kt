@@ -65,6 +65,7 @@ class VirtualIap2Link(
     /** true 表示控制 iAP 写回调在返回前已同步交给传输层；异步 POST 路径必须保持 false。 */
     private val controlIapOutputIsSynchronous: Boolean = false,
     notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
+    private val deviceUuid: () -> String? = { null },
 ) {
     private val notifications = Iap2Notifications(notificationIdempotence)
     private val lock = Any()
@@ -930,7 +931,14 @@ class VirtualIap2Link(
                     )
                 }
                 sendCsmLocked(ids.IDENTIFICATION_ACCEPTED)
-                sendCsmLocked(ids.MFI_REQUEST_CERTIFICATE)
+                val version =
+                    engine.peerSynchronization
+                        ?.sessions
+                        ?.firstOrNull { it.kind == 0 }
+                        ?.version ?: 2
+                val serial = version >= 2 && sends?.contains(MFI_AUTH_SERIAL) == true
+                val request = if (serial) Iap2Csm.param(0, ByteArray(0)) else ByteArray(0)
+                sendCsmLocked(ids.MFI_REQUEST_CERTIFICATE, request)
                 mib3AuthStage = 1
             }
 
@@ -1265,12 +1273,12 @@ class VirtualIap2Link(
      */
     private fun sendMib3BurstLocked() {
         val sessionId =
-            mib3WirelessSessionId ?: UUID.randomUUID().toString().uppercase().also {
+            mib3WirelessSessionId ?: (deviceUuid() ?: UUID.randomUUID().toString().uppercase()).also {
                 mib3WirelessSessionId = it
             }
         sendCsmLocked(
             DEVICE_UUID_OR_SESSION,
-            Iap2Csm.param(0, sessionId.toByteArray(Charsets.UTF_8)),
+            Iap2Csm.string(0, sessionId),
         )
         // Wi-Fi 配置交换按当前 iAP2 端点的能力清单启用；0x5703 由链路确认。
         if (mib3WifiConfigurationSupported) {

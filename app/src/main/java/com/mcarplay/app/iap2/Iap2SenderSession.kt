@@ -5,6 +5,7 @@ import com.mcarplay.app.compat.ReceiverFingerprint
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.transport.Iap2LinkChannel
+import com.mcarplay.app.util.DeviceIdentity
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
@@ -1772,11 +1773,7 @@ class Iap2SenderSession(
         }
 
     /** 设备 UUID：由蓝牙 MAC 确定性派生，跨会话稳定（车机按它标识设备）。 */
-    private fun deviceUuid(): String =
-        java.util.UUID
-            .nameUUIDFromBytes(bluetoothMac.toByteArray())
-            .toString()
-            .uppercase()
+    private fun deviceUuid(): String = DeviceIdentity.iap2DeviceUuid(bluetoothMac)
 
     /**
      * NUL 结尾的 CSM 字符串。**必须去掉全部尾部 NUL，不能只去一个**：

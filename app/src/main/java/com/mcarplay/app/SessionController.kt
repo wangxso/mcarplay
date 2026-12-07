@@ -1810,7 +1810,11 @@ object SessionController {
         synchronized(this) {
             if (bluetoothServer != null) return
             wifiConnector =
-                WifiCarPlayConnector(context) { line -> appendLog(line) }.also { connector ->
+                WifiCarPlayConnector(
+                    context,
+                    automaticRetries = { AutoConnectPrefs.enabled(context) },
+                    log = ::appendLog,
+                ).also { connector ->
                     // 应用专属网络被系统断开（车机熄火/离开范围）：明确告知用户，
                     // 而不是让英雄卡在「已连接」与失败之间静默摇摆
                     connector.onNetworkLost = { ssid ->
@@ -6457,7 +6461,7 @@ object SessionController {
                 pendingEndpoint = pendingEndpointPort(endpoint, source),
                 targetCurrent = { scope.isCurrent },
                 scopeActive = { scope.isActive },
-                cachedRetryCancelled = { !scope.isActive },
+                retryCancelled = { !scope.isActive || appContext?.let(AutoConnectPrefs::enabled) != true },
                 handoffCancelled = { connectionSession.handoffCancelled(attempt) },
                 sleep = { millis -> scope.sleep(millis) },
                 awaitLatch = { latch, millis -> scope.await(latch, millis) },

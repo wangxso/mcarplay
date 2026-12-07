@@ -28,6 +28,11 @@ class CarWifiLinkContractTest {
         var lastJoinTimeoutMillis: Long? = null
         var releaseCount: Int = 0
 
+        override fun matchesReceiverBand(
+            network: WifiId,
+            channel: Int,
+        ): Boolean = true
+
         override fun currentWifiNetwork(): WifiId? = currentNetwork ?: activeWifiNetwork
 
         override fun currentWifiSsid(): String? = liveSsid
@@ -45,7 +50,9 @@ class CarWifiLinkContractTest {
             ssid: String,
             passphrase: String,
             securityType: Int,
+            channel: Int,
             timeoutMillis: Long,
+            requireReceiverBand: Boolean,
             isCancelled: () -> Boolean,
             quickFallback: (() -> WifiId?)?,
             deepFallback: (() -> WifiId?)?,

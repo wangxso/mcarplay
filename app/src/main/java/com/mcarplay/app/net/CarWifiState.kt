@@ -42,6 +42,10 @@ internal class CarWifiState {
     @Volatile
     var shellFallbackCleanupSsid: String? = null
 
+    /** 手机流量优先下通过建议加入热点时记录的 SSID，供会话终态读取并清空后 forget。 */
+    @Volatile
+    var localOnlySuggestionCleanupSsid: String? = null
+
     /** 一次原子读取，供需要同时核对 SSID 与密码的调用方/测试使用。 */
     fun current(): Credential? = snapshot
 

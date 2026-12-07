@@ -22,6 +22,7 @@ import com.mcarplay.app.iap2.RouteGuidance
 import com.mcarplay.app.iap2.RouteGuidanceCodec
 import com.mcarplay.app.iap2.RouteGuidanceStateCode
 import com.mcarplay.app.iap2.asU16
+import com.mcarplay.app.util.DeviceIdentity
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -77,6 +78,7 @@ class VirtualIap2LinkTest {
     private class Harness(
         notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
     ) {
+        var deviceUuid: String? = null
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
         val eventSent = ArrayList<ByteArray>()
@@ -97,6 +99,7 @@ class VirtualIap2LinkTest {
                 alive = { false },
                 nowMillis = { clock },
                 notificationIdempotence = notificationIdempotence,
+                deviceUuid = { deviceUuid },
             )
         var clock = 0L
         var now = 1L
@@ -319,6 +322,7 @@ class VirtualIap2LinkTest {
 
         // 0xAA06（auth serial）→ 再发 0xAA00
         assertEquals(listOf(0xAA00), h.carSends(0xAA06, Iap2Csm.string(0, "serial")))
+        assertEquals(6, checkNotNull(h.lastRawFrameOf(0xAA00)).size)
 
         // 0xAA01（证书）→ 0xAA02 挑战 20B（MIB3 真机长度；DiPlay 形态为 32B）
         val challengeFrames = h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
@@ -331,11 +335,16 @@ class VirtualIap2LinkTest {
         assertEquals(20, challengeBody.value.size)
         assertEquals(0, authenticated)
 
+        h.deviceUuid = DeviceIdentity.iap2DeviceUuid("02:00:00:00:00:02")
         // 0xAA03（签名应答）→ 0xAA05 + 突发（0x4E0C/0x5702/0xA100/0x4E0A/0x4E0B/0x4E09/0xFFFA/0xFFF0）
         assertEquals(
             listOf(0xAA05, 0x4E0C, 0x5702, 0xA100, 0x4E0A, 0x4E0B, 0x4E09, 0xFFFA, 0xFFF0),
             h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96))),
         )
+        val uuid = checkNotNull(h.lastRawFrameOf(0x4E0C))
+        val identity = Iap2Csm.parseParams(uuid.copyOfRange(6, uuid.size)).single()
+        assertEquals(0, identity.id)
+        assertEquals("00865256-196D-32D9-A63E-AD08C67CE04E\u0000", identity.value.decodeToString())
         // 0x5702 是空体。
         assertEquals(6, h.lastRawFrameOf(0x5702)!!.size)
         assertEquals(1, authenticated)
@@ -345,6 +354,23 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(0x4158), h.carSends(0x4157))
         assertEquals(listOf(0x4155), h.carSends(0x4154))
         assertEquals(listOf(0x4171), h.carSends(0x4170))
+    }
+
+    @Test
+    fun serialCapabilityRequestsSerialThenCertificate() {
+        for (declaresSerial in listOf(false, true)) {
+            val h = Harness()
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            val sends = if (declaresSerial) byteArrayOf(0xAA.toByte(), 0x06) else ByteArray(0)
+            assertEquals(listOf(0x1D02, 0xAA00), h.carSends(0x1D01, Iap2Csm.param(6, sends)))
+            assertEquals(if (declaresSerial) 10 else 6, checkNotNull(h.lastRawFrameOf(0xAA00)).size)
+            if (declaresSerial) {
+                assertEquals(listOf(0xAA00), h.carSends(0xAA06, Iap2Csm.string(0, "serial")))
+                assertEquals(6, checkNotNull(h.lastRawFrameOf(0xAA00)).size)
+            }
+        }
     }
 
     @Test
