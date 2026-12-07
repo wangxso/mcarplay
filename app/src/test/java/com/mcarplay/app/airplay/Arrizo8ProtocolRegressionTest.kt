@@ -4,6 +4,7 @@ import com.mcarplay.app.airplay.AirPlayPairingTest.MockReceiver
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest.Peer
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest.Request
 import com.mcarplay.app.audio.AudioCodec
+import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
@@ -20,6 +21,54 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 没有实车 pcap、HTTP、plist 或 TLV 原始字节；响应均为测试构造，不代表实车回放或兼容性证明。
  */
 class Arrizo8ProtocolRegressionTest {
+    @Test
+    fun cheryWideLayoutRequests1920ForCarWithWithA1280AirPlaySurface() {
+        Peer().use { peer ->
+            val display =
+                mapOf(
+                    "uuid" to "synthetic-display",
+                    "widthPixels" to 1280L,
+                    "heightPixels" to 720L,
+                    "widthPhysical" to 243L,
+                    "heightPhysical" to 91L,
+                )
+            val info =
+                mapOf(
+                    "manufacturer" to "CHERY",
+                    "model" to "Tiggo",
+                    "sourceVersion" to "320.17.7",
+                    "displays" to listOf(display),
+                )
+            peer.reply = { request ->
+                when (request.path) {
+                    "/setup" -> request.respond(200, BinaryPlist.encode(mapOf("eventPort" to 0L)))
+                    "/info" -> request.respond(200, BinaryPlist.encode(info))
+                    else -> request.respond(500)
+                }
+            }
+            val client = client(peer.port)
+            try {
+                assertTrue(client.reconnect())
+                val setup = requireNotNull(client.runSetup())
+                assertEquals(1280 to 720, setup.displayWidth to setup.displayHeight)
+                assertEquals("synthetic-display", setup.displayUuid)
+                val request =
+                    CarWithVideoNegotiation.decide(
+                        preferVehicleResolution = client.receiverCompatibility().preferVehicleResolution,
+                        displayFromInfo = setup.displayFromInfo,
+                        displayWidth = setup.displayWidth,
+                        displayHeight = setup.displayHeight,
+                        layout = setup.carWithLayout,
+                    )
+                assertTrue(request.declareDisableResolutionOption)
+                assertFalse(request.exactVehicleGeometry)
+                assertEquals(1920 to 720, request.width to request.height)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
     @Test
     fun hkpZeroPairingAndEncryptedAuthDoNotImplySessionSetupSuccess() {
         Peer().use { peer ->

@@ -102,6 +102,11 @@ internal class CarWithTranscoder(
         log("VIDEO: 转码管线就绪 ${sourceWidth}x$sourceHeight → ${outWidth}x$outHeight（等 CarWith 关键帧起解码）")
     }
 
+    fun prepareDecoder(frame: ExternalVideoFrame): Boolean {
+        val (sps, pps) = decoderParameterSets(frame) ?: return false
+        return startDecoder(sps, pps) != null
+    }
+
     /**
      * 喂一个 CarWith 访问单元（Annex B）。解码器在首个关键帧到来时创建，参数集优先取帧内联的，
      * 缺的从解析器缓存补：CarLifeJoinGate 只在首次接入时补齐，中途切换后的 IDR 可能不带 PPS。

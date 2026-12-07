@@ -45,6 +45,8 @@ internal interface AttemptMediaStartupPort {
         screenPolicy: ReceiverCompatibility.Policy,
         useDashboard: Boolean,
         carLife: () -> CarLifeSession?,
+        negotiation: CarWithVideoNegotiation.Decision,
+        physicalLayoutFallback: ((VideoSender) -> Unit)?,
     ): BuiltScreenPlan
 
     fun recordScreenGeometry(builtPlan: BuiltScreenPlan)
@@ -95,6 +97,16 @@ internal interface AttemptMediaStartupPort {
         sessionVideoSender: VideoSender,
         carLife: CarLifeSession,
         claimed: Boolean,
+    )
+
+    fun restartCarWithAtBaseline(
+        attempt: Attempt,
+        client: AirPlayClient,
+        expectedSender: VideoSender,
+        baseline: CarWithVideoNegotiation.Decision,
+        currentCarLife: () -> CarLifeSession?,
+        onRebound: (CarLifeSession) -> Unit,
+        onFailure: () -> Unit,
     )
 
     fun startInitialAudio(
@@ -191,6 +203,42 @@ internal class AttemptMediaStartup {
         }
 
         var carLife: CarLifeSession? = null
+        val experimentalPanelWidth = setup.experimentalPanelGeometry?.first
+        val experimentalPanelHeight = setup.experimentalPanelGeometry?.second
+        val requestMaxLongSide =
+            if (experimentalPanelWidth != null && experimentalPanelHeight != null) {
+                maxOf(
+                    CarLifeProtocol.VIDEO_REQUEST_MAX_LONG_SIDE,
+                    experimentalPanelWidth,
+                    experimentalPanelHeight,
+                )
+            } else {
+                CarLifeProtocol.VIDEO_REQUEST_MAX_LONG_SIDE
+            }
+        val compatibility = client.receiverCompatibility()
+        val negotiation =
+            CarWithVideoNegotiation.decide(
+                preferVehicleResolution = compatibility.preferVehicleResolution,
+                displayFromInfo = setup.displayFromInfo,
+                displayWidth = setup.displayWidth,
+                displayHeight = setup.displayHeight,
+                maxLongSide = requestMaxLongSide,
+                layout = setup.carWithLayout,
+            )
+        val physicalLayoutFallback =
+            negotiation.baseline?.takeUnless { useDashboard }?.let { baseline ->
+                { sender: VideoSender ->
+                    port.restartCarWithAtBaseline(
+                        attempt = attempt,
+                        client = client,
+                        expectedSender = sender,
+                        baseline = baseline,
+                        currentCarLife = { carLife },
+                        onRebound = { replacement -> carLife = replacement },
+                        onFailure = { port.failMediaStartup(client, DiagnosticCode.CARWITH_FAILED) },
+                    )
+                }
+            }
         val builtPlan =
             port.buildScreenPlan(
                 attempt = attempt,
@@ -200,7 +248,18 @@ internal class AttemptMediaStartup {
                 screenPolicy = screenPolicy,
                 useDashboard = useDashboard,
                 carLife = { carLife },
+                negotiation = negotiation,
+                physicalLayoutFallback = physicalLayoutFallback,
             )
+        val layout = setup.carWithLayout
+        if (layout?.kind == CarWithVideoNegotiation.Layout.Kind.CANDIDATE && negotiation.exactVehicleGeometry) {
+            port.appendLog(
+                "DISPLAY: 物理比例布局候选 ${layout.size.first}x${layout.size.second}" +
+                    "（仅诊断，AirPlay 目标 ${builtPlan.width}x${builtPlan.height}）",
+            )
+        } else if (negotiation.baseline != null) {
+            port.appendLog("DISPLAY: 物理比例布局已启用 ${negotiation.width}x${negotiation.height}")
+        }
         port.recordScreenGeometry(builtPlan)
         val sessionVideoSender = port.createScreenSender(builtPlan.plan, screen)
         port.publishVideoSender(sessionVideoSender)
@@ -238,27 +297,6 @@ internal class AttemptMediaStartup {
             }
         } else {
             port.markCarWithStage()
-            val experimentalPanelWidth = setup.experimentalPanelGeometry?.first
-            val experimentalPanelHeight = setup.experimentalPanelGeometry?.second
-            val requestMaxLongSide =
-                if (experimentalPanelWidth != null && experimentalPanelHeight != null) {
-                    maxOf(
-                        CarLifeProtocol.VIDEO_REQUEST_MAX_LONG_SIDE,
-                        experimentalPanelWidth,
-                        experimentalPanelHeight,
-                    )
-                } else {
-                    CarLifeProtocol.VIDEO_REQUEST_MAX_LONG_SIDE
-                }
-            val compatibility = client.receiverCompatibility()
-            val negotiation =
-                CarWithVideoNegotiation.decide(
-                    preferVehicleResolution = compatibility.preferVehicleResolution,
-                    displayFromInfo = setup.displayFromInfo,
-                    displayWidth = setup.displayWidth,
-                    displayHeight = setup.displayHeight,
-                    maxLongSide = requestMaxLongSide,
-                )
             if (setup.experimentalPanelGeometry != null) {
                 port.appendLog(
                     "DISPLAY: 实验面板几何 ${experimentalPanelWidth}x$experimentalPanelHeight" +

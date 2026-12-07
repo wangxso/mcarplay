@@ -45,8 +45,16 @@ internal object DisplaySurfaceReport {
         val displayGeometry = geometryOf(display, "displays[0]")
         val displayUuid = uuidOf(display)
         val videoSurfaces = videoSurfaceGeometry(panels)
-        if (displayGeometry == null && videoSurfaces.isEmpty()) return "无显示屏几何（/info 未声明 displays/displayPanels）"
-        val head = "displays[0]=${displayGeometry?.text ?: "缺"}" + if (displayUuid == null) "（无 uuid）" else ""
+        if (displayGeometry == null && videoSurfaces.isEmpty()) {
+            return "无显示屏几何（/info 未声明 displays/displayPanels）"
+        }
+        val head =
+            buildString {
+                append("displays[0]=${displayGeometry?.text ?: "缺"}")
+                if (displayUuid == null) append("（无 uuid）")
+                describeInitialViewArea(display)?.let { append("；$it") }
+                aspectMismatchNote(display, displayGeometry)?.let { append("；$it") }
+            }
         if (videoSurfaces.isEmpty()) return "$head；displayPanels 未声明可用的初始视频表面"
         // 同一表面多次出现必须拿同一个别名，否则「表面之间能否比较」就没了意义。
         val otherAliases = LinkedHashMap<String, String>()
@@ -240,6 +248,36 @@ internal object DisplaySurfaceReport {
         val text: String get() = geometry.text
     }
 
+    /** view area 是 CarPlay 在视频画布内布局 UI 的区域。 */
+    private fun describeInitialViewArea(display: Map<*, *>?): String? {
+        val areas = display?.get("viewAreas") as? List<*> ?: return null
+        val index =
+            (display["initialViewArea"] as? Number)
+                ?.toDouble()
+                ?.takeIf { it >= 0 && it < areas.size && it % 1.0 == 0.0 }
+                ?.toInt()
+                ?: return "viewAreas=${areas.size}项，未声明有效 initialViewArea"
+        val area = areas[index] as? Map<*, *>
+        val width = validDimension(area?.get("widthPixels"))
+        val height = validDimension(area?.get("heightPixels"))
+        return "初始 UI 区域 viewAreas[$index]=${width ?: "?"}x${height ?: "?"}"
+    }
+
+    private fun aspectMismatchNote(
+        display: Map<*, *>?,
+        pixel: Geometry?,
+    ): String? {
+        val width = pixel?.width?.takeIf { it > 0 } ?: return null
+        val height = pixel.height?.takeIf { it > 0 } ?: return null
+        val widthMm = positiveNumber(display?.get("widthPhysical")) ?: return null
+        val heightMm = positiveNumber(display?.get("heightPhysical")) ?: return null
+        val relativeDifference = (width.toDouble() / height) / (widthMm / heightMm) - 1.0
+        if (!relativeDifference.isFinite() || kotlin.math.abs(relativeDifference) < ASPECT_MISMATCH_THRESHOLD) return null
+        val physicalWidth = widthMm.toString().removeSuffix(".0")
+        val physicalHeight = heightMm.toString().removeSuffix(".0")
+        return "像素/物理宽高比不一致（像素 ${pixel.text}，物理 ${physicalWidth}x${physicalHeight}mm）"
+    }
+
     /** 取整数像素字段：bplist 解析成 Long，个别接收端给 Int。仅用于日志描述，不做有效性约束。 */
     private fun geometryOf(
         map: Map<*, *>?,
@@ -250,6 +288,11 @@ internal object DisplaySurfaceReport {
         val height = (map["heightPixels"] as? Number)?.toInt()
         if (width == null && height == null) return null
         return Geometry(width, height, source)
+    }
+
+    private fun positiveNumber(raw: Any?): Double? {
+        val value = (raw as? Number)?.toDouble() ?: return null
+        return value.takeIf { it.isFinite() && it > 0.0 }
     }
 
     /**
@@ -450,4 +493,7 @@ internal object DisplaySurfaceReport {
      * [fitWithinCanvasLimits] 按比例收敛（≈ 0.9×），并让「实际发送尺寸」判定如实说明实验未生效。
      */
     private const val MAX_SCALED_PIXELS = 8_294_400.0
+
+    /** 像素与物理宽高比相差超过此百分比才写告警；留出圆整/测量误差。 */
+    private const val ASPECT_MISMATCH_THRESHOLD = 0.10
 }

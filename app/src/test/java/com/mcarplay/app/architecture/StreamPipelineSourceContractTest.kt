@@ -190,7 +190,7 @@ class StreamPipelineSourceContractTest {
     @Test
     fun staleEndedGuardPrecedesAnySenderSideEffect() {
         val raw = pipeline
-        val guard = raw.indexOf("val out = output.takeIf { formal === session }")
+        val guard = raw.indexOf("route.takeIf { output === route && formal === session && !route.sourceEnded }")
         val stop = raw.indexOf("out.sender.stop()")
         val staleLog = raw.indexOf("CARLIFE: 未接入推流的旧会话结束")
         val release = raw.indexOf("release(session)")
@@ -200,8 +200,7 @@ class StreamPipelineSourceContractTest {
         assertTrue("身份守卫必须先于 sender.stop()", guard < stop)
         assertTrue("身份守卫必须先于旧源日志", guard < staleLog)
         assertTrue("旧源分支后必须释放自身租约", staleLog < release)
-        assertTrue("身份判据必须是 ===（旧源不得命中）", raw.contains("output.takeIf { formal === session }"))
-        assertFalse("不得用 takeUnless 反转身份", raw.contains("output.takeUnless"))
+        assertFalse("不得用 takeUnless 反转身份", raw.contains("route.takeUnless"))
         val block = raw.substring(guard, stop)
         assertTrue("sender.stop() 必须位于 out != null 分支内", block.contains("if (out != null)"))
     }

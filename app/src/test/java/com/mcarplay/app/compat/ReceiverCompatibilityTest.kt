@@ -1,5 +1,6 @@
 package com.mcarplay.app.compat
 
+import com.mcarplay.app.carlife.CarWithVideoNegotiation.Layout
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.net.AirPlayFeatures
@@ -394,6 +395,107 @@ class ReceiverCompatibilityTest {
             ReceiverCompatibility.resolve(observed, preset = VehiclePreset.GENERIC).arrizo8ConnectWindowHint,
         )
     }
+
+    @Test
+    fun registeredCheryLayoutTakesPriorityOverPhysicalInference() {
+        val info =
+            mapOf(
+                "manufacturer" to "CHERY",
+                "model" to "Tiggo",
+                "sourceVersion" to "320.17.7",
+                "displays" to listOf(widePhysicalDisplay),
+            )
+        for (preset in listOf(VehiclePreset.AUTO, VehiclePreset.CHERY)) {
+            assertEquals(Layout(1920 to 720, Layout.Kind.REGISTERED), physicalLayout(info, preset))
+        }
+        assertNull(physicalLayout(info, VehiclePreset.GENERIC))
+        assertEquals(Layout.Kind.CANDIDATE, physicalLayout(info + ("sourceVersion" to "490.0"))?.kind)
+    }
+
+    @Test
+    fun physicalEstimateIsDiagnosticUntilTheExactReceiverAndGeometryAreRegistered() {
+        val profile = ReceiverCompatibility.PhysicalLayoutProfile("test maker", "test model", "510.0", "f1", 1280 to 720, 243.0 to 91.0)
+        val info =
+            mapOf(
+                "manufacturer" to "Test Maker",
+                "model" to "Test Model",
+                "sourceVersion" to "510.0",
+                "firmwareRevision" to "F1",
+                "displays" to listOf(widePhysicalDisplay),
+            )
+        val candidate = Layout(1922 to 720, Layout.Kind.CANDIDATE)
+        assertEquals(candidate, physicalLayout(info))
+        assertEquals(Layout(1922 to 720, Layout.Kind.VERIFIED_PHYSICAL), physicalLayout(info, verified = setOf(profile)))
+        assertEquals(candidate, physicalLayout(info + ("firmwareRevision" to "F2"), verified = setOf(profile)))
+        assertEquals(
+            Layout.Kind.CANDIDATE,
+            physicalLayout(
+                info + ("displays" to listOf(widePhysicalDisplay + ("widthPhysical" to 244L))),
+                verified = setOf(profile),
+            )?.kind,
+        )
+    }
+
+    @Test
+    fun explicitDisplayPoliciesTakePriorityOverPhysicalInference() {
+        val info = mapOf("displays" to listOf(widePhysicalDisplay))
+        val displayVariants =
+            listOf(
+                widePhysicalDisplay + ("viewAreas" to listOf(mapOf("widthPixels" to 1280L, "heightPixels" to 720L))),
+                widePhysicalDisplay + ("initialViewArea" to 0L),
+                widePhysicalDisplay + ("viewAreas" to "malformed"),
+            )
+        for (display in displayVariants) {
+            assertNull(physicalLayout(info + ("displays" to listOf(display))))
+        }
+        assertNull(physicalLayout(info, viewAreasEnabled = true))
+        assertNull(physicalLayout(info + ("displayPanels" to listOf(mapOf("widthPixels" to 1920L, "heightPixels" to 720L)))))
+        assertNull(physicalLayout(info + ("displays" to listOf(widePhysicalDisplay, widePhysicalDisplay))))
+        assertNull(physicalLayout(info, VehiclePreset.MERCEDES_MB_E))
+        assertNull(physicalLayout(info, signals = winPlay))
+        assertNull(physicalLayout(info, signals = diPlay))
+        assertNull(
+            physicalLayout(
+                info,
+                signals = ReceiverProfile.Signals(manufacturer = "SAIC", model = "ROEWE", srcvers = "490.0"),
+            ),
+        )
+    }
+
+    @Test
+    fun physicalEstimateRequiresAWiderValidCanvasWithinExistingLimits() {
+        val variants =
+            listOf(
+                widePhysicalDisplay - "widthPhysical",
+                widePhysicalDisplay + ("heightPhysical" to 0L),
+                widePhysicalDisplay + ("widthPhysical" to Double.NaN),
+                widePhysicalDisplay + ("widthPhysical" to 2000L),
+                widePhysicalDisplay + ("widthPixels" to 1920L),
+                widePhysicalDisplay + ("widthPixels" to 1280.5),
+                widePhysicalDisplay + ("heightPixels" to 3000L),
+            )
+        for (display in variants) {
+            assertNull(physicalLayout(mapOf("displays" to listOf(display))))
+        }
+    }
+
+    private val widePhysicalDisplay =
+        mapOf("widthPixels" to 1280L, "heightPixels" to 720L, "widthPhysical" to 243L, "heightPhysical" to 91L)
+
+    private fun physicalLayout(
+        info: Map<*, *>,
+        preset: VehiclePreset = VehiclePreset.AUTO,
+        signals: ReceiverProfile.Signals = ReceiverProfile.Signals(),
+        viewAreasEnabled: Boolean = false,
+        verified: Set<ReceiverCompatibility.PhysicalLayoutProfile> = emptySet(),
+    ): Layout? =
+        ReceiverCompatibility.carWithLayout(
+            info,
+            ReceiverCompatibility.resolve(signals, preset = preset, transcodeOnGeometryMismatch = false),
+            viewAreasEnabled = viewAreasEnabled,
+            preset = preset,
+            verifiedPhysicalLayouts = verified,
+        )
 
     @Test
     fun timeoutAndResetNeverAuthorizePlaintextOrUnknownBluetoothRetirement() {
