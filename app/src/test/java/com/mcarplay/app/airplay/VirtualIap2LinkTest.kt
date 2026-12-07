@@ -742,4 +742,94 @@ class VirtualIap2LinkTest {
         assertEquals(1, voiceTriggered)
         assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_PAUSE), firedMedia)
     }
+
+    @Test
+    fun iap2DefaultMediaKeyEdgeIsolatedByReportId() {
+        val h = Harness()
+        val firedMedia = ArrayList<Int>()
+        h.link.onMediaKey = { firedMedia += it }
+        // Report ID 1 = Keypad; Report ID 2 = Consumer bitmap (B0, B1, B5, B6)
+        val compositeDescriptor =
+            byteArrayOf(
+                0x05,
+                0x01,
+                0x09,
+                0x06,
+                0xA1.toByte(),
+                0x01,
+                0x85.toByte(),
+                0x01,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x08,
+                0x09,
+                0x30,
+                0x81.toByte(),
+                0x02,
+                0xC0.toByte(),
+                0x05,
+                0x0C,
+                0x09,
+                0x01,
+                0xA1.toByte(),
+                0x01,
+                0x85.toByte(),
+                0x02,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x04,
+                0x09,
+                0xB0.toByte(),
+                0x09,
+                0xB1.toByte(),
+                0x09,
+                0xB5.toByte(),
+                0x09,
+                0xB6.toByte(),
+                0x81.toByte(),
+                0x02,
+                0x75,
+                0x04,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x03,
+                0xC0.toByte(),
+            )
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+
+        h.carSends(0x6800, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(4, compositeDescriptor))
+        // Note: Harness.exchange() advances clock by 600ms per carSends(), wait: two steps is 1200ms (<1500ms)
+        h.clock = 10_000L
+        // Report ID 2 NEXT pressed (02 04) -> fires once
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x02, 0x04)))
+        // Unrelated Report ID 1 (01 00) interleaved while clock hasn't hit 1500ms -> must NOT reset Report ID 2's edge
+        h.clock = 10_100L
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x01, 0x00)))
+        h.clock = 10_200L
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x02, 0x04)))
+        assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_NEXT), firedMedia)
+
+        // Report ID 2 idle (02 00) then press (02 04) -> fires second time
+        h.clock = 10_300L
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x02, 0x00)))
+        h.clock = 10_400L
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x02, 0x04)))
+        assertEquals(
+            listOf(android.view.KeyEvent.KEYCODE_MEDIA_NEXT, android.view.KeyEvent.KEYCODE_MEDIA_NEXT),
+            firedMedia,
+        )
+    }
 }

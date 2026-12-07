@@ -509,6 +509,40 @@ class EventCommandRouterTest {
     }
 
     @Test
+    fun airplayDefaultMediaKeyEdgeIsolatedByReportId() {
+        val compositeDescriptor =
+            hex(
+                "05 01 09 06 a1 01 85 01 15 00 25 01 75 01 95 08 09 30 81 02 c0 " +
+                    "05 0c 09 01 a1 01 85 02 15 00 25 01 75 01 95 04 " +
+                    "09 b0 09 b1 09 b5 09 b6 81 02 75 04 95 01 81 03 c0",
+            )
+        var now = 1_000L
+        val h =
+            Harness(
+                descriptors = mapOf("combo" to compositeDescriptor),
+                inputs = EventCommandRouter.DefaultEventInputs,
+            )
+        h.nowProvider = {
+            now += 100L
+            now
+        }
+
+        // Report ID 2 NEXT held (`02 04`), interleaved with Report ID 1 (`01 00`), then repeated `02 04` < 1.5s
+        h.send(hidCommand("combo", byteArrayOf(0x02, 0x04)))
+        h.send(hidCommand("combo", byteArrayOf(0x01, 0x00)))
+        h.send(hidCommand("combo", byteArrayOf(0x02, 0x04)))
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_NEXT), h.output.mediaKeys.map { it.keyCode })
+
+        // Genuine Report ID 2 release (`02 00`) followed by `02 04` -> fires second NEXT
+        h.send(hidCommand("combo", byteArrayOf(0x02, 0x00)))
+        h.send(hidCommand("combo", byteArrayOf(0x02, 0x04)))
+        assertEquals(
+            listOf(KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_NEXT),
+            h.output.mediaKeys.map { it.keyCode },
+        )
+    }
+
+    @Test
     fun h6RealTouchReportsSelectSlotZeroAndMapToCapturedTargetDimensions() {
         val target = FakeTouchTarget(width = 200, height = 400)
         val harness = Harness(inputs = EventCommandRouter.DefaultEventInputs)

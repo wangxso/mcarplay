@@ -187,8 +187,8 @@ class VirtualIap2Link(
     private var lastLinkState = Iap2LinkEngine.State.IDLE
 
     // ---- 车机 HID 媒体键（0x6802）状态 ----
-    /** 按下/长按连发的边沿判定（按 HIDComponentIdentifier 分组，避免多组件释放态互相重置）。 */
-    private val hidKeyEdgesByComponent = HashMap<Int, MediaKeyEdge>()
+    /** 按下/长按连发的边沿判定（按 HIDComponentIdentifier + Report ID 分组，避免多组件/多 Report ID 互相重置）。 */
+    private val hidKeyEdgesByComponent = HashMap<Long, MediaKeyEdge>()
 
     /** 已打印的参数明细帧数（只打前几帧，之后按需打动作）。 */
     private var hidReportFrames = 0
@@ -1077,7 +1077,14 @@ class VirtualIap2Link(
                                 " 位图=" + (keyMap?.describe() ?: "无描述符"),
                         )
                     }
-                    fireHidKeysLocked(componentId ?: -1, usages)
+                    val reportId =
+                        if (keyMap?.hasReportIds == true && effectiveReport != null && effectiveReport.isNotEmpty()) {
+                            effectiveReport[0].toInt() and 0xFF
+                        } else {
+                            0
+                        }
+                    val edgeKey = ((componentId ?: -1).toLong() shl 8) or reportId.toLong()
+                    fireHidKeysLocked(edgeKey, usages)
                 }
             }
 
@@ -1104,10 +1111,10 @@ class VirtualIap2Link(
      * 边沿/长按连发语义见 [MediaKeyEdge]：按住期间的重复报告不会连跳几十首。
      */
     private fun fireHidKeysLocked(
-        componentId: Int,
+        edgeKey: Long,
         usages: List<Int>,
     ) {
-        val edge = hidKeyEdgesByComponent.getOrPut(componentId) { MediaKeyEdge(HID_HOLD_REPEAT_MILLIS) }
+        val edge = hidKeyEdgesByComponent.getOrPut(edgeKey) { MediaKeyEdge(HID_HOLD_REPEAT_MILLIS) }
         for (usage in edge.onReport(usages, nowMillis())) {
             val keyCode = ConsumerKeys.keyCodeFor(usage)
             log(

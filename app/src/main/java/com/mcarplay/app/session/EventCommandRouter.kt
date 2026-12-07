@@ -175,7 +175,14 @@ internal class EventCommandRouter(
                     // Consumer 设备的「无按键」/释放报文（值为 0 或下标越界）：
                     // 静默计数，避免释放事件刷屏
                     if (consumerUsages.isEmpty()) counters.consumerReleaseCount++
-                    val edge = mediaKeyEdges.getOrPut(uuid.orEmpty()) { MediaKeyEdge() }
+                    val reportId =
+                        if (keyMap?.hasReportIds == true && effectiveReport != null && effectiveReport.isNotEmpty()) {
+                            effectiveReport[0].toInt() and 0xFF
+                        } else {
+                            0
+                        }
+                    val edgeKey = if (reportId != 0) "${uuid.orEmpty()}#$reportId" else uuid.orEmpty()
+                    val edge = mediaKeyEdges.getOrPut(edgeKey) { MediaKeyEdge() }
                     for (usage in edge.onReport(consumerUsages, reportUptimeMs())) {
                         if (usage == ConsumerKeys.USAGE_AC_BACK) {
                             output.injectNavigationKey(KeyEvent.KEYCODE_BACK)
