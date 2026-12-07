@@ -541,11 +541,21 @@ class Iap2BluetoothClient(
                 val boundedDial = Iap2Pairings.current(context).canRespond(device.address, device.bondState)
                 val enhancedRecognition = BtEnhancementPrefs.enhancedRecognition(context)
                 val peerQuirk = if (enhancedRecognition) BtPeerQuirkMemory.get(context, device.address) else null
+                val deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull()
+                val enhancedCarPeer =
+                    enhancedRecognition &&
+                        !selectedTarget &&
+                        CarDeviceClassifier.isCarDevice(
+                            targetAddress = null,
+                            address = device.address,
+                            name = runCatching { device.name }.getOrNull(),
+                            deviceClass = deviceClass,
+                            enhancedMatching = true,
+                        )
                 if (!selectedTarget && !awaitIap2Service(device, diagnosticEpoch)) {
-                    if (enhancedRecognition) {
+                    if (enhancedCarPeer) {
                         BtPeerQuirkMemory.recordSdpResult(context, device.address, hasAccessoryIap2 = false)
                     }
-                    val deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull()
                     val remembered =
                         Iap2ReceiverMemory.contains(context, device.address) ||
                             (peerQuirk != null && (peerQuirk.inboundOnly || peerQuirk.lastSdpHasAccessoryIap2 == true))
@@ -581,7 +591,7 @@ class Iap2BluetoothClient(
                                 )
                             }
                     }
-                } else if (enhancedRecognition && !selectedTarget) {
+                } else if (enhancedCarPeer) {
                     BtPeerQuirkMemory.recordSdpResult(context, device.address, hasAccessoryIap2 = true)
                 }
                 // SDP 等待期间用户可能已停止或重启；旧轮不能再创建一个无法被 stop() 关闭的新 socket。
@@ -848,7 +858,18 @@ class Iap2BluetoothClient(
         val services = cachedUuids(device)
         if (!inboundWait.failed(device.address, services, BluetoothFailure.reason(error), elapsedMs)) return
         if (BtEnhancementPrefs.enhancedRecognition(context)) {
-            BtPeerQuirkMemory.recordInboundOnly(context, device.address, inboundOnly = true)
+            val deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull()
+            val enhancedCarPeer =
+                CarDeviceClassifier.isCarDevice(
+                    targetAddress = null,
+                    address = device.address,
+                    name = runCatching { device.name }.getOrNull(),
+                    deviceClass = deviceClass,
+                    enhancedMatching = true,
+                )
+            if (enhancedCarPeer) {
+                BtPeerQuirkMemory.recordInboundOnly(context, device.address, inboundOnly = true)
+            }
         }
         log(
             "BT-C: 「$name」不接受手机主动连入（SDP 无 …caff，${elapsedMs}ms 即 READ_FAILED" +

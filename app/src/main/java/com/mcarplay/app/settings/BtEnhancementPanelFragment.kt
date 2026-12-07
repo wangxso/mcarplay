@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.TextView
 import androidx.appcompat.widget.SwitchCompat
 import com.mcarplay.app.R
+import com.mcarplay.app.SessionController
 import com.mcarplay.app.bt.BtEnhancementPrefs
 import com.mcarplay.app.bt.BtPeerQuirkMemory
 import com.mcarplay.app.bt.BtRootEnhancements
@@ -36,6 +37,7 @@ class BtEnhancementPanelFragment : SettingsPanelFragment() {
     private var rowStormBlocked: View? = null
     private var tvStormBlocked: TextView? = null
     private var tvCompanionStatus: TextView? = null
+    private var dynamicStatusRequest = 0
 
     private var switchEnhancedRecognition: SwitchCompat? = null
     private var switchStormDenyList: SwitchCompat? = null
@@ -43,7 +45,6 @@ class BtEnhancementPanelFragment : SettingsPanelFragment() {
     private var switchBleDiscovery: SwitchCompat? = null
     private var switchCompanionPresence: SwitchCompat? = null
     private var switchShizukuPolicy: SwitchCompat? = null
-    private var switchShizukuCoex: SwitchCompat? = null
     private var switchRootPolicy: SwitchCompat? = null
     private var switchRootBleScan: SwitchCompat? = null
 
@@ -81,7 +82,6 @@ class BtEnhancementPanelFragment : SettingsPanelFragment() {
         switchBleDiscovery = view.findViewById(R.id.switchBleDiscovery)
         switchCompanionPresence = view.findViewById(R.id.switchCompanionPresence)
         switchShizukuPolicy = view.findViewById(R.id.switchShizukuPolicy)
-        switchShizukuCoex = view.findViewById(R.id.switchShizukuCoex)
         switchRootPolicy = view.findViewById(R.id.switchRootPolicy)
         switchRootBleScan = view.findViewById(R.id.switchRootBleScan)
 
@@ -97,6 +97,13 @@ class BtEnhancementPanelFragment : SettingsPanelFragment() {
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             BtEnhancementPrefs.resetAll(ctx)
             BtStormGuard.clearAll()
+            SessionController.onBtEnhancementsReset()
+            val targetAddr = TargetDevicePrefs.get(ctx)?.address
+            Bg.run("bt-l7-reset-companion") {
+                CompanionPresenceHelper.syncObservation(ctx, targetAddr, enabled = false) {
+                    DebugFileLog.append(ctx, it)
+                }
+            }
             syncAllSwitchesFromPrefs()
             refreshDynamicStatus()
             hostToast(getString(R.string.bt_l7_reset_done))
@@ -169,14 +176,6 @@ class BtEnhancementPanelFragment : SettingsPanelFragment() {
             get = { BtEnhancementPrefs.shizukuProfilePolicySuppression(ctx) },
             set = { BtEnhancementPrefs.setShizukuProfilePolicySuppression(ctx, it) },
         )
-        bindSwitch(
-            row = view.findViewById(R.id.rowShizukuCoex),
-            toggle = switchShizukuCoex!!,
-            labelRes = R.string.bt_l7_shizuku_coex_title,
-            get = { BtEnhancementPrefs.shizukuCoexWifiBoost(ctx) },
-            set = { BtEnhancementPrefs.setShizukuCoexWifiBoost(ctx, it) },
-        )
-
         // 等级 3：Root 实验层（开启前弹出确认框）
         bindRootSwitch(
             row = view.findViewById(R.id.rowRootPolicy),
@@ -232,7 +231,6 @@ class BtEnhancementPanelFragment : SettingsPanelFragment() {
         switchBleDiscovery?.isChecked = snap.bleCarPlayDiscovery
         switchCompanionPresence?.isChecked = snap.companionPresence
         switchShizukuPolicy?.isChecked = snap.shizukuProfilePolicySuppression
-        switchShizukuCoex?.isChecked = snap.shizukuCoexWifiBoost
         switchRootPolicy?.isChecked = snap.rootProfilePolicyFallback
         switchRootBleScan?.isChecked = snap.rootBleScanThrottle
     }
@@ -276,24 +274,36 @@ class BtEnhancementPanelFragment : SettingsPanelFragment() {
 
         renderRootStatus(BtRootEnhancements.cachedRootStatus())
 
-        tvLearnedPeers?.text = getString(R.string.bt_l7_learned_summary, BtPeerQuirkMemory.peerCount(ctx))
-
         val blockedCount = BtStormGuard.activeBlockedCount()
         rowStormBlocked?.visibility = if (blockedCount > 0) View.VISIBLE else View.GONE
         if (blockedCount > 0) {
             tvStormBlocked?.text = getString(R.string.bt_l7_storm_clear_row, blockedCount)
         }
 
-        val targetAddr = TargetDevicePrefs.get(ctx)?.address
-        tvCompanionStatus?.setText(
-            when {
-                !CompanionPresenceHelper.isSupported(ctx) -> R.string.bt_l7_cdm_status_unsupported
-                targetAddr.isNullOrBlank() -> R.string.bt_l7_cdm_status_no_target
-                targetAddr.uppercase(java.util.Locale.ROOT) !in CompanionPresenceHelper.associatedAddresses(ctx) ->
-                    R.string.bt_l7_cdm_status_unassociated
-                else -> R.string.bt_l7_cdm_status_ready
-            },
-        )
+        refreshLearnedAndCompanionAsync(ctx)
+    }
+
+    private fun refreshLearnedAndCompanionAsync(ctx: android.content.Context) {
+        val act = activity ?: return
+        val request = ++dynamicStatusRequest
+        val appContext = ctx.applicationContext
+        Bg.run("bt-l7-status") {
+            val peerCount = BtPeerQuirkMemory.peerCount(appContext)
+            val targetAddr = TargetDevicePrefs.get(appContext)?.address
+            val companionStatus =
+                when {
+                    !CompanionPresenceHelper.isSupported(appContext) -> R.string.bt_l7_cdm_status_unsupported
+                    targetAddr.isNullOrBlank() -> R.string.bt_l7_cdm_status_no_target
+                    targetAddr.uppercase(java.util.Locale.ROOT) !in CompanionPresenceHelper.associatedAddresses(appContext) ->
+                        R.string.bt_l7_cdm_status_unassociated
+                    else -> R.string.bt_l7_cdm_status_ready
+                }
+            act.runOnUiThread {
+                if (!isAdded || request != dynamicStatusRequest) return@runOnUiThread
+                tvLearnedPeers?.text = getString(R.string.bt_l7_learned_summary, peerCount)
+                tvCompanionStatus?.setText(companionStatus)
+            }
+        }
     }
 
     private fun renderRootStatus(status: BtRootEnhancements.RootStatus) {

@@ -42,8 +42,8 @@ object BleCarPlayProtocol {
 /**
  * 等级 1 实验能力：有界 BLE CarPlay 外设扫描与 `0xFC94` L2CAP PSM 探测。
  *
- * 只在连接初期扫描最多 [BleCarPlayProtocol.DEFAULT_SCAN_TIMEOUT_MS]，一旦 RFCOMM 或 AirPlay
- * 建立或停止即刻停扫，避免在 Wi-Fi 推流期间持续占用 2.4 GHz 射频。
+ * 只在连接初期扫描最多 [BleCarPlayProtocol.DEFAULT_SCAN_TIMEOUT_MS]，一旦推流开始、连接
+ * 停止或超时即刻停扫，避免在 Wi-Fi 推流期间持续占用 2.4 GHz 射频。
  */
 class BleCarPlayDiscovery(
     private val context: Context,
@@ -53,6 +53,7 @@ class BleCarPlayDiscovery(
 ) {
     private val running = AtomicBoolean(false)
     private val gattAttempted = AtomicBoolean(false)
+    private val gattLock = Any()
     private var activeCallback: ScanCallback? = null
     private var activeGatt: BluetoothGatt? = null
     private var timeoutFuture: ScheduledFuture<*>? = null
@@ -114,6 +115,10 @@ class BleCarPlayDiscovery(
                 log("BT-BLE: 启动 BLE 扫描异常 - ${error.message}")
                 stop()
             }.getOrDefault(false)
+        if (started && !running.get()) {
+            stopScanOnly(scanner, callback)
+            return
+        }
         if (started) {
             log("BT-BLE: 已开启有界 LE CarPlay 探测（最长 ${BleCarPlayProtocol.DEFAULT_SCAN_TIMEOUT_MS / 1000}s）")
             timeoutFuture =
@@ -132,7 +137,7 @@ class BleCarPlayDiscovery(
 
     @SuppressLint("MissingPermission")
     fun stop() {
-        if (!running.getAndSet(false)) return
+        running.set(false)
         timeoutFuture?.cancel(false)
         timeoutFuture = null
         val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
@@ -142,8 +147,8 @@ class BleCarPlayDiscovery(
         if (scanner != null && cb != null) {
             stopScanOnly(scanner, cb)
         }
-        runCatching { activeGatt?.close() }
-        activeGatt = null
+        val gatt = synchronized(gattLock) { activeGatt.also { activeGatt = null } }
+        runCatching { gatt?.close() }
     }
 
     @SuppressLint("MissingPermission")
@@ -166,6 +171,10 @@ class BleCarPlayDiscovery(
                     status: Int,
                     newState: Int,
                 ) {
+                    if (!isCurrentGatt(gatt)) {
+                        runCatching { gatt.close() }
+                        return
+                    }
                     if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
                         stop()
                         return
@@ -179,6 +188,10 @@ class BleCarPlayDiscovery(
                     gatt: BluetoothGatt,
                     status: Int,
                 ) {
+                    if (!isCurrentGatt(gatt)) {
+                        runCatching { gatt.close() }
+                        return
+                    }
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         stop()
                         return
@@ -202,7 +215,7 @@ class BleCarPlayDiscovery(
                     status: Int,
                 ) {
                     @Suppress("DEPRECATION")
-                    handlePsmRead(gatt.device, status, characteristic.value)
+                    handlePsmRead(gatt, status, characteristic.value)
                 }
 
                 override fun onCharacteristicRead(
@@ -211,23 +224,42 @@ class BleCarPlayDiscovery(
                     value: ByteArray,
                     status: Int,
                 ) {
-                    handlePsmRead(gatt.device, status, value)
+                    handlePsmRead(gatt, status, value)
                 }
             }
-        activeGatt = runCatching { device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE) }.getOrNull()
-        if (activeGatt == null) stop()
+        val gatt = runCatching { device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE) }.getOrNull()
+        if (gatt == null) {
+            stop()
+            return
+        }
+        val accepted =
+            synchronized(gattLock) {
+                if (running.get()) {
+                    activeGatt = gatt
+                    true
+                } else {
+                    false
+                }
+            }
+        if (!accepted) {
+            runCatching { gatt.close() }
+            stop()
+        }
     }
 
+    private fun isCurrentGatt(gatt: BluetoothGatt): Boolean = synchronized(gattLock) { running.get() && activeGatt === gatt }
+
     private fun handlePsmRead(
-        device: BluetoothDevice,
+        gatt: BluetoothGatt,
         status: Int,
         value: ByteArray?,
     ) {
+        if (!isCurrentGatt(gatt)) return
         if (status == BluetoothGatt.GATT_SUCCESS) {
             val psm = BleCarPlayProtocol.parseL2capPsm(value)
             if (psm != null) {
                 log("BT-BLE: 发现 LE CarPlay 外设 PSM=0x${psm.toString(16).uppercase()}")
-                onPsmDiscovered(device, psm)
+                onPsmDiscovered(gatt.device, psm)
             } else {
                 log("BT-BLE: 0xFC94 特征返回值无法解析为有效 L2CAP PSM")
             }

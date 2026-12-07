@@ -17,7 +17,6 @@ object BtPeerQuirkMemory {
 
     data class PeerQuirk(
         val inboundOnly: Boolean = false,
-        val sensitiveToProfileDisconnect: Boolean = false,
         val lastSdpHasAccessoryIap2: Boolean? = null,
         val updatedAtMs: Long = 0L,
     )
@@ -38,17 +37,6 @@ object BtPeerQuirkMemory {
     ) {
         update(context, address, nowMs) { current ->
             current.copy(inboundOnly = inboundOnly, updatedAtMs = nowMs)
-        }
-    }
-
-    fun recordProfileSensitivity(
-        context: Context,
-        address: String?,
-        sensitive: Boolean,
-        nowMs: Long = System.currentTimeMillis(),
-    ) {
-        update(context, address, nowMs) { current ->
-            current.copy(sensitiveToProfileDisconnect = sensitive, updatedAtMs = nowMs)
         }
     }
 
@@ -79,7 +67,6 @@ object BtPeerQuirkMemory {
             val obj =
                 JSONObject().apply {
                     put("inboundOnly", quirk.inboundOnly)
-                    put("sensitiveToProfileDisconnect", quirk.sensitiveToProfileDisconnect)
                     if (quirk.lastSdpHasAccessoryIap2 != null) {
                         put("lastSdpHasAccessoryIap2", quirk.lastSdpHasAccessoryIap2)
                     }
@@ -104,7 +91,6 @@ object BtPeerQuirkMemory {
                 result[key] =
                     PeerQuirk(
                         inboundOnly = obj.optBoolean("inboundOnly", false),
-                        sensitiveToProfileDisconnect = obj.optBoolean("sensitiveToProfileDisconnect", false),
                         lastSdpHasAccessoryIap2 = sdp,
                         updatedAtMs = obj.optLong("updatedAtMs", 0L),
                     )

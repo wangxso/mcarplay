@@ -90,6 +90,13 @@ object CarDeviceClassifier {
             "TESLA",
         )
 
+    private val ENHANCED_CAR_PATTERNS =
+        ENHANCED_CAR_KEYWORDS.map { keyword ->
+            Regex("(?<![\\p{L}])${Regex.escape(keyword)}(?![\\p{L}])", RegexOption.IGNORE_CASE)
+        }
+
+    internal fun matchesEnhancedCarName(label: String): Boolean = ENHANCED_CAR_PATTERNS.any { it.containsMatchIn(label) }
+
     /**
      * 公开 IEEE 注册的常见车载 Tier-1 方案商 OUI 前缀（净室整理，用于无名称或未分类 CoD 时的弱先验）。
      */
@@ -167,7 +174,7 @@ object CarDeviceClassifier {
         val label = name?.takeIf { it.isNotBlank() }
         if (label != null && CAR_KEYWORDS.any { label.contains(it, ignoreCase = true) }) return true
         if (!enhancedMatching) return false
-        if (label != null && ENHANCED_CAR_KEYWORDS.any { label.contains(it, ignoreCase = true) }) return true
+        if (label != null && matchesEnhancedCarName(label)) return true
         return isKnownAutomotiveOui(address)
     }
 

@@ -4,7 +4,7 @@ import android.os.SystemClock
 import java.util.Locale
 
 /**
- * 按「蓝牙地址 + 方向」隔离的滑动窗口连接风暴保护（净室实现）。
+ * 按蓝牙地址（并保留方向隔离）的滑动窗口连接风暴保护（净室实现）；当前用于主动拨号。
  *
  * 在时间窗口 [intervalMillis] 内累计达到 [countThreshold] 次预握手/建连快速失败后，
  * 对该设备该方向进入冷却期，冷却时长按指数退避从 [baseTimeoutMillis] 递增到 [maxTimeoutMillis]。

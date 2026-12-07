@@ -113,6 +113,15 @@ still-redacted recent runtime history.
   recent `BT-DIAG` lines remain in the existing bounded runtime history.
   Only remote/debug additionally records original exception stacks and exact
   peer addresses in `REMOTE-RAW` lines.
+- L7 opt-in Bluetooth enhancements add `BT-BLE`, `BT-COEX`, `BT-CDM`, `BT-POLICY`,
+  `BT-ROOT` and `BT-ROOT-DIAG` runtime lines. They record fixed state names,
+  counts, bounded timeouts, recovery outcomes and sanitized policy values; peer
+  names/addresses and the raw `dumpsys bluetooth_manager` output are not logged.
+  Root diagnostic summaries pass through `DiagnosticRedactor` before either the
+  UI or runtime log. Persistent restore/peer markers live only in app-private
+  preferences (`bt_root_restore`, `bt_policy_restore`, `bt_peer_quirks`) and are
+  not copied into support reports. All L7 feature groups remain default-off and
+  their absence must not be read as a connection failure.
 - `CARLIFE_SELF_TEST_DIAGNOSTICS` retains the current or last standalone source
   self-test snapshot in this process: entry request result and route (`ATTACHED`,
   `CARWITH_ENTRY`, `LEGACY_ROOT_SERVICE`, `CARWITH_SETTINGS`, or `NONE`), whether it began in

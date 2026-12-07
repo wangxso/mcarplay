@@ -112,7 +112,6 @@ import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ScreenLockMonitor
 import com.mcarplay.app.service.ScreenPowerController
 import com.mcarplay.app.service.StreamingWifiLock
-import com.mcarplay.app.service.WifiLowLatencyForce
 import com.mcarplay.app.session.Attempt
 import com.mcarplay.app.session.AttemptClientPort
 import com.mcarplay.app.session.AttemptEventCarLife
@@ -592,6 +591,8 @@ object SessionController {
     @Volatile
     private var bluetoothServer: Iap2BluetoothServer? = null
     private var bluetoothClient: Iap2BluetoothClient? = null
+
+    @Volatile
     private var bleCarPlayDiscovery: BleCarPlayDiscovery? = null
     private var ctrlAdvertiser: CarPlayCtrlAdvertiser? = null
 
@@ -2103,6 +2104,16 @@ object SessionController {
         )
         if (cancelled != null) {
             appendLog("AUTO: 上车自动连接已关闭——取消待执行的自动启动")
+        }
+    }
+
+    /** L7 设置恢复默认时同步撤销当前进程内仍生效的可逆增强。 */
+    fun onBtEnhancementsReset() {
+        val context = appContext ?: return
+        bleCarPlayDiscovery?.stop()
+        BtRootEnhancements.requestBleScanRestore(context, ::appendLog)
+        Bg.run("bt-l7-reset-restore") {
+            BtProfilePolicySuppressor.restore(context, ::appendLog)
         }
     }
 
@@ -5458,9 +5469,6 @@ object SessionController {
         bleCarPlayDiscovery?.stop()
         if (BtEnhancementPrefs.btWifiCoexGuard(context)) {
             BtCoexGuard.onStreamingStarted(context, ::appendLog)
-        }
-        if (BtEnhancementPrefs.shizukuCoexWifiBoost(context)) {
-            WifiLowLatencyForce.enable(context)
         }
         if (BtEnhancementPrefs.rootBleScanThrottle(context)) {
             BtRootEnhancements.requestBleScanSuppression(context, ::appendLog)

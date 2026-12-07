@@ -2,9 +2,11 @@ package com.mcarplay.app.bt
 
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.content.pm.PackageManager
 import com.mcarplay.app.shizuku.CarInputClient
 import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.util.Bg
+import rikka.shizuku.Shizuku
 import java.util.Locale
 
 /**
@@ -28,6 +30,7 @@ object BtProfilePolicySuppressor {
     private const val ERR_PERMISSION_DENIED = -2
 
     private val policyLock = Any()
+    private var crashRestoreListenersAdded = false
 
     enum class Tier {
         NONE,
@@ -255,10 +258,41 @@ object BtProfilePolicySuppressor {
         context: Context,
         log: (String) -> Unit,
     ) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (prefs.getString(KEY_ADDRESS, null).isNullOrBlank()) return
+        val app = context.applicationContext
         Bg.run("bt-policy-crash-restore") {
-            restore(context, log)
+            if (readRestoreMarker(app) == null) return@run
+            addCrashRestoreListeners(app, log)
+            restore(app, log)
+        }
+    }
+
+    @Synchronized
+    private fun addCrashRestoreListeners(
+        app: Context,
+        log: (String) -> Unit,
+    ) {
+        if (crashRestoreListenersAdded) return
+        crashRestoreListenersAdded = true
+        runCatching {
+            Shizuku.addBinderReceivedListener {
+                retryCrashRestore(app, log)
+            }
+        }
+        runCatching {
+            Shizuku.addRequestPermissionResultListener { _, result ->
+                if (result == PackageManager.PERMISSION_GRANTED) {
+                    retryCrashRestore(app, log)
+                }
+            }
+        }
+    }
+
+    private fun retryCrashRestore(
+        app: Context,
+        log: (String) -> Unit,
+    ) {
+        Bg.run("bt-policy-ready-restore") {
+            if (readRestoreMarker(app) != null) restore(app, log)
         }
     }
 

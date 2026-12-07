@@ -204,8 +204,6 @@ object BtRootEnhancements {
         context: Context,
         log: (String) -> Unit,
     ) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_BLE_SCAN_DIRTY, false)) return
         requestBleScanRestore(context, log)
     }
 

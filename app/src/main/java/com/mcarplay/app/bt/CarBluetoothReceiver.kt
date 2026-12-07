@@ -103,15 +103,6 @@ class CarBluetoothReceiver : BroadcastReceiver() {
                     )
                     return
                 }
-                if (BtEnhancementPrefs.unifiedStormDenyList(app)) {
-                    BtStormGuard.isBlocked(address, BtConnectionDenyList.Direction.INBOUND)?.let { block ->
-                        DebugFileLog.append(
-                            app,
-                            "AUTO: L7 风暴保护冷却中（${block.failuresInWindow} 次失败，剩余 ${block.remainingSeconds} 秒）——暂缓自动拉起",
-                        )
-                        return
-                    }
-                }
                 DebugFileLog.append(app, "AUTO: 车机蓝牙已连上 ${name ?: "?"}（$address）——自动拉起会话")
                 val request = AutoConnectRequests.onAclConnected(address, SystemClock.elapsedRealtime())
                 if (request == null) {

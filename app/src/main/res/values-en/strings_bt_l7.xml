@@ -48,7 +48,7 @@
     <string name="bt_l7_cleared_learned">Local L7 head-unit behavior memory cleared</string>
 
     <string name="bt_l7_storm_title">Unified storm protection (Denylist)</string>
-    <string name="bt_l7_storm_desc">Tracks rapid pre-endpoint failures in a sliding window per address/direction with exponential cooldown; manual connect clears immediately.</string>
+    <string name="bt_l7_storm_desc">Tracks rapid outbound dial failures in a sliding window per address with exponential cooldown; manual connect clears immediately.</string>
     <string name="bt_l7_storm_clear_row">%1$d peer(s) currently in storm cooldown</string>
     <string name="bt_l7_storm_clear_btn">Clear cooldown</string>
     <string name="bt_l7_storm_cleared">All L7 Bluetooth storm cooldowns cleared</string>
@@ -69,16 +69,13 @@
     <!-- Tier 2: Shizuku -->
     <string name="bt_l7_tier2_badge">Tier 2 · Shizuku</string>
     <string name="bt_l7_tier2_title">Shizuku Enhanced Tier (No Root)</string>
-    <string name="bt_l7_tier2_desc">Uses the shell UserService to suppress HFP/A2DP auto-reconnect and boost Wi-Fi coexistence; auto-restores on disconnect or restart.</string>
+    <string name="bt_l7_tier2_desc">Uses the shell UserService to temporarily suppress HFP/A2DP auto-reconnect; auto-restores on disconnect or restart.</string>
     <string name="bt_l7_shizuku_banner">Shizuku is not ready: toggles are saved, but activation requires starting and authorizing Shizuku.</string>
     <string name="bt_l7_shizuku_action_auth">Authorize</string>
     <string name="bt_l7_shizuku_action_open">Open Shizuku</string>
 
     <string name="bt_l7_shizuku_policy_title">Suppress HFP / A2DP auto-reconnect in session</string>
     <string name="bt_l7_shizuku_policy_desc">Temporarily sets profile connection policy to FORBIDDEN for head units requiring profile disconnect, restoring on exit; falls back cleanly if ROM denies privilege.</string>
-
-    <string name="bt_l7_shizuku_coex_title">Android 14+ low-latency coexistence boost</string>
-    <string name="bt_l7_shizuku_coex_desc">Pairs Shizuku Wi-Fi low-latency forcing with streaming coexistence priority on Android 14+.</string>
 
     <!-- Tier 3: Root -->
     <string name="bt_l7_tier3_badge">Tier 3 · Root Experimental</string>
@@ -87,7 +84,7 @@
     <string name="bt_l7_root_banner">Root (su) was not detected. If your device is rooted and newly granted, tap the Root chip above to re-probe.</string>
 
     <string name="bt_l7_root_policy_title">Root HFP / A2DP policy suppression fallback</string>
-    <string name="bt_l7_root_policy_desc">Falls back to su bluetooth_manager policy commands if Shizuku lacks BLUETOOTH_PRIVILEGED, restoring on disconnect.</string>
+    <string name="bt_l7_root_policy_desc">Falls back to su bluetooth_manager policy commands if Shizuku lacks BLUETOOTH_PRIVILEGED. Cleanup can restore only the system allowed policy (100), not an arbitrary previous value.</string>
 
     <string name="bt_l7_root_ble_title">Pause always-on background BLE scan while streaming</string>
     <string name="bt_l7_root_ble_desc">Saves global ble_scan_always_enabled and temporarily sets it to 0 while streaming, restoring automatically on disconnect or restart.</string>

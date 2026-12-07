@@ -15,6 +15,8 @@
 
     <string name="cd_step_minus">减小</string>
     <string name="cd_step_plus">增大</string>
+    <string name="car_step_minus_glyph" translatable="false">−</string>
+    <string name="car_step_plus_glyph" translatable="false">+</string>
     <string name="car_scale_percent">%1$d%%</string>
 
     <!-- 蓝牙连接增强（L7）入口与子页面 -->
@@ -48,7 +50,7 @@
     <string name="bt_l7_cleared_learned">已清空本地 L7 车机行为记忆</string>
 
     <string name="bt_l7_storm_title">统一连接风暴保护（Denylist）</string>
-    <string name="bt_l7_storm_desc">按地址和方向记录快速失败滑动窗口，触发后指数退避冷却，防止车机反复弹连接失败；手动点连接立即重置。</string>
+    <string name="bt_l7_storm_desc">按地址记录主动拨号快速失败的滑动窗口，触发后指数退避冷却，防止车机反复弹连接失败；手动点连接立即重置。</string>
     <string name="bt_l7_storm_clear_row">当前有 %1$d 台设备处于风暴冷却中</string>
     <string name="bt_l7_storm_clear_btn">立即解除</string>
     <string name="bt_l7_storm_cleared">已解除全部 L7 蓝牙冷却限制</string>
@@ -69,16 +71,13 @@
     <!-- 等级 2：Shizuku 层 -->
     <string name="bt_l7_tier2_badge">等级 2 · Shizuku</string>
     <string name="bt_l7_tier2_title">Shizuku 增强层（免 Root）</string>
-    <string name="bt_l7_tier2_desc">借助常驻 shell 进程介入系统蓝牙策略与高版本 Wi-Fi 低延迟共存；会话结束或异常重启后自动还原。</string>
+    <string name="bt_l7_tier2_desc">借助常驻 shell 进程临时介入系统蓝牙连接策略；会话结束或异常重启后自动还原。</string>
     <string name="bt_l7_shizuku_banner">Shizuku 当前未就绪：开关状态仍可保存，但实际介入需先启动并授权 Shizuku。</string>
     <string name="bt_l7_shizuku_action_auth">请求授权</string>
     <string name="bt_l7_shizuku_action_open">打开 Shizuku</string>
 
     <string name="bt_l7_shizuku_policy_title">会话期抑制 HFP / A2DP 自动回连</string>
     <string name="bt_l7_shizuku_policy_desc">针对断蓝牙前需抑制系统自动抢占的车机，临时设置连接策略为禁止并在断开后自动恢复；若 ROM 拒绝则回退普通断开或 Root 兜底。</string>
-
-    <string name="bt_l7_shizuku_coex_title">Android 14+ 低延迟共存联动</string>
-    <string name="bt_l7_shizuku_coex_desc">推流期配合系统 Wi-Fi 低延迟强制策略，提升 Wi-Fi 在芯片蓝牙共存仲裁中的优先级。</string>
 
     <!-- 等级 3：Root 层 -->
     <string name="bt_l7_tier3_badge">等级 3 · Root 实验</string>
@@ -87,7 +86,7 @@
     <string name="bt_l7_root_banner">未检测到 Root（su 不可用）。如果你确认设备已 Root 并授权，可点击上方「Root · 未检测到」重新探测。</string>
 
     <string name="bt_l7_root_policy_title">Root 级 HFP / A2DP 策略抑制兜底</string>
-    <string name="bt_l7_root_policy_desc">当 Shizuku 缺少系统蓝牙特权时，尝试通过 su 调用系统蓝牙策略命令临时抑制 HFP/A2DP 回连，并在结束时还原。</string>
+    <string name="bt_l7_root_policy_desc">当 Shizuku 缺少系统蓝牙特权时，尝试通过 su 调用系统蓝牙策略命令临时抑制 HFP/A2DP 回连；结束时只能恢复为系统允许策略（100），不能推断任意历史策略值。</string>
 
     <string name="bt_l7_root_ble_title">推流期临时关闭系统后台 BLE 扫描</string>
     <string name="bt_l7_root_ble_desc">记录全局 ble_scan_always_enabled 原值后在推流期临时置 0，断开或重启立即恢复原值，减少 2.4GHz 干扰。</string>
