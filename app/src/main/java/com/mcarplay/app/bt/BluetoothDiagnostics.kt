@@ -15,6 +15,7 @@ class BluetoothDiagnostics(
     ) {
         IAP2("00000000-deca-fade-deca-deafdecacafe"),
         CARPLAY("2d8d2466-e14d-451c-88bc-7301abea291a"),
+        WIRELESS_IAP("02030302-1d19-415f-86f2-22a2106a0a77"),
     }
 
     enum class SdpOutcome { COMPLETE, TIMEOUT, NOT_STARTED, ERROR, CANCELLED }
@@ -125,7 +126,11 @@ class BluetoothDiagnostics(
         elapsedMs: Long,
         error: Throwable? = null,
     ) = update(epoch) {
-        if (service == Service.IAP2) iap2Registered = error == null else carPlayRegistered = error == null
+        when (service) {
+            Service.IAP2 -> iap2Registered = error == null
+            Service.CARPLAY -> carPlayRegistered = error == null
+            Service.WIRELESS_IAP -> Unit
+        }
         emit(
             "SDP_REGISTER",
             "service=$service uuid=${service.uuid} elapsedMs=${elapsedMs.coerceAtLeast(0)} " +
@@ -141,7 +146,11 @@ class BluetoothDiagnostics(
         listening: Boolean,
         error: Throwable? = null,
     ) = update(epoch) {
-        if (service == Service.IAP2) iap2Listening = listening else carPlayListening = listening
+        when (service) {
+            Service.IAP2 -> iap2Listening = listening
+            Service.CARPLAY -> carPlayListening = listening
+            Service.WIRELESS_IAP -> Unit
+        }
         emit("LISTENER", "service=$service listening=$listening" + (error?.let { " ${BluetoothFailure.describe(it)}" } ?: ""))
         error?.let { DiagnosticExportPolicy.exception("BT_LISTENER_$service", it) }
     }
