@@ -132,6 +132,34 @@ class MfiLengthMemoryTest {
         }
     }
 
+    /**
+     * 严格只认 32B 的接收端（DiPlay/Carlinkit AuthV3）：错误长度会直接断链，记忆只能把它们记成静默。
+     * 三轮都静默后轮换会先付一次 20B 的失败连接，但必须在一个轮次内回到 32B；明确拒绝的长度不应再参与轮换。
+     */
+    @Test
+    fun strict32ReceiverAllSilentRotationIsBoundedAndStopsAfterExplicitRejection() {
+        val receiver = "strict-32b-receiver"
+        val values = mutableMapOf<String, Any>()
+        val context = preferenceContext(values)
+        baselineTestBench.forEach { MfiLengthMemory.recordSilent(context, receiver, it) }
+
+        val firstAttempts =
+            List(4) {
+                MfiLengthMemory.beginAttempts(preferenceContext(values), receiver, baselineTestBench).second.first()
+            }
+        assertEquals(listOf(20, 16, 32, 20), firstAttempts)
+
+        MfiLengthMemory.recordRejected(context, receiver, 20)
+        MfiLengthMemory.recordRejected(context, receiver, 16)
+        repeat(2) {
+            assertEquals(
+                "明确拒绝其他长度后，32B 必须保持在首位",
+                32,
+                MfiLengthMemory.beginAttempts(preferenceContext(values), receiver, baselineTestBench).second.first(),
+            )
+        }
+    }
+
     @Test
     fun allSilentRotationSkipsRejectedLengthsAndResetsAfterSuccess() {
         val receiver = "silent-rotation-rejected"

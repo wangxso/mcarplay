@@ -252,12 +252,15 @@ internal class AttemptMediaStartup {
                 physicalLayoutFallback = physicalLayoutFallback,
             )
         val layout = setup.carWithLayout
-        if (layout?.kind == CarWithVideoNegotiation.Layout.Kind.CANDIDATE && negotiation.exactVehicleGeometry) {
+        if (!useDashboard &&
+            layout?.kind == CarWithVideoNegotiation.Layout.Kind.CANDIDATE &&
+            negotiation.exactVehicleGeometry
+        ) {
             port.appendLog(
                 "DISPLAY: 物理比例布局候选 ${layout.size.first}x${layout.size.second}" +
                     "（仅诊断，AirPlay 目标 ${builtPlan.width}x${builtPlan.height}）",
             )
-        } else if (negotiation.baseline != null) {
+        } else if (!useDashboard && negotiation.baseline != null) {
             port.appendLog("DISPLAY: 物理比例布局已启用 ${negotiation.width}x${negotiation.height}")
         }
         port.recordScreenGeometry(builtPlan)
