@@ -776,11 +776,21 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ) {
         if (isCancelled()) return
         val phoneMode = preferredInternetNetwork() == CarWifiInternetPreference.PHONE
+        val liveSsidMatch = if (phoneMode) liveWifiSsid() == wifi.ssid else false
+        val systemWifiState =
+            if (phoneMode && !liveSsidMatch) {
+                wifiConnector?.systemActiveWifiState(wifi.ssid)
+            } else {
+                null
+            }
         val systemOnTarget =
-            phoneMode &&
-                (liveWifiSsid() == wifi.ssid || wifiConnector?.systemActiveWifiState(wifi.ssid) == CarWifiLink.SystemWifiState.TARGET)
+            phoneMode && (liveSsidMatch || systemWifiState == CarWifiLink.SystemWifiState.TARGET)
         if (isCancelled()) return
-        if (systemOnTarget) appendLog("NETWORK: phone-private-join-failed systemOnCar=true")
+        if (systemOnTarget) {
+            appendLog("NETWORK: phone-private-join-failed systemOnCar=true")
+        } else if (phoneMode && systemWifiState == CarWifiLink.SystemWifiState.UNKNOWN) {
+            appendLog("NETWORK: phone-private-join-failed systemOnCar=unknown systemWifiPresent=true")
+        }
         val choice =
             askWifiJoinChoice(
                 CarWifiDialogPrompt(
