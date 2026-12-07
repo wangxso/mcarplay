@@ -71,6 +71,8 @@ internal interface AttemptMediaStartupPort {
         useDashboard: Boolean,
     )
 
+    fun suspendScreen(): Boolean
+
     fun startDashboardVideo(
         attempt: Attempt,
         client: AirPlayClient,
@@ -288,15 +290,28 @@ internal class AttemptMediaStartup {
                 )
             }
         }
-        port.installScreenRecovery(
-            plan = builtPlan.plan,
-            client = client,
-            carLife = { carLife },
-            sessionKey = sessionKey,
-            displayUuid = setup.displayUuid,
-            rebuildOnResourceReturn = rebuildScreenOnReturn,
-            useDashboard = useDashboard,
-        )
+
+        fun installScreenRecovery() {
+            port.installScreenRecovery(
+                plan = builtPlan.plan,
+                client = client,
+                carLife = { carLife },
+                sessionKey = sessionKey,
+                displayUuid = setup.displayUuid,
+                rebuildOnResourceReturn = rebuildScreenOnReturn,
+                useDashboard = useDashboard,
+            )
+        }
+
+        fun suspendScreenRelinquishedDuringStartup() {
+            if (rebuildScreenOnReturn &&
+                client.modes.screenNeedsRebuild &&
+                !client.modes.phoneOwnsScreen &&
+                port.suspendScreen()
+            ) {
+                port.appendLog("SCREEN: 媒体启动期间主屏已让出——等待归还后重建")
+            }
+        }
 
         val videoW = builtPlan.width
         val videoH = builtPlan.height
@@ -304,6 +319,8 @@ internal class AttemptMediaStartup {
             if (!port.startDashboardVideo(attempt, client, sessionVideoSender, videoW, videoH)) {
                 return false
             }
+            installScreenRecovery()
+            suspendScreenRelinquishedDuringStartup()
         } else {
             port.markCarWithStage()
             if (setup.experimentalPanelGeometry != null) {
@@ -333,7 +350,11 @@ internal class AttemptMediaStartup {
             carLife = createdCarLife
             val claimed = port.claimCarLife(createdCarLife)
             val videoStarted = claimed && sessionVideoSender.start {}
-            if (videoStarted) port.onCarWithVideoStarted(sessionVideoSender, createdCarLife)
+            if (videoStarted) {
+                installScreenRecovery()
+                port.onCarWithVideoStarted(sessionVideoSender, createdCarLife)
+                suspendScreenRelinquishedDuringStartup()
+            }
             val carLifeStarted = videoStarted && port.startCarLife(createdCarLife)
             port.appendLog(
                 "MODE: CarWith ${if (carLifeStarted) "已请求连接，等待真实视频" else "连接请求失败"} " +

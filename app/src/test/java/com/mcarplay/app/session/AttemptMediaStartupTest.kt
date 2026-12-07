@@ -10,6 +10,8 @@ import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.compat.ScreenReturnStrategy
+import com.mcarplay.app.compat.VehiclePreset
+import com.mcarplay.app.compat.VehiclePresetRuntime
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
@@ -150,9 +152,9 @@ class AttemptMediaStartupTest {
                     "createScreenSender",
                     "DATA_PORT_ACCEPTED",
                     "SETUP_TUNNEL",
-                    "installScreenRecovery",
                     "markCarWithStage",
                     "claimCarLife",
+                    "installScreenRecovery",
                     "onCarWithVideoStarted",
                     "startCarLife",
                     "startInitialAudio",
@@ -570,6 +572,95 @@ class AttemptMediaStartupTest {
         }
     }
 
+    @Test
+    fun startSuspendsRelinquishedScreenAfterSenderStartsAndKeepsCarWithAlive() {
+        val previousPreset = VehiclePresetRuntime.current
+        VehiclePresetRuntime.current = VehiclePreset.MERCEDES_MB_E
+        val peer = AirPlayRecordLifecycleTest.Peer()
+        val videoServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val acceptedSockets = mutableListOf<java.net.Socket>()
+        val client = connectedClient(peer.port)
+        val executor = Executors.newCachedThreadPool()
+        val senders = mutableListOf<VideoSender>()
+        val events = mutableListOf<String>()
+
+        try {
+            assertTrue(client.receiverCompatibility().rebuildScreenOnResourceReturn)
+            peer.reply = { request ->
+                if (request.method == "SETUP" && request.path == "/") {
+                    request.respond(
+                        200,
+                        BinaryPlist.encode(
+                            mapOf(
+                                "streams" to
+                                    listOf(
+                                        mapOf("type" to 110L, "dataPort" to videoServer.localPort.toLong()),
+                                    ),
+                            ),
+                        ),
+                    )
+                } else {
+                    request.respond(200)
+                }
+            }
+            executor.execute {
+                while (!videoServer.isClosed) {
+                    val socket = runCatching { videoServer.accept() }.getOrNull() ?: break
+                    synchronized(acceptedSockets) { acceptedSockets += socket }
+                }
+            }
+            val port =
+                FakeStartupPort(
+                    events = events,
+                    context = context,
+                    screenPolicyOverride = client.receiverCompatibility(),
+                    onNewScreenSender = { senders += it },
+                )
+
+            val started =
+                executor
+                    .submit(
+                        Callable {
+                            client.reconnect() &&
+                                run {
+                                    client.modes.onChangeModes(
+                                        mapOf(
+                                            "resources" to
+                                                listOf(
+                                                    mapOf(
+                                                        "resourceID" to 1L,
+                                                        "transferType" to 1L,
+                                                        "transferPriority" to 500L,
+                                                        "takeConstraint" to 500L,
+                                                    ),
+                                                ),
+                                        ),
+                                    )
+                                    AttemptMediaStartup().start(
+                                        Attempt(input(), RealAttemptScope("startup-relinquished", observation)),
+                                        PreparedAttempt(client, setup(), ByteArray(32)),
+                                        port,
+                                    )
+                                }
+                        },
+                    ).get(5, TimeUnit.SECONDS)
+
+            assertTrue(started)
+            assertEquals(1, port.suspendCalls)
+            assertTrue(events.indexOf("installScreenRecovery") in 0 until events.indexOf("suspendScreen"))
+            assertTrue(events.indexOf("suspendScreen") < events.indexOf("startCarLife"))
+            assertTrue(port.logs.any { it.contains("SCREEN: 媒体启动期间主屏已让出——等待归还后重建") })
+        } finally {
+            senders.forEach { it.stop() }
+            client.close()
+            synchronized(acceptedSockets) { acceptedSockets.forEach { runCatching { it.close() } } }
+            videoServer.close()
+            peer.close()
+            executor.shutdownNow()
+            VehiclePresetRuntime.current = previousPreset
+        }
+    }
+
     private fun connectedClient(
         port: Int,
         onLog: (String) -> Unit = {},
@@ -646,6 +737,8 @@ class AttemptMediaStartupTest {
         val logs = mutableListOf<String>()
         var builtScreenPolicy: ReceiverCompatibility.Policy? = null
         var installedRebuildOnResourceReturn: Boolean? = null
+        var suspendCalls = 0
+        var suspendResult = true
 
         override fun isCurrentClient(client: AirPlayClient): Boolean = currentClient(client)
 
@@ -769,6 +862,12 @@ class AttemptMediaStartupTest {
         ) {
             events += "installScreenRecovery"
             installedRebuildOnResourceReturn = rebuildOnResourceReturn
+        }
+
+        override fun suspendScreen(): Boolean {
+            events += "suspendScreen"
+            suspendCalls++
+            return suspendResult
         }
 
         override fun startDashboardVideo(

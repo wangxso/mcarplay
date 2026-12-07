@@ -5096,6 +5096,8 @@ object SessionController {
                                         )
                                     }
 
+                                    override fun suspendScreen(): Boolean = streamPipeline.suspendScreenOrNull()?.invoke() == true
+
                                     override fun startDashboardVideo(
                                         attempt: Attempt,
                                         client: AirPlayClient,
