@@ -4516,7 +4516,16 @@ object SessionController {
         retakeScreen: Boolean = false,
         rebuildStream: Boolean = false,
         takeBackRetried: Boolean = false,
-    ) = screenOwnership.enqueueModesAssert(client, reason, requestKeyFrame, retakeScreen, rebuildStream, takeBackRetried)
+        modesAlreadyReported: Boolean = false,
+    ) = screenOwnership.enqueueModesAssert(
+        client,
+        reason,
+        requestKeyFrame,
+        retakeScreen,
+        rebuildStream,
+        takeBackRetried,
+        modesAlreadyReported,
+    )
 
     /** 当前推流会话的诊断轮次（邀请重连时在时间线上收口本轮）。 */
     @Volatile
@@ -5725,6 +5734,14 @@ object SessionController {
                                             appendLog = ::appendLog,
                                             routeCarMediaKey = ::routeCarMediaKey,
                                             routeCarNavigationKey = ::routeCarNavigationKey,
+                                            onModesReplied = { reason ->
+                                                this@SessionController.enqueueModesAssert(
+                                                    client,
+                                                    reason,
+                                                    requestKeyFrame = false,
+                                                    modesAlreadyReported = true,
+                                                )
+                                            },
                                             hidCalibration = { frame -> handleHidCalibrationFrame(client, frame) },
                                             enqueueModesAssert = { reason, requestKeyFrame, retakeScreen, rebuildStream ->
                                                 this@SessionController.enqueueModesAssert(

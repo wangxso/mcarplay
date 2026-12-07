@@ -215,4 +215,234 @@ class RtspFramerTest {
             }
         }
     }
+
+    @Test
+    fun encryptedEventChangeModesReturnsStateOnTheOriginalCseq() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val client =
+                AirPlayClient(
+                    Iap2SenderSession.CarPlayEndpoint(
+                        ssid = "test",
+                        passphrase = "",
+                        channel = 0,
+                        securityType = 0,
+                        airPlayPort = server.localPort,
+                        deviceIdentifier = null,
+                        publicKey = null,
+                        sourceVersion = null,
+                        ipAddresses = listOf("127.0.0.1"),
+                    ),
+                    log = {},
+                )
+            val sessionKey = ByteArray(32) { it.toByte() }
+            val salt = "Events-Salt".toByteArray()
+            val cipher =
+                ControlCipher(
+                    readKey = AirPlayCrypto.hkdfSha512(sessionKey, salt, "Events-Read-Encryption-Key".toByteArray()),
+                    writeKey = AirPlayCrypto.hkdfSha512(sessionKey, salt, "Events-Write-Encryption-Key".toByteArray()),
+                )
+            try {
+                client.connectEventChannel(
+                    sessionKey = sessionKey,
+                    setup =
+                        AirPlayClient.SetupInfo(
+                            eventPort = server.localPort,
+                            timingPort = 0,
+                            keepAlivePort = null,
+                            enabledFeatures = emptyList(),
+                            displayWidth = 1280,
+                            displayHeight = 720,
+                            displayUuid = null,
+                            maxFps = 30,
+                            displayFromInfo = false,
+                        ),
+                ) { command ->
+                    if (command["type"] == "changeModes") {
+                        val state = client.modes.applyChangeAndSnapshot(command["params"] as Map<*, *>)
+                        AirPlayClient.EventReply(mapOf("status" to 0L, "params" to state))
+                    } else {
+                        null
+                    }
+                }
+
+                server.soTimeout = 3_000
+                server.accept().use { peer ->
+                    peer.soTimeout = 3_000
+                    val requests =
+                        listOf(
+                            42 to
+                                mapOf(
+                                    "type" to "changeModes",
+                                    "params" to
+                                        mapOf(
+                                            "resources" to
+                                                listOf(
+                                                    mapOf(
+                                                        "resourceID" to 1L,
+                                                        "transferType" to 1L,
+                                                        "transferPriority" to 500L,
+                                                    ),
+                                                ),
+                                        ),
+                                ),
+                            43 to mapOf("type" to "ping"),
+                        )
+                    val output = peer.getOutputStream()
+                    requests.forEach { (cseq, request) ->
+                        val body = BinaryPlist.encode(request)
+                        val head = "POST /command RTSP/1.0\r\nCSeq: $cseq\r\nContent-Length: ${body.size}\r\n\r\n"
+                        output.write(cipher.encrypt(head.toByteArray(Charsets.US_ASCII) + body))
+                    }
+                    output.flush()
+
+                    val replies = mutableListOf<RtspFramer.Message>()
+                    val framer = RtspFramer()
+                    val input = peer.getInputStream()
+                    val buffer = ByteArray(4096)
+                    var pending = ByteArray(0)
+                    while (replies.size < requests.size) {
+                        val size = input.read(buffer)
+                        assertTrue(size > 0)
+                        val decrypted = cipher.decrypt(pending + buffer.copyOf(size))
+                        pending = decrypted.rest
+                        replies += framer.offer(decrypted.data)
+                    }
+
+                    val (changed, ping) = replies
+                    assertEquals(2, replies.size)
+                    assertEquals("RTSP/1.0 200 OK", changed.firstLine)
+                    assertTrue(changed.head.lineSequence().any { it == "CSeq: 42" })
+                    assertTrue(changed.head.lineSequence().any { it == "Content-Type: application/x-apple-binary-plist" })
+                    val reply = BinaryPlist.parse(changed.body) as Map<*, *>
+                    assertEquals(0L, reply["status"])
+                    assertEquals(client.modes.statePayload(), reply["params"])
+                    assertFalse(client.modes.phoneOwnsScreen)
+                    assertEquals("RTSP/1.0 200 OK", ping.firstLine)
+                    assertTrue(ping.head.lineSequence().any { it == "CSeq: 43" })
+                    assertTrue(ping.body.isEmpty())
+                }
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun encryptedEventChannelEchoesHttpProtocolWithoutCseqAndLogsHeaderNames() {
+        val secret = ByteArray(32) { (it + 7).toByte() }
+        val salt = "Events-Salt".toByteArray()
+        val peerCipher =
+            ControlCipher(
+                readKey = AirPlayCrypto.hkdfSha512(secret, salt, "Events-Read-Encryption-Key".toByteArray()),
+                writeKey = AirPlayCrypto.hkdfSha512(secret, salt, "Events-Write-Encryption-Key".toByteArray()),
+            )
+
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val logs = mutableListOf<String>()
+            val client =
+                AirPlayClient(
+                    Iap2SenderSession.CarPlayEndpoint(
+                        ssid = "test",
+                        passphrase = "",
+                        channel = 0,
+                        securityType = 0,
+                        airPlayPort = server.localPort,
+                        deviceIdentifier = null,
+                        publicKey = null,
+                        sourceVersion = null,
+                        ipAddresses = listOf("127.0.0.1"),
+                    ),
+                    log = { logs += it },
+                )
+            try {
+                client.connectEventChannel(
+                    sessionKey = secret,
+                    setup =
+                        AirPlayClient.SetupInfo(
+                            eventPort = server.localPort,
+                            timingPort = 0,
+                            keepAlivePort = null,
+                            enabledFeatures = emptyList(),
+                            displayWidth = 1280,
+                            displayHeight = 720,
+                            displayUuid = null,
+                            maxFps = 30,
+                            displayFromInfo = false,
+                        ),
+                ) { command ->
+                    if (command["type"] == "changeModes") {
+                        val state = client.modes.applyChangeAndSnapshot(command["params"] as Map<*, *>)
+                        AirPlayClient.EventReply(mapOf("status" to 0L, "params" to state))
+                    } else {
+                        null
+                    }
+                }
+
+                server.soTimeout = 3_000
+                server.accept().use { peer ->
+                    peer.soTimeout = 3_000
+                    val changeBody =
+                        BinaryPlist.encode(
+                            mapOf(
+                                "type" to "changeModes",
+                                "params" to
+                                    mapOf(
+                                        "resources" to
+                                            listOf(
+                                                mapOf(
+                                                    "resourceID" to 1L,
+                                                    "transferType" to 1L,
+                                                    "transferPriority" to 500L,
+                                                ),
+                                            ),
+                                    ),
+                            ),
+                        )
+                    val changeHead =
+                        "POST /command HTTP/1.1\r\n" +
+                            "Content-Type: application/x-apple-binary-plist\r\n" +
+                            "Content-Length: ${changeBody.size}\r\n\r\n"
+                    val iapBody = BinaryPlist.encode(mapOf("type" to "iAPSendMessage", "params" to mapOf("data" to byteArrayOf(1, 2))))
+                    val iapHead =
+                        "POST /command HTTP/1.1\r\n" +
+                            "Content-Type: application/x-apple-binary-plist\r\n" +
+                            "Content-Length: ${iapBody.size}\r\n\r\n"
+                    val output = peer.getOutputStream()
+                    output.write(peerCipher.encrypt(changeHead.toByteArray(Charsets.US_ASCII) + changeBody))
+                    output.write(peerCipher.encrypt(iapHead.toByteArray(Charsets.US_ASCII) + iapBody))
+                    output.flush()
+
+                    val replies = mutableListOf<RtspFramer.Message>()
+                    val framer = RtspFramer()
+                    val input = peer.getInputStream()
+                    val buffer = ByteArray(4096)
+                    var pending = ByteArray(0)
+                    while (replies.size < 2) {
+                        val size = input.read(buffer)
+                        assertTrue(size > 0)
+                        val decrypted = peerCipher.decrypt(pending + buffer.copyOf(size))
+                        pending = decrypted.rest
+                        replies += framer.offer(decrypted.data)
+                    }
+
+                    val (changed, iap) = replies
+                    assertEquals("HTTP/1.1 200 OK", changed.firstLine)
+                    assertFalse(changed.head.contains("CSeq", ignoreCase = true))
+                    val reply = BinaryPlist.parse(changed.body) as Map<*, *>
+                    assertEquals(0L, reply["status"])
+                    assertEquals("HTTP/1.1 200 OK", iap.firstLine)
+                    assertTrue(iap.body.isEmpty())
+                    assertTrue(
+                        logs.any {
+                            it.contains("EVENT: changeModes 原请求回复 proto=HTTP/1.1 CSeq=none") &&
+                                it.contains("headers=[Content-Type, Content-Length]") &&
+                                it.contains("status=0 sent=true")
+                        },
+                    )
+                }
+            } finally {
+                client.close()
+            }
+        }
+    }
 }

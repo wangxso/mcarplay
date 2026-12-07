@@ -452,4 +452,164 @@ class ModeArbiterTest {
         assertTrue(retake.rebuildStream)
         assertTrue(arbiter.phoneOwnsScreen)
     }
+
+    @Test
+    fun midSessionLowPriorityTakeCannotStealPhone500Screen() {
+        val arbiter = ModeArbiter()
+        assertTrue(arbiter.phoneOwnsScreen)
+
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(1, 1, 100, 100))))
+
+        assertTrue("100 < 500 holding constraint must keep screen with phone", arbiter.phoneOwnsScreen)
+        assertFalse(arbiter.screenNeedsRebuild)
+        assertEquals(1L, entities(arbiter)[1L])
+    }
+
+    @Test
+    fun stackedBorrowMatchesBorrowIdAndRestoresEarlierBorrowOnUnborrow() {
+        val arbiter = ModeArbiter()
+        arbiter.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 3L,
+                            "transferPriority" to 500L,
+                            "unborrowConstraint" to 1000L,
+                            "borrowID" to "reverse",
+                        ),
+                    ),
+            ),
+        )
+        assertFalse(arbiter.phoneOwnsScreen)
+        assertTrue(arbiter.describe().contains("主屏=车机借用(约束 1000)"))
+
+        // Same borrower (ACCESSORY) stacks a second borrow on top (holdingConstraint=0 in iOS).
+        arbiter.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 3L,
+                            "transferPriority" to 500L,
+                            "unborrowConstraint" to 500L,
+                            "borrowID" to "prompt",
+                        ),
+                    ),
+            ),
+        )
+        assertTrue(arbiter.describe().contains("主屏=车机借用(约束 500)"))
+
+        // Unborrowing "reverse" by borrowID leaves "prompt" active.
+        arbiter.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 4L,
+                            "borrowID" to "reverse",
+                        ),
+                    ),
+            ),
+        )
+        assertFalse(arbiter.phoneOwnsScreen)
+        assertTrue(arbiter.describe().contains("主屏=车机借用(约束 500)"))
+
+        // Missing borrowID falls back to removing last borrow by requestor.
+        arbiter.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 4L,
+                            "borrowID" to "nonexistent",
+                        ),
+                    ),
+            ),
+        )
+        assertTrue(arbiter.phoneOwnsScreen)
+    }
+
+    @Test
+    fun mainAudioUntakeLowersConstraintWithoutAutoTakingAudio() {
+        val arbiter = ModeArbiter()
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(2, 1, 500, 1000))))
+        assertFalse(arbiter.phoneOwnsAudio)
+
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(2, 2, 0, 0))))
+        assertFalse("MainAudio UNTAKE keeps accessory owner until phone claims", arbiter.phoneOwnsAudio)
+        assertTrue(arbiter.describe().contains("主音频=车机(约束 100)"))
+        assertTrue(arbiter.onAudioStreamStarting().claimed)
+        assertTrue(arbiter.phoneOwnsAudio)
+    }
+
+    @Test
+    fun appStatesTrackAccessoryAndClearWhenMainAudioLeavesAccessory() {
+        val arbiter = ModeArbiter()
+        arbiter.onChangeModes(
+            mapOf(
+                "resources" to listOf(resource(2, 1, 500, 500)),
+                "appStates" to
+                    listOf(
+                        mapOf("appStateID" to 1L, "speechMode" to 1L),
+                        mapOf("appStateID" to 2L, "state" to true),
+                        mapOf("appStateID" to 3L, "state" to true),
+                    ),
+            ),
+        )
+        val duringCarAudio = arbiter.statePayload()["appStates"] as List<*>
+        assertEquals(2L, (duringCarAudio[0] as Map<*, *>)["entity"])
+        assertEquals(2L, (duringCarAudio[1] as Map<*, *>)["entity"])
+        assertEquals(2L, (duringCarAudio[2] as Map<*, *>)["entity"])
+        assertEquals(1L, (duringCarAudio[2] as Map<*, *>)["speechMode"])
+
+        assertTrue(arbiter.onAudioStreamStarting().claimed)
+        val afterPhoneAudio = arbiter.statePayload()["appStates"] as List<*>
+        assertEquals(0L, (afterPhoneAudio[0] as Map<*, *>)["entity"])
+        assertEquals(2L, (afterPhoneAudio[1] as Map<*, *>)["entity"])
+        assertEquals(0L, (afterPhoneAudio[2] as Map<*, *>)["entity"])
+        assertEquals(-1L, (afterPhoneAudio[2] as Map<*, *>)["speechMode"])
+    }
+
+    @Test
+    fun initialConnectionScreenClaimIsSingleShotAndRespectsHighConstraintBorrow() {
+        val arbiter = ModeArbiter()
+        arbiter.applyInitial(mapOf("resources" to listOf(resource(1, 1, 500, 500))))
+        arbiter.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 3L,
+                            "transferPriority" to 500L,
+                            "unborrowConstraint" to 1000L,
+                        ),
+                    ),
+            ),
+        )
+        assertFalse("1000 borrow defers initial claim", arbiter.claimScreenForInitialConnection())
+        assertFalse(arbiter.phoneOwnsScreen)
+
+        arbiter.onChangeModes(mapOf("resources" to listOf(mapOf("resourceID" to 1L, "transferType" to 4L))))
+        assertTrue("Claim succeeds once borrow ends", arbiter.claimScreenForInitialConnection())
+        assertTrue(arbiter.phoneOwnsScreen)
+
+        // Head unit takes screen again with 500: phone accepts and does not ping-pong.
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(1, 1, 500, 500))))
+        assertFalse(arbiter.phoneOwnsScreen)
+        assertFalse("Must never claim a second time", arbiter.claimScreenForInitialConnection())
+        assertFalse(arbiter.phoneOwnsScreen)
+    }
+
+    @Test
+    fun validateChangeModesRejectsUnknownTransferType() {
+        val arbiter = ModeArbiter()
+        assertEquals(-16731L, arbiter.validateChangeModes(mapOf("resources" to listOf(resource(1, 99, 500, 500)))))
+        assertEquals(0L, arbiter.validateChangeModes(mapOf("resources" to listOf(resource(1, 1, 500, 500)))))
+    }
 }
