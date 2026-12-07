@@ -777,10 +777,11 @@ class AirPlayClient(
      * KeepAlive UDP 心跳（对照 catplay KeepAliveClient）：向车机 keepAlivePort 发 4 字节
      * 随机 UDP；协议无应答。**缺失时车机 10s 看门狗拆整轮会话**。
      *
-     * 间隔取 **5s** 而不是 catplay 的 10s：10s 与车机看门狗等长，`Thread.sleep` 的
+     * 间隔取 **2s** 而不是 catplay 的 10s：10s 与车机看门狗等长，`Thread.sleep` 的
      * 毫秒级抖动会让每次心跳都晚到 deadline 之后 1ms（2026-10-19 奥迪 3315 两轮实测：
      * ping #2 距 #1 恰好 10.001s，随后 213~247ms 内整轮被 reset，RECORD 后 10.2s）。
-     * catplay 的 10s 只适用于它自家接收端；对真车必须留出至少一半的余量。
+     * 2s 在 10s 看门狗窗口内提供多次发送机会，也短于旧版 5s，降低 sleep 抖动与单次
+     * UDP 丢包叠加到边界的概率；catplay 的 10s 只适用于它自家接收端。
      */
     fun startKeepAlive(
         host: String,
@@ -2685,9 +2686,10 @@ class AirPlayClient(
 
         /**
          * UDP keepAlive 间隔。catplay 用 10s，但那是它自家接收端的口径；真车（奥迪
-         * MMI 3315）看门狗同为 10s，等长即必输（sleep 抖动让心跳晚 1ms 到）。
+         * MMI 3315）看门狗同为 10s，等长即必输（sleep 抖动让心跳晚 1ms 到）。2s
+         * 在同一个看门狗窗口内留出多次发送机会。
          */
-        private const val KEEPALIVE_INTERVAL_MS = 5_000L
+        private const val KEEPALIVE_INTERVAL_MS = 2_000L
 
         /** 读线程结束/连接关闭时投递给等待者的哨兵状态行（非真实 RTSP 应答）。 */
         private const val RTSP_CLOSED_MARK = "__closed__"
