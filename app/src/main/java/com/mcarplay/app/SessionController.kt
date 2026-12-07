@@ -5287,7 +5287,7 @@ object SessionController {
                                                         canRestart = ::ownsSender,
                                                         onRebound = { rebound ->
                                                             synchronized(receiverNightModeLock) {
-                                                                receiverNightMode?.let(rebound::setNightMode)
+                                                                receiverNightMode?.let { projectionControls.setNightMode(it) }
                                                             }
                                                             onRebound(rebound)
                                                             appendLog(
@@ -5303,7 +5303,12 @@ object SessionController {
                                                     )
                                                     false
                                                 }
-                                            if (!restarted && ownsSender()) onFailure()
+                                            if (!restarted) {
+                                                // newFormalSession 会登记 source 绑定；任何未成功重绑的路径都必须清掉，
+                                                // 包括 runCatching 捕获的异常和提前返回 false。
+                                                streamPipeline.release(replacement)
+                                                if (ownsSender()) onFailure()
+                                            }
                                         }
                                     }
 

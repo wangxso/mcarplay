@@ -411,8 +411,7 @@ internal class StreamPipeline(
         source.attach(
             object : ProjectionOutput {
                 override fun onVideoFrame(frame: ExternalVideoFrame) {
-                    if (formal !== session) return
-                    output?.onVideoFrame(frame)
+                    deliverVideoFrameIfCurrent(session, frame)
                 }
 
                 override fun onAudioEvent(event: SourceAudioEvent) {
@@ -433,6 +432,17 @@ internal class StreamPipeline(
             },
         )
         return session
+    }
+
+    private fun deliverVideoFrameIfCurrent(
+        session: CarLifeSession,
+        frame: ExternalVideoFrame,
+    ) {
+        val out = output ?: return
+        synchronized(out) {
+            if (formal !== session || output !== out || out.sourceEnded) return
+            out.onVideoFrame(frame)
+        }
     }
 
     internal fun handleHudGuidance(
@@ -488,11 +498,7 @@ internal class StreamPipeline(
         session: CarLifeSession,
         unit: CarLifeVideoAccessUnit,
     ) {
-        val out = output ?: return
-        synchronized(out) {
-            if (formal !== session || output !== out || out.sourceEnded) return
-            out.onVideoFrame(unit.toExternalVideoFrame())
-        }
+        deliverVideoFrameIfCurrent(session, unit.toExternalVideoFrame())
     }
 
     internal fun handleEnded(

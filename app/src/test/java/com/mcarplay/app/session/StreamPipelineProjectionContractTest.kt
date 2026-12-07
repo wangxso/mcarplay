@@ -7,10 +7,15 @@ import com.mcarplay.app.audio.AudioSender
 import com.mcarplay.app.audio.CarLifeAudioBridge
 import com.mcarplay.app.carlife.CarLifeChannel
 import com.mcarplay.app.carlife.CarLifeFrame
+import com.mcarplay.app.carlife.CarLifeHudCue
+import com.mcarplay.app.carlife.CarLifeHudSource
+import com.mcarplay.app.carlife.CarLifePayloadCipher
 import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
+import com.mcarplay.app.carlife.CarLifeStateMachine
 import com.mcarplay.app.carlife.CarWithProjectionSource
+import com.mcarplay.app.media.CarLifeHudState
 import com.mcarplay.app.session.StreamPipelineTestSupport.annexB
 import com.mcarplay.app.session.StreamPipelineTestSupport.client
 import com.mcarplay.app.session.StreamPipelineTestSupport.idr
@@ -220,6 +225,30 @@ class StreamPipelineProjectionContractTest {
     }
 
     @Test
+    fun carWithHudGuidanceReachesPublishedStateThroughAdapter() {
+        val session = pipeline.newFormalSession(Application(), enableCarLifeHud = true)
+        assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session))
+        val cipher = CarLifePayloadCipher(ByteArray(16))
+        val hud = hudField(session)
+        assertTrue(hud.beginQuery())
+        assertEquals(true, hud.acceptCapabilities(capability()))
+        setVideoRunning(session, cipher)
+        try {
+            val turn = CarLifeProtocol.pbInt(1, 2) + CarLifeProtocol.pbInt(2, 7) + CarLifeProtocol.pbInt(5, 35)
+            assertTrue(session.handleHudFrame(hudFrame(CarLifeHudSource.NEXT_TURN, cipher.encrypt(turn))))
+
+            assertEquals(
+                "HUD guidance must cross CarWithProjectionSource into the current formal source state",
+                CarLifeHudCue(turn = 7, meters = 35),
+                CarLifeHudState.current,
+            )
+        } finally {
+            session.stop()
+            CarLifeHudState.clear()
+        }
+    }
+
+    @Test
     fun carWithEndedThroughAdapterStopsSenderAndReleasesLease() {
         val session = pipeline.newFormalSession(Application())
         val sender = sender(running = true)
@@ -394,6 +423,49 @@ class StreamPipelineProjectionContractTest {
         }
         return condition()
     }
+
+    private fun hudField(session: CarLifeSession): CarLifeHudSource =
+        CarLifeSession::class.java
+            .getDeclaredField("hudSource")
+            .apply { isAccessible = true }
+            .get(session) as CarLifeHudSource
+
+    private fun setVideoRunning(
+        session: CarLifeSession,
+        cipher: CarLifePayloadCipher,
+    ) {
+        val state =
+            CarLifeSession::class.java
+                .getDeclaredField("stateMachine")
+                .apply { isAccessible = true }
+                .get(session) as CarLifeStateMachine
+        state.javaClass
+            .getDeclaredField("state")
+            .apply { isAccessible = true }
+            .set(state, CarLifeStateMachine.State.VIDEO_RUNNING)
+        state.javaClass
+            .getDeclaredField("payloadCipher")
+            .apply { isAccessible = true }
+            .set(state, cipher)
+        CarLifeSession::class.java
+            .getDeclaredField("running")
+            .apply { isAccessible = true }
+            .set(session, AtomicBoolean(true))
+    }
+
+    private fun hudFrame(
+        kind: Int,
+        payload: ByteArray,
+    ): CarLifeFrame =
+        CarLifeFrame(
+            channel = CarLifeChannel.DATA.port,
+            kind = kind,
+            timestamp = 0,
+            reserved = 0,
+            payload = payload,
+        )
+
+    private fun capability(): ByteArray = byteArrayOf(8, 1, 18, 4, 8, 0, 16, 1)
 
     private fun audioInitFrame(): CarLifeFrame =
         audioFrame(

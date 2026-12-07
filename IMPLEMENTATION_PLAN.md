@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-04。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-08。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -82,6 +82,13 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 阶段状态变化时先更新 #164，再同步本文件与架构文档；不得各自维护一套矛盾的 Phase 状态。
 
 ## 实施记录（倒序）
+
+- **12 月 8 日 Phase S1 投影源契约 rebase（离线通过，待 L3）：** PR #222 的 13 笔提交已 rebase 到
+  `dev@ef12e3b2`，保留 #233 宽屏协商回退、#234 让出屏幕 TEARDOWN、#235 媒体导航与 #242 HUD；
+  HUD 继续作为 CarWith 特定适配器回调，媒体与控制面共用 `ProjectionSource` 契约。修复 #235 Siri
+  路径仍直接调用旧 `CarLifeSession` 的遗漏，并在输出锁内复核视频/结束竞态。整链
+  `EndToEndVirtualCarPlayTest` 连续 3 次通过；standard/remote 单测、`ArchitectureRulesTest`、
+  `LogContractTest`、Spotless、lint 与 debug APK 构建通过。未新增真机/台架证据，仍不声明实车支持。
 
 - **12 月 4 日 standard / remote-debug 双包蓝牙争抢保护（离线通过，待双包实车复测）：**
   艾瑞泽 8 回连时，standard `0.1.7` 与 remote-debug `0.1.8-rd-debug` 同时注册相同 iAP2/CarPlay UUID；

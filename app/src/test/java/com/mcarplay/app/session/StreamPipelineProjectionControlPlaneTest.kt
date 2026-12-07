@@ -281,6 +281,7 @@ class StreamPipelineProjectionControlPlaneTest {
             Regex("""currentCarLifeSession\?\.(sendHardKey|sendTouch|setNightMode)""").containsMatchIn(controller),
         )
         assertFalse("不得再直接用 session 方法引用写夜间模式", controller.contains("carLifeSession::setNightMode"))
+        assertFalse("重绑后的夜间模式也必须走当前源门面", controller.contains("rebound::setNightMode"))
     }
 
     private fun sourceBackedCarLife(source: ProjectionSource): AttemptEventCarLife =

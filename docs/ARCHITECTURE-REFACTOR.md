@@ -2,8 +2,9 @@
 
 架构分析基线：`origin/dev` @ `ef12e3b2`（2026-12-08），当前正式版 `v0.1.7`。
 
-状态：**Active**。Phase 0–3c、4a-1a、4a-1b 与 4a-2a 已合入 `dev`（PR #162 / #167）。
-Phase 4a-2b 已在 `r-track/phase4a2b-media-startup` 实现，待 T1 台架验收和合入。Phase 4b、4c 未开始。
+状态：**Active**。Phase 0–3c、4a-1a、4a-1b 与 4a-2a 已合入 `dev`（PR #162 / #167）；
+Phase S1（#205）已在 PR #222 rebase 到 `dev@ef12e3b2`，待 L3。Phase 4a-2b 已在
+`r-track/phase4a2b-media-startup` 实现，待 T1 台架验收和合入。Phase 4b、4c 未开始。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
@@ -620,7 +621,8 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
 - 共享 `ProjectionMediaOutput` 不重复判轮（`isCurrent` 仅用于直接消费模拟源的 E2E/单测）；
   旧轮身份守卫保留在 `StreamPipeline.newFormalSession` 为 `CarWithProjectionSource` 附着的
   输出绑定层，以及 `StreamPipeline` 的 video、audio、return-to-car、onEnded 各事件入口。
-  生产路径不为逐帧消费新增第二次身份检查。
+  生产视频与 internal `handleAccessUnit` 共用 `deliverVideoFrameIfCurrent`，在输出锁内复核
+  `formal`/`output`/`sourceEnded`，避免结束与逐帧回调竞态在时间线结束后继续提交。
 - 控制面已迁移：`AttemptScreenPlanFactory` 的 `ExternalVideoSource` 要帧与 `SessionController`
   的触控、硬键、夜间初始/变更（含 HARD_KEY_MEDIA_START、Siri/导航键）都经
   `StreamPipeline.currentFormalSource()` 的当前 `ProjectionSource`；停止/重连后 provider 解析
@@ -884,7 +886,7 @@ CarWith：<版本>    小米 CarLife：<版本>
   #235 媒体导航与 #242 HUD；HUD 保持 CarWith 特定适配器回调，共享媒体/控制面继续使用
   `ProjectionSource` 契约。
 - 修复 dev 侧 #235 Siri 仍直达 `CarLifeSession` 的遗漏，统一经当前 source 控制面；
-  `EndToEndVirtualCarPlayTest` 连续 3 次通过，standard 2516 测、remote 114 测与全量 lint/build 通过。
+  `EndToEndVirtualCarPlayTest` 连续 3 次通过，standard 2517 测、remote 114 测与全量 lint/build 通过。
 
 **2026-12-04 第三次修订**（S1 / Issue #205）：
 
