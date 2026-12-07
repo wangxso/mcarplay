@@ -269,7 +269,7 @@ class ScreenOwnershipTest {
     @Test
     fun screenYieldSuspendsOnlyWhenRebuildEnabledAndAssertAccepted() {
         val noRebuild = Rig()
-        noRebuild.runtime.receiverPolicyValue =
+        noRebuild.runtime.screenReturnPolicyValue =
             samplePolicy(ScreenReturnStrategy.NO_REBUILD).copy(rebuildScreenOnResourceReturn = false)
         noRebuild.client.ownsScreen = false
         noRebuild.ownership.enqueueModesAssert(noRebuild.client, "yield with no_rebuild", requestKeyFrame = false)
@@ -277,7 +277,7 @@ class ScreenOwnershipTest {
         assertEquals(0, noRebuild.runtime.suspendCalls)
 
         val noRebuildStrategyOnly = Rig()
-        noRebuildStrategyOnly.runtime.receiverPolicyValue = samplePolicy(ScreenReturnStrategy.NO_REBUILD)
+        noRebuildStrategyOnly.runtime.screenReturnPolicyValue = samplePolicy(ScreenReturnStrategy.NO_REBUILD)
         noRebuildStrategyOnly.client.ownsScreen = false
         noRebuildStrategyOnly.ownership.enqueueModesAssert(
             noRebuildStrategyOnly.client,
@@ -616,10 +616,11 @@ class ScreenOwnershipTest {
         val switched = Rig()
         switched.ownership.enqueueModesAssert(switched.client, "x", requestKeyFrame = true)
         switched.scheduling.runNextControl()
+        val screenReturnReads = switched.runtime.screenReturnPolicyReads
         switched.runtime.currentClientValue = FakeClient("other")
         switched.scheduling.runBackground("takeback-check")
         assertFalse(switched.logs.any { it.startsWith("SESSION:") })
-        assertEquals(0, switched.runtime.screenReturnPolicyReads)
+        assertEquals(screenReturnReads, switched.runtime.screenReturnPolicyReads)
     }
 
     @Test
@@ -627,10 +628,11 @@ class ScreenOwnershipTest {
         val r = Rig()
         r.ownership.enqueueModesAssert(r.client, "x", requestKeyFrame = true)
         r.scheduling.runNextControl()
+        val screenReturnReads = r.runtime.screenReturnPolicyReads
         r.scheduling.sleepThenThrow = InterruptedException()
         r.scheduling.runBackground("takeback-check")
         assertFalse(r.logs.any { it.startsWith("SESSION:") })
-        assertEquals(0, r.runtime.screenReturnPolicyReads)
+        assertEquals(screenReturnReads, r.runtime.screenReturnPolicyReads)
     }
 
     // ---- 回屏策略动作 ----

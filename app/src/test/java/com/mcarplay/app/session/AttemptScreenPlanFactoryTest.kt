@@ -10,10 +10,12 @@ import com.mcarplay.app.airplay.DisplaySurfaceReport
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -253,6 +255,32 @@ class AttemptScreenPlanFactoryTest {
             assertTrue(rebuildPort.logs.any { it.contains("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏") })
             assertTrue(rebuildPort.endedCaptures.isEmpty())
             assertTrue(rebuildPort.sameNetworkInvites.isEmpty())
+
+            liveClient.modes.onUserRequestedUi(takeAudio = false)
+            assertTrue(liveClient.modes.phoneOwnsScreen)
+            assertTrue(liveClient.modes.screenNeedsRebuild)
+            val noRebuildPort =
+                FakePort(
+                    currentClient = true,
+                    currentSender = { it === sender },
+                )
+            val noRebuildPlan =
+                factory.build(
+                    attempt = rebuildAttempt,
+                    client = liveClient,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.4",
+                    screenPolicy = rebuildPolicy.copy(screenReturn = ScreenReturnStrategy.NO_REBUILD),
+                    useDashboard = false,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = noRebuildPort,
+                )
+            assertTrue(noRebuildPlan.plan.phoneOwnsScreen())
+            noRebuildPlan.plan.hooks.onSenderCreated(sender)
+            noRebuildPlan.plan.hooks.onEnded(sender)
+            assertEquals(1, noRebuildPort.endedCaptures.size)
+            assertFalse(noRebuildPort.logs.any { it.contains("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏") })
 
             val networkA = ShadowNetwork.newInstance(101)
             val networkB = ShadowNetwork.newInstance(202)

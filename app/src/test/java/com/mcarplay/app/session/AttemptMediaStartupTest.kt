@@ -9,6 +9,7 @@ import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
@@ -470,6 +471,105 @@ class AttemptMediaStartupTest {
         }
     }
 
+    @Test
+    fun startNormalizesNoRebuildBeforeInstallingScreenRecovery() {
+        val peer = AirPlayRecordLifecycleTest.Peer()
+        val videoServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val tunnelServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val acceptedSockets = mutableListOf<java.net.Socket>()
+        val client = connectedClient(peer.port)
+        val executor = Executors.newCachedThreadPool()
+        val senders = mutableListOf<VideoSender>()
+
+        try {
+            peer.reply = { request ->
+                when {
+                    request.method == "SETUP" && request.path == "/" -> {
+                        val plist = BinaryPlist.parse(request.body) as? Map<*, *>
+                        val streamType =
+                            ((plist?.get("streams") as? List<*>)?.firstOrNull() as? Map<*, *>)
+                                ?.get("type") as? Number
+                        val dataPort =
+                            when (streamType?.toLong()) {
+                                110L -> videoServer.localPort
+                                130L -> tunnelServer.localPort
+                                else -> null
+                            }
+                        if (dataPort == null) {
+                            request.respond(400)
+                        } else {
+                            request.respond(
+                                200,
+                                BinaryPlist.encode(
+                                    mapOf(
+                                        "streams" to
+                                            listOf(
+                                                mapOf("type" to streamType!!.toLong(), "dataPort" to dataPort.toLong()),
+                                            ),
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+
+                    else -> request.respond(200)
+                }
+            }
+            executor.execute {
+                while (!videoServer.isClosed) {
+                    val socket = runCatching { videoServer.accept() }.getOrNull() ?: break
+                    synchronized(acceptedSockets) { acceptedSockets += socket }
+                }
+            }
+            executor.execute {
+                while (!tunnelServer.isClosed) {
+                    val socket = runCatching { tunnelServer.accept() }.getOrNull() ?: break
+                    synchronized(acceptedSockets) { acceptedSockets += socket }
+                }
+            }
+
+            val policy =
+                ReceiverCompatibility
+                    .resolve(ReceiverProfile.Signals())
+                    .copy(
+                        screenReturn = ScreenReturnStrategy.NO_REBUILD,
+                        rebuildScreenOnResourceReturn = true,
+                    )
+            val port =
+                FakeStartupPort(
+                    events = mutableListOf(),
+                    context = context,
+                    screenPolicyOverride = policy,
+                    onNewScreenSender = { senders += it },
+                )
+
+            val started =
+                executor
+                    .submit(
+                        Callable {
+                            client.reconnect() &&
+                                AttemptMediaStartup().start(
+                                    Attempt(input(), RealAttemptScope("startup-no-rebuild", observation)),
+                                    PreparedAttempt(client, setup(), ByteArray(32)),
+                                    port,
+                                )
+                        },
+                    ).get(5, TimeUnit.SECONDS)
+
+            assertTrue(started)
+            assertEquals(ScreenReturnStrategy.NO_REBUILD, port.builtScreenPolicy?.screenReturn)
+            assertFalse(port.installedRebuildOnResourceReturn ?: true)
+        } finally {
+            senders.forEach { it.stop() }
+            client.close()
+            synchronized(acceptedSockets) { acceptedSockets.forEach { runCatching { it.close() } } }
+            videoServer.close()
+            tunnelServer.close()
+            peer.close()
+            executor.shutdownNow()
+        }
+    }
+
     private fun connectedClient(
         port: Int,
         onLog: (String) -> Unit = {},
@@ -544,6 +644,8 @@ class AttemptMediaStartupTest {
         val carWithFailedClaimed = mutableListOf<Boolean>()
         var audioUnavailableCount = 0
         val logs = mutableListOf<String>()
+        var builtScreenPolicy: ReceiverCompatibility.Policy? = null
+        var installedRebuildOnResourceReturn: Boolean? = null
 
         override fun isCurrentClient(client: AirPlayClient): Boolean = currentClient(client)
 
@@ -599,6 +701,7 @@ class AttemptMediaStartupTest {
             physicalLayoutFallback: ((VideoSender) -> Unit)?,
         ): BuiltScreenPlan {
             events += "buildScreenPlan"
+            builtScreenPolicy = screenPolicy
             val plan =
                 ScreenSenderPlan(
                     host = host,
@@ -665,6 +768,7 @@ class AttemptMediaStartupTest {
             useDashboard: Boolean,
         ) {
             events += "installScreenRecovery"
+            installedRebuildOnResourceReturn = rebuildOnResourceReturn
         }
 
         override fun startDashboardVideo(

@@ -137,7 +137,7 @@ internal class ScreenOwnership<C : Any>(
                 return@control
             }
             // 用户点图标时主屏本就归手机：车机停在原车界面却不认这个归属，先报让出、再报拿回
-            val receiverPolicy = runtime.receiverPolicy(client)
+            val receiverPolicy = runtime.screenReturnPolicy(client)
             val rebuildOnResourceReturn =
                 receiverPolicy.rebuildScreenOnResourceReturn &&
                     receiverPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
@@ -342,7 +342,7 @@ internal interface ScreenOwnershipClient<C : Any> {
  * 编排层的活读端口：每个 getter 都在原读取点活读，构造时不触碰会话、sender、context 或计数。
  *
  * [receiverPolicy] 原样返回客户端兼容策略，供邀请防抖使用，**不读取用户偏好**；
- * [screenReturnPolicy] 才叠加动态回屏偏好，只供原回屏策略读取点使用，两者不可合并。
+ * [screenReturnPolicy] 才叠加动态回屏偏好，供所有回屏策略读取点使用，两者不可合并。
  */
 internal interface ScreenOwnershipRuntime<C : Any> {
     val currentClient: C?
