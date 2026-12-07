@@ -143,7 +143,7 @@ class PhoneSdpListenerTest {
         assertEquals(1, handles.single().closes)
         failCapability = false
         assertTrue(registration.recover(registration.recoveryToken()!!))
-        assertEquals(3, handles.size)
+        assertEquals(4, handles.size)
         assertEquals(0, handles.last().closes)
         registration.stop()
         assertEquals(1, handles.last().closes)

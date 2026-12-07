@@ -15,6 +15,7 @@ import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.transport.Iap2LinkChannel
 import com.mcarplay.app.transport.StreamDuplexStream
 import com.mcarplay.app.util.Bg
@@ -75,7 +76,14 @@ class Iap2BluetoothServer(
         FAILED,
     }
 
+    private val bmwSdpSlotPromoter =
+        BmwSdpSlotPromoter(
+            isShizukuReady = { ShizukuGate.state(context) == ShizukuGate.State.READY },
+            log = log,
+        )
+
     private var diagnosticsEpoch = 0L
+    private var sdpEpoch = 0L
     private val listenerLifecycle = BluetoothListenerLifecycle()
 
     @Volatile
@@ -246,6 +254,8 @@ class Iap2BluetoothServer(
             val service =
                 if (uuid == PhoneSdpRecords.IPHONE_IAP2_UUID) {
                     BluetoothDiagnostics.Service.IAP2
+                } else if (uuid == PhoneSdpRecords.IPHONE_WIRELESS_IAP_UUID) {
+                    BluetoothDiagnostics.Service.WIRELESS_IAP
                 } else {
                     BluetoothDiagnostics.Service.CARPLAY
                 }
@@ -265,6 +275,14 @@ class Iap2BluetoothServer(
         val diagnosticEpoch = diagnosticsEpoch
         diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, listening = true)
         diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.CARPLAY, listening = true)
+        diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.WIRELESS_IAP, listening = true)
+        bmwSdpSlotPromoter.promoteIfNeeded(++sdpEpoch, targetProvider()?.name) { listener.isCurrent(records) }
+        Thread({
+            acceptLoop(records, diagnosticEpoch, records.wirelessIap, BluetoothDiagnostics.Service.WIRELESS_IAP)
+        }, "wireless-iap-accept").apply {
+            isDaemon = true
+            start()
+        }
         log("BT: 监听 iAP2 并发布无线 CarPlay 手机能力，等待接收端回连…")
         Thread({ acceptLoop(records, diagnosticEpoch) }, "iap2-bt-accept").apply {
             isDaemon = true
@@ -341,13 +359,15 @@ class Iap2BluetoothServer(
     private fun acceptLoop(
         records: PhoneSdpRecords<BluetoothServerSocket>,
         diagnosticEpoch: Long,
+        server: BluetoothServerSocket = records.iap2,
+        service: BluetoothDiagnostics.Service = BluetoothDiagnostics.Service.IAP2,
     ) {
         while (listener.isCurrent(records)) {
             val socket: BluetoothSocket =
                 try {
-                    records.iap2.accept()
+                    server.accept()
                 } catch (error: IOException) {
-                    listenerFailed(records, diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, error)
+                    listenerFailed(records, diagnosticEpoch, service, error)
                     break
                 }
             if (!listener.isCurrent(records)) {
@@ -370,7 +390,7 @@ class Iap2BluetoothServer(
             try {
                 val peerName = runCatching { socket.remoteDevice?.name }.getOrNull() ?: "unknown"
                 if (target != null && match == BluetoothDiagnostics.PeerMatch.OTHER) {
-                    diagnostics.incoming(diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, peerAddress, match)
+                    diagnostics.incoming(diagnosticEpoch, service, peerAddress, match)
                     log(
                         "BT: 忽略非目标设备连入 name=$peerName addr=${peerAddress ?: "?"}" +
                             "（当前目标：「${target.name}」）",
@@ -379,7 +399,7 @@ class Iap2BluetoothServer(
                 }
                 diagnostics.incoming(
                     diagnosticEpoch,
-                    BluetoothDiagnostics.Service.IAP2,
+                    service,
                     peerAddress,
                     match,
                     busy = !accepted,

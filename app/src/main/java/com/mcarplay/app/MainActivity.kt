@@ -648,6 +648,40 @@ class MainActivity : AppCompatActivity() {
      */
     private fun startConnectionNow() {
         runOnUiThread {
+            val target = TargetDevicePrefs.get(this)
+            if (target != null &&
+                com.mcarplay.app.bt.BmwSdpSlotPromoter
+                    .isBmwTarget(target.name) &&
+                ShizukuGate.state(this) == ShizukuGate.State.READY
+            ) {
+                DarkMessageDialog.show(
+                    this,
+                    title = getString(R.string.ma_sdp_confirm_title),
+                    message = getString(R.string.ma_sdp_confirm_body),
+                    actions =
+                        listOf(
+                            DarkMessageDialog.Action(getString(R.string.ma_sdp_skip)) {
+                                com.mcarplay.app.bt.BmwSdpSlotPromoter
+                                    .clearConfirmation()
+                                continueConnectionChecks()
+                            },
+                            DarkMessageDialog.Action(getString(R.string.ma_sdp_accept)) {
+                                com.mcarplay.app.bt.BmwSdpSlotPromoter
+                                    .confirm()
+                                continueConnectionChecks()
+                            },
+                        ),
+                )
+            } else {
+                com.mcarplay.app.bt.BmwSdpSlotPromoter
+                    .clearConfirmation()
+                continueConnectionChecks()
+            }
+        }
+    }
+
+    private fun continueConnectionChecks() {
+        runOnUiThread {
             if (needsBtAddressPrompt()) {
                 log("IDENTITY: 未获取本机真实蓝牙地址（Shizuku 未就绪且未手动填写）——提示手动填写")
                 showBtAddressGuidance()
