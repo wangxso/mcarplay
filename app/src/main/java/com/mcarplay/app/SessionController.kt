@@ -2074,9 +2074,9 @@ object SessionController {
                 disconnectLive,
             )
             bleCarPlayDiscovery?.stop()
+            BtRootEnhancements.requestBleScanRestore(context, ::appendLog)
             Bg.run("bt-l7-restore") {
                 BtProfilePolicySuppressor.restore(context, ::appendLog)
-                BtRootEnhancements.restoreBleScan(context, ::appendLog)
             }
         }
         val endAction = if (reason == DiagnosticCode.USER_STOP) "手动断开" else "自动断开（${reason.name}）"
@@ -5463,9 +5463,7 @@ object SessionController {
             WifiLowLatencyForce.enable(context)
         }
         if (BtEnhancementPrefs.rootBleScanThrottle(context)) {
-            Bg.run("bt-root-coex") {
-                BtRootEnhancements.suppressBleScanWhileStreaming(context, ::appendLog)
-            }
+            BtRootEnhancements.requestBleScanSuppression(context, ::appendLog)
         }
     }
 }

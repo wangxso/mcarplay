@@ -872,7 +872,7 @@ class CarInputServiceImpl(
                         Int::class.javaPrimitiveType,
                     )
                 val ok = method.invoke(proxy, device, policy) as? Boolean
-                if (ok == false) BT_POLICY_UNAVAILABLE else BT_POLICY_OK
+                if (ok == true) BT_POLICY_OK else BT_POLICY_UNAVAILABLE
             }
         } catch (error: Throwable) {
             classifyBluetoothPolicyError(error)

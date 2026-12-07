@@ -2,13 +2,50 @@ package com.mcarplay.app.bt
 
 import android.content.Context
 import com.mcarplay.app.diagnostics.DiagnosticRedactor
-import com.mcarplay.app.util.Bg
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+/**
+ * 串行调度流期后台 BLE 扫描抑制与断开恢复，确保 `disconnect` 不会超车在途的抑制任务。
+ */
+internal class BleScanCoexCoordinator(
+    private val executor: Executor,
+    private val applySuppress: () -> Unit,
+    private val applyRestore: () -> Unit,
+) {
+    private val lock = Any()
+    private var desiredSuppressed = false
+
+    fun requestSuppress() {
+        synchronized(lock) {
+            desiredSuppressed = true
+        }
+        executor.execute { reconcile() }
+    }
+
+    fun requestRestore() {
+        synchronized(lock) {
+            desiredSuppressed = false
+        }
+        executor.execute { reconcile() }
+    }
+
+    private fun reconcile() {
+        val wantSuppress = synchronized(lock) { desiredSuppressed }
+        if (wantSuppress) {
+            applySuppress()
+        } else {
+            applyRestore()
+        }
+    }
+}
 
 /**
  * 等级 3（Root 实验层）蓝牙能力：
  * 1. `su` 环境探测（仅后台线程执行）；
- * 2. 推流期间临时关闭全局后台 BLE 扫描（变更前落盘原值，断开或异常重启后自动恢复）；
+ * 2. 推流期间临时关闭全局后台 BLE 扫描（串行队列调度，变更前落盘原值，仅确认恢复后清除标记）；
  * 3. Root 级 HFP/A2DP 策略抑制兜底；
  * 4. 采集经 [DiagnosticRedactor] 脱敏的 `dumpsys bluetooth_manager` 结构摘要。
  */
@@ -41,6 +78,30 @@ object BtRootEnhancements {
     @Volatile
     private var cachedStatus: RootStatus = RootStatus.UNKNOWN
 
+    @Volatile
+    private var latestAppContext: Context? = null
+
+    @Volatile
+    private var latestLog: (String) -> Unit = {}
+
+    private val bleScanExecutor =
+        Executors.newSingleThreadExecutor { task ->
+            Thread(task, "bt-root-ble-coex").apply { isDaemon = true }
+        }
+
+    private val bleScanCoordinator =
+        BleScanCoexCoordinator(
+            executor = bleScanExecutor,
+            applySuppress = {
+                val ctx = latestAppContext
+                if (ctx != null) suppressBleScanWhileStreaming(ctx, latestLog)
+            },
+            applyRestore = {
+                val ctx = latestAppContext
+                if (ctx != null) restoreBleScan(ctx, latestLog)
+            },
+        )
+
     fun cachedRootStatus(): RootStatus = cachedStatus
 
     fun probeRoot(forceRefresh: Boolean = false): RootStatus {
@@ -56,6 +117,24 @@ object BtRootEnhancements {
         return status
     }
 
+    fun requestBleScanSuppression(
+        context: Context,
+        log: (String) -> Unit,
+    ) {
+        latestAppContext = context.applicationContext
+        latestLog = log
+        bleScanCoordinator.requestSuppress()
+    }
+
+    fun requestBleScanRestore(
+        context: Context,
+        log: (String) -> Unit,
+    ) {
+        latestAppContext = context.applicationContext
+        latestLog = log
+        bleScanCoordinator.requestRestore()
+    }
+
     fun suppressBleScanWhileStreaming(
         context: Context,
         log: (String) -> Unit,
@@ -68,21 +147,27 @@ object BtRootEnhancements {
             return false
         }
         val prev = current.output.trim().ifEmpty { "null" }
+        if (prev == "0") {
+            log("BT-ROOT: 全局后台 BLE 扫描本已关闭")
+            return true
+        }
         context
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_BLE_SCAN_PREV, prev)
             .putBoolean(KEY_BLE_SCAN_DIRTY, true)
             .commit()
-        if (prev == "0") {
-            log("BT-ROOT: 全局后台 BLE 扫描本已关闭")
-            return true
-        }
         val put = runSu("settings put global ble_scan_always_enabled 0", SU_TIMEOUT_MS)
         if (put.ok) {
             log("BT-ROOT: 推流期间已临时关闭系统后台 BLE 扫描（原值=$prev）")
             return true
         }
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_BLE_SCAN_DIRTY)
+            .remove(KEY_BLE_SCAN_PREV)
+            .apply()
         log("BT-ROOT: 关闭后台 BLE 扫描失败")
         return false
     }
@@ -90,11 +175,11 @@ object BtRootEnhancements {
     fun restoreBleScan(
         context: Context,
         log: (String) -> Unit,
-    ) {
+    ): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_BLE_SCAN_DIRTY, false)) return
+        if (!prefs.getBoolean(KEY_BLE_SCAN_DIRTY, false)) return true
         val prev = prefs.getString(KEY_BLE_SCAN_PREV, null)
-        if (probeRoot() != RootStatus.AVAILABLE) return
+        if (probeRoot() != RootStatus.AVAILABLE) return false
         val cmd =
             if (prev == null || prev == "null") {
                 "settings delete global ble_scan_always_enabled"
@@ -102,14 +187,17 @@ object BtRootEnhancements {
                 "settings put global ble_scan_always_enabled ${sanitizeSettingValue(prev)}"
             }
         val result = runSu(cmd, SU_TIMEOUT_MS)
-        if (result.ok) {
-            log("BT-ROOT: 已恢复系统后台 BLE 扫描设置（原值=${prev ?: "null"}）")
+        if (!result.ok) {
+            log("BT-ROOT: 恢复系统后台 BLE 扫描失败，保留恢复标记待下次重试")
+            return false
         }
+        log("BT-ROOT: 已恢复系统后台 BLE 扫描设置（原值=${prev ?: "null"}）")
         prefs
             .edit()
             .remove(KEY_BLE_SCAN_DIRTY)
             .remove(KEY_BLE_SCAN_PREV)
             .apply()
+        return true
     }
 
     fun restoreAfterCrash(
@@ -118,9 +206,7 @@ object BtRootEnhancements {
     ) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_BLE_SCAN_DIRTY, false)) return
-        Bg.run("bt-root-crash-restore") {
-            restoreBleScan(context, log)
-        }
+        requestBleScanRestore(context, log)
     }
 
     fun suppressProfilePolicy(
@@ -130,7 +216,6 @@ object BtRootEnhancements {
     ): Boolean {
         if (probeRoot() != RootStatus.AVAILABLE) return false
         val safeAddr = sanitizeMacAddress(address) ?: return false
-        // 使用平台提供的 bluetooth_manager shell 命令或断开策略兜底；不同 AOSP 版本支持度不一
         val cmd = "cmd bluetooth_manager set-connection-policy $safeAddr 0"
         val res = runSu(cmd, SU_TIMEOUT_MS)
         if (res.ok && !res.output.contains("Unknown command", ignoreCase = true)) {
@@ -145,13 +230,16 @@ object BtRootEnhancements {
         @Suppress("UNUSED_PARAMETER") context: Context,
         address: String,
         log: (String) -> Unit,
-    ) {
-        if (probeRoot() != RootStatus.AVAILABLE) return
-        val safeAddr = sanitizeMacAddress(address) ?: return
+    ): Boolean {
+        if (probeRoot() != RootStatus.AVAILABLE) return false
+        val safeAddr = sanitizeMacAddress(address) ?: return false
         val res = runSu("cmd bluetooth_manager set-connection-policy $safeAddr 100", SU_TIMEOUT_MS)
         if (res.ok && !res.output.contains("Unknown command", ignoreCase = true)) {
             log("BT-ROOT: 已恢复目标设备 HFP/A2DP 连接策略")
+            return true
         }
+        log("BT-ROOT: 恢复目标设备 HFP/A2DP 连接策略失败，保留恢复标记")
+        return false
     }
 
     fun captureRedactedBtDiagnostics(
@@ -200,26 +288,58 @@ object BtRootEnhancements {
         return cleaned.takeIf { regex.matches(it) }
     }
 
+    /**
+     * 并发排空子进程输出并严格限时；超时后**先强制销毁进程并关闭输出流**，
+     * 再短暂等待读线程结束，防止 `su` 挂起时 `readText()` 无限等待 EOF。
+     */
+    internal fun runProcessWithTimeout(
+        process: Process,
+        timeoutMs: Long,
+        maxOutputBytes: Int = 65_536,
+    ): CommandResult =
+        runCatching {
+            val buffer = ByteArrayOutputStream()
+            val reader =
+                Thread({
+                    runCatching {
+                        val chunk = ByteArray(4096)
+                        val stream = process.inputStream
+                        while (true) {
+                            val read = stream.read(chunk)
+                            if (read <= 0) break
+                            val remaining = maxOutputBytes - buffer.size()
+                            if (remaining > 0) {
+                                buffer.write(chunk, 0, minOf(read, remaining))
+                            }
+                        }
+                    }
+                }, "su-output-drain").apply {
+                    isDaemon = true
+                    start()
+                }
+            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                runCatching { process.inputStream.close() }
+                runCatching { reader.join(250L) }
+                val output = buffer.toString(Charsets.UTF_8.name()).trim()
+                return CommandResult(-1, output)
+            }
+            runCatching { reader.join(1_000L) }
+            val output = buffer.toString(Charsets.UTF_8.name()).trim()
+            CommandResult(process.exitValue(), output)
+        }.getOrElse { error ->
+            runCatching { process.destroyForcibly() }
+            CommandResult(-1, error.message.orEmpty())
+        }
+
     private fun runSu(
         command: String,
         timeoutMs: Long,
     ): CommandResult =
         runCatching {
             val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
-            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            val output =
-                runCatching {
-                    process.inputStream
-                        .bufferedReader()
-                        .readText()
-                        .take(65_536)
-                        .trim()
-                }.getOrDefault("")
-            if (!finished) {
-                process.destroyForcibly()
-                return CommandResult(-1, output)
-            }
-            CommandResult(process.exitValue(), output)
+            runProcessWithTimeout(process, timeoutMs)
         }.getOrElse { error ->
             CommandResult(-1, error.message.orEmpty())
         }
