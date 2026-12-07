@@ -65,4 +65,22 @@ class CarDeviceClassifierTest {
         assertEquals("0x0420", CarDeviceClassifier.describeClass(0x240420))
         assertEquals("?", CarDeviceClassifier.describeClass(null))
     }
+
+    @Test
+    fun enhancedMatchingAddsCleanRoomBrandsAndAutomotiveOuisWithoutFalsePositives() {
+        // 默认关闭时不改变原有行为（负向用例）
+        assertFalse(car("Uconnect", null))
+        assertFalse(CarDeviceClassifier.isCarDevice(null, "00:0A:08:11:22:33", null, null, enhancedMatching = false))
+
+        // 开启增强匹配后：无类别时可命中净室车机名与公开车载 Tier-1 OUI（跨品牌与未知命名设备）
+        assertTrue(CarDeviceClassifier.isCarDevice(null, addr, "Uconnect", null, enhancedMatching = true))
+        assertTrue(CarDeviceClassifier.isCarDevice(null, addr, "HandsFreeLink", 0x1F00, enhancedMatching = true))
+        assertTrue(CarDeviceClassifier.isCarDevice(null, "00:0A:08:11:22:33", null, null, enhancedMatching = true))
+
+        // 非车机音频类别（耳机/手表）即使名字或 OUI 命中也必须被严格排除
+        assertFalse(CarDeviceClassifier.isCarDevice(null, "00:0A:08:11:22:33", "Uconnect Buds", 0x0404, enhancedMatching = true))
+        assertFalse(CarDeviceClassifier.isCarDevice(null, addr, "Tesla Watch", 0x0704, enhancedMatching = true))
+        // 普通未知设备依然返回 false
+        assertFalse(CarDeviceClassifier.isCarDevice(null, "DE:AD:BE:EF:00:01", "LivingRoom Speaker", null, enhancedMatching = true))
+    }
 }

@@ -2,6 +2,8 @@ package com.mcarplay.app
 
 import android.app.Application
 import android.util.Log
+import com.mcarplay.app.bt.BtProfilePolicySuppressor
+import com.mcarplay.app.bt.BtRootEnhancements
 import com.mcarplay.app.bt.DashboardA2dpGuard
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.SupportReport
@@ -28,6 +30,8 @@ open class SenderApp : Application() {
         // 上次进程被系统杀死时可能没走到 StreamingWifiLock.release()；Shizuku 就绪后恢复。
         WifiLowLatencyForce.restoreAfterCrash(this)
         DashboardA2dpGuard.restoreAfterCrash(this) { DebugFileLog.append(this, it) }
+        BtProfilePolicySuppressor.restoreAfterCrash(this) { DebugFileLog.append(this, it) }
+        BtRootEnhancements.restoreAfterCrash(this) { DebugFileLog.append(this, it) }
         // 界面语言：未选过时落到默认中文（不跟随系统语言）
         AppLanguage.applyAtStartup(this)
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->

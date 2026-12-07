@@ -9,6 +9,13 @@ interface SettingsToastHost {
     fun showToast(text: String)
 }
 
+/** 设置面板导航宿主：切换车机设置主面板与子面板。 */
+interface SettingsNavigationHost {
+    fun openBtEnhancements()
+
+    fun setHeaderTitle(title: CharSequence)
+}
+
 /** 设置内容面板基类：宿主轻提示。 */
 abstract class SettingsPanelFragment : Fragment() {
     protected fun hostToast(text: String) {

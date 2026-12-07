@@ -48,7 +48,7 @@
     <string name="main_auto_play_title">Auto-play music on connect</string>
     <string name="main_auto_play_desc">When on, connecting sends CarWith a media-start key without skipping tracks; music already playing is left alone. If playback does not start, press play on the car screen</string>
     <string name="cd_landscape">Landscape</string>
-    <string name="main_car_settings_desc">Stream resolution · frame rate · screen off · fallbacks · nav ducking</string>
+    <string name="main_car_settings_desc">Bluetooth L7 · resolution · frame rate · screen off · fallbacks · audio</string>
     <string name="cd_terminal">Terminal</string>
     <string name="main_shell_title">Shell global state</string>
     <string name="main_shell_desc">letterbox / virtual displays / wm overrides — for debugging</string>

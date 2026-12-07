@@ -61,4 +61,10 @@ interface ICarInput {
     void closeNavigationAudio(IBinder owner);
     // -1 when Android does not expose playback ownership; otherwise 0 idle / 1 playing.
     int navigationPlaybackState(IBinder owner);
+
+    // L7 蓝牙增强（Shizuku）：按 profile（1=HEADSET, 2=A2DP）读写连接策略
+    // （0=CONNECTION_POLICY_FORBIDDEN, 100=CONNECTION_POLICY_ALLOWED）。
+    // 返回值：get -> 策略值（>=0）或 -1 不可用 / -2 权限被拒；set -> 0 成功 / -1 不可用 / -2 权限被拒。
+    int getBluetoothProfilePolicy(String address, int profile);
+    int setBluetoothProfilePolicy(String address, int profile, int policy);
 }
