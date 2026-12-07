@@ -1,9 +1,10 @@
 # 会话编排与通用兼容架构
 
-架构分析基线：`origin/dev` @ `d7fc19d`（2026-12-01），当前正式版 `v0.1.7`。
+架构分析基线：`origin/dev` @ `ef12e3b2`（2026-12-08），当前正式版 `v0.1.7`。
 
-状态：**Active**。Phase 0–3c、4a-1a、4a-1b 与 4a-2a 已合入 `dev`（PR #162 / #167）。
-Phase 4a-2b 已在 `r-track/phase4a2b-media-startup` 实现，待 T1 台架验收和合入。Phase 4b、4c 未开始。
+状态：**Active**。Phase 0–3c、4a-1a、4a-1b 与 4a-2a 已合入 `dev`（PR #162 / #167）；
+Phase S1（#205）已在 PR #222 rebase 到 `dev@ef12e3b2`，待 L3。Phase 4a-2b 已在
+`r-track/phase4a2b-media-startup` 实现，待 T1 台架验收和合入。Phase 4b、4c 未开始。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
@@ -593,6 +594,114 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 完成标准：`onCarPlayEndpoint` 的最深嵌套从 16 层降到 4 层以内，单个阶段方法不超过约 150 行；附录 B 的事故都有对应测试；
 `SessionController` 只剩门面；T2 回归通过且与基准一致。
 
+### Phase S1：统一投影源契约（Issue #205）
+
+S1 在现产品源上先验证内容接入与通用发送链解耦，不改发送策略、状态权威或协议字节：
+
+- Rebase（2026-12-08）：本分支基于 `dev@ef12e3b2`（含 Waves 0–1 与 #233/#234/#235/#242）。
+  冲突解决保留宽屏协商回退、让出屏幕 TEARDOWN、媒体导航与 CarWith HUD 时序；HUD 是 CarWith
+  特定回调，经 `CarWithProjectionSource` 适配器透传，媒体与控制面仍共用统一投影契约。
+- `media/ProjectionSource` 定义源的生命周期绑定、要帧、触控/硬按键与日夜模式控制面；
+  `media/ProjectionOutput` 定义视频访问单元、类型明确的 `SourceAudioEvent`（格式/PCM/结束）与结束/返回车机事件。
+- `carlife/CarWithProjectionSource` 把现有 `CarLifeSession` 七口、握手、解析与反控适配到契约；
+  `session/StreamPipeline.newFormalSession` 只负责把契约事件接回原有 IDR 门控、时间线、有界队列与音频桥。
+- `SimulatedCarWithMediaSource` 同样实现契约，并接入既有虚拟接收端 E2E；两者共用
+  `session/ProjectionMediaOutput` 的 IDR 门控、时间线、视频尺寸协商、音频桥与 `onEnded` 上抛。
+  模拟源 E2E 直接消费该输出，覆盖画面、音频、触控、IDR 与源中止后的旧输出隔离，但不经过
+  `StreamPipeline` 的源租约；重连/取消由 `StreamPipelineProjectionLifecycleTest` 用测试装配的
+  `RoundSlots`/`RoundActions` 驱动真实 `RoundRetirement`（stopSender/stopAudio/stopBridge/
+  stopFormalCarLife）和真实 `CarLifeSession` 入口，断言旧源迟到回调不停新 sender、不串音，
+  取消后 sender/桥/租约清理与再次 claim；生产 `SessionController.roundRetirement` 的槽位/动作
+  装配不在这条测试内。
+- 生产未发布/恢复窗口：`CarWithProjectionSource` 的适配输出在 `publishOutput` 前或
+  `installRecovery` 清空 `output` 期间，音频仍经 `handleSourceAudioEvent` 回退到 nativeBridge
+  （含 MEDIA_STOP/Ended 的 `acceptedMediaStops` 复核），返回车机仍直接走当前会话路由
+  （`StreamPipelineProjectionContractTest`）；共享消费不再用秒级 CarLife 时间戳回写
+  `ExternalVideoFrame`，保留模拟源亚秒 PTS 与 data/SPS/PPS 引用。
+- 共享 `ProjectionMediaOutput` 不重复判轮（`isCurrent` 仅用于直接消费模拟源的 E2E/单测）；
+  旧轮身份守卫保留在 `StreamPipeline.newFormalSession` 为 `CarWithProjectionSource` 附着的
+  输出绑定层，以及 `StreamPipeline` 的 video、audio、return-to-car、onEnded 各事件入口。
+  生产视频与 internal `handleAccessUnit` 共用 `deliverVideoFrameIfCurrent`，在输出锁内复核
+  `formal`/`output`/`sourceEnded`，避免结束与逐帧回调竞态在时间线结束后继续提交。
+- 控制面已迁移：`AttemptScreenPlanFactory` 的 `ExternalVideoSource` 要帧与 `SessionController`
+  的触控、硬键、夜间初始/变更（含 HARD_KEY_MEDIA_START、Siri/导航键）都经
+  `StreamPipeline.currentFormalSource()` 的当前 `ProjectionSource`；停止/重连后 provider 解析
+  不到旧源，命令仍同步返回。`StreamPipelineProjectionControlPlaneTest` 覆盖要帧恰好一次、
+  触控、硬键、初始夜间 claim、Siri/VR 适配、HARD_KEY_MEDIA_START 当前源守卫与旧源隔离。
+  初始夜间与 MEDIA_START 有生产 helper 行为测试；Siri/VR 由 `AttemptEventWiring` 行为测试
+  覆盖。`controllerSourceContractPinsProductionWiringOrder` 只钉住 SessionController 的源码
+  顺序/适配器形状（claim→初始夜间、armAutoPlay 守卫→发键、currentCarLife 绑定），属于源码
+  契约而非运行行为证据；生产 claim 顺序、armAutoPlay 调用点和 currentCarLife 适配器仍未由
+  SessionController 级运行测试覆盖。握手、字节序、心跳、媒体时序和接收端策略未改。
+- 回滚边界（原始候选线性历史；rebase 后以当前分支为准）：
+  rebase 后当前分支只含 `ef12e3b2` 之后的 PR 提交。完整特性回滚：
+  `git revert --no-commit $(git rev-list --reverse ef12e3b2..<pr_head>)`，然后
+  `git commit -m "Revert #205 projection source chain"`；不要使用 rebase 前 SHA 或分支名。
+  以下原始候选 SHA 仅保留审计信息，当前分支不再包含：
+  1. `9ad6aa3`：`ProjectionSource`/`ProjectionOutput`/`SourceAudioEvent` 契约与 CarWith/模拟源接入；
+  2. `d2264e3`：生产与模拟源共享 `ProjectionMediaOutput`，引入当前输出/源绑定；
+  3. `c4268be`：P1 未发布/恢复窗口音频与返回车机回退、P2 亚秒 PTS 与共享消费引用保留；
+  4. `046f264`：控制面要帧/触控/硬键/夜间/Siri 迁移到当前 source，把初始夜间改为 claim 后应用，
+     并包含 `CarLifeAudioBridge.acceptedMediaStops` 观测与 `StreamPipelineProjectionLifecycleTest`；
+  5. `2f5074b`：仅四行控制面测试断言（初始夜间 helper 契约），不改生产逻辑；
+  6. `0531e98`：`applyClaimNightMode`/`sendMediaStartIfCurrent` helper、整链 E2E 与控制面测试；
+  7. `93edeac`：仅文档；
+  8. `a6ea03f`：整链 E2E 生产分支、控制面源码顺序测试与授权记录；
+  9. `3d5eac8`：仅 `#201` 哈希文档；
+  10. `4222b6c`：仅回滚范围文档；
+  11. 本轮复审提交：E2E VideoConfig/新 IDR/桥 worker/onReturnToCar 守卫与回滚命令文档
+     （固定 SHA 见 PR #222 头部与本轮 worker 报告）。
+  原始候选固定 SHA 回滚（rebase 前历史，仅作审计）：将 `<candidate_sha>` 替换为旧候选头部 SHA：
+  `git revert --no-commit $(git rev-list 21b29b6..<candidate_sha>)`，然后
+  `git commit -m "Revert #205 candidate chain"`。**不要**在 rebase/merge 后用
+  `21b29b6..HEAD` 或分支名做范围，否则会把 #201/dev 等无关提交一起撤掉；集成后必须改用
+  `git revert -m 1 <merge_sha>`（merge）或 `git revert <squash_sha>`（squash）。
+  当前链上**不要**直接 `git revert 2f5074b`、`git revert 046f264` 或 `git revert c4268be`：
+  后续测试/文档已改同一文件，dry-run 分别在控制面测试、SessionController/文档、StreamPipeline/
+  契约测试/文档产生冲突。已在固定候选 SHA 上验证的后缀回滚命令（`git rev-list` 输出新到旧）：
+  `git revert --no-commit $(git rev-list 2f5074b^..<candidate_sha>)`（回到 `046f264`，保留控制面）；
+  `git revert --no-commit $(git rev-list 046f264^..<candidate_sha>)`（回到 `c4268be`，保留 P1/PTS）；
+  `git revert --no-commit $(git rev-list c4268be^..<candidate_sha>)`（回到 `d2264e3`，重新引入
+  P1/PTS）；同理 `d2264e3^..<candidate_sha>` 回到 `9ad6aa3`，`9ad6aa3^..<candidate_sha>`
+  回到 `21b29b6`。集成后同样改用 merge/squash 回退，不要用分支范围。
+  只撤前五笔而保留 `0531e98` 会让测试引用已删除的 `ProjectionSource`/`currentFormalSource`/
+  helper 而无法编译；完整回滚必须包含 `0531e98` 及后续测试/文档提交，或对 squash 后的提交
+  整体回退。单撤 `2f5074b` 只想移除四行断言时，因后续测试文件改动已冲突，需手工反打该四行
+  或连同后续证据一起用后缀命令。单撤 `046f264` 会同时撤控制面源路由与初始夜间 claim 后应用。
+  `sendMediaStartIfCurrent` 是有意的当前源守卫行为收窄：旧轮竞态下从“向旧 source 发送”变为
+  “不发送”。完整候选链回滚是特性回滚并移除共享输出，不应误写成同一 P1/PTS 缺陷重新引入。
+  若只撤回生产 CarWith 接线而保留模拟源，必须保留 `media/*`、`SimulatedCarWithMediaSource` 与
+  共享消费测试资产作为独立边界，且不得称为 #205 完整回滚。
+- 状态：离线 E2E、JVM 集成、单元与控制面测试已完成；
+  `EndToEndVirtualCarPlayTest.endToEndStreamPipelineClaimReconnectCancelWithVirtualReceiver`
+  已从 `claim` 经 `publishOutput`、真实消费/发送端和虚拟接收端覆盖首帧、PCM、控制面、
+  回原车暂停/VideoConfig+新 IDR 恢复、重连、旧轮隔离与取消清理。恢复前先注入 P 帧并断言
+  其不得放行；恢复后断言先重发 opcode=1 VideoConfig、再出现新的 opcode=0 帧，避免“先漏 P
+  帧”也通过。该 E2E 的“恢复”是 `VideoSender` 的 `ScreenOutputGate` 暂停后等新 IDR 恢复，
+  **不是** AirPlay 主屏流 re-SETUP/RECORD 或 `installRecovery`；后两者仍由
+  `StreamPipelineScreenTest`/独立恢复测试和 L3 覆盖。该 E2E
+  是 pipeline 级证据：使用真实 client modes 的 `phoneOwnsScreen`，但 sender plan、
+  `RoundSlots`/`RoundActions` 为测试装配；逐轮新建 `AudioSender`/`CarLifeAudioBridge` 并验证
+  初始化/退役，旧轮音频在新轮 pacer 停止后对虚拟接收端包数做负向断言。所有等待均为有界
+  超时，虚拟接收端只使用本机 loopback。`StreamPipelineProjectionContractTest` 另覆盖
+  未发布/恢复窗口 Format/PCM/Ended 到真实桥、桥停止后拒绝后续事件（`acceptedMediaStops` 与
+  实际发送包数为失败事实）。生产 `AttemptScreenPlanFactory` 计划策略、`SessionController`
+  编排装配和 L3 行为仍由独立测试或待验覆盖。同一候选的 L3 首帧、音画同步、触控、原车恢复、
+  取消清理仍待实车复核，控制面迁移也未经实车验证；L3 前不得据此宣称实车支持。
+- PR 审计与授权（2026-12-04）：协调者在本轮任务中明确授权在 #205 旧 YAML `allowed_files`
+  之外修改 `SessionController.kt` 与 `AttemptScreenPlanFactory.kt`；这是实际任务授权，不是
+  GitHub 批准。原始候选相对 `21b29b6` 的可观察变化：新增投影源契约与共享输出；P1 未发布/恢复窗口
+  音频与返回车机不再因 `output==null` 丢失；P2 共享消费保留亚秒 PTS 与引用；控制面要帧、
+  触控、硬键、日夜（初始改为 claim 后应用）和 Siri 改经当前 `ProjectionSource`；
+  `sendMediaStartIfCurrent` 在旧轮竞态下不发送而非误发旧源。握手、字节序、心跳、媒体时序、
+  接收端策略与 #197 Remote USB 尾部未改。L3 例外边界：同一候选的首帧、音画同步、触控、
+  原车恢复、取消清理仍无真机/台架证据，保持 Draft，不得宣称 Ready 或实车支持。
+- Dev 集成基线（2026-12-08）：`ef12e3b2` 已包含 Waves 0–1、#233 宽屏协商回退、#234 让出屏幕
+  TEARDOWN、#235 媒体导航与 #242 HUD。rebase 保留 `newPhysicalLayoutFallback`、`suspendScreen`、
+  当前 `ProjectionSource` 控制面与 HUD 回调；并修复 #235 Siri 路径遗留的旧
+  `CarLifeSession.sendHardKey` 直连，统一改经 `projectionControls`。不改握手、字节序、心跳和
+  媒体时序。完整 Android 门禁、`ArchitectureRulesTest`、`LogContractTest` 与投影审计通过。
+
 ### Phase 5：拆 `AirPlayClient`（可选）
 
 `AirPlayClient` 保留为门面，内部拆出：`RtspConnection`（`ensureConnected`/`request`/`readLoop`/`dispatchResponse`/解析）、
@@ -670,7 +779,7 @@ python3 tools/compare_diagnostics.py 基准报告.txt 候选报告.txt
 
 ## 7. 与发布的关系
 
-- 当前发布基线是 `v0.1.7`，架构分析基线是 `dev` @ `d7fc19d`。Phase 0–3c 与 4a-1a 已合入 `dev`。
+- 当前发布基线是 `v0.1.7`，架构分析基线是 `dev` @ `ef12e3b2`。Phase 0–3c 与 4a-1a 已合入 `dev`。
   PR #167 已同步 `dev` @ `36ee246`，4a-1b 与 4a-2a 已实现，待 T1 台架验收和合入 `dev`。
 - R 轨道每个行为保持 PR 至少过 T1；每个 Phase 结束跑 T2 并更新本文和
   `IMPLEMENTATION_PLAN.md`。不能仅凭 JVM/Remote/Python 通过视为完成。
@@ -770,6 +879,25 @@ CarWith：<版本>    小米 CarLife：<版本>
 `AUDIO_PROFILE_PROBE_MS` 20 秒（2026-10-19，拆链发生在起流后 6.5 秒）、`WIFI_BIND_WAIT_S` 15 秒。
 
 ## 修订记录
+
+**2026-12-08 第四次修订**（Wave 2-C / Issue #205 rebase）：
+
+- 将 PR #222 的 13 笔提交 rebase 到 `dev@ef12e3b2`，合并 #233 宽屏回退、#234 屏幕让出 TEARDOWN、
+  #235 媒体导航与 #242 HUD；HUD 保持 CarWith 特定适配器回调，共享媒体/控制面继续使用
+  `ProjectionSource` 契约。
+- 修复 dev 侧 #235 Siri 仍直达 `CarLifeSession` 的遗漏，统一经当前 source 控制面；
+  `EndToEndVirtualCarPlayTest` 连续 3 次通过，standard 2517 测、remote 114 测与全量 lint/build 通过。
+
+**2026-12-04 第三次修订**（S1 / Issue #205）：
+
+- 增加 Phase S1：`ProjectionSource` / `ProjectionOutput` 轻量契约，模拟源与 CarWith 共用接入，
+  保留 IDR 门控、有界队列、音频混音、触控/要帧/日夜与源租约；生产策略、状态权威和协议字节未改。
+- 修复生产适配器在 `publishOutput` 前与恢复窗口内的音频/返回车机丢失，共享消费保留亚秒 PTS；
+  补 StreamPipeline 真会话重连/取消租约回归，并区分虚拟接收端 E2E、JVM 集成与 L3 未覆盖范围。
+- 控制面从旧 CarLifeSession 直连迁移到当前 ProjectionSource（要帧、触控、硬键、日夜与
+  HARD_KEY_MEDIA_START），补当前源/旧源隔离测试；整项回滚按完整候选链撤回，模拟源可保留为独立边界。
+- 补 StreamPipeline claim/publishOutput 起点的虚拟接收端整链 E2E（首帧、PCM、控制面、重连、
+  旧轮隔离、取消清理），修正回滚链与 RoundRetirement 措辞；L3 仍待同一候选实车证据。
 
 **2026-12-02 第二次修订**（基线对齐 `dev` @ `d7fc19d`）：
 

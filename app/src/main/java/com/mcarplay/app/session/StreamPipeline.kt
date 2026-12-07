@@ -8,12 +8,19 @@ import com.mcarplay.app.carlife.CarLifeAudioEvent
 import com.mcarplay.app.carlife.CarLifeChannel
 import com.mcarplay.app.carlife.CarLifeHudCue
 import com.mcarplay.app.carlife.CarLifeJoinGate
-import com.mcarplay.app.carlife.CarLifeLaunchStrategy
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.carlife.CarLifeVideoAccessUnit
+import com.mcarplay.app.carlife.CarWithProjectionSource
+import com.mcarplay.app.carlife.toCarLifeAudioEvent
+import com.mcarplay.app.carlife.toCarLifeChannel
+import com.mcarplay.app.carlife.toSourceAudioEvent
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.media.CarLifeHudState
+import com.mcarplay.app.media.ProjectionOutput
+import com.mcarplay.app.media.ProjectionSource
+import com.mcarplay.app.media.SourceAudioEvent
+import com.mcarplay.app.video.ExternalVideoFrame
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 
@@ -32,13 +39,19 @@ import com.mcarplay.app.video.VideoSender
  *  - B-18：旧 CarLife 源的迟到 `onEnded` 只记「未接入推流的旧会话结束」并释放它自己的租约，
  *    绝不停止新一轮的发送端。
  *
- * 事件处理拆成 [handleAccessUnit] / [handleEnded] / [handleAudioEvent] / [handleReturnToCar]
- * 仅供 JVM 单测直接驱动；生产路径由 [newFormalSession] 的构造回调调用同一实现。
+ * 生产视频走 [newFormalSession] 为 [CarWithProjectionSource] 附着的 ProjectionOutput 绑定层
+ * （`output?.onVideoFrame`），不经过 [handleAccessUnit]；生产音频经 [handleSourceAudioEvent]
+ * 路由并在 output 未发布/恢复窗口回退 nativeBridge，结束与返回车机经 [handleEnded] /
+ * [handleReturnToCar]。[handleAccessUnit] 等 internal handler 供 JVM 单测直接驱动，生产绑定层
+ * 调用同一实现。
  */
 internal class StreamPipeline(
     private val ports: CarLifeStreamPorts,
 ) {
     private val registry = CarLifeSessionRegistry()
+
+    /** 正式会话到其投影源适配器的绑定；跟随 claim/release 生命周期，用于当前控制面。 */
+    private val formalSources = java.util.concurrent.ConcurrentHashMap<CarLifeSession, CarWithProjectionSource>()
 
     /** Formal CarPlay session currently bridging Xiaomi CarWith. */
     @Volatile
@@ -68,6 +81,9 @@ internal class StreamPipeline(
 
     fun currentFormalSession(): CarLifeSession? = formal
 
+    /** 当前正式源的契约入口；停止/重连后为 null，调用方不得缓存旧 source。 */
+    fun currentFormalSource(): ProjectionSource? = formal?.let { formalSources[it] }
+
     fun runningDiagnosticSession(): CarLifeSession? = diagnostic?.takeIf { it.isRunning }
 
     fun claim(
@@ -86,13 +102,15 @@ internal class StreamPipeline(
 
     fun release(session: CarLifeSession): Boolean =
         synchronized(registry) {
-            if (!registry.release(session.lease)) return@synchronized false
+            val released = registry.release(session.lease)
+            // 即使租约已提前释放，也要清掉该会话自己的源绑定；键是会话身份，不影响其它轮。
+            formalSources.remove(session)
             if (formal === session) {
                 formal = null
                 CarLifeHudState.clear()
             }
             if (diagnostic === session) diagnostic = null
-            true
+            released
         }
 
     fun stopFormal() {
@@ -104,6 +122,7 @@ internal class StreamPipeline(
         synchronized(registry) {
             formal = null
         }
+        formalSources.clear()
     }
 
     fun currentOutput(): CarLifeOutput? = output
@@ -114,7 +133,32 @@ internal class StreamPipeline(
         attempt: String,
         sender: VideoSender,
     ) {
-        output = CarLifeOutput(attempt, sender)
+        // 本轮源身份在发布时固定：旧轮迟到的 onEnded 只能结算旧会话，不能影响新轮。
+        val session = currentFormalSession()
+        output =
+            CarLifeOutput(
+                attempt = attempt,
+                sender = sender,
+                timeline =
+                    object : ProjectionTimelinePort {
+                        override fun sourceFrame(attempt: String) = ports.timelineSourceFrame(attempt)
+
+                        override fun note(
+                            attempt: String,
+                            note: String,
+                        ) = ports.timelineNote(attempt, note)
+
+                        override fun media(
+                            attempt: String,
+                            video: Boolean,
+                            bytes: Int,
+                        ) = ports.timelineMedia(attempt, video, bytes)
+                    },
+                log = { line -> ports.log(line) },
+                audio = ProjectionAudioSink { channel, event -> ports.nativeBridge()?.submit(channel, event) },
+                onEnded = { reason -> session?.let { handleEnded(it, reason) } },
+                onReturnToCar = { session?.let { handleReturnToCar(it) } },
+            )
     }
 
     fun clearOutput() {
@@ -341,29 +385,64 @@ internal class StreamPipeline(
             }
     }
 
-    /** 正式会话的 CarLife 源：输出按当前 [output] 路由，旧轮迟到回调被隔离。 */
+    /**
+     * 正式 CarLife 源：经 [CarWithProjectionSource] 接入统一 [ProjectionOutput] 契约。
+     *
+     * 输出仍按当前 [output] 路由，旧轮迟到回调由 [handleAccessUnit] / [handleEnded] 的会话身份
+     * 检查与租约释放隔离。会话类型保持不变，控制器无需感知适配层。
+     */
     fun newFormalSession(
         application: Application,
         requestedVideoSize: Pair<Int, Int>? = null,
         preferVehicleResolution: Boolean = false,
         enableCarLifeHud: Boolean = false,
     ): CarLifeSession {
-        lateinit var session: CarLifeSession
-        session =
-            CarLifeSession(
+        val source =
+            CarWithProjectionSource(
                 application = application,
-                onAccessUnit = { unit -> handleAccessUnit(session, unit) },
-                onEnded = { reason -> handleEnded(session, reason) },
-                onAudioEvent = { channel, event -> handleAudioEvent(session, channel, event) },
-                log = { line -> ports.log(line) },
                 requestedVideoSize = requestedVideoSize,
                 preferVehicleResolution = preferVehicleResolution,
-                launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
-                onReturnToCar = { handleReturnToCar(session) },
+                log = { line -> ports.log(line) },
                 enableCarLifeHud = enableCarLifeHud,
-                onHudGuidance = { cue -> handleHudGuidance(session, cue) },
+                onHudGuidance = { sourceSession, cue -> handleHudGuidance(sourceSession, cue) },
             )
+        val session = source.session
+        formalSources[session] = source
+        source.attach(
+            object : ProjectionOutput {
+                override fun onVideoFrame(frame: ExternalVideoFrame) {
+                    deliverVideoFrameIfCurrent(session, frame)
+                }
+
+                override fun onAudioEvent(event: SourceAudioEvent) {
+                    // 复用既有源身份检查和 nativeBridge 回退：publishOutput 前或恢复窗口
+                    // （installRecovery 暂时清空 output）音频不得因 output==null 丢失。
+                    handleSourceAudioEvent(session, event)
+                }
+
+                override fun onEnded(reason: String) {
+                    // 旧轮也要结算自己的租约，是否停发送端由 handleEnded 的身份检查决定。
+                    handleEnded(session, reason)
+                }
+
+                override fun onReturnToCar() {
+                    // 返回车机是源控制面事件，与屏幕输出是否已发布无关；沿用基线直接路由。
+                    handleReturnToCar(session)
+                }
+            },
+        )
         return session
+    }
+
+    private fun deliverVideoFrameIfCurrent(
+        session: CarLifeSession,
+        frame: ExternalVideoFrame,
+    ) {
+        val out = output ?: return
+        synchronized(out) {
+            if (formal !== session || output !== out || out.sourceEnded) return
+            out.onVideoFrame(frame)
+        }
     }
 
     internal fun handleHudGuidance(
@@ -419,30 +498,7 @@ internal class StreamPipeline(
         session: CarLifeSession,
         unit: CarLifeVideoAccessUnit,
     ) {
-        val out = output ?: return
-        synchronized(out) {
-            if (formal !== session || output !== out || out.sourceEnded) return
-            val joinsBefore = out.gate.joins
-            val frame = out.gate.admit(unit) ?: return
-            if (out.gate.joins != joinsBefore) {
-                ports.log(
-                    "CARLIFE: 入流门控第 ${out.gate.joins} 次接入（此前等 IDR 丢弃 ${out.gate.droppedBeforeLastJoin} 帧，" +
-                        "补参数集=${out.gate.filledAtLastJoin.ifEmpty { "无（帧内已带齐）" }}）",
-                )
-            }
-            ports.timelineSourceFrame(out.attempt)
-            val sender = out.sender
-            val dimensions = frame.dimensions()
-            if (dimensions != null && sender.isNewSourceSize(dimensions.first, dimensions.second)) {
-                ports.timelineNote(
-                    out.attempt,
-                    "CARWITH_VIDEO_FORMAT ${dimensions.first}x${dimensions.second}",
-                )
-                sender.setVideoDimensions(dimensions.first, dimensions.second)
-                ports.log("CARLIFE: 实际视频尺寸 ${dimensions.first}x${dimensions.second}")
-            }
-            if (!sender.submitExternalFrame(frame.toExternalVideoFrame())) out.gate.reset()
-        }
+        deliverVideoFrameIfCurrent(session, unit.toExternalVideoFrame())
     }
 
     internal fun handleEnded(
@@ -467,24 +523,26 @@ internal class StreamPipeline(
         release(session)
     }
 
+    /** 统一源音频事件入口：当前轮经通用输出消费路径；输出尚未发布时保持原有直接入桥行为。 */
+    internal fun handleSourceAudioEvent(
+        session: CarLifeSession,
+        event: SourceAudioEvent,
+    ) {
+        if (formal !== session) return
+        val out = output
+        if (out == null) {
+            ports.nativeBridge()?.submit(event.channel.toCarLifeChannel(), event.toCarLifeAudioEvent())
+            return
+        }
+        out.onAudioEvent(event)
+    }
+
     internal fun handleAudioEvent(
         session: CarLifeSession,
         channel: CarLifeChannel,
         event: CarLifeAudioEvent,
     ) {
-        if (formal !== session) return
-        val attempt = output?.attempt
-        if (attempt != null && event is CarLifeAudioEvent.Init) {
-            ports.timelineNote(
-                attempt,
-                "CARWITH_AUDIO_FORMAT channel=$channel rate=${event.sampleRate} " +
-                    "channels=${event.channels} bits=${event.bitsPerSample}",
-            )
-        }
-        if (attempt != null && event is CarLifeAudioEvent.Pcm) {
-            ports.timelineMedia(attempt, false, event.littleEndian.size)
-        }
-        ports.nativeBridge()?.submit(channel, event)
+        handleSourceAudioEvent(session, event.toSourceAudioEvent(channel))
     }
 
     internal fun handleReturnToCar(session: CarLifeSession) {
@@ -499,9 +557,189 @@ internal class StreamPipeline(
 internal class CarLifeOutput(
     val attempt: String,
     val sender: VideoSender,
-) {
-    val gate = CarLifeJoinGate()
+    timeline: ProjectionTimelinePort,
+    log: (String) -> Unit,
+    audio: ProjectionAudioSink,
+    onEnded: (String) -> Unit,
+    onReturnToCar: () -> Unit,
+) : ProjectionOutput {
+    private val media =
+        ProjectionMediaOutput(
+            attempt = attempt,
+            video = sender.asProjectionVideoSink(),
+            timeline = timeline,
+            log = log,
+            audio = audio,
+            onEnded = onEnded,
+            onReturnToCar = onReturnToCar,
+        )
+
+    val gate: CarLifeJoinGate get() = media.gate
     var sourceEnded = false
+
+    override fun onVideoFrame(frame: ExternalVideoFrame) = media.onVideoFrame(frame)
+
+    override fun onAudioEvent(event: SourceAudioEvent) = media.onAudioEvent(event)
+
+    override fun onEnded(reason: String) = media.onEnded(reason)
+
+    override fun onReturnToCar() = media.onReturnToCar()
+}
+
+/** 通用发送链的时间线窄端口：真实控制器与模拟源 E2E 共用同一消费实现。 */
+internal interface ProjectionTimelinePort {
+    fun sourceFrame(attempt: String)
+
+    fun note(
+        attempt: String,
+        note: String,
+    )
+
+    fun media(
+        attempt: String,
+        video: Boolean,
+        bytes: Int,
+    )
+}
+
+/** 通用发送链的视频叶子：真实路径是 [VideoSender]，测试可记录引用而不复制。 */
+internal interface ProjectionVideoSink {
+    fun isNewSourceSize(
+        width: Int,
+        height: Int,
+    ): Boolean
+
+    fun setVideoDimensions(
+        width: Int,
+        height: Int,
+    )
+
+    fun submit(frame: ExternalVideoFrame): Boolean
+}
+
+internal fun VideoSender.asProjectionVideoSink(): ProjectionVideoSink =
+    object : ProjectionVideoSink {
+        override fun isNewSourceSize(
+            width: Int,
+            height: Int,
+        ): Boolean = this@asProjectionVideoSink.isNewSourceSize(width, height)
+
+        override fun setVideoDimensions(
+            width: Int,
+            height: Int,
+        ) = this@asProjectionVideoSink.setVideoDimensions(width, height)
+
+        override fun submit(frame: ExternalVideoFrame): Boolean = submitExternalFrame(frame)
+    }
+
+internal fun interface ProjectionAudioSink {
+    fun submit(
+        channel: CarLifeChannel,
+        event: CarLifeAudioEvent,
+    )
+}
+
+/**
+ * 当前正式投影源的控制面门面。
+ *
+ * 每次调用都重新解析当前 source；停止、取消或重连后 provider 返回新 source/null，
+ * 调用方缓存的旧 source 不会继续收到触控、硬键、夜间模式或要帧。
+ */
+internal class ProjectionControlSurface(
+    private val current: () -> ProjectionSource?,
+) {
+    fun currentSource(): ProjectionSource? = current()
+
+    fun requestKeyFrame(): Boolean = current()?.requestKeyFrame() == true
+
+    fun sendTouch(
+        x: Int,
+        y: Int,
+        down: Boolean,
+    ): Boolean = current()?.sendTouch(x, y, down) == true
+
+    fun sendHardKey(keyCode: Int): Boolean = current()?.sendHardKey(keyCode) == true
+
+    fun setNightMode(night: Boolean): Boolean = current()?.setNightMode(night) == true
+}
+
+/**
+ * 生产投影消费路径：IDR 门控、时间线、尺寸协商、视频提交与音频桥。
+ *
+ * 真实 CarWith 的 [CarLifeOutput] 与模拟源 E2E 都构造本类。共享消费不重复判轮：
+ * 旧轮身份守卫保留在 [StreamPipeline.newFormalSession] 为 [CarWithProjectionSource] 附着的
+ * 输出绑定层，以及 [StreamPipeline] 的 video/audio/return-to-car/onEnded 事件入口；
+ * [isCurrent] 仅供直接消费模拟源的 E2E/单测按轮模拟，生产路径保持默认实现。
+ * [onEnded] 始终上抛，由持有者按源租约决定是否停发送端。
+ */
+internal class ProjectionMediaOutput(
+    val attempt: String,
+    private val video: ProjectionVideoSink,
+    private val timeline: ProjectionTimelinePort,
+    private val log: (String) -> Unit,
+    private val audio: ProjectionAudioSink,
+    private val onEnded: (String) -> Unit,
+    private val onReturnToCar: () -> Unit = {},
+    private val isCurrent: () -> Boolean = { true },
+) : ProjectionOutput {
+    val gate = CarLifeJoinGate()
+
+    override fun onVideoFrame(frame: ExternalVideoFrame) {
+        if (!isCurrent()) return
+        // 门控只关心访问单元边界/参数集；不要用秒级 CarLife 时间戳回写 ExternalVideoFrame，
+        // 否则模拟源的亚秒 PTS 会被截断。gate 未补齐参数集时直接复用原帧（含 data/SPS/PPS
+        // 引用与微秒 PTS）；仅补参数集时才复制 data。
+        val unit =
+            CarLifeVideoAccessUnit(
+                timestamp = 0,
+                data = frame.data,
+                keyFrame = frame.keyFrame,
+                sps = frame.sps,
+                pps = frame.pps,
+            )
+        val joinsBefore = gate.joins
+        val admitted = gate.admit(unit) ?: return
+        if (gate.joins != joinsBefore) {
+            log(
+                "CARLIFE: 入流门控第 ${gate.joins} 次接入（此前等 IDR 丢弃 ${gate.droppedBeforeLastJoin} 帧，" +
+                    "补参数集=${gate.filledAtLastJoin.ifEmpty { "无（帧内已带齐）" }}）",
+            )
+        }
+        timeline.sourceFrame(attempt)
+        val dimensions = admitted.dimensions()
+        if (dimensions != null && video.isNewSourceSize(dimensions.first, dimensions.second)) {
+            timeline.note(attempt, "CARWITH_VIDEO_FORMAT ${dimensions.first}x${dimensions.second}")
+            video.setVideoDimensions(dimensions.first, dimensions.second)
+            log("CARLIFE: 实际视频尺寸 ${dimensions.first}x${dimensions.second}")
+        }
+        val submitted = if (admitted.data === frame.data) frame else frame.copy(data = admitted.data)
+        if (!video.submit(submitted)) gate.reset()
+    }
+
+    override fun onAudioEvent(event: SourceAudioEvent) {
+        if (!isCurrent()) return
+        val channel = event.channel.toCarLifeChannel()
+        val carLifeEvent = event.toCarLifeAudioEvent()
+        when (carLifeEvent) {
+            is CarLifeAudioEvent.Init ->
+                timeline.note(
+                    attempt,
+                    "CARWITH_AUDIO_FORMAT channel=$channel rate=${carLifeEvent.sampleRate} " +
+                        "channels=${carLifeEvent.channels} bits=${carLifeEvent.bitsPerSample}",
+                )
+
+            is CarLifeAudioEvent.Pcm -> timeline.media(attempt, false, carLifeEvent.littleEndian.size)
+            is CarLifeAudioEvent.Stop -> Unit
+        }
+        audio.submit(channel, carLifeEvent)
+    }
+
+    override fun onEnded(reason: String) = onEnded.invoke(reason)
+
+    override fun onReturnToCar() {
+        if (!isCurrent()) return
+        onReturnToCar.invoke()
+    }
 }
 
 /** 主屏流重建结果：成功 / 因轮次或绑定失效而放弃 / 真正失败。 */

@@ -10,6 +10,7 @@ import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ScreenReturnStrategy
+import com.mcarplay.app.media.ProjectionSource
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import java.util.Collections
@@ -31,6 +32,9 @@ internal interface AttemptScreenPlanPort {
     fun carLife(): CarLifeSession?
 
     fun currentCarLife(): CarLifeSession?
+
+    /** 当前正式投影源；生产实现由 StreamPipeline 的源租约提供。 */
+    fun currentProjectionSource(): ProjectionSource? = null
 
     fun closeDashboard()
 
@@ -125,7 +129,12 @@ internal class AttemptScreenPlanFactory(
         }
         val carLifeSource =
             object : ExternalVideoSource {
-                override fun requestKeyFrame(): Boolean = port.currentCarLife()?.requestKeyFrame() == true
+                override fun requestKeyFrame(): Boolean {
+                    val source = port.currentProjectionSource()
+                    if (source != null) return source.requestKeyFrame()
+                    // 兼容只实现旧 currentCarLife 的测试/诊断端口；生产装配总会提供当前 source。
+                    return port.currentCarLife()?.requestKeyFrame() == true
+                }
             }
         val senderContext =
             Collections.synchronizedMap(

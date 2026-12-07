@@ -92,6 +92,12 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
   车机和错误身份优先场景尚未实车验证，不构成车型兼容声明。实验边界与启用方式见
   [`docs/RECEIVER-COMPATIBILITY.md`](docs/RECEIVER-COMPATIBILITY.md) 的 C2-2 小节。
   本地完整门禁、EndpointCandidate 回放、`ArchitectureRulesTest` 与 `LogContractTest` 结果记录在 PR #224 正文。
+- **12 月 8 日 Phase S1 投影源契约 rebase（离线通过，待 L3）：** PR #222 的 13 笔提交已 rebase 到
+  `dev@ef12e3b2`，保留 #233 宽屏协商回退、#234 让出屏幕 TEARDOWN、#235 媒体导航与 #242 HUD；
+  HUD 继续作为 CarWith 特定适配器回调，媒体与控制面共用 `ProjectionSource` 契约。修复 #235 Siri
+  路径仍直接调用旧 `CarLifeSession` 的遗漏，并在输出锁内复核视频/结束竞态。整链
+  `EndToEndVirtualCarPlayTest` 连续 3 次通过；standard/remote 单测、`ArchitectureRulesTest`、
+  `LogContractTest`、Spotless、lint 与 debug APK 构建通过。未新增真机/台架证据，仍不声明实车支持。
 
 - **12 月 4 日 standard / remote-debug 双包蓝牙争抢保护（离线通过，待双包实车复测）：**
   艾瑞泽 8 回连时，standard `0.1.7` 与 remote-debug `0.1.8-rd-debug` 同时注册相同 iAP2/CarPlay UUID；
