@@ -308,9 +308,6 @@ class Iap2SenderSession(
 
         /** 挑战档位（长度, 首次试探窗口）：顺序与窗口由 DiPlay/Audi 双端实测决定。 */
         private val MFI_ATTEMPTS = listOf(32 to 3_000L, 20 to 6_000L, 16 to 3_000L)
-
-        /** 真车系接收端特征（0x1D01 name/model/manufacturer 子串，小写比对）。 */
-        private val LEGACY_RECEIVER_MARKERS = listOf("audi", "delphi", "mib", "harman", "porsche")
     }
 
     /** 从 0x1D01 提取接收端身份文本（name/model/manufacturer 小写拼接）——MFi 挑战长度选择用。 */
@@ -373,8 +370,8 @@ class Iap2SenderSession(
 
         // ---- MFi（跳过校验：0xAA05 自报成功）----
         val identityText = identityText(identification)
-        val legacyCar = LEGACY_RECEIVER_MARKERS.any { identityText.contains(it) }
-        if (legacyCar) {
+        val receiverPolicy = ReceiverCompatibility.resolve(receiverSignals)
+        if (receiverPolicy.preferLegacyMfi20First) {
             log("iap2 识别为真车系（$identityText）——MFi 首选 20B（真 iPhone 实录长度；32B 对真车处置不稳定）")
         }
         val certificateRequest = if (rejected != null) SentRequest() else null
@@ -389,10 +386,10 @@ class Iap2SenderSession(
         //    32B→20B 的会话全部卡死，20B→（记忆命中）的会话全部秒通。
         //  - 测试台 DiPlay（Carlinkit AuthV3 EC 身份）：**只接受精确 32B**，长度不符直接断链。
         // 常规轮全部无应答时由 0x5702 判定放行；识别降级轮必须等到车机的挑战应答。
-        val pinnedLength = ReceiverCompatibility.resolve(receiverSignals).pinnedMfiChallengeLength
+        val pinnedLength = receiverPolicy.pinnedMfiChallengeLength
         runMfiChallenge(
             deadline,
-            prefer20First = legacyCar,
+            prefer20First = receiverPolicy.preferLegacyMfi20First,
             // 固定长度时不读也不写长度记忆：一次挂起或断链不能把唯一可用的长度判死
             receiverKey =
                 if (rememberMfi &&

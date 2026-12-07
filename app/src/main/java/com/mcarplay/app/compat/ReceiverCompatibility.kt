@@ -70,6 +70,15 @@ object ReceiverCompatibility {
          * `sem_wait` 无返回），后续挑战排队，会话结束仍有认证挂起；长度记忆还曾把 32B 误记为被拒（2026-11-02 车机日志）。
          */
         val pinnedMfiChallengeLength: Int? = null,
+        /**
+         * 冷启动先发 20B MFi 挑战，而不是测试台基线 32B。
+         *
+         * 真 iPhone 实录与 catplay 使用 20B；Audi/Delphi MIB、Harman、Porsche 和 Volkswagen ID MEB
+         * （`VW3161 / Volkswagen`，2026-12-05 issue #230）对 32B 可能在 ACK 挑战帧后整段静默，
+         * 同链路再换 20B 也救不回，只能重连。这里只登记已有身份证据的旧车系；未知接收端仍从 32B
+         * 开始，并由 [com.mcarplay.app.iap2.MfiLengthMemory] 的全静默轮换兜底。
+         */
+        val preferLegacyMfi20First: Boolean = false,
         /** 等待超过 30 s 时显示 CHERY/Tiggo/320.17.7 的车机重置提示。 */
         val arrizo8ConnectWindowHint: Boolean = false,
         /**
@@ -255,6 +264,7 @@ object ReceiverCompatibility {
                     sendAppleClientHeaders = false,
                     iphoneAuthSequence = false,
                     pinnedMfiChallengeLength = null,
+                    preferLegacyMfi20First = false,
                     reconnectOnStreamingInvite = false,
                     usePanelVideoGeometry = false,
                     preferVehicleResolution = false,
@@ -298,7 +308,11 @@ object ReceiverCompatibility {
                             },
                 )
             VehiclePreset.VOLKSWAGEN ->
-                policy.copy(reconnectOnStreamingInvite = true, rules = policy.rules + "manual.volkswagen")
+                policy.copy(
+                    preferLegacyMfi20First = true,
+                    reconnectOnStreamingInvite = true,
+                    rules = policy.rules + "manual.volkswagen",
+                )
             VehiclePreset.WINPLAY ->
                 policy.copy(
                     family = Family.WINPLAY,
@@ -508,7 +522,12 @@ object ReceiverCompatibility {
                 normalize(signals.model) == "roewe" &&
                 normalize(signals.srcvers) == "490.0"
         // 大众车机型号自报 VWxxxx（ID7 VW4131、帕萨特 2025 VW4211），厂商字段并不统一（帕萨特报 Toppower）
-        val vwStreamingInvite = VW_MODEL.matches(normalize(signals.model))
+        val normalizedModel = normalize(signals.model)
+        val vwStreamingInvite = VW_MODEL.matches(normalizedModel)
+        val legacyMfi20First =
+            LEGACY_MFI_20_FIRST_MARKERS.any { it in normalizeIdentity(signals) } ||
+                normalizedManufacturer == "volkswagen" ||
+                VW_MODEL.containsMatchIn(normalizedModel)
         val rules =
             buildList {
                 add("protocol.${pairing.name.lowercase()}")
@@ -551,6 +570,7 @@ object ReceiverCompatibility {
             sendAppleClientHeaders = chery,
             iphoneAuthSequence = chery,
             pinnedMfiChallengeLength = if (chery) 32 else null,
+            preferLegacyMfi20First = legacyMfi20First,
             arrizo8ConnectWindowHint = arrizo8ConnectWindowHint,
             reconnectOnStreamingInvite = vwStreamingInvite,
             claimScreenOnExplicitStart = true,
@@ -643,7 +663,12 @@ object ReceiverCompatibility {
     /** WinPlay iAP2 识别消息自报的固件号（`iap.ts` 硬编码）。 */
     private val WINPLAY_HANDOFF_FIRMWARE = setOf("1.2.4", "1.2.5")
 
-    private val VW_MODEL = Regex("vw\\d{4}")
+    private val VW_MODEL = Regex("\\bvw\\d{4}\\b")
+
+    private val LEGACY_MFI_20_FIRST_MARKERS = listOf("audi", "delphi", "mib", "harman", "porsche")
+
+    private fun normalizeIdentity(signals: ReceiverProfile.Signals): String =
+        listOf(signals.name, signals.model, signals.manufacturer).joinToString(" ") { normalize(it) }
 
     private fun normalize(value: String?): String = value.orEmpty().trim().lowercase(java.util.Locale.ROOT)
 }

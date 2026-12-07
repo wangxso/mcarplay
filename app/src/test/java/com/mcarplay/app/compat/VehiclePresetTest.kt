@@ -57,7 +57,9 @@ class VehiclePresetTest {
 
     @Test
     fun otherPresetsApplyTheirFlags() {
-        assertTrue(resolve(unknown, VehiclePreset.VOLKSWAGEN).reconnectOnStreamingInvite)
+        val volkswagen = resolve(unknown, VehiclePreset.VOLKSWAGEN)
+        assertTrue(volkswagen.reconnectOnStreamingInvite)
+        assertTrue(volkswagen.preferLegacyMfi20First)
         val win = resolve(unknown, VehiclePreset.WINPLAY)
         assertEquals(ReceiverCompatibility.BluetoothRole.NETWORK_HANDOFF, win.bluetoothRole)
         assertTrue(win.requiresRealBluetoothIdentity)

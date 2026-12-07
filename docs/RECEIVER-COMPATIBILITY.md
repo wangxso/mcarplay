@@ -1,6 +1,6 @@
 # CarPlay 接收端兼容策略
 
-更新：2026-12-04。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
+更新：2026-12-05。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
 
 项目长期目标是建立基于能力识别、有界探测、回退和本地记忆的自适应兼容体系。本文的
 `ReceiverCompatibility.Policy` 与策略矩阵是当前可工作的迁移起点和兜底，不是最终架构；
@@ -110,6 +110,7 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 - **CarWith 尺寸协商**：自动判定对所有接收端开启 `preferVehicleResolution`；是否真正在 `0x18052` 追加 `DISABLE_RESOLUTION_OPTION=1` 由 `carlife/CarWithVideoNegotiation` 按本轮 `/info displays[0]` 的合法几何统一决定（手机端兜底的 1080×2320 不算车机几何，不会触发）。取得合法几何时按车机尺寸精确请求，长边可超过默认 1920 上限（如 2560×1200），但仍受维度/像素安全边界约束；几何缺失或非法时回退 1920 长边请求且不声明该 key。手动「通用」（`GENERIC`）预设显式关闭该策略，作为回退出口。实际是否按车机尺寸编码仍以 `0x10008`/SPS 为准。
 - **输入**：继续按 HID 描述符、Usage 和报告结构解析触摸、旋钮与媒体键。触摸坐标优先使用描述符声明的 X/Y Logical Minimum/Maximum，而不是 `/info displays[0]`；两者可以不同（例如视频表面 1280×720、物理数字化仪 1920×720）。描述符缺失或范围无效时才回退 `displays[0]`。不因名称相似套用另一款接收端的布局。
 - **记忆隔离**：音频记忆键包含接收端实例标识（端点公钥/设备标识）、型号、制造商、固件、AirPlay 栈版本、features、EA 标识与音频能力指纹。持久化仅保存摘要；没有稳定实例和身份时不读写持久化记忆。切换接收端、固件或能力变化不会沿用旧档位结论。
+- **MFi 挑战长度**：`MfiLengthMemory` 按接收端握手身份保存成功、静默、拒绝和回试状态。没有成功档位且所有未拒绝候选都静默时，跨连接轮换首试档位，避免首帧毒化后永远重撞同一长度；成功即固化该档，拒绝档不参与轮换。冷启动基线由 `ReceiverCompatibility.Policy.preferLegacyMfi20First` 决定：已核验的 Audi/Delphi MIB、Harman、Porsche、Volkswagen 与 `VWdddd` 型号先发 20B，未知接收端和软件测试台仍先发 32B。Volkswagen ID MEB（`VW3161 / Volkswagen`）的 32B 停 ACK 证据与修复后实车边界见 `CARWITH-ENTRY-FINDINGS.md`。
 - **用户兜底开关**（默认关，`compat/CompatibilityPrefs`，界面在「车机设置 → 显示」）：「配对失败后尝试明文」在已连上 RTSP 的普通配对失败后恢复明文降级，403 与未连通 RTSP 仍禁止，且不影响断蓝牙重试许可；「音频格式未声明时仍尝试」在清单为空或无可用媒体格式时恢复协议基线与非媒体 PCM 档；「实验：源画面尺寸不符时直接转码」（`compat.transcode-on-geometry-mismatch`）在本轮取得合法 `/info displays[0]` 几何且 CarWith 首个 SPS 尺寸仍与车机流尺寸不符时，不等待 `forceKeyFrame` 风暴即启动手机端转码（手动「通用」预设显式关闭）。三者均为用户按需排查开关，不改变默认策略矩阵。
 - **定点恢复**：用户选择开启声音而旧记忆已禁用音频时，仅复位当前作用域；不清除其他接收端的记录。
 
@@ -137,6 +138,7 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 2026-11-28：新增默认关闭的用户实验开关 `compat.transcode-on-geometry-mismatch`（「实验：源画面尺寸不符时直接转码」，手动「通用」预设显式关闭）。仅离线验证：standard 单测 1977 个、remote bridge 单测 25 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；未做实车复测。
 2026-11-28：根据奇瑞 `1280×720`/`1920×720` 报告，新增 HID 描述符逻辑坐标范围映射与源画面明显更宽时自动转码。仅离线验证：standard 单测 2005 个、remote bridge 单测 25 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；未做实车复测。
 2026-12-05：issue #223 将事件通道控制探测改为“只对已核验画像主动 detect，其余等待车机 marker”，并登记 CarLetter 475.8.2 的 type-130 G3 例外。离线门禁：standard 单测 2333 个、remote 单测 114 个，均 0 失败 / 0 跳过，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过；独立 Claude reviewer 复核后无 P0–P2。同日 MRKOO 实车两轮通过：报告 APK SHA 与本构建一致，734 s / 10,405 帧与 105 s / 1,262 帧无重启，`1200×1672` 画面、触控、日夜模式正常；接收端仍无 marker。音频仍无声，属于单独的原车蓝牙路由问题。
+2026-12-05：issue #230 增加 MFi 全静默跨连接轮换，并把 Volkswagen/`VWdddd` 的 20B 首试登记进 `ReceiverCompatibility`。standard 单测 2332 个、remote 过滤单测 114 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；同身份的修复后实车两轮见 `CARWITH-ENTRY-FINDINGS.md`，不构成其它 Volkswagen/MEB 车型的兼容声明。
 
 ## 2026-12-04：C3-G 接收端规则盘点（#200；候选，不是设备验收）
 

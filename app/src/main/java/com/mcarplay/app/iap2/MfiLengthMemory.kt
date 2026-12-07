@@ -17,11 +17,13 @@ import android.content.Context
  *  - [Entry.silent]：尚未拿到签名，且等待超时或链路断开的长度 → 排到后面；
  *  - [Entry.rejected]：0xAA04 明确拒绝的长度 → 排到最后。
  *  - [Entry.successDrops]：成功档位在等待签名时的连续断链次数。
- *  - [Entry.triedAlternates]：两次连续断链后，已在新连接上优先试过的其他档位。
+ *  - [Entry.triedAlternates]：已在新连接上优先试过的档位；既用于成功档连续断链后的回试，
+ *    也用于无成功档、全部候选均静默时的跨连接轮换。
  *
  * 排序规则见 [orderAttempts]：成功档位优先，连续断链后每条新连接先试一个未试过的档位，随后回试成功档位。其余沿用
  * 调用方给的基线顺序（真车 20B 优先 / 测试台 32B 优先），最后才是 silent 与
- * rejected。若基线里所有档位都被判过 rejected，则全部照常尝试，避免永久卡死。
+ * rejected。若没有成功档位且所有未拒绝档位都静默过，则在连接之间轮换首试档位；全部试过一轮后重新
+ * 从基线首位开始。若基线里所有档位都被判过 rejected，则全部照常尝试，避免永久卡死。
  */
 object MfiLengthMemory {
     /** 单个车机的 MFi 记忆。 */
@@ -87,11 +89,11 @@ object MfiLengthMemory {
             silent = readLengths(prefs.getString(KEY_SILENT + key, null)),
             rejected = readLengths(prefs.getString(KEY_REJECTED + key, null)),
             successDrops = if (ok == null) 0 else prefs.getInt(KEY_SUCCESS_DROPS + key, 0),
-            triedAlternates = if (ok == null) emptySet() else readLengths(prefs.getString(KEY_TRIED_ALTERNATES + key, null)),
+            triedAlternates = readLengths(prefs.getString(KEY_TRIED_ALTERNATES + key, null)),
         )
     }
 
-    /** 为一条新链路选档，并推进连续断链后的回试顺序。 */
+    /** 为一条新链路选档，并推进连续断链后的回试或全静默轮换。 */
     internal fun beginAttempts(
         context: Context?,
         identityText: String,
@@ -100,6 +102,13 @@ object MfiLengthMemory {
         val key = persistableReceiverKey(identityText) ?: return Entry() to orderAttempts(baseline, Entry())
         return synchronized(memory) {
             val entry = load(context, identityText)
+            val rotated = rotateSilentAttempts(entry, baseline)
+            if (rotated != null) {
+                val order = orderAttempts(baseline, rotated)
+                val next = rotated.copy(triedAlternates = rotated.triedAlternates + order.first())
+                save(context, key, next)
+                return@synchronized next to order
+            }
             val order = orderAttempts(baseline, entry)
             if (!entry.demoted) return@synchronized entry to order
 
@@ -235,6 +244,13 @@ object MfiLengthMemory {
         val allRejected = rest.isNotEmpty() && rest.all { it in entry.rejected }
         val rejected = if (allRejected) emptySet() else entry.rejected.filter { it in baseline }.toSet()
         val silent = entry.silent.filter { it in rest && it !in rejected }.toSet()
+        val silentCandidates = rest.filter { it !in rejected }
+        if (succeeded == null && silentCandidates.size > 1 && silentCandidates.all { it in silent }) {
+            val tried = entry.triedAlternates.filter { it in silentCandidates }.toSet()
+            val untried = silentCandidates.filter { it !in tried }
+            val alreadyTried = silentCandidates.filter { it in tried }
+            return (untried + alreadyTried + rest.filter { it in rejected }).distinct()
+        }
         val normal = rest.filter { it !in silent && it !in rejected }
         val silentOrdered = rest.filter { it in silent }
         val rejectedOrdered = rest.filter { it in rejected }
@@ -247,6 +263,28 @@ object MfiLengthMemory {
     // ---- 内部 ----
 
     private val memory = HashMap<String, Entry>()
+
+    /**
+     * 没有成功档位、所有未拒绝档位都静默时，避免每次重连都先撞同一个可能毒化会话的首档。
+     * 旧记忆没有轮换游标时，把基线首位视为上一轮已经试过，从下一档开始；全部试过一轮后重新
+     * 从基线首位开始。拒绝档位不参与轮换。
+     */
+    private fun rotateSilentAttempts(
+        entry: Entry,
+        baseline: List<Int>,
+    ): Entry? {
+        if (entry.succeeded != null) return null
+        val candidates = baseline.distinct().filter { it !in entry.rejected }
+        if (candidates.size <= 1 || candidates.any { it !in entry.silent }) return null
+        val candidateSet = candidates.toSet()
+        var tried = entry.triedAlternates.filter { it in candidateSet }.toSet()
+        if (tried.size >= candidates.size) {
+            tried = emptySet()
+        } else if (tried.isEmpty()) {
+            tried = setOf(candidates.first())
+        }
+        return entry.copy(triedAlternates = tried)
+    }
 
     private fun prefs(context: Context?): android.content.SharedPreferences? = context?.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
