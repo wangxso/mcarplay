@@ -1,5 +1,10 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-07：CarWith HUD 导航收敛到 #235（仅离线，未实车）
+
+- 将 #227 的 CarLife 模块查询/能力确认/订阅和 `CarLifeHudSource` 适配到 #235 的 `MediaNavigationBridge` 第三路输入，统一经 `RouteGuidanceSession`/`RouteGuidanceCodec` 下发。删除重复的 `RouteGuidancePublisher` 路径；默认构建保持 `mcarplay.carWithRouteGuidance=false`，关闭时不查询、不订阅、不推送。
+- 2026-12-04 的 WinPlay HUD Bench 结果来自 #227 前置实现，不是收敛版复测。本轮没有实车或 HUD Bench 复测，不能据此声明任何车机、仪表或 HUD 已支持；操作步骤、边界和历史证据见 [CarWith HUD 台架实验](CARWITH-HUD-EXPERIMENT.md)。
+
 ## 2026-12-07：TI-9 接收端兼容证据索引基线（文档汇总，无新增设备测试）
 
 - **任务与基线：** #208 / TI-9 在实施时的 `origin/dev` 为

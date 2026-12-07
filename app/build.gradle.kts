@@ -102,6 +102,11 @@ check(Regex("""(wss?://[^\s"\\]+)?""").matches(bridgePresetUrl) && Regex("""[A-Z
     "mcarplay.bridgeUrl must be a ws:// or wss:// URL and mcarplay.bridgeKey must be alphanumeric"
 }
 val requireReleaseSigning = providers.gradleProperty("mcarplay.requireReleaseSigning").orNull == "true"
+val carWithRouteGuidanceValue = providers.gradleProperty("mcarplay.carWithRouteGuidance").orNull
+check(carWithRouteGuidanceValue == null || carWithRouteGuidanceValue == "true" || carWithRouteGuidanceValue == "false") {
+    "mcarplay.carWithRouteGuidance must be true or false"
+}
+val carWithRouteGuidance = carWithRouteGuidanceValue == "true"
 
 // 预发布/CI 构建（带构建号）禁止落到 debug 签名：宁可构建失败，也不要把一个
 // 日后无法被正式包覆盖安装的「正式版」发出去。
@@ -123,6 +128,7 @@ android {
         versionName = effectiveVersionName
         buildConfigField("String", "BASE_VERSION", "\"$appVersionName\"")
         buildConfigField("String", "RELEASE_TAG", "\"$releaseTag\"")
+        buildConfigField("boolean", "CARWITH_ROUTE_GUIDANCE", carWithRouteGuidance.toString())
     }
 
     signingConfigs {

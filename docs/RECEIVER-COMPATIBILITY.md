@@ -143,6 +143,17 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 - **待验**：真实方向盘/中控按键的 AirPlay 与 iAP2 上报、0.8 秒脉冲键、Report ID 非规范回退、校准持久化后重连、
   MediaSession 目标选择。门禁通过不等于车辆兼容，未在 `CARWITH-ENTRY-FINDINGS.md` 登记前不得声明支持。
 
+### CarWith HUD 结构化导航实验（2026-12-07）
+
+本实验**不是接收端例外，也不按车机身份分支**。它属于 G1 能力驱动的默认关闭构建实验：CarLife 源只在视频运行后查询导航模块 0，收到成功的 `0x10044` 才订阅；iAP2 目标仍只按 #235 已实现的车机 `0x5200` 订阅、认证完成和组件声明发送。离线审查覆盖未知接收端和其他品牌不改变该路径，因为这里没有新增 `ReceiverCompatibility` 谓词或 G3 车型判断。
+
+- **启用与回退：** 仅在构建时传入 `-Pmcarplay.carWithRouteGuidance=true`；默认 `false`。只对正式无线 CarWith 视频源启用，USB NCM 台架端点存在时明确禁用。关闭时不构造 CarLife HUD 解析器、`MediaNavigationBridge` 不注册 CarWith 第三路监听，也不发送模块查询、能力确认或订阅/更新。回退方式是不传该属性并重新构建，不影响高德广播/通知导航。
+- **输入与优先级：** `CarLifeHudSource` 仅解析 CarWith 模块能力确认后的转向/距下一步字段，转换成 #235 的 `ManeuverType`/`RouteGuidance`。`MediaNavigationBridge` 将 CarWith 直接来源与 `MediaSessionsState`、`NavigationGuidanceState`（高德广播/通知）并列；CarWith 来源存在时优先，清空后回退到 Android 导航快照或 `null`。
+- **下发统一：** 只走既有 `AirPlayClient.updateRouteGuidance` → `VirtualIap2Link` → `iap2/RouteGuidanceSession`/`RouteGuidanceCodec`。没有第二套 iAP2 发布器，也不在 `carlife/` 内编码 `0x5201/0x5202/0x5204`。
+- **生命周期：** DATA 断开、停止/隐藏动作、无效或无法映射的转向、CarLife 停止、正式租约释放/新轮认领都会清空 CarWith 来源；旧会话回调只在其仍为当前正式会话时发布。相关覆盖见 `CarLifeHudSourceTest`、`CarLifeSessionTest`（含能力/订阅/解密失败/DATA 清理帧级用例）、`MediaNavigationBridgeTest`、`StreamPipelineCarLifeTest` 与 #235 的 `RouteGuidanceCodecTest`。
+- **刷新边界：** #235 只发送变化内容，本实验不复制 #227 的 4 秒重复帧；同一转向静止至少两分钟是 HUD 台架必测项，不是已验证保证。
+- **证据边界：** 2026-12-04 的 WinPlay HUD Bench 结果来自 #227 前置实现的另一套发布器，不是本收敛版复测；本版只有 JVM/架构门禁证据。真实车机是否订阅、显示位置和显示结果仍未知，不新增任何车辆兼容声明。详见 [`CARWITH-HUD-EXPERIMENT.md`](CARWITH-HUD-EXPERIMENT.md)。
+
 ### L7 蓝牙默认关闭实验
 
 「车机设置 → 蓝牙连接增强（L7）」中的 8 个开关全部默认关闭。它们不是接收端身份例外，也不改变默认策略矩阵：
@@ -182,6 +193,7 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 2026-12-05：issue #223 将事件通道控制探测改为“只对已核验画像主动 detect，其余等待车机 marker”，并登记 CarLetter 475.8.2 的 type-130 G3 例外。离线门禁：standard 单测 2333 个、remote 单测 114 个，均 0 失败 / 0 跳过，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过；独立 Claude reviewer 复核后无 P0–P2。同日 MRKOO 实车两轮通过：报告 APK SHA 与本构建一致，734 s / 10,405 帧与 105 s / 1,262 帧无重启，`1200×1672` 画面、触控、日夜模式正常；接收端仍无 marker。音频仍无声，属于单独的原车蓝牙路由问题。
 2026-12-05：issue #230 增加 MFi 全静默跨连接轮换，并把 Volkswagen/`VWdddd` 的 20B 首试登记进 `ReceiverCompatibility`。standard 单测 2332 个、remote 过滤单测 114 个，均 0 失败，`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过；同身份的修复后实车两轮见 `CARWITH-ENTRY-FINDINGS.md`，不构成其它 Volkswagen/MEB 车型的兼容声明。
 2026-12-07：PR #238 的 L7 蓝牙默认关闭实验 rebase 到 `dev@e212cb50`，补齐短品牌词边界负例、恢复标记重试和 BLE 生命周期防护。离线门禁：standard 单测 2398 个、remote 过滤单测 114 个，均 0 失败 / 0 跳过，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过；未做 Shizuku/Root/BLE/伴随设备的实车验收，不构成设备兼容声明。
+2026-12-07：CarWith HUD 结构化导航收敛到 #235，并把 CarLife 源接到 `MediaNavigationBridge` 第三路输入；默认构建和 `-Pmcarplay.carWithRouteGuidance=true` 构建都通过完整门禁（standard 单测 2483 个、remote 过滤单测 114 个，均 0 失败 / 0 跳过；Spotless、lint、standard debug APK 通过）。只有 JVM/架构证据；#227 前置实现的 WinPlay 台架数据不迁移为本版通过，未做实车或 HUD Bench 复测，不构成设备兼容声明。
 
 ## 2026-12-04：C3-G 接收端规则盘点（#200；候选，不是设备验收）
 

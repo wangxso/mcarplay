@@ -6,12 +6,14 @@ import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.audio.CarLifeAudioBridge
 import com.mcarplay.app.carlife.CarLifeAudioEvent
 import com.mcarplay.app.carlife.CarLifeChannel
+import com.mcarplay.app.carlife.CarLifeHudCue
 import com.mcarplay.app.carlife.CarLifeJoinGate
 import com.mcarplay.app.carlife.CarLifeLaunchStrategy
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.carlife.CarLifeVideoAccessUnit
 import com.mcarplay.app.diagnostics.DiagnosticCode
+import com.mcarplay.app.media.CarLifeHudState
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 
@@ -78,13 +80,17 @@ internal class StreamPipeline(
                 CarLifeSessionRegistry.Owner.FORMAL -> formal = session
                 CarLifeSessionRegistry.Owner.DIAGNOSTIC -> diagnostic = session
             }
+            if (owner == CarLifeSessionRegistry.Owner.FORMAL) CarLifeHudState.clear()
             true
         }
 
     fun release(session: CarLifeSession): Boolean =
         synchronized(registry) {
             if (!registry.release(session.lease)) return@synchronized false
-            if (formal === session) formal = null
+            if (formal === session) {
+                formal = null
+                CarLifeHudState.clear()
+            }
             if (diagnostic === session) diagnostic = null
             true
         }
@@ -340,6 +346,7 @@ internal class StreamPipeline(
         application: Application,
         requestedVideoSize: Pair<Int, Int>? = null,
         preferVehicleResolution: Boolean = false,
+        enableCarLifeHud: Boolean = false,
     ): CarLifeSession {
         lateinit var session: CarLifeSession
         session =
@@ -353,8 +360,17 @@ internal class StreamPipeline(
                 preferVehicleResolution = preferVehicleResolution,
                 launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
                 onReturnToCar = { handleReturnToCar(session) },
+                enableCarLifeHud = enableCarLifeHud,
+                onHudGuidance = { cue -> handleHudGuidance(session, cue) },
             )
         return session
+    }
+
+    internal fun handleHudGuidance(
+        session: CarLifeSession,
+        cue: CarLifeHudCue?,
+    ) {
+        if (currentFormalSession() === session) CarLifeHudState.publish(cue)
     }
 
     fun restartFormalWithBaseline(

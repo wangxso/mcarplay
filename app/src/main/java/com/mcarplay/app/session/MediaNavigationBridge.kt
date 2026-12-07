@@ -5,6 +5,7 @@ import android.content.IntentFilter
 import androidx.core.content.ContextCompat
 import com.mcarplay.app.airplay.MediaNavigationTarget
 import com.mcarplay.app.media.AmapBroadcastReceiver
+import com.mcarplay.app.media.CarLifeHudState
 import com.mcarplay.app.media.MediaSessionsState
 import com.mcarplay.app.media.MediaToNowPlaying
 import com.mcarplay.app.media.NavigationGuidanceState
@@ -14,19 +15,26 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /**
- * Connects [MediaSessionsState] and [NavigationGuidanceState] (including dynamic AMap broadcast
- * reception) to the active [AirPlayClient] iAP2 media/navigation pipelines.
+ * Connects [MediaSessionsState], [NavigationGuidanceState] (including dynamic AMap broadcast
+ * reception) and the optional CarWith HUD path ([CarLifeHudState]) to the active [AirPlayClient]
+ * iAP2 media/navigation pipelines.
+ *
+ * CarWith's structured cue has priority while present. When it clears, the bridge immediately
+ * republishes the Android notification/AMap snapshot or null, so a stale HUD arrow can never
+ * survive its source.
  *
  * All listeners and broadcast receivers are torn down on [detach] so retired attempts never leak.
  */
 internal class MediaNavigationBridge(
     private val log: (String) -> Unit = {},
+    private val enableCarLifeHud: Boolean = false,
 ) {
     private val lock = Any()
     private var attachedClient: MediaNavigationTarget? = null
     private var attachedContext: Context? = null
     private var mediaListener: (() -> Unit)? = null
     private var navListener: (() -> Unit)? = null
+    private var hudListener: (() -> Unit)? = null
     private var amapReceiver: AmapBroadcastReceiver? = null
     private var mediaExecutor: ExecutorService? = null
     private var navExecutor: ExecutorService? = null
@@ -52,6 +60,11 @@ internal class MediaNavigationBridge(
             nListener = { navDispatcher.executePush("导航") { pushNavigation(client) } }
             mediaListener = mListener
             navListener = nListener
+            if (enableCarLifeHud) {
+                val listener = { navDispatcher.executePush("导航") { pushNavigation(client) } }
+                hudListener = listener
+                CarLifeHudState.addListener(listener)
+            }
 
             val receiver = AmapBroadcastReceiver()
             runCatching {
@@ -84,6 +97,8 @@ internal class MediaNavigationBridge(
         mediaListener = null
         navListener?.let(NavigationGuidanceState::removeListener)
         navListener = null
+        hudListener?.let(CarLifeHudState::removeListener)
+        hudListener = null
         val receiver = amapReceiver
         val ctx = attachedContext
         amapReceiver = null
@@ -108,7 +123,8 @@ internal class MediaNavigationBridge(
 
     private fun pushNavigation(client: MediaNavigationTarget) {
         if (synchronized(lock) { attachedClient !== client }) return
-        client.updateRouteGuidance(NavigationGuidanceState.current)
+        val carWithCue = if (enableCarLifeHud) CarLifeHudState.current?.toRouteGuidance() else null
+        client.updateRouteGuidance(carWithCue ?: NavigationGuidanceState.current)
     }
 
     private fun newDispatcher(name: String): ExecutorService =

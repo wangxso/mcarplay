@@ -762,13 +762,22 @@ object SessionController {
 
     /** Phase 2g：正式 CarLife 源、租约、输出去向、发送端槽与主屏流重建的编排组件。 */
     private val streamPipeline = createStreamPipeline()
-    private val mediaNavigationBridge = MediaNavigationBridge(log = ::appendLog)
+    private val mediaNavigationBridge =
+        MediaNavigationBridge(
+            log = ::appendLog,
+            enableCarLifeHud = BuildConfig.CARWITH_ROUTE_GUIDANCE,
+        )
 
     private val currentCarLifeSession: CarLifeSession?
         get() = streamPipeline.currentFormalSession()
 
     @Volatile
     private var sessionVideoSource = VideoSource.CAR_WITH
+
+    private fun carWithRouteGuidanceEnabled(): Boolean =
+        BuildConfig.CARWITH_ROUTE_GUIDANCE &&
+            usbMediaEndpoint == null &&
+            sessionVideoSource == VideoSource.CAR_WITH
 
     private val dashboardProjection = AtomicReference<DashboardProjection?>()
 
@@ -5162,6 +5171,7 @@ object SessionController {
                                             context.applicationContext as android.app.Application,
                                             dimensions,
                                             preferVehicleResolution = preferVehicleResolution,
+                                            enableCarLifeHud = carWithRouteGuidanceEnabled(),
                                         )
 
                                     override fun claimCarLife(carLifeSession: CarLifeSession): Boolean {
@@ -5233,6 +5243,7 @@ object SessionController {
                                                     context.applicationContext as android.app.Application,
                                                     baseline.width to baseline.height,
                                                     preferVehicleResolution = baseline.declareDisableResolutionOption,
+                                                    enableCarLifeHud = carWithRouteGuidanceEnabled(),
                                                 )
                                             val restarted =
                                                 runCatching {
