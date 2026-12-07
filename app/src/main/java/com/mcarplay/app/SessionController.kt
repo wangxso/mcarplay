@@ -84,6 +84,7 @@ import com.mcarplay.app.i18n.AppLanguage
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.WifiCredentialCache
+import com.mcarplay.app.iap2.WifiCredentialLookup
 import com.mcarplay.app.iap2.WifiCredentialSource
 import com.mcarplay.app.iap2.rememberEndpoint
 import com.mcarplay.app.input.HidCalibrationResult
@@ -2650,6 +2651,7 @@ object SessionController {
                     wifi = wifi,
                     cancelled = ::cancelled,
                     canPrompt = ::canPrompt,
+                    targetBinding = wifiCacheBinding(wifi.observation),
                 ) { joined -> join.complete(joined) }
                 pendingStartSessionEndpoint.get()?.takeIf { observation != null && it.endpoint.observation == observation }
             }
@@ -2759,9 +2761,10 @@ object SessionController {
         wifi: Iap2SenderSession.WifiConfiguration,
         cancelled: () -> Boolean,
         canPrompt: () -> Boolean,
+        targetBinding: String?,
         onResult: (Boolean) -> Unit,
     ) {
-        carWifiJoiner.autoJoinCarWifi(wifi, cancelled, canPrompt, onResult)
+        carWifiJoiner.autoJoinCarWifi(wifi, cancelled, canPrompt, targetBinding, onResult = onResult)
     }
 
     /** 端点先于 0x5703 到达（或上一轮换网失败）时的入网入口，遵循「互联网网络」偏好。 */
@@ -2799,6 +2802,12 @@ object SessionController {
 
     /** 会话终态清理 shell 兜底存的系统网络（[disconnect] 与推流 onEnded 共用）。 */
     private fun cleanupShellFallbackNetwork() {
+        if (carWifiJoiner.usesOwnedNetworkCleanup()) {
+            // C2-3 实验：只按本进程登记的 netId 清理，不再按 SSID 删除。
+            shellFallbackCleanupSsid = null
+            Bg.run("wifi-owned-cleanup") { carWifiJoiner.cleanupOwnedNetworksAtSessionEnd() }
+            return
+        }
         val ssid = shellFallbackCleanupSsid ?: return
         shellFallbackCleanupSsid = null
         Bg.run("wifi-fallback-cleanup") {
@@ -5406,6 +5415,56 @@ object SessionController {
         return attemptRunner.joinWifi(attempt, ::startPreparedAttempt)
     }
 
+    /**
+     * P1 的可执行选择 seam：实验开走严格端点查询，关走旧 lookup，非 KNOWN_SSID 不查缓存。
+     * 由 [dispatchJoinHandoff] 生产调用，测试用 fake lambda 固定 source/flag/stale 语义。
+     */
+
+    /** 可注入的 identity 输入 seam；生产 request 与测试共用。 */
+    internal data class HandoffIdentityInputs(
+        val endpointChanged: Boolean,
+        val endpointFingerprint: String?,
+        val targetSecurityType: Int?,
+        val targetChannel: Int?,
+        val experimental: Boolean,
+    )
+
+    internal fun resolveHandoffIdentityInputs(
+        cache: WifiCredentialCache,
+        experimentEnabled: Boolean,
+        targetBinding: String?,
+        endpoint: Iap2SenderSession.CarPlayEndpoint,
+    ): HandoffIdentityInputs {
+        val endpointChanged =
+            experimentEnabled && cache.endpointChangedSinceBound(targetBinding, endpoint)
+        val endpointFingerprint = if (experimentEnabled) cache.endpointFingerprint(endpoint) else null
+        val targetSecurityType =
+            if (experimentEnabled) {
+                (endpoint.accessoryWifiOrNull()?.securityType ?: endpoint.securityType.takeIf { it in 1..4 })
+            } else {
+                null
+            }
+        return HandoffIdentityInputs(
+            endpointChanged = endpointChanged,
+            endpointFingerprint = endpointFingerprint,
+            targetSecurityType = targetSecurityType,
+            targetChannel = if (experimentEnabled) endpoint.channel.takeIf { it in 1..233 } else null,
+            experimental = experimentEnabled,
+        )
+    }
+
+    internal fun resolveHandoffCacheLookup(
+        experimentEnabled: Boolean,
+        sourceKind: WifiCredentialSource,
+        legacyLookup: () -> Iap2SenderSession.WifiConfiguration?,
+        endpointLookup: () -> WifiCredentialLookup,
+    ): WifiCredentialLookup =
+        if (sourceKind == WifiCredentialSource.KNOWN_SSID) {
+            if (experimentEnabled) endpointLookup() else WifiCredentialLookup(legacyLookup(), stale = false)
+        } else {
+            WifiCredentialLookup(null, stale = false)
+        }
+
     private fun dispatchJoinHandoff(
         attempt: Attempt,
         onResult: (Boolean) -> Unit,
@@ -5421,13 +5480,34 @@ object SessionController {
                 endpoint.wifiCredentialSource == WifiCredentialSource.CURRENT_NETWORK -> WifiCredentialSource.CURRENT_NETWORK
                 else -> WifiCredentialSource.NONE
             }
-        val cachedWifi =
-            if (sourceKind == WifiCredentialSource.KNOWN_SSID) {
-                wifiCredentialCache.lookup(targetBinding, endpoint.ssid)
+        // 实验关闭保留原 lookup 调用（源码契约与旧行为）；开启时改用严格端点查询：
+        // UUID/公钥、security、channel 或凭据摘要变化会显式返回 stale，不让旧密码进入 JOIN_CACHED。
+        val cachedLookup =
+            resolveHandoffCacheLookup(
+                experimentEnabled = CompatibilityPrefs.credentialIdentityRuntime,
+                sourceKind = sourceKind,
+                legacyLookup = { wifiCredentialCache.lookup(targetBinding, endpoint.ssid) },
+                endpointLookup = { wifiCredentialCache.lookupEndpointState(targetBinding, endpoint) },
+            )
+
+        val experimentalIdentity = CompatibilityPrefs.credentialIdentityRuntime
+        val identityInputs =
+            resolveHandoffIdentityInputs(
+                cache = wifiCredentialCache,
+                experimentEnabled = experimentalIdentity,
+                targetBinding = targetBinding,
+                endpoint = endpoint,
+            )
+        val endpointChanged = identityInputs.endpointChanged
+        val endpointFingerprint = identityInputs.endpointFingerprint
+        val targetSecurityType = identityInputs.targetSecurityType
+        val targetChannel = identityInputs.targetChannel
+        val recordBoundEndpoint: (() -> Unit)? =
+            if (experimentalIdentity) {
+                ({ wifiCredentialCache.rememberBoundEndpoint(targetBinding, endpoint) })
             } else {
                 null
             }
-
         val accessoryWifiConfig = endpoint.accessoryWifiOrNull()?.copy(observation = endpoint.observation)
         return carWifiJoiner.dispatchHandoff(
             CarWifiHandoffRequest(
@@ -5441,7 +5521,14 @@ object SessionController {
                     },
                 ssid = endpoint.ssid,
                 accessoryWifi = accessoryWifiConfig,
-                cachedWifi = cachedWifi,
+                cachedWifi = cachedLookup.configuration,
+                staleCachedCredentials = cachedLookup.stale,
+                targetBinding = targetBinding,
+                endpointChanged = endpointChanged,
+                endpointFingerprint = endpointFingerprint,
+                targetSecurityType = targetSecurityType,
+                targetChannel = targetChannel,
+                onBound = recordBoundEndpoint,
                 verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork,
                 requireCurrentBinding = attempt.input.requireCurrentBinding,
                 pendingEndpoint = pendingEndpointPort(endpoint, source),

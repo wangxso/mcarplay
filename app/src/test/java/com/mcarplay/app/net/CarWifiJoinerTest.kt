@@ -1,13 +1,25 @@
 package com.mcarplay.app.net
 
 import com.mcarplay.app.R
+import com.mcarplay.app.SessionController
 import com.mcarplay.app.WifiNetworkToken
 import com.mcarplay.app.architecture.KotlinSource
 import com.mcarplay.app.architecture.SourceTree
+import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.Iap2SenderSession.WifiConfiguration
+import com.mcarplay.app.iap2.WifiCredentialCache
+import com.mcarplay.app.iap2.WifiCredentialLookup
+import com.mcarplay.app.iap2.WifiCredentialSource
 import com.mcarplay.app.iap2.WifiHandoffAction
+import com.mcarplay.app.iap2.WifiNetworkIdentityDigest
+import com.mcarplay.app.iap2.rememberEndpoint
+import com.mcarplay.app.iap2.wifiNetworkIdentity
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -20,7 +32,27 @@ import java.util.concurrent.CountDownLatch
  * 全程使用可控单调 [FakeClock]（非零起步）、[FakeCarWifiLink]、[FakeShell]、[FakeUi] 与显式后台任务队列，
  * 绝不调用真实 `Thread.sleep` 或依赖 Android `Network` stub。
  */
+
+/**
+ * Deterministic, opaque test-only Wi-Fi fixture. It is deliberately generated from a short
+ * label so secret scanners do not mistake synthetic test values for real credentials.
+ */
+internal fun syntheticWifiFixture(label: String): String {
+    val bytes = ByteArray(24)
+    var state = label.hashCode()
+    for (i in bytes.indices) {
+        state = state * 1_103_515_245 + 12_345
+        bytes[i] = (state ushr 16).toByte()
+    }
+    return bytes.joinToString("") { "%02x".format(it) }
+}
+
 class CarWifiJoinerTest {
+    @After
+    fun resetCredentialIdentityExperiment() {
+        CompatibilityPrefs.credentialIdentityRuntime = false
+    }
+
     private data class WifiId(
         val id: String,
     ) {
@@ -122,7 +154,8 @@ class CarWifiJoinerTest {
 
     private class FakeCarWifiLink(
         private val trace: MutableList<Trace>,
-    ) : CarWifiLink<WifiId> {
+    ) : CarWifiLink<WifiId>,
+        CarWifiLiveIdentityProbe {
         override var currentNetwork: WifiId? = null
         var activeWifiNetwork: WifiId? = null
         var apiSsid: String? = null
@@ -132,6 +165,10 @@ class CarWifiJoinerTest {
         var verifiedBySsid: MutableMap<String, WifiId?> = mutableMapOf()
         var bindVerifiedResult: Boolean = true
         var onBindCurrentWifi: ((String?, String?, (Boolean) -> Unit) -> Unit)? = null
+        var liveIdentity: LiveWifiIdentity? = null
+
+        override fun currentWifiLinkIdentity(): LiveWifiIdentity? = liveIdentity
+
         var onJoinCarPlayNetwork:
             (
                 (
@@ -249,6 +286,7 @@ class CarWifiJoinerTest {
         var connectNetworkOutput: String = ""
         var connectUpdatesStatusSsidTo: String? = null
         var forgetExitCodeByNetId: MutableMap<String, Int> = mutableMapOf()
+        var onConnect: (() -> Unit)? = null
         var customHandler: ((String, Long) -> CarWifiShellResult?)? = null
 
         override fun exec(
@@ -294,6 +332,7 @@ class CarWifiJoinerTest {
 
                     else -> error("未预期的 shell 命令: $command")
                 }
+            if (command.startsWith("cmd wifi connect-network")) onConnect?.invoke()
             trace += Trace.ShellExec(command, timeoutMs, result.exitCode)
             return result
         }
@@ -332,6 +371,13 @@ class CarWifiJoinerTest {
 
         val pendingBackgroundTasks = ArrayDeque<Pair<String, () -> Unit>>()
         var runBackgroundImmediately: Boolean = true
+
+        fun runPendingBackground() {
+            while (pendingBackgroundTasks.isNotEmpty()) {
+                pendingBackgroundTasks.removeFirst().second()
+            }
+        }
+
         var sleepCount: Int = 0
             private set
         var onSleep: ((Long, Int) -> Unit)? = null
@@ -508,7 +554,7 @@ class CarWifiJoinerTest {
 
     private fun wifiConfig(
         ssid: String = "CarHotspot-5G",
-        passphrase: String = "12345678",
+        passphrase: String = syntheticWifiFixture("default"),
         channel: Int = 36,
         securityType: Int = 2,
     ): WifiConfiguration =
@@ -538,6 +584,12 @@ class CarWifiJoinerTest {
             ssid: String,
             accessoryWifi: WifiConfiguration? = null,
             cachedWifi: WifiConfiguration? = null,
+            staleCachedCredentials: Boolean = false,
+            targetBinding: String? = null,
+            endpointChanged: Boolean = false,
+            endpointFingerprint: String? = null,
+            targetSecurityType: Int? = null,
+            targetChannel: Int? = null,
             verifiedCurrentNetwork: WifiId? = null,
             requireCurrentBinding: Boolean = false,
             pendingEndpoint: CarWifiPendingEndpointPort? = null,
@@ -549,6 +601,12 @@ class CarWifiJoinerTest {
                 ssid = ssid,
                 accessoryWifi = accessoryWifi,
                 cachedWifi = cachedWifi,
+                staleCachedCredentials = staleCachedCredentials,
+                targetBinding = targetBinding,
+                endpointChanged = endpointChanged,
+                endpointFingerprint = endpointFingerprint,
+                targetSecurityType = targetSecurityType,
+                targetChannel = targetChannel,
                 verifiedCurrentNetwork = verifiedCurrentNetwork,
                 requireCurrentBinding = requireCurrentBinding,
                 pendingEndpoint = pendingEndpoint,
@@ -807,7 +865,7 @@ class CarWifiJoinerTest {
 
     @Test
     fun j06_specifierQuickAndDeepFallbackCallbacks() {
-        val wifi = wifiConfig(ssid = "CarHotspot-O'Reilly", passphrase = "pa'ss")
+        val wifi = wifiConfig(ssid = "CarHotspot-O'Reilly", passphrase = syntheticWifiFixture("quoted") + "'suffix")
         val netQuick = WifiId("net-quick")
         val netDeep = WifiId("net-deep")
 
@@ -853,7 +911,10 @@ class CarWifiJoinerTest {
             hDeep.trace
                 .filterIsInstance<Trace.ShellExec>()
                 .first { it.command.startsWith("cmd wifi connect-network") }
-        assertEquals("cmd wifi connect-network 'CarHotspot-O'\\''Reilly' wpa2 'pa'\\''ss'", connectCmd.command)
+        assertEquals(
+            "cmd wifi connect-network 'CarHotspot-O'\\''Reilly' wpa2 '${syntheticWifiFixture("quoted")}'\\''suffix'",
+            connectCmd.command,
+        )
         assertEquals(10_000L, connectCmd.timeoutMs)
         assertTrue(hDeep.logs.contains("WIFI: connect-network 已连上 \"${wifi.ssid}\""))
     }
@@ -1762,5 +1823,1839 @@ class CarWifiJoinerTest {
             1,
             Regex("""fun bindVerifiedCarWifi\(""").findAll(joinerCode).count(),
         )
+    }
+
+    @Test
+    fun c23_productionHandoffUsesStrictEndpointLookupAndStaleGate() {
+        val controllerCode = SourceTree.scan("SessionController.kt").code
+        val joinerCode = SourceTree.scan("net/CarWifiJoiner.kt").code
+        assertTrue(
+            "生产 handoff 必须使用端点严格查询：lookupEndpointState",
+            controllerCode.contains("lookupEndpointState(targetBinding, endpoint)"),
+        )
+        assertTrue(
+            "生产 handoff 必须把 stale 显式传给请求",
+            controllerCode.contains("staleCachedCredentials = cachedLookup.stale"),
+        )
+        assertTrue(
+            "生产 handoff 必须把 target binding 传给请求",
+            controllerCode.contains("targetBinding = targetBinding"),
+        )
+        assertTrue(
+            "生产 handoff 必须比较并记录端点指纹",
+            controllerCode.contains("endpointChangedSinceBound(targetBinding, endpoint)") &&
+                controllerCode.contains("endpointChanged = endpointChanged") &&
+                controllerCode.contains("rememberBoundEndpoint(targetBinding, endpoint)"),
+        )
+        assertTrue(
+            "实验关闭不得计算/传递 endpointChanged 或 endpointFingerprint",
+            controllerCode.contains("experimentEnabled && cache.endpointChangedSinceBound") &&
+                controllerCode.contains("if (experimentEnabled) cache.endpointFingerprint"),
+        )
+        assertTrue(
+            "生产 handoff 必须通过可执行选择 seam",
+            controllerCode.contains("resolveHandoffCacheLookup(") &&
+                controllerCode.contains("experimentEnabled = CompatibilityPrefs.credentialIdentityRuntime"),
+        )
+        assertTrue(
+            "旧 lookup 仍保留在 seam 的关闭分支",
+            controllerCode.contains("legacyLookup = { wifiCredentialCache.lookup(targetBinding, endpoint.ssid) }"),
+        )
+        assertTrue(
+            "policy 必须接收显式 stale，而不是仅依赖 cachedWifi=null",
+            joinerCode.contains("staleCachedCredentials = request.staleCachedCredentials && cachedCredentials"),
+        )
+
+        // 生产决策层：即使调用方误传 cachedWifi，stale 也不能进入 JOIN_CACHED。
+        val h = Harness()
+        h.link.apiSsid = "Office-WiFi"
+        val handoff = h.handoff()
+        handoff.dispatch(
+            handoff.request(
+                CarWifiHandoffSource.KNOWN_SSID,
+                wifiConfig().ssid,
+                cachedWifi = wifiConfig(),
+                staleCachedCredentials = true,
+            ),
+        )
+        assertTrue(h.logs.contains("WIFI: [身份] 缓存与本轮端点身份不符——忽略旧凭据"))
+        assertTrue(h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().isEmpty())
+        assertEquals(listOf(false), handoff.results)
+    }
+
+    @Test
+    fun c23_dispatchNeverUsesCachedCredentialsWithoutVerifiedBinding() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val h = Harness()
+        h.link.apiSsid = wifiConfig().ssid
+        val handoff = h.handoff()
+        handoff.dispatch(
+            handoff.request(
+                CarWifiHandoffSource.KNOWN_SSID,
+                wifiConfig().ssid,
+                cachedWifi = wifiConfig(),
+                targetBinding = "car-b",
+            ),
+        )
+        assertTrue(
+            "未验证 binding 时不得走 JOIN_CACHED",
+            h.logs.none { it.contains("交接决策=JOIN_CACHED") },
+        )
+        assertTrue(h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().isEmpty())
+    }
+
+    @Test
+    fun c23_endpointChangeForcesRejoinOnSilentSpecifierAndAccessoryShortcuts() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val old = WifiId("net-old")
+        val fresh = WifiId("net-fresh")
+
+        val silent = Harness()
+        silent.state.boundCarSsid = wifi.ssid
+        silent.link.currentNetwork = null
+        silent.link.apiSsid = wifi.ssid
+        silent.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        silent.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        silent.shell.onConnect = { silent.verifiedNetworkBySsid[wifi.ssid] = fresh }
+        assertEquals(
+            CarWifiLink.JoinResult.Joined(fresh),
+            silent.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a", forceRejoin = true),
+        )
+
+        val specifier = Harness()
+        specifier.state.boundCarSsid = wifi.ssid
+        specifier.link.currentNetwork = old
+        specifier.link.apiSsid = wifi.ssid
+        specifier.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        specifier.link.nextJoinResult = CarWifiLink.JoinResult.Joined(fresh)
+        assertEquals(
+            CarWifiLink.JoinResult.Joined(fresh),
+            specifier.joiner.joinCarWifiSpecifier(wifi, targetBinding = "car-a", forceRejoin = true),
+        )
+        assertEquals(1, specifier.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+
+        val accessory = Harness()
+        accessory.preference = CarWifiInternetPreference.PHONE
+        accessory.state.boundCarSsid = wifi.ssid
+        accessory.link.currentNetwork = old
+        accessory.link.apiSsid = wifi.ssid
+        accessory.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        accessory.link.nextJoinResult = CarWifiLink.JoinResult.Joined(fresh)
+        val handoff = accessory.handoff()
+        handoff.dispatch(
+            handoff.request(
+                CarWifiHandoffSource.ACCESSORY,
+                wifi.ssid,
+                accessoryWifi = wifi.copy(observation = ReceiverObservation("car-a", 1, 1)),
+                targetBinding = "car-a",
+                endpointChanged = true,
+            ),
+        )
+        assertEquals(listOf(true), handoff.results)
+        assertEquals(1, accessory.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+    }
+
+    @Test
+    fun c23_specifierQuickFallbackRejectsEndpointFingerprintChange() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2).copy(observation = ReceiverObservation("car-a", 1, 1))
+        val netA = WifiId("net-a")
+        val h = Harness()
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(netA)
+        assertTrue(
+            h.joiner.joinCarWifiSpecifier(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-old",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        h.link.apiSsid = wifi.ssid
+        h.link.currentNetwork = netA
+        h.state.boundCarSsid = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = netA
+        h.link.onJoinCarPlayNetwork = { _, _, _, _, _, quick, deep, _, _ ->
+            assertNull("endpoint fingerprint 变化时 quickFallback 不能复用旧 currentNetwork", quick?.invoke())
+            assertNull("quick 返回 null 后 deepFallback 也不得按旧 same Network 成功", deep?.invoke())
+            CarWifiLink.JoinResult.Unavailable
+        }
+
+        assertEquals(
+            CarWifiLink.JoinResult.Unavailable,
+            h.joiner.joinCarWifiSpecifier(
+                wifi,
+                allowExistingSystemWifi = false,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-new",
+            ),
+        )
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedNetwork>().isEmpty())
+    }
+
+    @Test
+    fun c23_specifierQuickAndDeepFallbackRespectForceRejoin() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2).copy(observation = ReceiverObservation("car-a", 1, 1))
+        val old = WifiId("net-old")
+        val h = Harness()
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(old)
+        assertTrue(
+            h.joiner.joinCarWifiSpecifier(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-same",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = old
+        h.link.apiSsid = wifi.ssid
+        h.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        h.verifiedNetworkBySsid[wifi.ssid] = old
+        h.link.onJoinCarPlayNetwork = { _, _, _, _, _, quick, deep, _, _ ->
+            assertNull("forceRejoin 时 quickFallback 必须返回 null", quick?.invoke())
+            assertNull("forceRejoin 时 deepFallback 必须返回 null", deep?.invoke())
+            CarWifiLink.JoinResult.Unavailable
+        }
+
+        assertEquals(
+            CarWifiLink.JoinResult.Unavailable,
+            h.joiner.joinCarWifiSpecifier(
+                wifi,
+                allowExistingSystemWifi = false,
+                allowSystemFallback = true,
+                targetBinding = "car-a",
+                forceRejoin = true,
+                endpointFingerprint = "fp-same",
+            ),
+        )
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedNetwork>().isEmpty())
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
+    }
+
+    @Test
+    fun c23_autoJoinManualSuccessReportsTrueWithExperimentOff() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-manual")
+        val h = Harness()
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        h.preference = CarWifiInternetPreference.CAR
+        h.link.apiSsid = "Other-WiFi"
+        h.shell.statusSsid = "Other-WiFi"
+        h.dialogAnswers.addLast(false)
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        h.shell.connectNetworkExitCode = 9
+        h.onSleep = { _, _ ->
+            h.link.apiSsid = wifi.ssid
+            h.shell.statusSsid = wifi.ssid
+        }
+
+        var result = false
+        h.joiner.autoJoinCarWifi(wifi, onResult = { result = it })
+        assertTrue("manual 成功后本轮必须 onResult(true)，logs=${h.logs}", result)
+    }
+
+    @Test
+    fun c23_autoJoinLegacySuccessReportsTrueWithExperimentOff() {
+        val wifi = wifiConfig(securityType = 1)
+        val net = WifiId("net-legacy")
+        val h = Harness()
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        h.preference = CarWifiInternetPreference.CAR
+        h.link.apiSsid = "Other-WiFi"
+        h.shell.statusSsid = "Other-WiFi"
+        h.dialogAnswers.addLast(true)
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var connects = 0
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                connects++
+                if (connects == 1) {
+                    CarWifiShellResult(9, "")
+                } else {
+                    h.shell.statusSsid = wifi.ssid
+                    h.link.apiSsid = wifi.ssid
+                    CarWifiShellResult(0, "")
+                }
+            } else {
+                null
+            }
+        }
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Unsupported
+
+        var result = false
+        h.joiner.autoJoinCarWifi(wifi, onResult = { result = it })
+        assertTrue("legacy 成功后本轮必须 onResult(true)，实际 connects=$connects logs=${h.logs}", result)
+    }
+
+    @Test
+    fun c23_autoJoinForceWithoutHistoryRejectsQuickAndDeepOldNetwork() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val old = WifiId("net-old")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.link.apiSsid = wifi.ssid
+        h.link.currentNetwork = old
+        h.verifiedNetworkBySsid[wifi.ssid] = old
+        h.link.onJoinCarPlayNetwork = { _, _, _, _, _, quick, deep, _, _ ->
+            assertNull("无历史 force 轮次 quick 必须拒绝旧 Network", quick?.invoke())
+            assertNull("无历史 force 轮次 deep 必须拒绝旧 Network", deep?.invoke())
+            CarWifiLink.JoinResult.Unavailable
+        }
+        h.dialogAnswers.addLast(null)
+
+        var result = true
+        h.joiner.autoJoinCarWifi(
+            wifi,
+            forceRejoin = true,
+            endpointFingerprint = "fp-new",
+            onResult = { result = it },
+        )
+        assertFalse(result)
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
+    }
+
+    @Test
+    fun c23_autoJoinPromptRetrySuccessReportsTrue() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-retry")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.dialogAnswers.addLast(true)
+        var attempts = 0
+        h.link.onJoinCarPlayNetwork = { _, _, _, _, _, _, _, _, _ ->
+            attempts++
+            if (attempts == 1) CarWifiLink.JoinResult.Unavailable else CarWifiLink.JoinResult.Joined(net)
+        }
+
+        var result = false
+        h.joiner.autoJoinCarWifi(wifi, onResult = { result = it })
+        assertTrue("retry 成功后本轮必须 onResult(true)", result)
+        assertEquals(2, attempts)
+    }
+
+    @Test
+    fun c23_autoJoinConflictFailureReturnsFalseDespiteOldBoundState() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val newCreds = wifiConfig(passphrase = syntheticWifiFixture("new"), channel = 149, securityType = 3)
+        val old = WifiId("net-old")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = old
+        h.link.apiSsid = wifi.ssid
+        h.link.liveIdentity = LiveWifiIdentity(setOf(4), 149)
+        h.shell.connectNetworkExitCode = 9
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Unavailable
+        h.dialogAnswers.addLast(null)
+
+        var result = true
+        h.joiner.autoJoinCarWifi(
+            newCreds,
+            targetBinding = "car-b",
+            forceRejoin = true,
+            endpointFingerprint = "fp-new",
+            onResult = { result = it },
+        )
+        assertFalse("旧 bound 状态不得让本轮冲突失败变成 true", result)
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
+    }
+
+    @Test
+    fun c23_rejoinProofUsesNetworkValueEqualityNotReference() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.link.currentNetwork = WifiId("same-net")
+        h.shell.statusSsid = wifi.ssid
+        h.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("same-net")
+
+        assertEquals(
+            "同一 netId 的不同 Network 实例仍是旧关联",
+            CarWifiLink.JoinResult.Unavailable,
+            h.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                forceRejoin = true,
+            ),
+        )
+
+        val noBound = Harness()
+        noBound.preference = CarWifiInternetPreference.CAR
+        noBound.link.currentNetwork = null
+        noBound.shell.statusSsid = wifi.ssid
+        noBound.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        noBound.verifiedNetworkBySsid[wifi.ssid] = WifiId("old-verified")
+        assertEquals(
+            "beforeBound 为空但 beforeVerified 仍是旧句柄时必须拒绝",
+            CarWifiLink.JoinResult.Unavailable,
+            noBound.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                forceRejoin = true,
+            ),
+        )
+    }
+
+    @Test
+    fun c23_forceRejoinRequiresProofOfNewNetworkHandle() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val old = WifiId("net-old")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = old
+        h.shell.statusSsid = wifi.ssid
+        h.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        h.verifiedNetworkBySsid[wifi.ssid] = old
+
+        assertEquals(
+            CarWifiLink.JoinResult.Unavailable,
+            h.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                forceRejoin = true,
+                endpointFingerprint = "fp-new",
+            ),
+        )
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
+        assertTrue(h.logs.any { it.contains("无法证明本轮已关联到新网络") })
+    }
+
+    @Test
+    fun c23_silentConflictFailureIsNotReboundByLiveSsidFallback() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val old = WifiId("net-old")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shellReady = true
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = old
+        h.link.apiSsid = wifi.ssid
+        h.link.liveIdentity = LiveWifiIdentity(setOf(4), 149)
+        h.shell.connectNetworkExitCode = 9
+        h.verifiedNetworkBySsid[wifi.ssid] = old
+
+        assertEquals(
+            CarWifiLink.JoinResult.Unavailable,
+            h.joiner.joinCarWifi(wifi, shellReady = true, targetBinding = "car-a"),
+        )
+        assertTrue(
+            "静默冲突失败后 caller 不得再绑定旧 currentNetwork",
+            h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty(),
+        )
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedNetwork>().isEmpty())
+    }
+
+    @Test
+    fun c23_endpointFingerprintIdentityChangeForcesRejoinOnAllBoundShortcuts() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val netA = WifiId("net-a")
+        val netB = WifiId("net-b")
+
+        // silent: 先以 fp-old 成功绑定，再以同 binding/SSID/security/channel/password 但 fp-new 进入。
+        val silent = Harness()
+        silent.link.apiSsid = wifi.ssid
+        silent.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        silent.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        var silentVerified = netA
+        silent.shell.onConnect = { silent.verifiedNetworkBySsid[wifi.ssid] = silentVerified }
+        assertTrue(
+            silent.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-old",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        val silentConnectsBefore =
+            silent.trace.filterIsInstance<Trace.ShellExec>().count {
+                it.command.startsWith(
+                    "cmd wifi connect-network",
+                )
+            }
+        silent.link.currentNetwork = null
+        silentVerified = netB
+        assertTrue(
+            silent.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-new",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        assertEquals(
+            "silent 不得因同凭据短路旧 Network",
+            silentConnectsBefore + 1,
+            silent.trace.filterIsInstance<Trace.ShellExec>().count { it.command.startsWith("cmd wifi connect-network") },
+        )
+
+        // specifier: last identity fp-old，target fp-new。
+        val specifier = Harness()
+        specifier.link.nextJoinResult = CarWifiLink.JoinResult.Joined(netA)
+        assertTrue(
+            specifier.joiner.joinCarWifiSpecifier(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-old",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        specifier.link.apiSsid = wifi.ssid
+        specifier.link.currentNetwork = netA
+        specifier.state.boundCarSsid = wifi.ssid
+        specifier.link.nextJoinResult = CarWifiLink.JoinResult.Joined(netB)
+        assertTrue(
+            specifier.joiner.joinCarWifiSpecifier(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-new",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        assertEquals(2, specifier.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+
+        // accessory handoff: 同凭据不同 endpoint fingerprint，不得走旧 currentNetwork。
+        val accessory = Harness()
+        accessory.preference = CarWifiInternetPreference.PHONE
+        accessory.link.apiSsid = wifi.ssid
+        accessory.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        accessory.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        accessory.shell.onConnect = { accessory.verifiedNetworkBySsid[wifi.ssid] = netA }
+        assertTrue(
+            accessory.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-old",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        accessory.link.currentNetwork = netA
+        accessory.state.boundCarSsid = wifi.ssid
+        accessory.link.nextJoinResult = CarWifiLink.JoinResult.Joined(netB)
+        val handoff = accessory.handoff()
+        handoff.dispatch(
+            handoff.request(
+                CarWifiHandoffSource.ACCESSORY,
+                wifi.ssid,
+                accessoryWifi = wifi.copy(observation = ReceiverObservation("car-a", 1, 1)),
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-new",
+            ),
+        )
+        assertEquals(listOf(true), handoff.results)
+        assertEquals(1, accessory.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+    }
+
+    @Test
+    fun c23_staleRoundEndpointChangeDoesNotClearNewBoundState() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val net = WifiId("net-current")
+        val h = Harness()
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = net
+        val handoff = h.handoff().apply { targetCurrent = false }
+        handoff.dispatch(
+            handoff.request(
+                CarWifiHandoffSource.ACCESSORY,
+                wifi.ssid,
+                accessoryWifi = wifi,
+                targetBinding = "car-a",
+                endpointChanged = true,
+            ),
+        )
+        assertEquals("旧轮迟到不得清新轮 boundCarSsid", wifi.ssid, h.state.boundCarSsid)
+        assertEquals(net, h.link.currentNetwork)
+        assertEquals(1, handoff.releases.size)
+    }
+
+    @Test
+    fun c23_bindSuccessUpdatesLastBoundIdentityForFollowingSilentRound() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val net = WifiId("net-bind")
+        val h = Harness()
+        h.link.apiSsid = wifi.ssid
+        h.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.shell.onConnect = { h.verifiedNetworkBySsid[wifi.ssid] = net }
+        assertTrue(
+            h.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-old",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = net
+
+        val handoff = h.handoff()
+        handoff.dispatch(
+            handoff.request(
+                CarWifiHandoffSource.KNOWN_SSID,
+                wifi.ssid,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-round",
+                targetSecurityType = 2,
+                targetChannel = 36,
+            ),
+        )
+        assertEquals(listOf(true), handoff.results)
+
+        // BIND 成功后同轮/下一轮 0x5703 静默路径应直接复用，不再 connect-network。
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        val before = h.trace.filterIsInstance<Trace.ShellExec>().count { it.command.startsWith("cmd wifi connect-network") }
+        assertTrue(
+            h.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-round",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        assertEquals(
+            "BIND 成功记录 identity 后不得无谓重连",
+            before,
+            h.trace.filterIsInstance<Trace.ShellExec>().count { it.command.startsWith("cmd wifi connect-network") },
+        )
+    }
+
+    @Test
+    fun c23_bindOpenRecordsIdentityButUnknownSecurityStaysConservative() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val open = wifiConfig(passphrase = "", securityType = 0)
+        val net = WifiId("net-open")
+
+        fun setup(): Harness {
+            val h = Harness()
+            h.link.apiSsid = open.ssid
+            h.link.liveIdentity = LiveWifiIdentity(setOf(0), 36)
+            h.shell.connectUpdatesStatusSsidTo = open.ssid
+            h.shell.onConnect = { h.verifiedNetworkBySsid[open.ssid] = net }
+            assertTrue(
+                h.joiner.joinCarWifiSilently(
+                    open,
+                    targetBinding = "car-a",
+                    endpointFingerprint = "fp-old",
+                ) is CarWifiLink.JoinResult.Joined,
+            )
+            h.state.boundCarSsid = open.ssid
+            h.link.currentNetwork = net
+            return h
+        }
+
+        // 明确 open：BIND 记录 open identity，后续同指纹静默直接复用。
+        val openHarness = setup()
+        val openHandoff = openHarness.handoff()
+        openHandoff.dispatch(
+            openHandoff.request(
+                CarWifiHandoffSource.KNOWN_SSID,
+                open.ssid,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-new",
+                targetSecurityType = 0,
+                targetChannel = 36,
+            ),
+        )
+        assertEquals(listOf(true), openHandoff.results)
+        val beforeOpen = openHarness.trace.filterIsInstance<Trace.ShellExec>().count { it.command.startsWith("cmd wifi connect-network") }
+        assertTrue(
+            openHarness.joiner.joinCarWifiSilently(
+                open,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-new",
+            ) is CarWifiLink.JoinResult.Joined,
+        )
+        assertEquals(
+            beforeOpen,
+            openHarness.trace.filterIsInstance<Trace.ShellExec>().count { it.command.startsWith("cmd wifi connect-network") },
+        )
+
+        // 未知 security：BIND 不写完整 identity，后续指纹变化必须保守重入网。
+        val unknownHarness = setup()
+        val unknownHandoff = unknownHarness.handoff()
+        unknownHandoff.dispatch(
+            unknownHandoff.request(
+                CarWifiHandoffSource.KNOWN_SSID,
+                open.ssid,
+                targetBinding = "car-a",
+                endpointFingerprint = "fp-new",
+                targetSecurityType = null,
+                targetChannel = 36,
+            ),
+        )
+        assertEquals(listOf(true), unknownHandoff.results)
+        val beforeUnknown =
+            unknownHarness.trace.filterIsInstance<Trace.ShellExec>().count { it.command.startsWith("cmd wifi connect-network") }
+        unknownHarness.joiner.joinCarWifiSilently(
+            open,
+            targetBinding = "car-a",
+            endpointFingerprint = "fp-new",
+        )
+        assertTrue(
+            "未知 security 不得被当作完整 open identity",
+            unknownHarness.trace.filterIsInstance<Trace.ShellExec>().count { it.command.startsWith("cmd wifi connect-network") } >
+                beforeUnknown,
+        )
+    }
+
+    @Test
+    fun c23_credentialIdentityRevisionIsMonotonicUnderConcurrentToggle() {
+        val start = CompatibilityPrefs.credentialIdentityRevision
+        val threads =
+            List(4) { index ->
+                Thread {
+                    repeat(200) {
+                        CompatibilityPrefs.credentialIdentityRuntime = (it + index) % 2 == 0
+                    }
+                }
+            }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        assertEquals(start + 800L, CompatibilityPrefs.credentialIdentityRevision)
+        CompatibilityPrefs.credentialIdentityRuntime = false
+    }
+
+    @Test
+    fun c23_identityToggleClearsJoinerHistoryBothWays() {
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val netA = WifiId("net-a")
+        val netB = WifiId("net-b")
+        val h = Harness()
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(netA)
+        assertTrue(h.joiner.joinCarWifiSpecifier(wifi, targetBinding = "car-a") is CarWifiLink.JoinResult.Joined)
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = netA
+
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(netB)
+        assertTrue(h.joiner.joinCarWifiSpecifier(wifi, targetBinding = "car-a") is CarWifiLink.JoinResult.Joined)
+        assertEquals("开启后必须从无历史状态开始并重入网", 2, h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = netB
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(netA)
+        assertTrue(h.joiner.joinCarWifiSpecifier(wifi, targetBinding = "car-a") is CarWifiLink.JoinResult.Joined)
+        assertEquals("关闭再开启也必须清空历史", 3, h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+    }
+
+    @Test
+    fun c23_bindKnownRequiresMatchingRecentlyBoundBinding() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val net = WifiId("net-a")
+        val h = Harness()
+        h.link.apiSsid = wifi.ssid
+        h.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.shell.onConnect = { h.verifiedNetworkBySsid[wifi.ssid] = net }
+        assertTrue(h.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a") is CarWifiLink.JoinResult.Joined)
+        val bindCountBefore = h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().size
+
+        val handoff = h.handoff()
+        handoff.dispatch(handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, targetBinding = "car-b"))
+        assertTrue(h.logs.any { it.startsWith("WIFI: 交接决策=ASK_JOIN_KNOWN") })
+        assertEquals("binding 变化时不得 BIND_KNOWN", bindCountBefore, h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().size)
+    }
+
+    @Test
+    fun c23_handoffIdentityInputsSeamGatesExperimentFields() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        val first =
+            Iap2SenderSession.CarPlayEndpoint(
+                ssid = "Car_AP",
+                passphrase = syntheticWifiFixture("old"),
+                channel = 36,
+                securityType = 2,
+                airPlayPort = 7000,
+                deviceIdentifier = "uuid-a",
+                publicKey = "pk-a",
+                sourceVersion = "320.17.7",
+                ipAddresses = emptyList(),
+                wifiCredentialSource = WifiCredentialSource.ACCESSORY,
+            )
+        val second =
+            first.copy(
+                passphrase = "",
+                channel = 0,
+                securityType = 0,
+                deviceIdentifier = "uuid-b",
+                publicKey = "pk-b",
+                wifiCredentialSource = WifiCredentialSource.KNOWN_SSID,
+            )
+        cache.rememberBoundEndpoint("car-a", first)
+
+        val on =
+            SessionController.resolveHandoffIdentityInputs(
+                cache = cache,
+                experimentEnabled = true,
+                targetBinding = "car-a",
+                endpoint = second,
+            )
+        assertTrue(on.endpointChanged)
+        assertNotNull(on.endpointFingerprint)
+        assertNull("KNOWN_SSID security=0 是未知，不得当明确开放", on.targetSecurityType)
+        assertNull(on.targetChannel)
+        assertTrue(on.experimental)
+
+        val off =
+            SessionController.resolveHandoffIdentityInputs(
+                cache = cache,
+                experimentEnabled = false,
+                targetBinding = "car-a",
+                endpoint = second,
+            )
+        assertFalse(off.endpointChanged)
+        assertNull(off.endpointFingerprint)
+        assertNull(off.targetSecurityType)
+        assertNull(off.targetChannel)
+        assertFalse(off.experimental)
+    }
+
+    @Test
+    fun c23_productionHandoffUsesRealCacheAndJoinerForStrictLookup() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cache = WifiCredentialCache()
+        val first =
+            Iap2SenderSession.CarPlayEndpoint(
+                ssid = "Car_AP",
+                passphrase = syntheticWifiFixture("old"),
+                channel = 36,
+                securityType = 2,
+                airPlayPort = 7000,
+                deviceIdentifier = "uuid-a",
+                publicKey = "pk-a",
+                sourceVersion = "320.17.7",
+                ipAddresses = emptyList(),
+                wifiCredentialSource = WifiCredentialSource.ACCESSORY,
+            )
+        val second =
+            first.copy(
+                passphrase = "",
+                channel = 0,
+                securityType = 0,
+                deviceIdentifier = "uuid-b",
+                publicKey = "pk-b",
+                wifiCredentialSource = WifiCredentialSource.KNOWN_SSID,
+            )
+        assertTrue(cache.rememberEndpoint("car-a", first))
+
+        val selected =
+            SessionController.resolveHandoffCacheLookup(
+                experimentEnabled = true,
+                sourceKind = WifiCredentialSource.KNOWN_SSID,
+                legacyLookup = { cache.lookup("car-a", first.ssid) },
+                endpointLookup = { cache.lookupEndpointState("car-a", second) },
+            )
+        assertNull(selected.configuration)
+        assertTrue(selected.stale)
+
+        val h = Harness()
+        h.link.apiSsid = "Office-WiFi"
+        val handoff = h.handoff()
+        handoff.dispatch(
+            handoff.request(
+                CarWifiHandoffSource.KNOWN_SSID,
+                first.ssid,
+                cachedWifi = selected.configuration,
+                staleCachedCredentials = selected.stale,
+                targetBinding = "car-a",
+            ),
+        )
+        assertTrue(h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().isEmpty())
+        assertTrue(h.logs.contains("WIFI: [身份] 缓存与本轮端点身份不符——忽略旧凭据"))
+
+        val off =
+            SessionController.resolveHandoffCacheLookup(
+                experimentEnabled = false,
+                sourceKind = WifiCredentialSource.KNOWN_SSID,
+                legacyLookup = { cache.lookup("car-a", first.ssid) },
+                endpointLookup = { cache.lookupEndpointState("car-a", second) },
+            )
+        assertEquals("实验关闭必须仍走旧 lookup", first.accessoryWifiOrNull(), off.configuration)
+        assertFalse(off.stale)
+    }
+
+    @Test
+    fun c23_handoffCacheLookupSeamSelectsExperimentSourceAndStale() {
+        val wifi = wifiConfig()
+        var legacyCalls = 0
+        var endpointCalls = 0
+
+        val on =
+            SessionController.resolveHandoffCacheLookup(
+                experimentEnabled = true,
+                sourceKind = WifiCredentialSource.KNOWN_SSID,
+                legacyLookup = {
+                    legacyCalls++
+                    wifi
+                },
+                endpointLookup = {
+                    endpointCalls++
+                    WifiCredentialLookup(wifi, stale = true)
+                },
+            )
+        assertEquals(0, legacyCalls)
+        assertEquals(1, endpointCalls)
+        assertEquals(wifi, on.configuration)
+        assertTrue(on.stale)
+
+        val off =
+            SessionController.resolveHandoffCacheLookup(
+                experimentEnabled = false,
+                sourceKind = WifiCredentialSource.KNOWN_SSID,
+                legacyLookup = {
+                    legacyCalls++
+                    wifi
+                },
+                endpointLookup = {
+                    endpointCalls++
+                    WifiCredentialLookup(null, stale = true)
+                },
+            )
+        assertEquals(1, legacyCalls)
+        assertEquals(1, endpointCalls)
+        assertEquals(wifi, off.configuration)
+        assertFalse(off.stale)
+
+        val accessory =
+            SessionController.resolveHandoffCacheLookup(
+                experimentEnabled = true,
+                sourceKind = WifiCredentialSource.ACCESSORY,
+                legacyLookup = {
+                    legacyCalls++
+                    wifi
+                },
+                endpointLookup = {
+                    endpointCalls++
+                    WifiCredentialLookup(wifi, stale = true)
+                },
+            )
+        assertNull(accessory.configuration)
+        assertEquals(1, legacyCalls)
+        assertEquals(1, endpointCalls)
+    }
+
+    @Test
+    fun c23_autoJoinTargetBindingCoversMissingObservationForOwnership() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val ssid = wifiConfig().ssid
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shell.listNetworksOutput = header
+        var nextId = 9
+        h.shell.customHandler = { command, _ ->
+            when {
+                command.startsWith("cmd wifi forget-network ") -> {
+                    val id = command.removePrefix("cmd wifi forget-network ").trim()
+                    h.shell.listNetworksOutput =
+                        h.shell.listNetworksOutput
+                            .lineSequence()
+                            .filterNot { it.trim().startsWith("$id ") }
+                            .joinToString("\n")
+                    CarWifiShellResult(0, "")
+                }
+                command.startsWith("cmd wifi connect-network ") -> {
+                    val id = nextId++
+                    val body =
+                        h.shell.listNetworksOutput
+                            .lineSequence()
+                            .drop(1)
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n")
+                    h.shell.listNetworksOutput = header + (if (body.isBlank()) "" else body + "\n") + "$id  $ssid  wpa2-psk\n"
+                    h.shell.statusSsid = ssid
+                    CarWifiShellResult(0, "")
+                }
+                else -> null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = ssid
+        h.verifiedNetworkBySsid[ssid] = WifiId("net-9")
+
+        var firstJoined = false
+        h.joiner.autoJoinCarWifi(
+            wifiConfig(passphrase = syntheticWifiFixture("one")),
+            targetBinding = "car-a",
+            onResult = { firstJoined = it },
+        )
+        assertTrue(firstJoined)
+
+        h.link.currentNetwork = null
+        h.link.liveIdentity = LiveWifiIdentity(setOf(3, 4), 149)
+        h.shell.connectUpdatesStatusSsidTo = ssid
+        var nextVerified = WifiId("net-10")
+        h.shell.onConnect = { h.verifiedNetworkBySsid[ssid] = nextVerified }
+        h.verifiedNetworkBySsid[ssid] = WifiId("net-9")
+        var secondJoined = false
+        h.joiner.autoJoinCarWifi(
+            wifiConfig(passphrase = syntheticWifiFixture("two"), channel = 149, securityType = 3),
+            targetBinding = "car-a",
+            onResult = { secondJoined = it },
+        )
+        assertTrue(secondJoined)
+        val commands = h.trace.filterIsInstance<Trace.ShellExec>().map { it.command }
+        assertTrue(
+            "autoJoin 必须实际读取 targetBinding 并清理上一代 owned netId commands=$commands logs=${h.logs}",
+            commands.contains("cmd wifi forget-network 9"),
+        )
+    }
+
+    @Test
+    fun c23_identityExperimentOffKeepsLegacyCleanupAndOnUsesNetIdOwnership() {
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+
+        assertFalse("C2-3 实验必须默认关闭", CompatibilityPrefs.CREDENTIAL_IDENTITY_DEFAULT)
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        val off = Harness()
+        off.shell.listNetworksOutput = header
+        assertNull(off.joiner.specifierDeepFallback(wifi))
+        assertEquals(wifi.ssid, off.state.shellFallbackCleanupSsid)
+        assertTrue(off.logs.none { it.contains("[身份]") })
+
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val on = Harness()
+        val boundWifi = wifi.copy(observation = ReceiverObservation("car-a", 1, 1))
+        on.shell.listNetworksOutput = header
+        on.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                on.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        assertNull(on.joiner.specifierDeepFallback(boundWifi))
+        assertNull("实验开启时不得登记 SSID 级会话末清除", on.state.shellFallbackCleanupSsid)
+        assertTrue(on.logs.contains("WIFI: [身份] 已登记 1 个 App 自建 Wi-Fi 配置（binding 与 security 已确认）"))
+        assertTrue(on.logs.contains("WIFI: [身份] 新存配置仅按 netId 归属清理，不登记 SSID 级会话末清除"))
+    }
+
+    @Test
+    fun c23_onlyAppOwnedSameSsidNetworkIsForgottenOnCredentialRotation() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val old = wifiConfig(passphrase = syntheticWifiFixture("old"), channel = 36, securityType = 2)
+        val new = wifiConfig(passphrase = syntheticWifiFixture("new"), channel = 149, securityType = 3)
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                h.shell.listNetworksOutput = header + "9  ${old.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = old.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = old.ssid
+        h.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        h.verifiedNetworkBySsid[old.ssid] = WifiId("net-old")
+        assertTrue(h.joiner.joinCarWifiSilently(old, targetBinding = "car-a") is CarWifiLink.JoinResult.Joined)
+
+        // 3 是用户自己保存的同名网络；9 是本进程刚创建的 App 自建网络。
+        h.shell.listNetworksOutput =
+            header + "3  ${old.ssid}  wpa2-psk\n" + "9  ${old.ssid}  wpa2-psk\n"
+        h.shell.customHandler = null
+        h.shell.connectUpdatesStatusSsidTo = new.ssid
+        h.verifiedNetworkBySsid[new.ssid] = WifiId("net-new")
+        h.joiner.joinCarWifiSilently(new, targetBinding = "car-a")
+
+        val forgets =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .filter { it.startsWith("cmd wifi forget-network") }
+        assertEquals(listOf("cmd wifi forget-network 9"), forgets)
+        assertTrue(h.logs.contains("WIFI: [身份] 已清理 1 个 App 自建过期网络"))
+    }
+
+    @Test
+    fun c23_ownershipRegistrationRejectsMultipleConcurrentNewRows() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                h.shell.listNetworksOutput =
+                    header + "9  ${wifi.ssid}  wpa2-psk\n" + "10  ${wifi.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-new")
+        h.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a")
+
+        assertTrue(h.logs.contains("WIFI: [身份] connect-network 后出现 2 个同名新增配置——不登记所有权，不自动删除"))
+        assertTrue(h.logs.none { it.contains("已登记 1 个 App 自建") })
+    }
+
+    @Test
+    fun c23_existingUserSameSsidIsNeverRegisteredOrForgotten() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val new = wifiConfig(passphrase = syntheticWifiFixture("new"), channel = 149, securityType = 3)
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header + "3  ${wifi.ssid}  wpa2-psk\n"
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                h.shell.listNetworksOutput =
+                    header + "3  ${wifi.ssid}  wpa2-psk\n" + "9  ${wifi.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-old")
+        h.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a")
+        assertTrue("用户已保存同名网络时不登记 App 所有权", h.logs.none { it.contains("已登记 1 个 App 自建") })
+
+        h.shell.customHandler = null
+        h.shell.connectUpdatesStatusSsidTo = new.ssid
+        h.verifiedNetworkBySsid[new.ssid] = WifiId("net-new")
+        h.joiner.joinCarWifiSilently(new, targetBinding = "car-a")
+        assertTrue(
+            "未登记的同名 netId 不得自动删除",
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun c23_connectFailureOrSecurityMismatchNeverRegistersOwnership() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val header = "Network Id      SSID      Security type\n"
+
+        val failed = Harness()
+        failed.shell.listNetworksOutput = header
+        failed.shell.connectNetworkExitCode = 9
+        failed.joiner.joinCarWifiSilently(wifiConfig(), targetBinding = "car-a")
+        assertTrue(failed.logs.none { it.contains("已登记 1 个 App 自建") })
+
+        val mismatch = Harness()
+        val wpa3 = wifiConfig(passphrase = syntheticWifiFixture("wpa3"), securityType = 4)
+        mismatch.shell.listNetworksOutput = header
+        mismatch.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                mismatch.shell.listNetworksOutput = header + "9  ${wpa3.ssid}  wpa2-psk\n"
+                mismatch.shell.statusSsid = wpa3.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        mismatch.shell.connectUpdatesStatusSsidTo = wpa3.ssid
+        mismatch.verifiedNetworkBySsid[wpa3.ssid] = WifiId("net-wpa3")
+        mismatch.joiner.joinCarWifiSilently(wpa3, targetBinding = "car-a")
+        assertTrue(mismatch.logs.contains("WIFI: [身份] 新增配置的 security 与本轮目标不一致——不登记所有权"))
+        assertTrue(mismatch.logs.none { it.contains("已登记 1 个 App 自建") })
+    }
+
+    @Test
+    fun c23_inPlaceSameSsidEditDropsOwnershipInsteadOfDeleting() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val old = wifiConfig(passphrase = syntheticWifiFixture("old"))
+        val edited = wifiConfig(passphrase = syntheticWifiFixture("edited"), channel = 149, securityType = 3)
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                h.shell.listNetworksOutput = header + "9  ${old.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = old.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = old.ssid
+        h.verifiedNetworkBySsid[old.ssid] = WifiId("net-old")
+        h.joiner.joinCarWifiSilently(old, targetBinding = "car-a")
+
+        // 用户把同一 netId 的 security 改成 wpa3-sae：视为编辑，丢弃所有权而不是删除。
+        h.shell.listNetworksOutput = header + "9  ${edited.ssid}  wpa3-sae\n"
+        h.shell.customHandler = null
+        h.shell.connectUpdatesStatusSsidTo = edited.ssid
+        h.verifiedNetworkBySsid[edited.ssid] = WifiId("net-edited")
+        h.joiner.joinCarWifiSilently(edited, targetBinding = "car-a")
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        val forgets =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .filter { it.startsWith("cmd wifi forget-network") }
+        assertTrue(
+            "原地同名配置不得在后续会话末被自动删除 forgets=$forgets logs=${h.logs}",
+            forgets.isEmpty(),
+        )
+    }
+
+    @Test
+    fun c23_sessionEndOwnershipChecksNetIdSsidAndSecurity() {
+        val digest = WifiNetworkIdentityDigest.forTest(ByteArray(32) { 11 })
+        val identity = wifiNetworkIdentity("car-a", wifiConfig(), digest)!!
+        val registry = WifiOwnedNetworks()
+        registry.record(9, identity, setOf("wpa2-psk"), sessionEndCleanup = true)
+        val ssid = identity.ssid
+
+        assertEquals(
+            "完全相同才可清理",
+            setOf(9),
+            registry.presentOwnedIds(listOf(SavedWifiNetwork(9, ssid, "wpa2-psk"))),
+        )
+
+        val reused = WifiOwnedNetworks()
+        reused.record(9, identity, setOf("wpa2-psk"), sessionEndCleanup = true)
+        assertEquals(
+            "同 netId 被复用为不同 SSID 时不得清理",
+            emptySet<Int>(),
+            reused.presentOwnedIds(listOf(SavedWifiNetwork(9, "UserHome", "wpa2-psk"))),
+        )
+
+        val edited = WifiOwnedNetworks()
+        edited.record(9, identity, setOf("wpa2-psk"), sessionEndCleanup = true)
+        assertEquals(
+            "SSID 相同但 security 变化时不得清理",
+            emptySet<Int>(),
+            edited.presentOwnedIds(listOf(SavedWifiNetwork(9, ssid, "wpa3-sae"))),
+        )
+
+        val snapshot = WifiOwnedNetworks()
+        snapshot.record(9, identity, setOf("wpa2-psk"), sessionEndCleanup = true)
+        val beforeNew = listOf(SavedWifiNetwork(9, ssid, "wpa2-psk"))
+        val ownedBeforeNew = snapshot.presentOwnedIds(beforeNew)
+        snapshot.record(10, identity, setOf("wpa2-psk"), sessionEndCleanup = true)
+        assertEquals(
+            "cleanup 快照之后新注册的 netId 不能进入本轮清理",
+            setOf(9),
+            ownedBeforeNew,
+        )
+    }
+
+    @Test
+    fun c23_restartedRegistryNeverGuessesOwnership() {
+        val digest = WifiNetworkIdentityDigest.forTest(ByteArray(32) { 9 })
+        val identity = wifiNetworkIdentity("car-a", wifiConfig(), digest)!!
+        val present = listOf(SavedWifiNetwork(9, wifiConfig().ssid, "wpa2-psk"))
+        val beforeRestart = WifiOwnedNetworks()
+        beforeRestart.record(9, identity, setOf("wpa2-psk"))
+        assertEquals(
+            listOf(9),
+            beforeRestart.staleFor(wifiNetworkIdentity("car-a", wifiConfig(passphrase = syntheticWifiFixture("new")), digest)!!, present),
+        )
+
+        val afterRestart = WifiOwnedNetworks()
+        assertEquals(
+            "进程重启后 registry 为空时不能猜所有权",
+            emptyList<Int>(),
+            afterRestart.staleFor(wifiNetworkIdentity("car-a", wifiConfig(passphrase = syntheticWifiFixture("new")), digest)!!, present),
+        )
+    }
+
+    @Test
+    fun c23_cancelDuringIdentityListDoesNotConnectOrForget() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val h = Harness()
+        var cancelled = false
+        h.shell.listNetworksOutput = "Network Id      SSID      Security type\n9  ${wifi.ssid}  wpa2-psk\n"
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi list-networks")) cancelled = true
+            null
+        }
+
+        assertEquals(
+            CarWifiLink.JoinResult.Unavailable,
+            h.joiner.joinCarWifiSilently(wifi, isCancelled = { cancelled }, targetBinding = "car-a"),
+        )
+        assertTrue(
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .none { it.command.startsWith("cmd wifi connect-network") || it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun c23_consecutiveRotationRegistersSecondGenerationAndThirdCleans() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val ssid = wifiConfig().ssid
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        var nextId = 9
+
+        fun remove(id: String) {
+            h.shell.listNetworksOutput =
+                h.shell.listNetworksOutput
+                    .lineSequence()
+                    .filterNot { it.trim().startsWith("$id ") }
+                    .joinToString("\n")
+        }
+        h.shell.customHandler = { command, _ ->
+            when {
+                command.startsWith("cmd wifi forget-network ") -> {
+                    remove(command.removePrefix("cmd wifi forget-network ").trim())
+                    CarWifiShellResult(0, "")
+                }
+                command.startsWith("cmd wifi connect-network ") -> {
+                    val id = nextId++
+                    val body =
+                        h.shell.listNetworksOutput
+                            .lineSequence()
+                            .drop(1)
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n")
+                    h.shell.listNetworksOutput = header + (if (body.isBlank()) "" else body + "\n") + "$id  $ssid  wpa2-psk\n"
+                    h.shell.statusSsid = ssid
+                    CarWifiShellResult(0, "")
+                }
+                else -> null
+            }
+        }
+
+        fun round(
+            pass: String,
+            channel: Int,
+            net: String,
+        ) {
+            val wifi = wifiConfig(passphrase = pass, channel = channel, securityType = 2)
+            h.verifiedNetworkBySsid[ssid] = WifiId(net)
+            h.joiner.specifierDeepFallback(wifi.copy(observation = ReceiverObservation("car-a", 1, 1)))
+        }
+
+        round(syntheticWifiFixture("one"), 36, "net-9")
+        round(syntheticWifiFixture("two"), 149, "net-10")
+        val registrationsAfterSecond = h.logs.count { it.contains("已登记 1 个 App 自建") }
+        assertTrue("第二代 netId 必须可登记，实际=$registrationsAfterSecond", registrationsAfterSecond >= 2)
+        round(syntheticWifiFixture("three"), 44, "net-11")
+
+        val forgets =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .filter { it.startsWith("cmd wifi forget-network") }
+        assertEquals(listOf("cmd wifi forget-network 9", "cmd wifi forget-network 10"), forgets)
+    }
+
+    @Test
+    fun c23_sessionEndCleansSecondGenerationOwnedNetId() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val ssid = wifiConfig().ssid
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        var nextId = 9
+        h.shell.customHandler = { command, _ ->
+            when {
+                command.startsWith("cmd wifi forget-network ") -> {
+                    val id = command.removePrefix("cmd wifi forget-network ").trim()
+                    h.shell.listNetworksOutput =
+                        h.shell.listNetworksOutput
+                            .lineSequence()
+                            .filterNot { it.trim().startsWith("$id ") }
+                            .joinToString("\n")
+                    CarWifiShellResult(0, "")
+                }
+                command.startsWith("cmd wifi connect-network ") -> {
+                    val id = nextId++
+                    val body =
+                        h.shell.listNetworksOutput
+                            .lineSequence()
+                            .drop(1)
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n")
+                    h.shell.listNetworksOutput = header + (if (body.isBlank()) "" else body + "\n") + "$id  $ssid  wpa2-psk\n"
+                    h.shell.statusSsid = ssid
+                    CarWifiShellResult(0, "")
+                }
+                else -> null
+            }
+        }
+
+        fun round(
+            pass: String,
+            channel: Int,
+            net: String,
+        ) {
+            val wifi = wifiConfig(passphrase = pass, channel = channel, securityType = 2)
+            h.verifiedNetworkBySsid[ssid] = WifiId(net)
+            h.joiner.specifierDeepFallback(wifi.copy(observation = ReceiverObservation("car-a", 1, 1)))
+        }
+
+        round(syntheticWifiFixture("one"), 36, "net-9")
+        round(syntheticWifiFixture("two"), 149, "net-10")
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        val forgets =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .filter { it.startsWith("cmd wifi forget-network") }
+        assertEquals(listOf("cmd wifi forget-network 9", "cmd wifi forget-network 10"), forgets)
+    }
+
+    @Test
+    fun c23_sessionEndCleansOnlyOwnedNetIdAndRestartNeverGuesses() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-owned")
+        h.joiner.specifierDeepFallback(wifi.copy(observation = ReceiverObservation("car-a", 1, 1)))
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        val firstForgets =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .filter { it.startsWith("cmd wifi forget-network") }
+        assertEquals(listOf("cmd wifi forget-network 9"), firstForgets)
+        assertTrue(h.logs.contains("WIFI: [身份] 会话末已清理 1 个本进程创建的 Wi-Fi 配置"))
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(1, h.trace.filterIsInstance<Trace.ShellExec>().count { it.command.startsWith("cmd wifi forget-network") })
+
+        val restarted = Harness()
+        restarted.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+        restarted.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertTrue(
+            "进程重启后 registry 为空，不得按同 SSID 猜测删除",
+            restarted.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun c23_sessionEndCleanupGuardPreventsDuplicateForgetAfterFailure() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-owned")
+        h.joiner.specifierDeepFallback(wifi.copy(observation = ReceiverObservation("car-a", 1, 1)))
+        h.shell.forgetExitCodeByNetId["9"] = 1
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(
+            "失败后下一次会话末必须允许重试",
+            2,
+            h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 9" },
+        )
+    }
+
+    @Test
+    fun c23_rotationRechecksListBeforeForgetAndSkipsUserEdit() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(passphrase = syntheticWifiFixture("old"))
+        val next = wifiConfig(passphrase = syntheticWifiFixture("new"), channel = 149, securityType = 3)
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        var phase = 0
+        var listCalls = 0
+        h.shell.customHandler = { command, _ ->
+            when {
+                command == "cmd wifi list-networks" -> {
+                    if (phase == 2) {
+                        listCalls++
+                        if (listCalls == 1) {
+                            h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                        } else if (listCalls == 2) {
+                            h.shell.listNetworksOutput = header + "9  UserHome  wpa2-psk\n"
+                        }
+                    }
+                    null
+                }
+                command.startsWith("cmd wifi connect-network") -> {
+                    if (phase == 0) {
+                        h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                        h.shell.statusSsid = wifi.ssid
+                    }
+                    CarWifiShellResult(0, "")
+                }
+                else -> null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-old")
+        h.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a")
+
+        phase = 2
+        listCalls = 0
+        h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+        h.verifiedNetworkBySsid[next.ssid] = WifiId("net-new")
+        h.joiner.joinCarWifiSilently(next, targetBinding = "car-a")
+
+        val forgets =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .filter { it.startsWith("cmd wifi forget-network") }
+        assertTrue("list→forget 复核发现用户编辑时不得 forget，实际=$forgets", forgets.isEmpty())
+    }
+
+    @Test
+    fun c23_sessionEndRechecksListBeforeForgetAndSkipsUserEdit() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        var phase = 0
+        var listCalls = 0
+        h.shell.customHandler = { command, _ ->
+            when {
+                command == "cmd wifi list-networks" -> {
+                    if (phase == 2) {
+                        listCalls++
+                        if (listCalls == 1) {
+                            h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                        } else {
+                            h.shell.listNetworksOutput = header + "9  UserHome  wpa2-psk\n"
+                        }
+                    }
+                    null
+                }
+                command.startsWith("cmd wifi connect-network") -> {
+                    if (phase == 0) {
+                        h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                        h.shell.statusSsid = wifi.ssid
+                    }
+                    CarWifiShellResult(0, "")
+                }
+                else -> null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-owned")
+        h.joiner.specifierDeepFallback(wifi.copy(observation = ReceiverObservation("car-a", 1, 1)))
+
+        phase = 2
+        listCalls = 0
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        val forgets =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .filter { it.startsWith("cmd wifi forget-network") }
+        assertTrue("会话末 list→forget 复核失败时不得删除用户网络，实际=$forgets", forgets.isEmpty())
+    }
+
+    @Test
+    fun c23_legacyForgetDialogSecurityEditIsSkipped() {
+        CompatibilityPrefs.credentialIdentityRuntime = false
+        val ssid = wifiConfig().ssid
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header + "9  $ssid  wpa2-psk\n"
+        h.onAskChoice = { _, _, _ ->
+            h.shell.listNetworksOutput = header + "9  $ssid  wpa3-sae\n"
+            true
+        }
+        h.joiner.promptForgetSavedNetworkIfAny(ssid)
+        assertTrue(
+            "弹窗期间 security 变化后 legacy forget 必须跳过",
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun c23_userConfirmForgetRechecksAfterDialogEdit() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-owned")
+        h.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a")
+
+        h.shell.customHandler = null
+        h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+        h.onAskChoice = { _, _, _ ->
+            h.shell.listNetworksOutput = header + "9  UserHome  wpa2-psk\n"
+            true
+        }
+        h.joiner.promptForgetSavedNetworkIfAny(wifi.ssid, targetBinding = "car-a")
+        assertTrue(
+            "弹窗期间用户编辑 SSID 后不得 forget",
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun c23_sessionEndDoesNotDeleteSilentJoinConfiguration() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.shell.listNetworksOutput = header
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-silent")
+        h.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a")
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertTrue(
+            "静默入网本就会保存系统网络，会话末不得删除",
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun c23_noShizukuSkipsOwnershipCleanupWithoutBreakingCacheHintPath() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val h = Harness()
+        h.shellReady = false
+        h.preference = CarWifiInternetPreference.PHONE
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("net-phone"))
+
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi, onResult = { joined = it })
+
+        assertTrue(joined)
+        assertTrue(
+            "无 Shizuku 不得调用 list-networks/forget-network",
+            h.trace.filterIsInstance<Trace.ShellExec>().none {
+                it.command.contains(
+                    "list-networks",
+                ) ||
+                    it.command.contains("forget-network")
+            },
+        )
+        assertTrue(h.logs.none { it.contains("[身份]") })
+    }
+
+    @Test
+    fun c23_liveSecurityOrChannelMismatchAvoidsBindingWrongExistingNetwork() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val existing = WifiId("net-old")
+        val fresh = WifiId("net-fresh")
+
+        // specifier 的「系统已连着同一 SSID」近路不得把安全类型/频道不同的旧网络当成目标。
+        val hSpecifier = Harness()
+        hSpecifier.link.existingWifi = true
+        hSpecifier.link.apiSsid = wifi.ssid
+        hSpecifier.link.activeWifiNetwork = existing
+        hSpecifier.link.liveIdentity = LiveWifiIdentity(setOf(4), 149)
+        hSpecifier.link.nextJoinResult = CarWifiLink.JoinResult.Joined(fresh)
+        assertEquals(CarWifiLink.JoinResult.Joined(fresh), hSpecifier.joiner.joinCarWifiSpecifier(wifi))
+        assertTrue(hSpecifier.logs.contains("WIFI: [身份] 当前同名网络的 binding/安全类型/频道与目标不符——不直接绑定现有连接"))
+        assertTrue(hSpecifier.trace.filterIsInstance<Trace.BindVerifiedNetwork>().isEmpty())
+        assertEquals(1, hSpecifier.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+
+        // 静默路径重新加入后身份仍不符时也不得绑定该网络。
+        val hSilent = Harness()
+        hSilent.link.apiSsid = wifi.ssid
+        hSilent.link.liveIdentity = LiveWifiIdentity(setOf(4), 149)
+        hSilent.verifiedNetworkBySsid[wifi.ssid] = existing
+        assertEquals(CarWifiLink.JoinResult.Unavailable, hSilent.joiner.joinCarWifiSilently(wifi))
+        assertTrue(hSilent.logs.any { it.contains("无法证明本轮已关联到新网络") })
+        assertTrue(hSilent.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
+    }
+
+    @Test
+    fun c23_identityListFailureSkipsCleanupButStillJoins() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig()
+        val net = WifiId("net-joined")
+        val h = Harness()
+        h.shell.listNetworksExitCode = 2
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+
+        assertEquals(CarWifiLink.JoinResult.Joined(net), h.joiner.joinCarWifiSilently(wifi))
+
+        assertTrue(h.logs.contains("WIFI: [身份] 无法读取系统已保存网络（exit=2）——跳过身份清理"))
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun c23_secureEmptyPasswordNeverBecomesAnOpenJoin() {
+        for (security in listOf(3, 4)) {
+            val empty = wifiConfig(passphrase = "", securityType = security)
+            val h = Harness()
+            assertEquals(CarWifiLink.JoinResult.Unavailable, h.joiner.joinCarWifiSilently(empty))
+            assertTrue(h.logs.any { it.contains("但没有密码——不合成开放热点") })
+            assertTrue(
+                h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi connect-network") },
+            )
+
+            val deep = Harness()
+            assertNull(deep.joiner.specifierDeepFallback(empty))
+            assertTrue(deep.logs.any { it.contains("但没有密码——不合成开放热点") })
+            assertTrue(
+                deep.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi connect-network") },
+            )
+        }
+    }
+
+    @Test
+    fun c23_boundShortcutsDoNotReturnOldNetworkWhenIdentityChanged() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val old = WifiId("net-old")
+        val fresh = WifiId("net-fresh")
+
+        // 1) silent：已绑定同名旧网络+当前句柄，但本轮 binding 未知/变化且实时身份不符。
+        val hSilent = Harness()
+        hSilent.state.boundCarSsid = wifi.ssid
+        hSilent.link.currentNetwork = old
+        hSilent.link.apiSsid = wifi.ssid
+        hSilent.link.liveIdentity = LiveWifiIdentity(setOf(4), 149)
+        hSilent.verifiedNetworkBySsid[wifi.ssid] = fresh
+        assertEquals(
+            CarWifiLink.JoinResult.Unavailable,
+            hSilent.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a"),
+        )
+        assertFalse(hSilent.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isNotEmpty())
+
+        // 2) specifier inner/outer：旧 currentNetwork 不得短路，必须重新发起专用网络。
+        val hSpecifier = Harness()
+        hSpecifier.state.boundCarSsid = wifi.ssid
+        hSpecifier.link.currentNetwork = old
+        hSpecifier.link.apiSsid = wifi.ssid
+        hSpecifier.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        hSpecifier.link.nextJoinResult = CarWifiLink.JoinResult.Joined(fresh)
+        assertEquals(
+            CarWifiLink.JoinResult.Joined(fresh),
+            hSpecifier.joiner.joinCarWifiSpecifier(wifi, targetBinding = "car-a"),
+        )
+        assertEquals(1, hSpecifier.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+        assertTrue(hSpecifier.trace.filterIsInstance<Trace.BindVerifiedNetwork>().isEmpty())
+
+        // 3) 配件交接入口：旧 bound currentNetwork 不得作为成功结果直接返回。
+        val hHandoff = Harness()
+        hHandoff.preference = CarWifiInternetPreference.PHONE
+        hHandoff.state.boundCarSsid = wifi.ssid
+        hHandoff.link.currentNetwork = old
+        hHandoff.link.apiSsid = wifi.ssid
+        hHandoff.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        hHandoff.link.nextJoinResult = CarWifiLink.JoinResult.Joined(fresh)
+        val handoff = hHandoff.handoff()
+        handoff.dispatch(
+            handoff.request(
+                CarWifiHandoffSource.ACCESSORY,
+                wifi.ssid,
+                accessoryWifi = wifi.copy(observation = ReceiverObservation("car-a", 1, 1)),
+                targetBinding = "car-a",
+            ),
+        )
+        assertEquals(listOf(true), handoff.results)
+        assertEquals(1, hHandoff.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+    }
+
+    @Test
+    fun c23_wpa3TransitionAndSaeReachTheSpecifierUnchanged() {
+        val net = WifiId("net-wpa3")
+        for (security in listOf(3, 4)) {
+            val h = Harness()
+            var captured: Triple<String, String, Int>? = null
+            h.link.onJoinCarPlayNetwork = { ssid, passphrase, securityType, _, _, _, _, _, _ ->
+                captured = Triple(ssid, passphrase, securityType)
+                CarWifiLink.JoinResult.Joined(net)
+            }
+            val wifi = wifiConfig(passphrase = syntheticWifiFixture("wpa3"), securityType = security)
+            assertEquals(CarWifiLink.JoinResult.Joined(net), h.joiner.joinCarWifiSpecifier(wifi))
+            assertEquals(Triple(wifi.ssid, wifi.passphrase, security), captured)
+        }
+    }
+
+    @Test
+    fun c23_ownedNetworkCleanupNeverCrossesAnUnknownOrDifferentBinding() {
+        val digest = WifiNetworkIdentityDigest.forTest(ByteArray(32) { 7 })
+        val ownedWifi = wifiConfig(passphrase = syntheticWifiFixture("old"), channel = 36, securityType = 2)
+        val newWifi = wifiConfig(passphrase = syntheticWifiFixture("new"), channel = 149, securityType = 3)
+        val present = listOf(SavedWifiNetwork(netId = 4, ssid = ownedWifi.ssid, security = "wpa2-psk"))
+        val registry = WifiOwnedNetworks()
+        registry.record(4, wifiNetworkIdentity("car-a", ownedWifi, digest)!!, setOf("wpa2-psk"))
+
+        assertEquals(
+            "当前绑定未知时不能猜成另一台车机并删除",
+            emptyList<Int>(),
+            registry.staleFor(wifiNetworkIdentity(null, newWifi, digest)!!, present),
+        )
+        assertEquals(
+            "不同绑定的同名 App 自建网络不得互相清理",
+            emptyList<Int>(),
+            registry.staleFor(wifiNetworkIdentity("car-b", newWifi, digest)!!, present),
+        )
+        assertEquals(
+            "同一绑定换凭据才清理",
+            listOf(4),
+            registry.staleFor(wifiNetworkIdentity("car-a", newWifi, digest)!!, present),
+        )
+    }
+
+    @Test
+    fun c23_savedNetworkParserKeepsRowsForOwnershipDecisions() {
+        val output =
+            """
+            Network Id      SSID                         Security type
+            0            2-502                            wpa2-psk
+            0            2-502                            wpa3-sae
+            3            Car Hotspot                       open
+            """.trimIndent()
+        val rows = WifiSavedNetworks.networks(output)
+        assertEquals(listOf(0, 0, 3), rows.map { it.netId })
+        assertEquals(listOf("2-502", "2-502", "Car Hotspot"), rows.map { it.ssid })
+        assertEquals(listOf(0), WifiSavedNetworks.idsOf(output, "2-502"))
+        assertEquals(listOf(3), WifiSavedNetworks.idsOf(output, "Car Hotspot"))
     }
 }

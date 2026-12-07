@@ -103,6 +103,24 @@ test('redacts credentials, names, network identifiers, URL secrets and protocol 
   assert.equal(redact('-----BEGIN ' + 'PRIVATE KEY-----\nprivate-data\n-----END PRIVATE KEY-----').includes('private-data'), false);
 });
 
+test('hides endpoint device UUIDs and netId lists without touching HID/SDP UUID noise', () => {
+  const redact = createRedactor();
+  const uuid = '123e4567-e89b-12d3-a456-426614174000';
+  const endpoint = redact(`iap2 rx=0x4301 device=${uuid} publicKey=public-key-material uuid=${uuid}`);
+  for (const value of [uuid, 'public-key-material']) assert.equal(endpoint.includes(value), false, value);
+  assert.ok(endpoint.includes('device=<redacted>'));
+  assert.ok(endpoint.includes('publicKey=<redacted>'));
+  assert.ok(endpoint.includes('uuid=<redacted>'));
+  const singleId = redact(`endpointId=${uuid} endpointIdentifier=${uuid}`);
+  assert.equal(singleId.includes(uuid), false);
+  const hid = redact('BT-DIAG event=SDP_REGISTER service=CARPLAY uuid=2d8d2466-e14d-451c-88bc-7301abea291a outcome=OK');
+  assert.ok(hid.includes('uuid=2d8d2466-e14d-451c-88bc-7301abea291a'));
+  const netIds = redact('WIFI: saved netId=3,8,9; netId：10，11');
+  assert.equal(netIds.includes('3,8,9'), false);
+  assert.equal(netIds.includes('10，11'), false);
+  assert.equal((netIds.match(/netId=<redacted>/g) ?? []).length, 2);
+});
+
 test('hides hotspot passwords and names behind CJK keys, as the app logs them', () => {
   const result = createRedactor()('热点密码=abc123 车机密码：xyz789\n>>> 车机热点 "VW Passat 1234" 已断开\nWIFI: 等待切换到 "VW Passat 1234"\nCTRL: 此处对齐到热点 VW Passat 1234');
   for (const value of ['abc123', 'xyz789', 'VW Passat 1234', 'Passat']) assert.equal(result.includes(value), false, value);
