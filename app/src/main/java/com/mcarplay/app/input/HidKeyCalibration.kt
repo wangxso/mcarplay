@@ -52,9 +52,17 @@ data class RawHidFrame(
     val bytes: ByteArray,
     val isTouchDevice: Boolean,
     val uptimeMs: Long,
+    val hasReportIdPrefix: Boolean = false,
+    val consumerKeyMap: ConsumerKeys.KeyMap? = null,
 ) {
     /** 同一通道下优先按描述符指纹聚合源，避免 uuid/componentId 临时编号波动。 */
     fun sourceKey(): String = "${channel.name}:${descriptorHash ?: sourceId}"
+
+    /** 按（设备源 + 报文长度 + 可选 Report ID）隔离边沿、激活态与空闲基线。 */
+    fun reportScopeKey(): String {
+        val rid = if (hasReportIdPrefix && bytes.isNotEmpty()) bytes[0].toInt() and 0xFF else 0
+        return "${sourceKey()}:${bytes.size}:$rid"
+    }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -65,7 +73,9 @@ data class RawHidFrame(
             descriptorIsVariableBitmap == other.descriptorIsVariableBitmap &&
             bytes.contentEquals(other.bytes) &&
             isTouchDevice == other.isTouchDevice &&
-            uptimeMs == other.uptimeMs
+            uptimeMs == other.uptimeMs &&
+            hasReportIdPrefix == other.hasReportIdPrefix &&
+            consumerKeyMap == other.consumerKeyMap
     }
 
     override fun hashCode(): Int {
@@ -76,6 +86,8 @@ data class RawHidFrame(
         result = 31 * result + bytes.contentHashCode()
         result = 31 * result + isTouchDevice.hashCode()
         result = 31 * result + uptimeMs.hashCode()
+        result = 31 * result + hasReportIdPrefix.hashCode()
+        result = 31 * result + (consumerKeyMap?.hashCode() ?: 0)
         return result
     }
 }
@@ -140,10 +152,28 @@ sealed class HidCalibrationResult {
     /** 正处于按键学习录制中：消费当前报文，避免测试按键误切歌或触发导航。 */
     data object Intercepted : HidCalibrationResult()
 
-    /** 命中自定义校准规则（或对应按键松开沿）：由上层直接派发（为空列表表示释放，无需再走默认解析）。 */
+    /**
+     * 命中自定义校准规则（或对应按键松开沿）。
+     *
+     * @param residualReport 部分命中位图报文在清掉已校准 bit 后的剩余负载（非 null 时继续交由默认解码器处理未校准按键）
+     */
     data class Handled(
         val actions: List<CalibratedAction>,
-    ) : HidCalibrationResult()
+        val residualReport: ByteArray? = null,
+    ) : HidCalibrationResult() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Handled) return false
+            if (actions != other.actions) return false
+            return when {
+                residualReport == null && other.residualReport == null -> true
+                residualReport != null && other.residualReport != null -> residualReport.contentEquals(other.residualReport)
+                else -> false
+            }
+        }
+
+        override fun hashCode(): Int = 31 * actions.hashCode() + (residualReport?.contentHashCode() ?: 0)
+    }
 }
 
 /**
@@ -158,6 +188,41 @@ object HidKeyCalibration {
 
     fun isVariableBitmapDescriptor(descriptor: ByteArray?): Boolean =
         descriptor?.let(ConsumerKeys::parseDescriptor)?.let { !it.isArray } == true
+
+    /**
+     * 判断 HID 描述符是否声明了非 0 Report ID（全局项 `0x85`，出现时报文首字节为 Report ID 前缀）。
+     */
+    fun descriptorHasReportIds(descriptor: ByteArray?): Boolean {
+        if (descriptor == null || descriptor.isEmpty()) return false
+        var index = 0
+        while (index < descriptor.size) {
+            val prefix = descriptor[index].toInt() and 0xFF
+            if (prefix == 0xFE) {
+                if (index + 2 >= descriptor.size) break
+                val longSize = descriptor[index + 1].toInt() and 0xFF
+                if (index + 3 + longSize > descriptor.size) break
+                index += 3 + longSize
+                continue
+            }
+            val size = prefix and 0x03
+            val type = (prefix shr 2) and 0x03
+            val tag = (prefix shr 4) and 0x0F
+            val dataBytes =
+                when (size) {
+                    0 -> 0
+                    1 -> 1
+                    2 -> 2
+                    else -> 4
+                }
+            if (index + 1 + dataBytes > descriptor.size) break
+            if (type == 1 && tag == 0x8 && dataBytes > 0) {
+                val reportId = descriptor[index + 1].toInt() and 0xFF
+                if (reportId != 0) return true
+            }
+            index += 1 + dataBytes
+        }
+        return false
+    }
 
     /**
      * 根据按下帧 [pressed] 与空闲基线 [idleBytes] 推断最小精确匹配规则：
@@ -191,8 +256,11 @@ object HidKeyCalibration {
                 } else {
                     null
                 }
+            val isVarBit =
+                pressed.consumerKeyMap?.isVariableBitField(pressed.bytes, idx, diff)
+                    ?: pressed.descriptorIsVariableBitmap
             val useBitMask =
-                pressed.descriptorIsVariableBitmap &&
+                isVarBit &&
                     Integer.bitCount(diff) == 1 &&
                     (pVal and diff) == diff
             return HidKeyRule(

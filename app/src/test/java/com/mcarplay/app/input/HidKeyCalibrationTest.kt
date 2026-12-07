@@ -31,6 +31,7 @@ class HidKeyCalibrationTest {
         bytes: ByteArray,
         isTouch: Boolean = false,
         uptimeMs: Long = 1000L,
+        hasReportIdPrefix: Boolean = false,
     ): RawHidFrame =
         RawHidFrame(
             channel = channel,
@@ -40,6 +41,7 @@ class HidKeyCalibrationTest {
             bytes = bytes,
             isTouchDevice = isTouch,
             uptimeMs = uptimeMs,
+            hasReportIdPrefix = hasReportIdPrefix,
         )
 
     @Test
@@ -181,5 +183,267 @@ class HidKeyCalibrationTest {
         assertEquals(CalibratedAction.PLAY_PAUSE, finalized!!.action)
         assertEquals(1, learnedRules.size)
         HidCalibrationSession.stopMonitoring(listener)
+    }
+
+    @Test
+    fun reportIdPrefixedIdleFrameIsNotLearnedAsPress() {
+        val reportIdDescriptor =
+            byteArrayOf(
+                0x05,
+                0x0C,
+                0x09,
+                0x01,
+                0xA1.toByte(),
+                0x01,
+                0x85.toByte(),
+                0x02,
+                0x15,
+                0x01,
+                0x25,
+                0x02,
+                0x75,
+                0x08,
+                0x95.toByte(),
+                0x01,
+                0x09,
+                0xB5.toByte(),
+                0x09,
+                0xB6.toByte(),
+                0x81.toByte(),
+                0x00,
+                0xC0.toByte(),
+            )
+        assertTrue(HidKeyCalibration.descriptorHasReportIds(reportIdDescriptor))
+        assertFalse(HidKeyCalibration.descriptorHasReportIds(byteArrayOf(0x05, 0x0C, 0x09, 0x01, 0xA1.toByte(), 0x01, 0xC0.toByte())))
+
+        val learnedRules = ArrayList<HidKeyRule>()
+        val listener =
+            object : HidCalibrationSession.Listener {
+                override fun onSnapshot(snapshot: HidCalibrationSession.LiveSnapshot) = Unit
+
+                override fun onRuleLearned(rule: HidKeyRule) {
+                    learnedRules += rule
+                }
+            }
+        HidCalibrationSession.startMonitoring(listener)
+        HidCalibrationSession.beginLearning(CalibratedAction.NEXT, nowMs = 100L)
+
+        // Idle frame with Report ID prefix `02 00` arrives before press -> must be ignored as baseline
+        HidCalibrationSession.onFrame(
+            null,
+            "CarRid",
+            frame(bytes = byteArrayOf(0x02, 0x00), uptimeMs = 150L, hasReportIdPrefix = true),
+        )
+        // Actual press `02 04` then release `02 00`
+        HidCalibrationSession.onFrame(
+            null,
+            "CarRid",
+            frame(bytes = byteArrayOf(0x02, 0x04), uptimeMs = 200L, hasReportIdPrefix = true),
+        )
+        HidCalibrationSession.onFrame(
+            null,
+            "CarRid",
+            frame(bytes = byteArrayOf(0x02, 0x00), uptimeMs = 250L, hasReportIdPrefix = true),
+        )
+
+        assertEquals(1, learnedRules.size)
+        assertEquals(2, learnedRules[0].reportId)
+        assertEquals(1, learnedRules[0].byteIndex)
+        assertEquals(0x04, learnedRules[0].maskOrValue)
+        // Must NOT fire on idle `02 00`; MUST fire on `02 04`
+        assertEquals(
+            HidCalibrationResult.PassThrough,
+            HidCalibrationSession.onFrame(
+                null,
+                "CarRid",
+                frame(bytes = byteArrayOf(0x02, 0x00), uptimeMs = 300L, hasReportIdPrefix = true),
+            ),
+        )
+        assertEquals(
+            HidCalibrationResult.Handled(listOf(CalibratedAction.NEXT)),
+            HidCalibrationSession.onFrame(
+                null,
+                "CarRid",
+                frame(bytes = byteArrayOf(0x02, 0x04), uptimeMs = 350L, hasReportIdPrefix = true),
+            ),
+        )
+        HidCalibrationSession.stopMonitoring(listener)
+    }
+
+    @Test
+    fun clearingCalibratedKeyPreservesImmediateUncalibratedKeyAndUnrelatedReportIds() {
+        val rule =
+            HidKeyCalibration.inferRule(
+                CalibratedAction.NEXT,
+                frame(bytes = byteArrayOf(0x02, 0x04), uptimeMs = 100L, hasReportIdPrefix = true),
+                byteArrayOf(0x02, 0x00),
+            )!!
+        HidCalibrationMemory.saveRule(null, "CarComposite", rule)
+
+        // Calibrated `02 04` held -> fires NEXT
+        assertEquals(
+            HidCalibrationResult.Handled(listOf(CalibratedAction.NEXT)),
+            HidCalibrationSession.onFrame(
+                null,
+                "CarComposite",
+                frame(bytes = byteArrayOf(0x02, 0x04), uptimeMs = 200L, hasReportIdPrefix = true),
+            ),
+        )
+        // Unrelated Report ID `01 01` arrives while `02 04` is held -> passes through AND preserves `02 04` hold edge
+        assertEquals(
+            HidCalibrationResult.PassThrough,
+            HidCalibrationSession.onFrame(
+                null,
+                "CarComposite",
+                frame(bytes = byteArrayOf(0x01, 0x01), uptimeMs = 220L, hasReportIdPrefix = true),
+            ),
+        )
+        assertEquals(
+            HidCalibrationResult.Handled(emptyList()),
+            HidCalibrationSession.onFrame(
+                null,
+                "CarComposite",
+                frame(bytes = byteArrayOf(0x02, 0x04), uptimeMs = 250L, hasReportIdPrefix = true),
+            ),
+        )
+        // Uncalibrated key `02 06` immediately follows `02 04` (same scope, non-idle) -> must PassThrough and reset edge
+        assertEquals(
+            HidCalibrationResult.PassThrough,
+            HidCalibrationSession.onFrame(
+                null,
+                "CarComposite",
+                frame(bytes = byteArrayOf(0x02, 0x06), uptimeMs = 300L, hasReportIdPrefix = true),
+            ),
+        )
+        // Next `02 04` fires cleanly because `02 06` cleared the active calibrated edge
+        assertEquals(
+            HidCalibrationResult.Handled(listOf(CalibratedAction.NEXT)),
+            HidCalibrationSession.onFrame(
+                null,
+                "CarComposite",
+                frame(bytes = byteArrayOf(0x02, 0x04), uptimeMs = 350L, hasReportIdPrefix = true),
+            ),
+        )
+    }
+
+    @Test
+    fun compositeDescriptorWithVariableAndArrayFieldsSelectsMatchTypePerField() {
+        // Report ID 1 = Variable bitmap (B0, B1, B5, B6); Report ID 2 = Array selector (00, B5, B6, CD)
+        val compositeDescriptor =
+            byteArrayOf(
+                0x05,
+                0x0C,
+                0x09,
+                0x01,
+                0xA1.toByte(),
+                0x01,
+                0x85.toByte(),
+                0x01,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x04,
+                0x09,
+                0xB0.toByte(),
+                0x09,
+                0xB1.toByte(),
+                0x09,
+                0xB5.toByte(),
+                0x09,
+                0xB6.toByte(),
+                0x81.toByte(),
+                0x02,
+                0x75,
+                0x04,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x03,
+                0x85.toByte(),
+                0x02,
+                0x15,
+                0x00,
+                0x25,
+                0x03,
+                0x75,
+                0x08,
+                0x95.toByte(),
+                0x01,
+                0x09,
+                0x00,
+                0x09,
+                0xB5.toByte(),
+                0x09,
+                0xB6.toByte(),
+                0x09,
+                0xCD.toByte(),
+                0x81.toByte(),
+                0x00,
+                0xC0.toByte(),
+            )
+        val keyMap = ConsumerKeys.parseDescriptor(compositeDescriptor)!!
+        assertFalse("Global keyMap.isArray is false because Report ID 1 is Variable", keyMap.isArray)
+
+        // Variable field `01 04` -> BIT_MASK
+        val varRule =
+            HidKeyCalibration.inferRule(
+                CalibratedAction.NEXT,
+                frame(
+                    bytes = byteArrayOf(0x01, 0x04),
+                    hasReportIdPrefix = true,
+                    isBitmap = !keyMap.isArray,
+                ).copy(consumerKeyMap = keyMap),
+                byteArrayOf(0x01, 0x00),
+            )!!
+        assertEquals(HidMatchType.BIT_MASK, varRule.matchType)
+
+        // Array field `02 01` -> must be BYTE_VALUE (NOT BIT_MASK!) so `02 03` does NOT match
+        val arrayRule =
+            HidKeyCalibration.inferRule(
+                CalibratedAction.PLAY_PAUSE,
+                frame(
+                    bytes = byteArrayOf(0x02, 0x01),
+                    hasReportIdPrefix = true,
+                    isBitmap = !keyMap.isArray,
+                ).copy(consumerKeyMap = keyMap),
+                byteArrayOf(0x02, 0x00),
+            )!!
+        assertEquals(HidMatchType.BYTE_VALUE, arrayRule.matchType)
+        assertEquals(2, arrayRule.reportId)
+        assertEquals(1, arrayRule.byteIndex)
+        assertEquals(0x01, arrayRule.maskOrValue)
+        assertTrue(arrayRule.matches(frame(bytes = byteArrayOf(0x02, 0x01), hasReportIdPrefix = true)))
+        assertFalse(arrayRule.matches(frame(bytes = byteArrayOf(0x02, 0x03), hasReportIdPrefix = true)))
+    }
+
+    @Test
+    fun partiallyMatchedBitmapReportPreservesUncalibratedBitAndReleasesCleanly() {
+        val rule =
+            HidKeyCalibration.inferRule(
+                CalibratedAction.VOICE,
+                frame(isBitmap = true, bytes = byteArrayOf(0x04), uptimeMs = 100L),
+                byteArrayOf(0x00),
+            )!!
+        HidCalibrationMemory.saveRule(null, "CarBitmap", rule)
+
+        // Calibrated bit 0x04 + uncalibrated bit 0x02 held together -> VOICE fires + residual [0x02] forwarded
+        assertEquals(
+            HidCalibrationResult.Handled(listOf(CalibratedAction.VOICE), residualReport = byteArrayOf(0x02)),
+            HidCalibrationSession.onFrame(null, "CarBitmap", frame(isBitmap = true, bytes = byteArrayOf(0x06), uptimeMs = 200L)),
+        )
+        // Uncalibrated bit 0x02 released while 0x04 stays held -> emits one [0x00] residual so default decoder clears edge
+        assertEquals(
+            HidCalibrationResult.Handled(emptyList(), residualReport = byteArrayOf(0x00)),
+            HidCalibrationSession.onFrame(null, "CarBitmap", frame(isBitmap = true, bytes = byteArrayOf(0x04), uptimeMs = 250L)),
+        )
+        // Holding 0x04 afterwards -> no residual needed
+        assertEquals(
+            HidCalibrationResult.Handled(emptyList(), residualReport = null),
+            HidCalibrationSession.onFrame(null, "CarBitmap", frame(isBitmap = true, bytes = byteArrayOf(0x04), uptimeMs = 300L)),
+        )
     }
 }

@@ -35,9 +35,10 @@ object HidCalibrationSession {
 
     private val lock = Any()
     private val listeners = LinkedHashSet<Listener>()
-    private val idleBySourceLen = HashMap<String, ByteArray>()
-    private val activeCalibratedSources = HashSet<String>()
-    private val edgesBySource = HashMap<String, MediaKeyEdge>()
+    private val idleByScope = HashMap<String, ByteArray>()
+    private val activeCalibratedScopes = HashSet<String>()
+    private val residualActiveScopes = HashSet<String>()
+    private val edgesByScope = HashMap<String, MediaKeyEdge>()
 
     private var monitoring = false
     private var learningAction: CalibratedAction? = null
@@ -71,8 +72,9 @@ object HidCalibrationSession {
             if (listeners.isEmpty()) {
                 monitoring = false
                 clearLearningLocked()
-                edgesBySource.clear()
-                activeCalibratedSources.clear()
+                edgesByScope.clear()
+                activeCalibratedScopes.clear()
+                residualActiveScopes.clear()
             }
         }
     }
@@ -89,8 +91,9 @@ object HidCalibrationSession {
             learningStartMs = nowMs
             framesAtLearningStart = airplayFrames + iap2Frames
             lastMatchedActions = emptyList()
-            edgesBySource.clear()
-            activeCalibratedSources.clear()
+            edgesByScope.clear()
+            activeCalibratedScopes.clear()
+            residualActiveScopes.clear()
             snapshot = buildSnapshotLocked()
             targets = listeners.toList()
         }
@@ -110,14 +113,15 @@ object HidCalibrationSession {
 
     fun clearEdges() {
         synchronized(lock) {
-            edgesBySource.clear()
-            activeCalibratedSources.clear()
+            edgesByScope.clear()
+            activeCalibratedScopes.clear()
+            residualActiveScopes.clear()
         }
     }
 
     /**
      * 轮询脉冲型按键学习超时：收到按下帧后若在 [PULSE_FINALIZE_MS] 内未收到松开帧，
-     * 按最近记录的同长度基线（或全 0 基线）直接落盘规则。
+     * 按最近记录的同作用域基线（或补带 Report ID 前缀的空闲基线）直接落盘规则。
      */
     fun pollLearningTimeout(
         context: Context?,
@@ -132,7 +136,7 @@ object HidCalibrationSession {
             val press = pendingPress ?: return null
             if (nowMs - press.uptimeMs < PULSE_FINALIZE_MS) return null
 
-            val base = idleBySourceLen[baselineKey(press)]
+            val base = idleByScope[press.reportScopeKey()] ?: syntheticIdleBaseline(press)
             learned = HidKeyCalibration.inferRule(action, press, base)
             if (learned != null) {
                 HidCalibrationMemory.saveRule(context, receiverIdentity, learned!!)
@@ -169,8 +173,10 @@ object HidCalibrationSession {
                 lastFrame = frame
             }
 
-            if (frame.bytes.all { it.toInt() == 0 }) {
-                idleBySourceLen[baselineKey(frame)] = frame.bytes.copyOf()
+            val scope = frame.reportScopeKey()
+            val idleFrame = isIdleFrame(frame, idleByScope[scope])
+            if (isIdleFrame(frame, null)) {
+                idleByScope[scope] = frame.bytes.copyOf()
             }
 
             val currentLearn = learningAction
@@ -179,16 +185,13 @@ object HidCalibrationSession {
                     return HidCalibrationResult.Intercepted
                 }
                 val press = pendingPress
-                val idleKey = baselineKey(frame)
                 if (press == null) {
-                    val knownIdle = idleBySourceLen[idleKey]
-                    val isIdle = frame.bytes.all { it.toInt() == 0 } || (knownIdle != null && knownIdle.contentEquals(frame.bytes))
-                    if (!isIdle) {
+                    if (!idleFrame) {
                         pendingPress = frame
                     }
-                } else if (press.sourceKey() == frame.sourceKey() && !frame.bytes.contentEquals(press.bytes)) {
-                    // 收到同一设备的释放/变化帧，以此作为基线推断精确规则并立即完成本次学习。
-                    idleBySourceLen[idleKey] = frame.bytes.copyOf()
+                } else if (press.reportScopeKey() == scope && !frame.bytes.contentEquals(press.bytes)) {
+                    // 收到同一（设备源 + 长度 + Report ID）的释放/变化帧，以此作为基线推断精确规则并立即完成学习。
+                    idleByScope[scope] = frame.bytes.copyOf()
                     learnedRule = HidKeyCalibration.inferRule(currentLearn, press, frame.bytes)
                     if (learnedRule != null) {
                         HidCalibrationMemory.saveRule(context, receiverIdentity, learnedRule!!)
@@ -203,32 +206,44 @@ object HidCalibrationSession {
                 }
             } else {
                 val profile = HidCalibrationMemory.load(context, receiverIdentity)
-                val sourceKey = frame.sourceKey()
-                val matched =
+                val matchedRules =
                     if (profile.isEmpty || frame.isTouchDevice) {
                         emptyList()
                     } else {
-                        profile.rules
-                            .filter { it.matches(frame) }
-                            .map { it.action }
-                            .distinct()
+                        profile.rules.filter { it.matches(frame) }
                     }
+                val matched = matchedRules.map { it.action }.distinct()
                 if (matched.isNotEmpty()) {
-                    activeCalibratedSources += sourceKey
-                    val edge = edgesBySource.getOrPut(sourceKey) { MediaKeyEdge() }
+                    activeCalibratedScopes += scope
+                    val edge = edgesByScope.getOrPut(scope) { MediaKeyEdge() }
                     val firedIds = edge.onReport(matched.map { it.ordinal + 1 }, frame.uptimeMs)
                     val firedActions = firedIds.mapNotNull { id -> CalibratedAction.entries.getOrNull(id - 1) }
                     if (shouldRecordStats) {
                         lastMatchedActions = matched
                     }
-                    result = HidCalibrationResult.Handled(firedActions)
-                } else if (activeCalibratedSources.remove(sourceKey)) {
-                    edgesBySource[sourceKey]?.onReport(emptyList(), frame.uptimeMs)
+                    val residualReport = computeResidualReportLocked(frame, matchedRules, scope)
+                    result = HidCalibrationResult.Handled(firedActions, residualReport)
+                } else if (activeCalibratedScopes.remove(scope)) {
+                    edgesByScope[scope]?.onReport(emptyList(), frame.uptimeMs)
+                    val hadResidual = residualActiveScopes.remove(scope)
                     if (shouldRecordStats) {
                         lastMatchedActions = emptyList()
                     }
-                    result = HidCalibrationResult.Handled(emptyList())
+                    // 只有确认为空闲/释放帧（全 0 或 Report ID + 全 0 负载）时才吞掉释放沿；
+                    // 若紧接着收到未校准按键报文，清除旧边沿后仍返回 PassThrough 交给默认解析器；
+                    // 若上一帧还有未校准残留 bit 处于按下态，透传一帧释放让默认边沿同步松开。
+                    result =
+                        if (idleFrame) {
+                            if (hadResidual) {
+                                HidCalibrationResult.Handled(emptyList(), frame.bytes.copyOf())
+                            } else {
+                                HidCalibrationResult.Handled(emptyList())
+                            }
+                        } else {
+                            HidCalibrationResult.PassThrough
+                        }
                 } else {
+                    if (idleFrame) residualActiveScopes.remove(scope)
                     if (shouldRecordStats) {
                         lastMatchedActions = emptyList()
                     }
@@ -254,9 +269,10 @@ object HidCalibrationSession {
     internal fun resetForTest() {
         synchronized(lock) {
             listeners.clear()
-            idleBySourceLen.clear()
-            activeCalibratedSources.clear()
-            edgesBySource.clear()
+            idleByScope.clear()
+            activeCalibratedScopes.clear()
+            residualActiveScopes.clear()
+            edgesByScope.clear()
             monitoring = false
             clearLearningLocked()
             airplayFrames = 0
@@ -266,7 +282,54 @@ object HidCalibrationSession {
         }
     }
 
-    private fun baselineKey(frame: RawHidFrame): String = "${frame.sourceKey()}:${frame.bytes.size}"
+    private fun computeResidualReportLocked(
+        frame: RawHidFrame,
+        matchedRules: List<HidKeyRule>,
+        scope: String,
+    ): ByteArray? {
+        if (matchedRules.any { it.matchType != HidMatchType.BIT_MASK }) {
+            residualActiveScopes.remove(scope)
+            return null
+        }
+        val masked = frame.bytes.copyOf()
+        for (rule in matchedRules) {
+            if (rule.byteIndex in masked.indices) {
+                masked[rule.byteIndex] = (masked[rule.byteIndex].toInt() and rule.maskOrValue.inv()).toByte()
+            }
+        }
+        val maskedIsIdle = isIdleBytes(masked, frame.hasReportIdPrefix, idleByScope[scope])
+        return if (!maskedIsIdle) {
+            residualActiveScopes += scope
+            masked
+        } else if (residualActiveScopes.remove(scope)) {
+            masked
+        } else {
+            null
+        }
+    }
+
+    private fun isIdleFrame(
+        frame: RawHidFrame,
+        knownIdle: ByteArray?,
+    ): Boolean = isIdleBytes(frame.bytes, frame.hasReportIdPrefix, knownIdle)
+
+    private fun isIdleBytes(
+        bytes: ByteArray,
+        hasReportIdPrefix: Boolean,
+        knownIdle: ByteArray?,
+    ): Boolean {
+        if (knownIdle != null && knownIdle.contentEquals(bytes)) return true
+        return if (hasReportIdPrefix && bytes.size >= 2) {
+            (1 until bytes.size).all { bytes[it].toInt() == 0 }
+        } else {
+            bytes.all { it.toInt() == 0 }
+        }
+    }
+
+    private fun syntheticIdleBaseline(press: RawHidFrame): ByteArray? {
+        if (!press.hasReportIdPrefix || press.bytes.size < 2) return null
+        return ByteArray(press.bytes.size).also { it[0] = press.bytes[0] }
+    }
 
     private fun clearLearningLocked() {
         learningAction = null

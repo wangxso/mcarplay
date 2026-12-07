@@ -680,4 +680,66 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE), firedMedia)
         assertEquals(1, voiceTriggered)
     }
+
+    @Test
+    fun iap2ResidualBitmapReportContinuesToDefaultDecoder() {
+        val h = Harness()
+        val firedMedia = ArrayList<Int>()
+        var voiceTriggered = 0
+        h.link.onMediaKey = { firedMedia += it }
+        h.link.onVoiceKey = { voiceTriggered++ }
+        val consumerDescriptor =
+            byteArrayOf(
+                0x05,
+                0x0C,
+                0x09,
+                0x01,
+                0xA1.toByte(),
+                0x01,
+                0x15,
+                0x00,
+                0x25,
+                0x01,
+                0x75,
+                0x01,
+                0x95.toByte(),
+                0x04,
+                0x09,
+                0xB0.toByte(),
+                0x09,
+                0xB1.toByte(),
+                0x09,
+                0xB5.toByte(),
+                0x09,
+                0xB6.toByte(),
+                0x81.toByte(),
+                0x02,
+                0x75,
+                0x04,
+                0x95.toByte(),
+                0x01,
+                0x81.toByte(),
+                0x03,
+                0xC0.toByte(),
+            )
+        h.link.onHidFrame = { frame ->
+            if ((frame.bytes[0].toInt() and 0x04) != 0) {
+                com.mcarplay.app.input.HidCalibrationResult.Handled(
+                    actions = listOf(com.mcarplay.app.input.CalibratedAction.VOICE),
+                    residualReport = byteArrayOf((frame.bytes[0].toInt() and 0x04.inv()).toByte()),
+                )
+            } else {
+                com.mcarplay.app.input.HidCalibrationResult.PassThrough
+            }
+        }
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+
+        h.carSends(0x6800, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(4, consumerDescriptor))
+        // Bit 0x04 handled as VOICE, remaining bit 0x02 decoded by default ConsumerKeys as PAUSE
+        h.carSends(0x6802, Iap2Csm.param(0, byteArrayOf(0x00, 0x03)) + Iap2Csm.param(1, byteArrayOf(0x06)))
+        assertEquals(1, voiceTriggered)
+        assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_PAUSE), firedMedia)
+    }
 }

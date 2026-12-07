@@ -78,50 +78,53 @@ internal class EventCommandRouter(
                 // DiPlay 的 knob(4B) 与 telephony(1B) 报告长度与媒体键重叠，
                 // 只靠长度会误判（如 telephony usage 0xB3 会误发「快进」）。
                 val descriptor = uuid?.let { setup.hidDescriptors[it] }
+                val keyMap =
+                    descriptor?.let(ConsumerKeys::parseDescriptor)
                 var cachedUptimeMs: Long? = null
 
                 fun reportUptimeMs(): Long = cachedUptimeMs ?: nowUptimeMillis().also { cachedUptimeMs = it }
-                if (report != null && hidCalibration != null) {
+                var effectiveReport = report
+                if (effectiveReport != null && hidCalibration != null) {
                     val isTouch = descriptor?.let { touchDescriptor(uuid, it).format != null } == true
                     val rawFrame =
                         RawHidFrame(
                             channel = HidChannel.AIRPLAY,
                             sourceId = uuid.orEmpty(),
                             descriptorHash = HidKeyCalibration.descriptorHash(descriptor),
-                            descriptorIsVariableBitmap = HidKeyCalibration.isVariableBitmapDescriptor(descriptor),
-                            bytes = report,
+                            descriptorIsVariableBitmap = keyMap?.let { !it.isArray } == true,
+                            bytes = effectiveReport,
                             isTouchDevice = isTouch,
                             uptimeMs = reportUptimeMs(),
+                            hasReportIdPrefix = HidKeyCalibration.descriptorHasReportIds(descriptor),
+                            consumerKeyMap = keyMap,
                         )
                     when (val cal = hidCalibration(rawFrame)) {
                         HidCalibrationResult.Intercepted -> return
                         is HidCalibrationResult.Handled -> {
                             dispatchCalibratedActions(cal.actions, uuid)
-                            return
+                            effectiveReport = cal.residualReport ?: return
                         }
 
                         HidCalibrationResult.PassThrough -> Unit
                     }
                 }
-                val keyMap =
-                    descriptor?.let(ConsumerKeys::parseDescriptor)
                 // 本帧处于按下状态的 Consumer Usage；null = 不是媒体键设备。
                 // 位图（Variable，`81 02`）与 Array（`81 00`）都按描述符展开——
                 // 只读首字节当下标会让位图车机的「下一首 0x04」解码成无键。
                 val mediaUsages =
                     when {
-                        report == null -> null
+                        effectiveReport == null -> null
                         // 有描述符：只有 Consumer 设备才解析（非 Consumer → null）
-                        descriptor != null -> keyMap?.usagesFor(report)
+                        descriptor != null -> keyMap?.usagesFor(effectiveReport)
                         // 描述符缺失（未知车机）：保守回退——仅 1 字节报告，
                         // 值当 Usage ID 直读
-                        report.size == 1 -> listOf(report[0].toInt() and 0xFF).filter { it != 0 }
+                        effectiveReport.size == 1 -> listOf(effectiveReport[0].toInt() and 0xFF).filter { it != 0 }
                         else -> null
                     }
                 val backMask = consoleBackMasks[uuid]
                 val consumerUsages =
-                    if (uuid != null && backMask != null && report?.size == 1) {
-                        if (report[0].toInt() and backMask == 0) {
+                    if (uuid != null && backMask != null && effectiveReport?.size == 1) {
+                        if (effectiveReport[0].toInt() and backMask == 0) {
                             pressedBackDevices.remove(uuid)
                         } else if (pressedBackDevices.add(uuid) && client.modes.phoneOwnsScreen) {
                             output.injectNavigationKey(KeyEvent.KEYCODE_BACK)
@@ -133,24 +136,24 @@ internal class EventCommandRouter(
                 // 旋钮/四向拨杆（Generic Desktop 页的 Wheel/Hat）：
                 // 不是 Consumer 设备才走这里；输出 DPAD_* 注入虚拟屏。
                 val navKeys =
-                    if (consumerUsages == null && report != null) {
+                    if (consumerUsages == null && effectiveReport != null) {
                         if (inputs.rawLogEnabled()) {
                             output.appendLog(
                                 "HID-RAW: uuid=$uuid bytes=" +
-                                    report.joinToString(" ") { "%02X".format(it) } +
+                                    effectiveReport.joinToString(" ") { "%02X".format(it) } +
                                     " desc=${descriptor?.size ?: 0}B",
                             )
                         }
-                        inputs.handleNavigation(uuid.orEmpty(), descriptor, report)
+                        inputs.handleNavigation(uuid.orEmpty(), descriptor, effectiveReport)
                     } else {
                         emptyList()
                     }
                 val contacts =
-                    if (consumerUsages == null && navKeys.isEmpty() && report != null) {
+                    if (consumerUsages == null && navKeys.isEmpty() && effectiveReport != null) {
                         // 触摸格式按设备描述符判定（Digitizer 页 + 单指/多槽），
                         // 描述符不可用时按报文长度回退——不依赖车机型号或 uuid
                         val touchFormat = descriptor?.let { touchDescriptor(uuid, it).format }
-                        inputs.parseTouch(report, touchFormat)
+                        inputs.parseTouch(effectiveReport, touchFormat)
                     } else {
                         null
                     }
@@ -162,10 +165,10 @@ internal class EventCommandRouter(
                             "（uuid=$uuid）",
                     )
                 } else if (consumerUsages != null) {
-                    if (inputs.rawLogEnabled() && report != null) {
+                    if (inputs.rawLogEnabled() && effectiveReport != null) {
                         output.appendLog(
                             "HID-RAW: consumer uuid=$uuid bytes=" +
-                                report.joinToString(" ") { "%02X".format(it) } +
+                                effectiveReport.joinToString(" ") { "%02X".format(it) } +
                                 " desc=${descriptor?.size ?: 0}B",
                         )
                     }

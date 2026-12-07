@@ -394,6 +394,62 @@ class EventCommandRouterTest {
     }
 
     @Test
+    fun partiallyMatchedBitmapReportDispatchesCalibratedAndDefaultBitWithoutDuplication() {
+        com.mcarplay.app.input.HidCalibrationSession
+            .resetForTest()
+        com.mcarplay.app.input.HidCalibrationMemory
+            .resetForTest()
+        try {
+            val h =
+                Harness(
+                    descriptors = mapOf("honda" to HONDA_BITMAP_DESCRIPTOR),
+                    inputs = EventCommandRouter.DefaultEventInputs,
+                    hidCalibration = { frame ->
+                        com.mcarplay.app.input.HidCalibrationSession
+                            .onFrame(null, "TestCar", frame)
+                    },
+                )
+            val rule =
+                com.mcarplay.app.input.HidKeyCalibration.inferRule(
+                    com.mcarplay.app.input.CalibratedAction.VOICE,
+                    com.mcarplay.app.input.RawHidFrame(
+                        channel = com.mcarplay.app.input.HidChannel.AIRPLAY,
+                        sourceId = "honda",
+                        descriptorHash =
+                            com.mcarplay.app.input.HidKeyCalibration
+                                .descriptorHash(HONDA_BITMAP_DESCRIPTOR),
+                        descriptorIsVariableBitmap = true,
+                        bytes = byteArrayOf(0x04),
+                        isTouchDevice = false,
+                        uptimeMs = 100L,
+                    ),
+                    byteArrayOf(0x00),
+                )!!
+            com.mcarplay.app.input.HidCalibrationMemory
+                .saveRule(null, "TestCar", rule)
+
+            // Simultaneous calibrated bit 0x04 (VOICE) + uncalibrated bit 0x02 (HONDA Pause)
+            h.send(hidCommand("honda", byteArrayOf(0x06)))
+            assertEquals(1, h.output.siriCommands.size)
+            assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), h.output.mediaKeys.map { it.keyCode })
+
+            // Release 0x02 (keep 0x04 held) then press 0x02 again -> default decoder cleanly re-triggers Pause
+            h.send(hidCommand("honda", byteArrayOf(0x04)))
+            h.send(hidCommand("honda", byteArrayOf(0x06)))
+            assertEquals(1, h.output.siriCommands.size)
+            assertEquals(
+                listOf(KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_PAUSE),
+                h.output.mediaKeys.map { it.keyCode },
+            )
+        } finally {
+            com.mcarplay.app.input.HidCalibrationSession
+                .resetForTest()
+            com.mcarplay.app.input.HidCalibrationMemory
+                .resetForTest()
+        }
+    }
+
+    @Test
     fun h6RealTouchReportsSelectSlotZeroAndMapToCapturedTargetDimensions() {
         val target = FakeTouchTarget(width = 200, height = 400)
         val harness = Harness(inputs = EventCommandRouter.DefaultEventInputs)

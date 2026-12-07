@@ -1004,7 +1004,9 @@ class VirtualIap2Link(
 
                         else -> null
                     }
-                if (report != null) {
+                var effectiveReport = report
+                val keyMap = activeDescriptor?.let(ConsumerKeys::parseDescriptor)
+                if (effectiveReport != null) {
                     val hidHook = onHidFrame
                     if (hidHook != null) {
                         val rawFrame =
@@ -1012,10 +1014,12 @@ class VirtualIap2Link(
                                 channel = HidChannel.IAP2,
                                 sourceId = (componentId ?: -1).toString(),
                                 descriptorHash = HidKeyCalibration.descriptorHash(activeDescriptor),
-                                descriptorIsVariableBitmap = HidKeyCalibration.isVariableBitmapDescriptor(activeDescriptor),
-                                bytes = report,
+                                descriptorIsVariableBitmap = keyMap?.let { !it.isArray } == true,
+                                bytes = effectiveReport,
                                 isTouchDevice = activeDescriptor?.let { TouchReports.formatFromDescriptor(it) != null } == true,
                                 uptimeMs = nowMillis(),
+                                hasReportIdPrefix = HidKeyCalibration.descriptorHasReportIds(activeDescriptor),
+                                consumerKeyMap = keyMap,
                             )
                         when (val cal = hidHook(rawFrame)) {
                             HidCalibrationResult.Intercepted -> return
@@ -1027,23 +1031,23 @@ class VirtualIap2Link(
                                         HidActionKind.VOICE -> onVoiceKey?.invoke()
                                     }
                                 }
-                                return
+                                effectiveReport = cal.residualReport ?: return
                             }
 
                             HidCalibrationResult.PassThrough -> Unit
                         }
                     }
                 }
-                if (report != null && HidNavigation.rawLogEnabled) {
+                if (effectiveReport != null && HidNavigation.rawLogEnabled) {
                     log(
                         "IAPLINK: HID-RAW componentId=${componentId ?: -1} bytes=" +
-                            report.joinToString(" ") { "%02X".format(it) } +
+                            effectiveReport.joinToString(" ") { "%02X".format(it) } +
                             " desc=${activeDescriptor?.size ?: 0}B",
                     )
                 }
                 val navKeys =
-                    if (report != null && HidNavigation.isNavigationDevice(activeDescriptor)) {
-                        HidNavigation.handle("iap2-hid-${componentId ?: -1}", activeDescriptor, report)
+                    if (effectiveReport != null && HidNavigation.isNavigationDevice(activeDescriptor)) {
+                        HidNavigation.handle("iap2-hid-${componentId ?: -1}", activeDescriptor, effectiveReport)
                     } else {
                         emptyList()
                     }
@@ -1053,14 +1057,13 @@ class VirtualIap2Link(
                     log("IAPLINK: 旋钮/导航键 " + navKeys.joinToString("+") { HidNavigation.nameOf(it) })
                     navKeys.forEach { onNavKey?.invoke(it) }
                 } else {
-                    val keyMap = activeDescriptor?.let(ConsumerKeys::parseDescriptor)
                     val usages =
                         when {
-                            report == null -> emptyList()
-                            keyMap != null -> keyMap.usagesFor(report)
+                            effectiveReport == null -> emptyList()
+                            keyMap != null -> keyMap.usagesFor(effectiveReport)
                             // 无描述符：退化为「单字节即 Usage ID」（已注册非 Consumer 描述符时不降级误判）
                             activeDescriptor == null && hidDescriptorsByComponent.isEmpty() ->
-                                listOf(report[0].toInt() and 0xFF).filter { it != 0 }
+                                listOf(effectiveReport[0].toInt() and 0xFF).filter { it != 0 }
 
                             else -> emptyList()
                         }
@@ -1070,7 +1073,7 @@ class VirtualIap2Link(
                             "IAPLINK: 车机 0x6802 params=" +
                                 params.joinToString(",") { "${it.id}=" + it.value.joinToString("") { b -> "%02x".format(b) } } +
                                 " componentId=${componentId ?: -1}" +
-                                " 报告=" + (report?.joinToString(" ") { "%02x".format(it) } ?: "空") +
+                                " 报告=" + (effectiveReport?.joinToString(" ") { "%02x".format(it) } ?: "空") +
                                 " 位图=" + (keyMap?.describe() ?: "无描述符"),
                         )
                     }

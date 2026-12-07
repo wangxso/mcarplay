@@ -130,6 +130,35 @@ object ConsumerKeys {
         }
 
         /**
+         * 判断 [report] 内 [byteIndex]（含可选 1B Report ID 前缀）处发生变化的 [changedBitMask]
+         * 是否完全落在 1-bit Variable（非 Array）输入字段内；复合描述符含 Array 字段时不误判为位图。
+         */
+        fun isVariableBitField(
+            report: ByteArray,
+            byteIndex: Int,
+            changedBitMask: Int,
+        ): Boolean {
+            if (changedBitMask == 0 || report.isEmpty()) return false
+            val reportId = if (hasReportIds) (report[0].toInt() and 0xFF) else 0
+            val payloadStartByte = if (hasReportIds) 1 else 0
+            if (byteIndex < payloadStartByte || byteIndex >= report.size) return false
+            for (bit in 0 until 8) {
+                if ((changedBitMask and (1 shl bit)) == 0) continue
+                val absBit = (byteIndex - payloadStartByte) * 8 + bit
+                val inVariableBitField =
+                    fields.any { field ->
+                        field.reportId == reportId &&
+                            !field.isArray &&
+                            field.reportSize == 1 &&
+                            absBit >= field.bitOffset &&
+                            absBit < field.bitOffset + field.reportSize * field.reportCount
+                    }
+                if (!inVariableBitField) return false
+            }
+            return true
+        }
+
+        /**
          * HID 报文 → 本次**按下**的 Usage 集合。
          *
          * 两种报告语义必须分开，混用会一个键都点不出来：
