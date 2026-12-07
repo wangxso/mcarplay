@@ -1,5 +1,6 @@
 package com.mcarplay.app.carlife
 
+import com.mcarplay.app.carlife.CarWithVideoNegotiation.Layout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -7,6 +8,24 @@ import org.junit.Test
 
 /** issue #127：出画协商的安全门控与请求尺寸（纯决策，不依赖 Android）。 */
 class CarWithVideoNegotiationTest {
+    @Test
+    fun physicalDecisionKeepsTheSameBaselineForDiagnosticsAndRetry() {
+        val baseline = CarWithVideoNegotiation.decide(true, true, 1280, 720)
+        val candidate = Layout(1922 to 720, Layout.Kind.CANDIDATE)
+        assertEquals(baseline, CarWithVideoNegotiation.decide(true, true, 1280, 720, layout = candidate))
+
+        val verified = candidate.copy(kind = Layout.Kind.VERIFIED_PHYSICAL)
+        val active = CarWithVideoNegotiation.decide(true, true, 1280, 720, layout = verified)
+        assertEquals(1922 to 720, active.width to active.height)
+        assertEquals(baseline, active.baseline)
+        assertTrue(active.declareDisableResolutionOption)
+        assertFalse(active.exactVehicleGeometry)
+        assertEquals(
+            CarWithVideoNegotiation.decide(false, true, 1280, 720),
+            CarWithVideoNegotiation.decide(false, true, 1280, 720, layout = verified),
+        )
+    }
+
     @Test
     fun validGeometryDeclaresTheKeyAndRequestsExactCarScreenSize() {
         val decision =

@@ -6,6 +6,7 @@ import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest
 import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.carlife.CarLifeSession
+import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.diagnostics.DiagnosticCode
@@ -590,6 +591,8 @@ class AttemptMediaStartupTest {
             screenPolicy: ReceiverCompatibility.Policy,
             useDashboard: Boolean,
             carLife: () -> CarLifeSession?,
+            negotiation: CarWithVideoNegotiation.Decision,
+            physicalLayoutFallback: ((VideoSender) -> Unit)?,
         ): BuiltScreenPlan {
             events += "buildScreenPlan"
             val plan =
@@ -705,6 +708,18 @@ class AttemptMediaStartupTest {
         ) {
             events += "onCarWithStartFailed"
             carWithFailedClaimed += claimed
+        }
+
+        override fun restartCarWithAtBaseline(
+            attempt: Attempt,
+            client: AirPlayClient,
+            expectedSender: VideoSender,
+            baseline: CarWithVideoNegotiation.Decision,
+            currentCarLife: () -> CarLifeSession?,
+            onRebound: (CarLifeSession) -> Unit,
+            onFailure: () -> Unit,
+        ) {
+            events += "restartCarWithAtBaseline"
         }
 
         override fun startInitialAudio(

@@ -96,6 +96,97 @@ class MfiLengthMemoryTest {
         assertEquals(MfiLengthMemory.Entry(succeeded = 32, silent = setOf(16)), MfiLengthMemory.load(context, receiver))
     }
 
+    /**
+     * issue #230：32B 首帧可把真车打僵，同链路再试 20/16B 也会一起静默。没有成功档位时，
+     * 下一次连接必须从未在干净链路上当首帧试过的档位开始，避免永久锁死 32B。
+     */
+    @Test
+    fun allSilentLengthsRotateAcrossConnectionsForEveryIdentity() {
+        assertEquals(
+            listOf(20, 16, 32),
+            MfiLengthMemory.orderAttempts(
+                baselineTestBench,
+                MfiLengthMemory.Entry(silent = baselineTestBench.toSet(), triedAlternates = setOf(32)),
+            ),
+        )
+
+        listOf(
+            "vw_bt_3161 vw3161 volkswagen",
+            "unknown_receiver",
+            "another_brand_receiver",
+        ).forEach { receiver ->
+            val values = mutableMapOf<String, Any>()
+            val context = preferenceContext(values)
+            baselineTestBench.forEach { MfiLengthMemory.recordSilent(context, receiver, it) }
+
+            val firstAttempts =
+                List(4) {
+                    MfiLengthMemory.beginAttempts(preferenceContext(values), receiver, baselineTestBench).second.first()
+                }
+            assertEquals("$receiver 应轮换首档，而不是每轮重撞 32B", listOf(20, 16, 32, 20), firstAttempts)
+            assertEquals(
+                "轮换游标必须持久化，供下次连接跳过已试过的首档",
+                setOf(32, 20),
+                MfiLengthMemory.load(context, receiver).triedAlternates,
+            )
+        }
+    }
+
+    /**
+     * 严格只认 32B 的接收端（DiPlay/Carlinkit AuthV3）：错误长度会直接断链，记忆只能把它们记成静默。
+     * 三轮都静默后轮换会先付一次 20B 的失败连接，但必须在一个轮次内回到 32B；明确拒绝的长度不应再参与轮换。
+     */
+    @Test
+    fun strict32ReceiverAllSilentRotationIsBoundedAndStopsAfterExplicitRejection() {
+        val receiver = "strict-32b-receiver"
+        val values = mutableMapOf<String, Any>()
+        val context = preferenceContext(values)
+        baselineTestBench.forEach { MfiLengthMemory.recordSilent(context, receiver, it) }
+
+        val firstAttempts =
+            List(4) {
+                MfiLengthMemory.beginAttempts(preferenceContext(values), receiver, baselineTestBench).second.first()
+            }
+        assertEquals(listOf(20, 16, 32, 20), firstAttempts)
+
+        MfiLengthMemory.recordRejected(context, receiver, 20)
+        MfiLengthMemory.recordRejected(context, receiver, 16)
+        repeat(2) {
+            assertEquals(
+                "明确拒绝其他长度后，32B 必须保持在首位",
+                32,
+                MfiLengthMemory.beginAttempts(preferenceContext(values), receiver, baselineTestBench).second.first(),
+            )
+        }
+    }
+
+    @Test
+    fun allSilentRotationSkipsRejectedLengthsAndResetsAfterSuccess() {
+        val receiver = "silent-rotation-rejected"
+        val values = mutableMapOf<String, Any>()
+        val context = preferenceContext(values)
+        MfiLengthMemory.recordSilent(context, receiver, 32)
+        MfiLengthMemory.recordSilent(context, receiver, 20)
+        MfiLengthMemory.recordRejected(context, receiver, 16)
+
+        val firstAttempts =
+            List(3) {
+                MfiLengthMemory.beginAttempts(preferenceContext(values), receiver, baselineTestBench).second.first()
+            }
+        assertEquals("被拒档不参与轮换，剩余两档交替首试", listOf(20, 32, 20), firstAttempts)
+
+        MfiLengthMemory.recordSuccess(context, receiver, 20)
+        assertEquals(
+            MfiLengthMemory.Entry(succeeded = 20, silent = setOf(32), rejected = setOf(16)),
+            MfiLengthMemory.load(context, receiver),
+        )
+        assertEquals(
+            "成功档应清空轮换游标并重新排到首位",
+            20,
+            MfiLengthMemory.beginAttempts(context, receiver, baselineTestBench).second.first(),
+        )
+    }
+
     @Test
     fun timeoutWithLinkStillUpBreaksTheDropStreak() {
         val receiver = "mfi_drop_then_timeout"

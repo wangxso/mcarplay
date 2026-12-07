@@ -6,11 +6,14 @@ import com.mcarplay.app.audio.AudioCodec
 import com.mcarplay.app.audio.AudioProfile
 import com.mcarplay.app.audio.AudioSender
 import com.mcarplay.app.audio.AudioTuning
+import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.InfoRequest
 import com.mcarplay.app.compat.ReceiverCapabilities
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.ReceiverProbePlan
+import com.mcarplay.app.compat.VehiclePreset
+import com.mcarplay.app.compat.VehiclePresetRuntime
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2MessageIds
@@ -486,7 +489,7 @@ class AirPlayClient(
         )
     }
 
-    fun receiverCompatibility(): ReceiverCompatibility.Policy {
+    fun receiverCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ReceiverCompatibility.Policy {
         val current = endpoint
         val info = negotiatedInfo
         val signals = current.receiverSignals
@@ -512,6 +515,7 @@ class AirPlayClient(
             facts,
             formats,
             current.publicKey ?: current.deviceIdentifier,
+            preset = preset,
         )
     }
 
@@ -1489,7 +1493,9 @@ class AirPlayClient(
         // `hidDevices uuids=[]` / `displayUuid=null` 两个结果，看不到原因。
         var infoRoot: Map<*, *>? = null
         val infoMap = loadInfoWithDiagnostics()
-        val compat = receiverCompatibility()
+        val preset = VehiclePresetRuntime.current
+        val compat = receiverCompatibility(preset)
+        val enabledFeatures = (root["enabledFeatures"] as? List<*>)?.map { it.toString() }.orEmpty()
         log(ReceiverCompatibility.describe(compat))
         infoRoot = infoMap
         val display = (infoMap?.get("displays") as? List<*>)?.firstOrNull() as? Map<*, *>
@@ -1617,7 +1623,7 @@ class AirPlayClient(
                 eventPort = portOf(root["eventPort"]),
                 timingPort = portOf(root["timingPort"]),
                 keepAlivePort = root["keepAlivePort"]?.let(::portOf)?.takeIf { it != 0 },
-                enabledFeatures = (root["enabledFeatures"] as? List<*>)?.map { it.toString() }.orEmpty(),
+                enabledFeatures = enabledFeatures,
                 displayWidth = panelGeometry?.width ?: infoDisplayWidth ?: 1080,
                 displayHeight = panelGeometry?.height ?: infoDisplayHeight ?: 2320,
                 displayFromInfo = displayFromInfo,
@@ -1631,6 +1637,13 @@ class AirPlayClient(
                 keepAliveSendStatsAsBody = (infoRoot?.get("keepAliveSendStatsAsBody") as? Boolean) == true,
                 experimentalPanelGeometry = panelGeometry?.let { it.width!! to it.height!! },
                 nightMode = infoNightMode,
+                carWithLayout =
+                    ReceiverCompatibility.carWithLayout(
+                        infoMap,
+                        compat,
+                        viewAreasEnabled = enabledFeatures.any { it.equals("viewAreas", ignoreCase = true) },
+                        preset = preset,
+                    ),
             )
         log(
             "AIRPLAY: ✓ SETUP 完成 eventPort=${info.eventPort} timingPort=${info.timingPort} " +
@@ -1832,6 +1845,7 @@ class AirPlayClient(
         val experimentalPanelGeometry: Pair<Int, Int>? = null,
         /** `/info nightMode`：接收端当前日夜模式；null = 未声明。 */
         val nightMode: Boolean? = null,
+        val carWithLayout: CarWithVideoNegotiation.Layout? = null,
     )
 
     /** 屏幕流协商结果。 */

@@ -3,11 +3,18 @@ package com.mcarplay.app.session
 import android.app.Application
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
+import com.mcarplay.app.carlife.spsDimensions
+import com.mcarplay.app.session.StreamPipelineTestSupport.accessUnit
+import com.mcarplay.app.session.StreamPipelineTestSupport.annexB
 import com.mcarplay.app.session.StreamPipelineTestSupport.cipher
 import com.mcarplay.app.session.StreamPipelineTestSupport.client
+import com.mcarplay.app.session.StreamPipelineTestSupport.idr
+import com.mcarplay.app.session.StreamPipelineTestSupport.idrUnit
 import com.mcarplay.app.session.StreamPipelineTestSupport.plan
+import com.mcarplay.app.session.StreamPipelineTestSupport.pps
 import com.mcarplay.app.session.StreamPipelineTestSupport.sender
 import com.mcarplay.app.session.StreamPipelineTestSupport.setSenderRunning
+import com.mcarplay.app.session.StreamPipelineTestSupport.setSessionRunning
 import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +24,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.HexFormat
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * Phase 2g-2 I 层：用真实 `VideoSender` + 本机回环数据端口串起「恢复重建 → 重新发布输出」，
@@ -102,6 +114,65 @@ class StreamPipelineIntegrationTest {
             pipeline.handleEnded(session, "会话结束")
             assertFalse("当前会话结束时才停止发送端", replacement.isRunning)
             assertTrue(ports.logs.any { it == "CARLIFE: 会话结束 - 会话结束" })
+        }
+    }
+
+    @Test
+    fun failedPhysicalLayoutRestartsTheSourceWithoutSendingTheWideConfig() {
+        withDataServer { dataServer ->
+            val failures = ArrayBlockingQueue<VideoSender>(1)
+            val guardedHooks =
+                object : ScreenSenderHooks by hooks {
+                    override fun newPhysicalLayoutFallback(): (VideoSender) -> Unit = { failures.add(it) }
+                }
+            val stream = AirPlayClient.ScreenStreamInfo(7L, dataServer.localPort, cipher())
+            val sender = pipeline.newScreenSender(plan(guardedHooks), stream)
+            val baseline = pipeline.newFormalSession(Application(), 1280 to 720, preferVehicleResolution = true)
+            val wideSps = HexFormat.of().parseHex("6742c028d9007805bb0110000003001000000303c0f1832480")
+            val wideFrame = accessUnit(annexB(wideSps, pps, idr), keyFrame = true, sps = wideSps)
+            assertEquals(1920 to 720, wideFrame.dimensions())
+            assertTrue(pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session))
+            setSessionRunning(session, true)
+            setSessionRunning(baseline, true)
+            pipeline.sender = sender
+            pipeline.publishOutput("a", sender)
+            try {
+                assertTrue(sender.start {})
+                dataServer.accept().use { receiver ->
+                    receiver.soTimeout = 5_000
+                    val input = receiver.getInputStream()
+                    pipeline.handleAccessUnit(session, wideFrame)
+                    assertSame(sender, failures.poll(5, TimeUnit.SECONDS))
+
+                    assertFalse(pipeline.restartFormalWithBaseline("other", sender, baseline, canRestart = { true }, onRebound = {}))
+                    assertSame(session, pipeline.currentFormalSession())
+                    assertTrue(pipeline.restartFormalWithBaseline("a", sender, baseline, canRestart = { true }, onRebound = {}))
+                    assertFalse(session.isRunning)
+                    assertSame(baseline, pipeline.currentFormalSession())
+                    assertFalse(pipeline.restartFormalWithBaseline("a", sender, session, canRestart = { true }, onRebound = {}))
+                    pipeline.handleAccessUnit(session, wideFrame)
+                    pipeline.handleEnded(session, "旧源迟到")
+                    pipeline.handleAccessUnit(baseline, idrUnit())
+
+                    var opcode: Int
+                    var body: ByteArray
+                    do {
+                        val header = input.readNBytes(128)
+                        assertEquals(128, header.size)
+                        opcode = header[4].toInt()
+                        val length = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).int
+                        body = input.readNBytes(length)
+                        assertEquals(length, body.size)
+                    } while (opcode == 2)
+                    assertEquals(1, opcode)
+                    val spsLength = ByteBuffer.wrap(body, 6, 2).short.toInt() and 0xFFFF
+                    assertEquals(1280 to 720, spsDimensions(body.copyOfRange(8, 8 + spsLength)))
+                    assertTrue(sender.isRunning)
+                }
+            } finally {
+                pipeline.stopFormal()
+                sender.stop()
+            }
         }
     }
 

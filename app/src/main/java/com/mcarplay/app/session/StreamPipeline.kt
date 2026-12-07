@@ -129,6 +129,7 @@ internal class StreamPipeline(
         plan: ScreenSenderPlan,
         screenInfo: AirPlayClient.ScreenStreamInfo,
     ): VideoSender {
+        val restartSource = plan.hooks.newPhysicalLayoutFallback()
         lateinit var created: VideoSender
         val hooksVideoObserver = plan.hooks.newVideoFrameObserver()
         created =
@@ -167,6 +168,7 @@ internal class StreamPipeline(
                     }
                     plan.hooks.onEnded(created)
                 },
+                onPhysicalLayoutTranscodeFailed = restartSource?.let { restart -> { restart(created) } },
             )
         // 实验（issue #62，PR #78 评审 P2）：只在 VideoConfig 真正写出后判定，且尺寸变化时重新判定。
         // 观察器按 sender 各取一份，保留「最近上报尺寸」的逐 sender 语义。
@@ -314,32 +316,76 @@ internal class StreamPipeline(
         return session
     }
 
+    fun restartFormalWithBaseline(
+        attempt: String,
+        expectedSender: VideoSender,
+        replacement: CarLifeSession,
+        canRestart: () -> Boolean,
+        onRebound: (CarLifeSession) -> Unit,
+    ): Boolean {
+        val previous =
+            ports.withControllerLock {
+                if (!canRestart() || sender !== expectedSender || !expectedSender.waitingForBaselineSource) {
+                    return@withControllerLock null
+                }
+                val route = output?.takeIf { it.attempt == attempt && it.sender === expectedSender } ?: return@withControllerLock null
+                synchronized(route) {
+                    if (route.sourceEnded || output !== route) return@synchronized null
+                    synchronized(registry) registryLock@{
+                        val active = formal ?: return@registryLock null
+                        if (!release(active)) return@registryLock null
+                        check(claim(CarLifeSessionRegistry.Owner.FORMAL, replacement))
+                        output = null
+                        onRebound(replacement)
+                        active
+                    }
+                }
+            } ?: return false
+        previous.stop()
+        val restarted =
+            ports.withControllerLock {
+                if (!canRestart() || sender !== expectedSender || formal !== replacement || !expectedSender.resumeWithBaselineSource()) {
+                    release(replacement)
+                    return@withControllerLock false
+                }
+                publishOutput(attempt, expectedSender)
+                replacement.start()
+            }
+        if (!restarted) return false
+        if (canRestart() && sender === expectedSender && formal === replacement) return true
+        replacement.stop()
+        release(replacement)
+        return false
+    }
+
     internal fun handleAccessUnit(
         session: CarLifeSession,
         unit: CarLifeVideoAccessUnit,
     ) {
-        if (formal !== session) return
         val out = output ?: return
-        val joinsBefore = out.gate.joins
-        val frame = out.gate.admit(unit) ?: return
-        if (out.gate.joins != joinsBefore) {
-            ports.log(
-                "CARLIFE: 入流门控第 ${out.gate.joins} 次接入（此前等 IDR 丢弃 ${out.gate.droppedBeforeLastJoin} 帧，" +
-                    "补参数集=${out.gate.filledAtLastJoin.ifEmpty { "无（帧内已带齐）" }}）",
-            )
+        synchronized(out) {
+            if (formal !== session || output !== out || out.sourceEnded) return
+            val joinsBefore = out.gate.joins
+            val frame = out.gate.admit(unit) ?: return
+            if (out.gate.joins != joinsBefore) {
+                ports.log(
+                    "CARLIFE: 入流门控第 ${out.gate.joins} 次接入（此前等 IDR 丢弃 ${out.gate.droppedBeforeLastJoin} 帧，" +
+                        "补参数集=${out.gate.filledAtLastJoin.ifEmpty { "无（帧内已带齐）" }}）",
+                )
+            }
+            ports.timelineSourceFrame(out.attempt)
+            val sender = out.sender
+            val dimensions = frame.dimensions()
+            if (dimensions != null && sender.isNewSourceSize(dimensions.first, dimensions.second)) {
+                ports.timelineNote(
+                    out.attempt,
+                    "CARWITH_VIDEO_FORMAT ${dimensions.first}x${dimensions.second}",
+                )
+                sender.setVideoDimensions(dimensions.first, dimensions.second)
+                ports.log("CARLIFE: 实际视频尺寸 ${dimensions.first}x${dimensions.second}")
+            }
+            if (!sender.submitExternalFrame(frame.toExternalVideoFrame())) out.gate.reset()
         }
-        ports.timelineSourceFrame(out.attempt)
-        val sender = out.sender
-        val dimensions = frame.dimensions()
-        if (dimensions != null && sender.isNewSourceSize(dimensions.first, dimensions.second)) {
-            ports.timelineNote(
-                out.attempt,
-                "CARWITH_VIDEO_FORMAT ${dimensions.first}x${dimensions.second}",
-            )
-            sender.setVideoDimensions(dimensions.first, dimensions.second)
-            ports.log("CARLIFE: 实际视频尺寸 ${dimensions.first}x${dimensions.second}")
-        }
-        if (!sender.submitExternalFrame(frame.toExternalVideoFrame())) out.gate.reset()
     }
 
     internal fun handleEnded(
@@ -347,7 +393,12 @@ internal class StreamPipeline(
         reason: String,
     ) {
         // 旧源的迟到回调不能停掉新一轮的发送端
-        val out = output.takeIf { formal === session }
+        val out =
+            output?.let { route ->
+                synchronized(route) {
+                    route.takeIf { output === route && formal === session && !route.sourceEnded }?.also { it.sourceEnded = true }
+                }
+            }
         if (out != null) {
             ports.timelineFinish(out.attempt, session.endDiagnosticCode, true, reason)
             ports.log("CARLIFE: 会话结束 - $reason")
@@ -393,6 +444,7 @@ internal class CarLifeOutput(
     val sender: VideoSender,
 ) {
     val gate = CarLifeJoinGate()
+    var sourceEnded = false
 }
 
 /** 主屏流重建结果：成功 / 因轮次或绑定失效而放弃 / 真正失败。 */
@@ -428,6 +480,8 @@ internal interface ScreenSenderHooks {
 
     /** 实验面板的 VideoConfig 上报观察器；未启用实验面板时返回 null（不挂回调）。 */
     fun newVideoConfigObserver(): ((width: Int, height: Int) -> Unit)?
+
+    fun newPhysicalLayoutFallback(): ((VideoSender) -> Unit)? = null
 
     /** 记录本次发送端实例建立时的网络与邀请基线，供 [onEnded] 判断断流重连。 */
     fun onSenderCreated(sender: VideoSender) {}

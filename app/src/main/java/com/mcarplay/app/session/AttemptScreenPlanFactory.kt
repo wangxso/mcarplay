@@ -7,6 +7,7 @@ import com.mcarplay.app.VideoEndCapture
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.DisplaySurfaceReport
 import com.mcarplay.app.carlife.CarLifeSession
+import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
@@ -81,6 +82,8 @@ internal class AttemptScreenPlanFactory(
         useDashboard: Boolean,
         scalePercent: Int,
         targetFps: Int,
+        negotiation: CarWithVideoNegotiation.Decision? = null,
+        physicalLayoutFallback: ((VideoSender) -> Unit)? = null,
         port: AttemptScreenPlanPort,
     ): BuiltScreenPlan {
         val scope = attempt.scope
@@ -135,18 +138,22 @@ internal class AttemptScreenPlanFactory(
                 targetFps = targetFps,
                 keepAliveWithStats = setup.keepAliveSendStatsAsBody,
                 receiverMaxFps = setup.maxFps,
-                transcodeFromStart = client.receiverCompatibility().transcodeFromStart,
+                transcodeFromStart = screenPolicy.transcodeFromStart,
                 externalVideoSource = carLifeSource.takeUnless { useDashboard },
                 phoneOwnsScreen = {
                     client.modes.phoneOwnsScreen &&
                         !(screenPolicy.rebuildScreenOnResourceReturn && client.modes.screenNeedsRebuild)
                 },
                 transcodeOnGeometryMismatch =
-                    client.receiverCompatibility().transcodeOnGeometryMismatch && setup.displayFromInfo,
+                    setup.displayFromInfo &&
+                        (
+                            screenPolicy.transcodeOnGeometryMismatch ||
+                                negotiation?.layoutKind == CarWithVideoNegotiation.Layout.Kind.REGISTERED
+                        ),
                 // 宽高比自动转码同样受 Policy 约束：手动「通用」关闭，
                 // WinPlay/DiPlay 等软件接收端由 Policy 排除。
                 transcodeOnAspectMismatch =
-                    client.receiverCompatibility().transcodeOnAspectMismatch && setup.displayFromInfo,
+                    screenPolicy.transcodeOnAspectMismatch && setup.displayFromInfo,
                 hooks =
                     object : ScreenSenderHooks {
                         override fun onScreenOutputSuspended(suspended: Boolean) = port.onScreenOutputSuspended(suspended)
@@ -180,6 +187,8 @@ internal class AttemptScreenPlanFactory(
                         override fun onSenderCreated(sender: VideoSender) {
                             senderContext[sender] = port.currentNetwork() to port.currentCtrlInviteEvidence()
                         }
+
+                        override fun newPhysicalLayoutFallback(): ((VideoSender) -> Unit)? = physicalLayoutFallback
 
                         override fun onEnded(sender: VideoSender) {
                             val (sessionNetwork, inviteBeforeStream) =

@@ -31,6 +31,8 @@ class ScreenStreamLifecycleTest {
                 val setup = client.runSetup()
                 assertNotNull(setup)
                 assertNull(client.runScreenStream(ByteArray(32) { 1 }, setup!!.displayUuid))
+                assertEquals(1920, setup.displayWidth)
+                assertEquals(720, setup.displayHeight)
                 assertTrue(client.record())
                 val first = client.runScreenStream(ByteArray(32) { 1 }, setup.displayUuid)
                 assertNotNull(first)
@@ -166,7 +168,7 @@ class ScreenStreamLifecycleTest {
                                         when {
                                             body.containsKey("streams") ->
                                                 mapOf("streams" to listOf(mapOf("dataPort" to 12345L)))
-                                            path == "/info" -> mapOf("displays" to listOf(mapOf("uuid" to "display-test")))
+                                            path == "/info" -> screenInfo()
                                             path == "/setup" || path.endsWith("/setup") -> mapOf("eventPort" to 0L)
                                             method == "SETUP" -> mapOf("streams" to listOf(mapOf("dataPort" to 12345L)))
                                             else -> emptyMap<String, Any>()
@@ -213,4 +215,18 @@ class ScreenStreamLifecycleTest {
             executor.shutdownNow()
         }
     }
+
+    private fun screenInfo(): Map<String, List<Map<String, Any>>> =
+        mapOf(
+            "displays" to
+                listOf(
+                    mapOf(
+                        "uuid" to "display-test",
+                        "widthPixels" to 1920L,
+                        "heightPixels" to 720L,
+                        "initialViewArea" to 0L,
+                        "viewAreas" to listOf(mapOf("widthPixels" to 1280L, "heightPixels" to 720L)),
+                    ),
+                ),
+        )
 }

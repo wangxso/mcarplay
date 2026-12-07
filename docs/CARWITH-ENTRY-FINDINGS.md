@@ -1,5 +1,38 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-05：大众 ID MEB（VW3161 / Volkswagen）32B MFi 首帧导致 iAP2 停 ACK（#230）
+
+- **来源：** [issue #230](https://github.com/wangxso/mcarplay/issues/230) 的脱敏诊断与车主后续实车日志。手机
+  Xiaomi `22021211RC`（Android 14 / SDK 34），CarWith `3.6.0-20250612 (103006000)`、小米 CarLife
+  `8.5.4 (246)`；有 Shizuku 的复现轮使用 `0.1.7 (1070000)`。接收端 `Volkswagen / VW3161`，AirPlay 主屏
+  `1354x666`。
+- **失败事实：** `0x1D01` 正常完成，车机声明可收 `0x5702`、会发 `0x5703`，不声明 `0x4301`。手机发送
+  32B `0xAA02` 后车机连链路层 ACK 都停止；同一连接随后改发 20B/16B、`0xAA05`、设备状态和 `0x5702`
+  全部无 ACK，最终以“未拿到车机热点凭据”拆链。连续 6 轮都在 32B 首帧后重复，诊断记忆固定显示
+  `静默=16/20/32B → 本轮顺序 32/20/16B`。
+- **根因分类：**
+  - **G0/G2 公共记忆缺陷：** 没有成功档位且全部候选都静默时，`MfiLengthMemory.beginAttempts()` 不推进
+    轮换，`orderAttempts()` 每次回到基线首位。首帧毒化整条 iAP2 会话后，同链路后续档位也会被一并误记为
+    静默，未知接收端同样会永久锁死。
+  - **G3 已登记身份例外：** Volkswagen ID MEB 未命中已有的旧车系 20B 首试名单。通用轮换只能保证下次
+    连接换档，仍会浪费一条被 32B 打僵的链路；因此仅对已核验的 `manufacturer=Volkswagen` 或
+    `model=VWdddd` 使用 20B 基线。未知接收端和测试台仍从 32B 开始。
+- **历史检索：** #80 处理的是成功档在隧道断链后无法降级，并已有硬拒绝路径；#164/#173 描述 MFi Auth 2.0/3.0
+  的首试能力差异；#215 要求兼容记忆按稳定实例隔离。三者都不覆盖“无成功、全静默后跨连接轮换首档”这一根因，
+  也不存在可直接复用的 VW MFi 例外。现有 `MfiLengthMemoryTest` 与 `Iap2SenderSessionTest` 已覆盖成功档、
+  明确拒绝、断链和未知身份隔离，本次补上全静默轮换与 VW 首试。
+- **对应修改：** `MfiLengthMemory` 持久化轮换游标；全静默时跳过已当首帧试过的档位，依次轮换
+  `20 → 16 → 32`，全部一轮后回到基线首位；拒绝档不参与，任何成功会清空游标。`ReceiverCompatibility`
+  新增 `preferLegacyMfi20First`，集中登记 Audi/Delphi MIB、Harman、Porsche、Volkswagen 和 `VWdddd`
+  型号；`Iap2SenderSession` 不再维护局部品牌列表。手动“大众”预设显式开启，手动“通用”关闭。
+- **修复后实车证据：** 车主在 issue 评论中报告，同一手机与同一 `VW3161` 使用包含两处修复的本地构建，
+  在不安装 Shizuku 的情况下连续两轮均在 20B 首试后取得 `0x5703`，完成入网、AirPlay、CarWith 首帧、
+  音频与触控；第 2 轮 119 秒内发生 3 次主屏流重建并恢复。报告 ID
+  `07a60595-cdf4-4def-a192-7564f02526ee`，但修复后的完整脱敏报告尚未附到 issue，故此条只确认该身份和
+  该构建的实车通过，不扩展为所有 Volkswagen/MEB 车型的兼容声明。
+- **未纳入本轮：** 车主同时观察到 `1354x666` 车机流与 `1280x720` 源画面反向比例不符时，
+  `sourceWiderThanStream` 不会自动转码；本次只记录现象，未改视频策略。
+
 ## 2026-12-05：v0.1.8 standard 正式签名候选车主实车验收通过
 
 - **来源：** 所有者在 2026-12-05 的发布会话中先直接确认「实车验收通过了」，随后在 dashboard
@@ -65,6 +98,54 @@
 - **修复策略：** 所有自动识别或未知身份都使用同一行为策略：本轮有尚未消费的手机端手动启动意图、初始 modes 显示主屏不归手机时，复用 ModeArbiter 的用户请求接管路径。仲裁器继续拒绝高于 userInitiated 的 501/1000 约束；只接管主屏，不接管主音频。自动连接、已归手机的主屏不触发；手动「通用」预设是显式关闭入口。规则记录为 behavior.explicit-start-screen-claim，不附加车型或厂商条件。该策略尚无奥迪、GS3 之外接收端的实车证据。
 - **几何边界：** /info displays[0] 为 1412x654，CarWith 已声明 DISABLE_RESOLUTION_OPTION=1 并实际返回 1412x654@30。本报告没有发现 #127 类尺寸协商不匹配证据。
 - **回归与验证边界：** 协议测试覆盖 Audi、GS3、未知接收端及其他品牌身份，并检查自动启动、手动「通用」、已持有主屏和 501/1000 约束的负向行为。合并 dev @ 19895fb 后的完整 Gradle 门禁通过：标准单测 2227 项 / 280 suites、remote 桥接单测 25 项 / 6 suites，Spotless、lint 和标准 APK 构建均通过。当前代码测试不能证明车机实际解码或显示；若取得主屏后仍黑屏，需另查接收端解码/渲染。该车尚待实车复测，不能声称奥迪兼容已验证。
+
+## 2026-12-01 奇瑞 `CHERY / Tiggo / 320.17.7`：1920×720 面板的 AirPlay 显示协商
+
+- **来源：** 车主报告 `mcarplay-log-20261201-081534-f69a8b48-diagnostics.txt`（不入库）。应用
+  `0.1.7` release，APK SHA-256 `b0dd9005…`；手机 Xiaomi `2410DPN6CC` / Android 17（SDK 37），
+  HyperOS 版本未在报告中记录；CarWith `4.0.23-20261016 (104000023)`，小米 CarLife `8.8.5 (274)`。
+- **车主确认面板为 1920×720。** 报告内五次 `/info` 都返回 `displays[0]=1280x720@30`、`243x91mm`，
+  会话 SETUP 的 `enabledFeatures=[]`。`displays[0]` 没有 `viewAreas`、`initialViewArea`、EDID 或像素上限，
+  顶层没有 `displayPanels`。08:08:02 第一帧 CarWith SPS 为 `1920x720`，应用转码发送 `1280x720`。
+  11 月 28 日的 `1920x720` 直通曾被车主反馈右侧裁切，反映当时的会话表现。12 月报告缺少完整的音画与触控实拍对照。
+- **Apple 发送端静态对照。** iOS 固件 `24A446` 的 `AirPlaySender` 在 `0x251afdbd8` 读取 `displays`，
+  在 `0x251a9c11c` / `0x251a9c134` 读像素宽高。`viewAreas` 描述视频画布内的 UI 布局区域，
+  `requestViewArea` / `updateViewArea` 使用车机公布的 `viewAreaIndex`。普通 AirPlay 的 `/info`
+  支持 `qualifier=["displayCapabilities"]`，同版 `AirPlaySupport` 在 `0x226ec0758` 返回 `protectionBits`。
+  [iOS 24A446 提取物](https://github.com/iamr0s/carvex-ios-firmware/tree/b7867867c140a4c7eec4cea827cbbfefa8641568/extracted/24A446/binaries)
+  [Apple 动态显示尺寸说明](https://developer.apple.com/videos/play/wwdc2019/252/)
+- **本次 iAP2 时序。** 08:08:01.516 主屏流 SETUP 成功，08:08:02.388 发出 VideoConfig，08:08:10.326
+  AirPlay 事件通道上的 iAP2 才进入 NORMAL。蓝牙声明认证和热点消息，网络 iAP2 声明的业务消息为通话、
+  媒体、定位和导航等，报告里没有显示尺寸更新。另有一台同样自报 `CHERY / Tiggo / 320.17.7` 的艾瑞泽 8，
+  11 月 26 日的实测报告通过 `/info` 返回 `1920x720@30`、`292x109mm`。该版本号是 AirPlay 接收端版本，
+  完整固件和面板仍按设备核对。
+- **真 iPhone 对照（11 月 28 日 UTC，用户提供脱敏日志包 `carplay_logs_sanitized`）。** 完整导出 114,350 条，
+  显示子集 20,104 条。以第一轮为例，08:56:14.400 `APEndpointStreamScreen` 记录 `1280x720` 像素与上限、
+  `243x91mm`、`EDID: none`、`preferredUIScale: 3`。08:56:14.415 `APEndpointCarPlay` 记录
+  `CarPlay ViewAreas: Disabled`。08:56:14.527 `com.apple.CarPlayApp` 记录名为 `Wireless` 的虚拟屏
+  `640.667x240@3x 30Hz`，`pixelSize = {1922, 720}`。08:56:20.031 `com.apple.coremedia` 为 CarPlay 初始化
+  `1280x720` 编码器，`fvdp_applyUsageMode` 此前记录目标码率 8 Mbps。`720 × 243 / 91 ≈ 1922.6` 与该布局一致。
+  静态对照见 `AirPlaySender` 的 `_carEndpoint_convertNonSquarePixelRectToSquarePixelRect`（`0x251af04ac`）。
+- **重连复核。** 七轮主屏均记录相同的 `1280x720 / 243x91mm` 显示描述、`1922x720` 虚拟屏以及
+  `CarPlay ViewAreas: Disabled`。六轮共 15 条编码器初始化均为 `1280x720`。09:51:08 那轮主屏留在车机，
+  到断开仅有屏幕流建好并挂起的记录。
+- **车机对照（用户提供 `carplay_HU_logs.zip`，11 月 28 日 UTC+8）。** 车机 `G6SH-r8a7795 / Android 9`，
+  应用 `com.desaysv.vehicle.carplayapp`。按 AirPlay 会话开始时间匹配 iPhone 前四轮。前两轮（16:56:14、17:00:27）
+  为有线 `T=Enet`，后两轮（17:16:44、17:19:22）为无线 `T=WiFi`。`Wireless` 是 iPhone 记录的虚拟屏名称。
+  两路的 `_GetScreenResolution` 和 `videoDecoderOpen datawidth/dataheight` 都是 `1920x720`。
+  有线 16:56:20.054 打开本地解码器，16:56:20.181 收到 `ScreenStreamSetWidthHeight width:1280 height:720`
+  和 `ScreenStreamSetAVCC`，16:56:20.191 记录视频帧到达（有线日志 1096、1123–1127 行）。无线 17:16:45.408
+  打开本地解码器，17:16:45.626 收到同样的流尺寸与 AVC 配置，17:16:45.635 记录视频帧到达
+  （无线日志 873、925–928 行）。有线 7 条、无线 5 条流尺寸记录均为 `1280x720`，包括重新拿回主屏后的配置。
+- **手机端候选（离线）。** 自动和奇瑞预设仅在实时 `/info` 匹配 `CHERY / Tiggo / 320.17.7`、单屏
+  `1280x720`、`243x91mm` 时，为 `0x18007` 请求车主确认的 `1920x720` CarWith 源画布并声明
+  `DISABLE_RESOLUTION_OPTION=1`。12 月报告原先请求 `1280x720`，`VIDEO_INIT_DONE` 确认同尺寸，
+  实际 SPS 有 `1920x720` 和 `1280x480` 两种。AirPlay 目标在 100% 缩放时为 `1280x720`，
+  源 SPS 与目标尺寸不符时走已有转码。触控源坐标取 HID 逻辑范围，按 CarWith 实际尺寸映射。
+- **实车取证。** 用候选 APK 核对新请求、实际 CarWith SPS、AirPlay VideoConfig、画面比例、清晰度与触控。
+  车机已确认收到 `1280x720` AVC 配置并收帧。两侧日志仍缺完整的首个 VideoConfig/SPS、源与目标矩形
+  及 HID 逻辑范围。有线车机仅记 `VirtualTouchScreenInit desclen = 62`。iOS `24A446` 静态实现可在
+  VideoConfig 头 `0x20`–`0x3f` 写矩形，实车合成和点击位置以复测为准。
 
 ## 2026-12-01 奔驰 MB_E-P-4：视频稳定、会话中开声 0 PCM、回主屏后无 `requestUI`
 

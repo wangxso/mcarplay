@@ -57,6 +57,7 @@ import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
+import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
@@ -4791,6 +4792,8 @@ object SessionController {
                                         screenPolicy: ReceiverCompatibility.Policy,
                                         useDashboard: Boolean,
                                         carLife: () -> CarLifeSession?,
+                                        negotiation: CarWithVideoNegotiation.Decision,
+                                        physicalLayoutFallback: ((VideoSender) -> Unit)?,
                                     ): BuiltScreenPlan {
                                         // 「显示」偏好：流画布/虚拟屏按车机分辨率百分比生成。
                                         // 只在会话建立时生效——编码器与虚拟屏尺寸此时定型；
@@ -4807,6 +4810,8 @@ object SessionController {
                                             useDashboard = useDashboard,
                                             scalePercent = scalePct,
                                             targetFps = fps,
+                                            negotiation = negotiation,
+                                            physicalLayoutFallback = physicalLayoutFallback,
                                             port =
                                                 object : AttemptScreenPlanPort {
                                                     override var lastEnvironmentSampleAtMs: Long
@@ -5089,6 +5094,61 @@ object SessionController {
                                         streamPipeline.clearOutputIf(sessionVideoSender)
                                         streamPipeline.release(carLifeSession)
                                         failMediaStartup(if (claimed) DiagnosticCode.CARWITH_FAILED else DiagnosticCode.CARWITH_BUSY)
+                                    }
+
+                                    override fun restartCarWithAtBaseline(
+                                        attempt: Attempt,
+                                        client: AirPlayClient,
+                                        expectedSender: VideoSender,
+                                        baseline: CarWithVideoNegotiation.Decision,
+                                        currentCarLife: () -> CarLifeSession?,
+                                        onRebound: (CarLifeSession) -> Unit,
+                                        onFailure: () -> Unit,
+                                    ) {
+                                        Bg.run("carwith-layout-baseline") {
+                                            fun ownsSender(): Boolean =
+                                                attempt.scope.isActive &&
+                                                    currentClient === client &&
+                                                    videoSender === expectedSender &&
+                                                    expectedSender.isRunning &&
+                                                    currentCarLife() === streamPipeline.currentFormalSession() &&
+                                                    client.sessionActive &&
+                                                    !client.controlChannelClosed
+
+                                            if (!ownsSender()) return@run
+                                            val replacement =
+                                                streamPipeline.newFormalSession(
+                                                    context.applicationContext as android.app.Application,
+                                                    baseline.width to baseline.height,
+                                                    preferVehicleResolution = baseline.declareDisableResolutionOption,
+                                                )
+                                            val restarted =
+                                                runCatching {
+                                                    streamPipeline.restartFormalWithBaseline(
+                                                        attempt = attempt.diagnosticAttempt,
+                                                        expectedSender = expectedSender,
+                                                        replacement = replacement,
+                                                        canRestart = ::ownsSender,
+                                                        onRebound = { rebound ->
+                                                            synchronized(receiverNightModeLock) {
+                                                                receiverNightMode?.let(rebound::setNightMode)
+                                                            }
+                                                            onRebound(rebound)
+                                                            appendLog(
+                                                                "DISPLAY: 物理比例布局回退，重新请求 CarWith " +
+                                                                    "${baseline.width}x${baseline.height}",
+                                                            )
+                                                        },
+                                                    )
+                                                }.getOrElse { error ->
+                                                    appendLog(
+                                                        "CARLIFE: 按原尺寸重新连接失败 - " +
+                                                            "${error.javaClass.simpleName}",
+                                                    )
+                                                    false
+                                                }
+                                            if (!restarted && ownsSender()) onFailure()
+                                        }
                                     }
 
                                     override fun startInitialAudio(

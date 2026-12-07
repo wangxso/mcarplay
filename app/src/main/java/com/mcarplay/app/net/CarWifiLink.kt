@@ -45,7 +45,7 @@ internal interface CarWifiLink<N : Any> {
     /** 系统里唯一的一张 Wi-Fi 网络；两张及以上并存或无 Wi-Fi 时返回 null。 */
     fun singleWifiNetwork(): N?
 
-    /** 独立于进程绑定读取系统默认 active Wi-Fi 状态。 */
+    /** 独立于进程绑定读取系统 Wi-Fi 状态（遍历系统全部 Wi-Fi 网络，排除本进程绑定）。 */
     fun systemActiveWifiState(ssid: String): SystemWifiState
 
     /** 在同一次网络回调中同时取得目标网络句柄与其 SSID。 */

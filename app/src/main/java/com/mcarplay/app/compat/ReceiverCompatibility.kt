@@ -1,5 +1,7 @@
 package com.mcarplay.app.compat
 
+import com.mcarplay.app.carlife.CarLifeProtocol
+import com.mcarplay.app.carlife.CarWithVideoNegotiation.Layout
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.net.AirPlayFeatures
@@ -70,6 +72,15 @@ object ReceiverCompatibility {
          * `sem_wait` 无返回），后续挑战排队，会话结束仍有认证挂起；长度记忆还曾把 32B 误记为被拒（2026-11-02 车机日志）。
          */
         val pinnedMfiChallengeLength: Int? = null,
+        /**
+         * 冷启动先发 20B MFi 挑战，而不是测试台基线 32B。
+         *
+         * 真 iPhone 实录与 catplay 使用 20B；Audi/Delphi MIB、Harman、Porsche 和 Volkswagen ID MEB
+         * （`VW3161 / Volkswagen`，2026-12-05 issue #230）对 32B 可能在 ACK 挑战帧后整段静默，
+         * 同链路再换 20B 也救不回，只能重连。这里只登记已有身份证据的旧车系；未知接收端仍从 32B
+         * 开始，并由 [com.mcarplay.app.iap2.MfiLengthMemory] 的全静默轮换兜底。
+         */
+        val preferLegacyMfi20First: Boolean = false,
         /** 等待超过 30 s 时显示 CHERY/Tiggo/320.17.7 的车机重置提示。 */
         val arrizo8ConnectWindowHint: Boolean = false,
         /**
@@ -229,6 +240,85 @@ object ReceiverCompatibility {
         )
     }
 
+    internal data class PhysicalLayoutProfile(
+        val manufacturer: String,
+        val model: String,
+        val sourceVersion: String,
+        val firmwareRevision: String,
+        val displaySize: Pair<Int, Int>,
+        val physicalSizeMm: Pair<Double, Double>,
+    )
+
+    internal fun carWithLayout(
+        info: Map<*, *>?,
+        policy: Policy,
+        viewAreasEnabled: Boolean,
+        preset: VehiclePreset = VehiclePresetRuntime.current,
+        verifiedPhysicalLayouts: Set<PhysicalLayoutProfile> = VERIFIED_PHYSICAL_LAYOUTS,
+    ): Layout? {
+        if (info == null || !policy.preferVehicleResolution) return null
+        if (preset != VehiclePreset.AUTO && preset != VehiclePreset.CHERY) return null
+        val display = (info["displays"] as? List<*>)?.singleOrNull() as? Map<*, *> ?: return null
+        val manufacturer = info["manufacturer"] as? String
+        val model = info["model"] as? String
+        val sourceVersion = info["sourceVersion"] as? String
+        val width = (display["widthPixels"] as? Number)?.toDouble() ?: return null
+        val height = (display["heightPixels"] as? Number)?.toDouble() ?: return null
+        val widthMm = (display["widthPhysical"] as? Number)?.toDouble() ?: return null
+        val heightMm = (display["heightPhysical"] as? Number)?.toDouble() ?: return null
+        if (isCheryTiggo320(manufacturer, model, sourceVersion) &&
+            width == 1280.0 &&
+            height == 720.0 &&
+            widthMm == 243.0 &&
+            heightMm == 91.0
+        ) {
+            return Layout(1920 to 720, Layout.Kind.REGISTERED)
+        }
+        if (preset != VehiclePreset.AUTO ||
+            policy.usePanelVideoGeometry ||
+            policy.transcodeFromStart ||
+            !policy.transcodeOnAspectMismatch ||
+            policy.transcodeOnGeometryMismatch
+        ) {
+            return null
+        }
+        if (viewAreasEnabled || display.containsKey("initialViewArea")) return null
+        if (display.containsKey("viewAreas") && (display["viewAreas"] as? List<*>)?.isEmpty() != true) return null
+        if (info.containsKey("displayPanels")) {
+            val panels = info["displayPanels"] as? List<*> ?: return null
+            if (panels.isNotEmpty()) {
+                val panel = panels.singleOrNull() as? Map<*, *> ?: return null
+                if ((panel["widthPixels"] as? Number)?.toDouble() != width ||
+                    (panel["heightPixels"] as? Number)?.toDouble() != height
+                ) {
+                    return null
+                }
+            }
+        }
+        val pixelWidth = width.toInt()
+        val pixelHeight = height.toInt()
+        if (width != pixelWidth.toDouble() || height != pixelHeight.toDouble()) return null
+        if (CarLifeProtocol.vehicleResolutionRequestFor(pixelWidth, pixelHeight) == null) return null
+        if (!widthMm.isFinite() || !heightMm.isFinite() || widthMm <= 0.0 || heightMm <= 0.0) return null
+        val layoutWidth = height * (widthMm / heightMm)
+        if (layoutWidth <= width * PHYSICAL_ASPECT_RATIO_THRESHOLD || layoutWidth > CarLifeProtocol.VIDEO_REQUEST_MAX_EXACT_DIMENSION) {
+            return null
+        }
+        val size = CarLifeProtocol.vehicleResolutionRequestFor(layoutWidth.toInt(), pixelHeight) ?: return null
+        val profile =
+            PhysicalLayoutProfile(
+                manufacturer = normalize(manufacturer),
+                model = normalize(model),
+                sourceVersion = normalize(sourceVersion),
+                firmwareRevision = normalize(info["firmwareRevision"] as? String),
+                displaySize = pixelWidth to pixelHeight,
+                physicalSizeMm = widthMm to heightMm,
+            )
+        val kind =
+            if (profile in verifiedPhysicalLayouts) Layout.Kind.VERIFIED_PHYSICAL else Layout.Kind.CANDIDATE
+        return Layout(size, kind)
+    }
+
     /**
      * 用户在主页手动选择车型后，在自动判定结果之上叠加该车型的适配开关（[VehiclePreset.AUTO] 不改动）。
      *
@@ -255,6 +345,7 @@ object ReceiverCompatibility {
                     sendAppleClientHeaders = false,
                     iphoneAuthSequence = false,
                     pinnedMfiChallengeLength = null,
+                    preferLegacyMfi20First = false,
                     reconnectOnStreamingInvite = false,
                     usePanelVideoGeometry = false,
                     preferVehicleResolution = false,
@@ -298,7 +389,11 @@ object ReceiverCompatibility {
                             },
                 )
             VehiclePreset.VOLKSWAGEN ->
-                policy.copy(reconnectOnStreamingInvite = true, rules = policy.rules + "manual.volkswagen")
+                policy.copy(
+                    preferLegacyMfi20First = true,
+                    reconnectOnStreamingInvite = true,
+                    rules = policy.rules + "manual.volkswagen",
+                )
             VehiclePreset.WINPLAY ->
                 policy.copy(
                     family = Family.WINPLAY,
@@ -496,8 +591,7 @@ object ReceiverCompatibility {
         // 但直接熄火下车时车机可能来不及 setBtEnable，导致下次上车蓝牙保持关闭；默认不发，仅开关打开时启用。
         val chery = normalize(signals.manufacturer) == "chery"
         val cheryReleasesBluetooth = chery && cheryDisableBluetooth
-        val arrizo8ConnectWindowHint =
-            chery && normalize(signals.model) == "tiggo" && normalize(signals.srcvers) == "320.17.7"
+        val arrizo8ConnectWindowHint = isCheryTiggo320(signals.manufacturer, signals.model, signals.srcvers)
         val bicvGseEv3 =
             normalize(signals.manufacturer) == "bicv" &&
                 normalize(signals.model) == "gse,ev3,suv" &&
@@ -508,7 +602,12 @@ object ReceiverCompatibility {
                 normalize(signals.model) == "roewe" &&
                 normalize(signals.srcvers) == "490.0"
         // 大众车机型号自报 VWxxxx（ID7 VW4131、帕萨特 2025 VW4211），厂商字段并不统一（帕萨特报 Toppower）
-        val vwStreamingInvite = VW_MODEL.matches(normalize(signals.model))
+        val normalizedModel = normalize(signals.model)
+        val vwStreamingInvite = VW_MODEL.matches(normalizedModel)
+        val legacyMfi20First =
+            LEGACY_MFI_20_FIRST_MARKERS.any { it in normalizeIdentity(signals) } ||
+                normalizedManufacturer == "volkswagen" ||
+                VW_MODEL.containsMatchIn(normalizedModel)
         val rules =
             buildList {
                 add("protocol.${pairing.name.lowercase()}")
@@ -551,6 +650,7 @@ object ReceiverCompatibility {
             sendAppleClientHeaders = chery,
             iphoneAuthSequence = chery,
             pinnedMfiChallengeLength = if (chery) 32 else null,
+            preferLegacyMfi20First = legacyMfi20First,
             arrizo8ConnectWindowHint = arrizo8ConnectWindowHint,
             reconnectOnStreamingInvite = vwStreamingInvite,
             claimScreenOnExplicitStart = true,
@@ -643,7 +743,21 @@ object ReceiverCompatibility {
     /** WinPlay iAP2 识别消息自报的固件号（`iap.ts` 硬编码）。 */
     private val WINPLAY_HANDOFF_FIRMWARE = setOf("1.2.4", "1.2.5")
 
-    private val VW_MODEL = Regex("vw\\d{4}")
+    private val VW_MODEL = Regex("\\bvw\\d{4}\\b")
+
+    private val LEGACY_MFI_20_FIRST_MARKERS = listOf("audi", "delphi", "mib", "harman", "porsche")
+
+    private fun normalizeIdentity(signals: ReceiverProfile.Signals): String =
+        listOf(signals.name, signals.model, signals.manufacturer).joinToString(" ") { normalize(it) }
+
+    private const val PHYSICAL_ASPECT_RATIO_THRESHOLD = 1.2
+    private val VERIFIED_PHYSICAL_LAYOUTS = emptySet<PhysicalLayoutProfile>()
+
+    private fun isCheryTiggo320(
+        manufacturer: String?,
+        model: String?,
+        sourceVersion: String?,
+    ): Boolean = normalize(manufacturer) == "chery" && normalize(model) == "tiggo" && normalize(sourceVersion) == "320.17.7"
 
     private fun normalize(value: String?): String = value.orEmpty().trim().lowercase(java.util.Locale.ROOT)
 }

@@ -69,6 +69,42 @@ class Iap2SenderSessionTest {
         }
     }
 
+    /**
+     * issue #230：VW3161 / Volkswagen 在干净链路上必须直接从 20B 开始。32B 会让该车机
+     * 连 iAP2 ACK 都停掉，同链路重试 20B/16B 也无法恢复。
+     */
+    @Test
+    fun volkswagenIdMebColdStartSends20ByteMfiChallenge() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone-vw-meb")
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-vw-meb")
+        val accessory =
+            MockAccessory(
+                accessoryChannel,
+                reportedName = "VW BT 7094",
+                reportedModel = "VW3161",
+                reportedManufacturer = "Volkswagen",
+            )
+        val accessoryThread = Thread({ accessory.run() }, "mock-accessory-vw-meb")
+        accessoryThread.isDaemon = true
+        accessoryThread.start()
+        try {
+            val endpoint =
+                Iap2SenderSession(
+                    phoneChannel,
+                    log = { line -> println("PHONE-VW $line") },
+                    receiverBinding = "vw-meb-mfi-20b-test",
+                ).run(timeoutMillis = 10_000L)
+
+            assertEquals("VW ID MEB 首轮不得发送 32B", listOf(20), accessory.mfiChallengeSizes)
+            assertEquals("MockAP", endpoint.ssid)
+        } finally {
+            phoneChannel.close()
+            accessoryChannel.close()
+            accessoryThread.join(2_000)
+        }
+    }
+
     @Test
     fun fullBringUpAgainstMockAccessory() {
         val pair = InMemoryStreamPair()
@@ -106,6 +142,7 @@ class Iap2SenderSessionTest {
         assertEquals("MockCarPlay", endpoint.receiverSignals.name)
         assertEquals("MU-1", endpoint.receiverSignals.model)
         assertEquals("test-1.0", endpoint.receiverSignals.firmwareVersion)
+        assertEquals("未知测试台仍应保持 32B 首试", listOf(32), accessory.mfiChallengeSizes)
 
         phoneChannel.close()
         accessoryChannel.close()
@@ -1351,6 +1388,9 @@ class Iap2SenderSessionTest {
          */
         private val startSessionDuringHidWait: Boolean = false,
         private val closeAfterMfiChallenge: Boolean = false,
+        private val reportedName: String? = null,
+        private val reportedModel: String? = null,
+        private val reportedManufacturer: String? = null,
     ) {
         private val parser = Iap2Csm.Parser()
         private val pending = ArrayDeque<Iap2Csm.Frame>()
@@ -1433,9 +1473,9 @@ class Iap2SenderSessionTest {
             expect(Iap2MessageIds.START_IDENTIFICATION)
             send(
                 Iap2MessageIds.IDENTIFICATION_INFORMATION,
-                Iap2Csm.string(0, identityName()),
-                Iap2Csm.string(1, if (shape == Shape.CHERY) "Tiggo" else "MU-1"),
-                Iap2Csm.string(2, if (shape == Shape.CHERY) "CHERY" else "Mock Manufacturer"),
+                Iap2Csm.string(0, reportedName ?: identityName()),
+                Iap2Csm.string(1, reportedModel ?: if (shape == Shape.CHERY) "Tiggo" else "MU-1"),
+                Iap2Csm.string(2, reportedManufacturer ?: if (shape == Shape.CHERY) "CHERY" else "Mock Manufacturer"),
                 Iap2Csm.string(4, "test-1.0"),
                 *declarationParams(),
                 *eaProtocols

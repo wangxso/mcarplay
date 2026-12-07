@@ -178,6 +178,14 @@ still-redacted recent runtime history.
     most once per second, off the CarLife reader thread;
   - `VIDEO: 车机经屏幕数据口回传` / `车机关闭了屏幕数据口` when the receiver writes to or closes the video data port;
   - `TIMING:` drift of the receiver's clock against the phone's monotonic clock, and the timesync request interval;
+  - `AIRPLAY: /info 显示表面` shows the receiver's `displays[0]` pixel size, the initial UI region when `viewAreas`
+    is declared, and advertised `displayPanels` geometry. It flags a difference of at least 10% between the pixel
+    and physical aspect ratios. The line represents display identifiers with aliases;
+  - `CARLIFE: 将声明 DISABLE_RESOLUTION_OPTION=1，请求 CarWith 按车机显示尺寸` records the negotiated source
+    request and AirPlay target size. The first `CARLIFE: 实际视频尺寸` reports the source SPS size.
+    `DISPLAY: 物理比例布局候选` gives the inferred size for diagnosis. `DISPLAY: 物理比例布局已启用` records a
+    verified physical profile; the registered Chery layout is reported by the `CARLIFE:` line without this marker.
+    `DISPLAY: 物理比例布局回退` records the new CarWith size request after transcode startup fails;
   - `EVENT: 首次收到车机命令` (the structure of each new command type, never its values), `EVENT: 本轮车机命令统计`,
     non-200 event replies, the `modesChanged` reply shape and the full `/info modes`;
   - `EVENT: 触摸坐标范围 minX..maxX × minY..maxY` on the first mapped touch, showing whether the HID descriptor's
@@ -380,9 +388,16 @@ It contains no SSID, BSSID, IP or device ID. `matches=unknown` means the default
 route cannot be confidently identified (for example redacted Wi-Fi identity or a VPN).
 Validation may change after this snapshot; the connected homepage refreshes advisory notices
 while visible. In phone mode, `NETWORK: phone-private-join-failed systemOnCar=true`
-means the private join failed and the system was observed on the car hotspot; it
-does not establish that the system connection caused the failure. The application
+means the private join failed and the system was observed on the car hotspot;
+`NETWORK: phone-private-join-failed systemOnCar=unknown systemWifiPresent=true`
+means the private join failed while another system Wi-Fi network was present whose
+SSID could not be confirmed (for example without location permission); neither
+establishes that the system connection caused the failure. The application
 does not forget saved Wi-Fi or adopt that system connection from this failure prompt.
+While mcarplay is outside `onStart`..`onStop`, the visible-dialog sink is unregistered
+so background automatic reconnects cannot leave a prompt waiting indefinitely; an
+interactive prompt in that state is treated as cancelled. Foregrounding during a
+system Wi-Fi picker still needs on-device confirmation.
 Bluetooth may close normally after the network iAP session takes over (WinPlay
 1.2.4 does this). An ACL disconnect must not stop a running Wi-Fi video sender.
 The auto-stop path before video starts records `BT_LINK_CLOSED`; an explicit user
