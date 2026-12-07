@@ -208,6 +208,34 @@ class StreamPipelineScreenTest {
     }
 
     @Test
+    fun suspendScreenStillStopsDetachedSenderWhenOwnershipReturnsAfterDetach() {
+        val delegate = FakeRecoveryPort()
+        var ownershipChecks = 0
+        val racingPort =
+            object : ScreenRecoveryPort by delegate {
+                override fun phoneOwnsScreen(client: AirPlayClient): Boolean {
+                    ownershipChecks++
+                    // 摘除 sender（withControllerLock 清空槽位）后立即模拟并发抢回主屏
+                    delegate.phoneOwns = pipeline.sender == null
+                    return delegate.phoneOwns
+                }
+            }
+        val original = sender()
+        setSenderRunning(original, true)
+        pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session)
+        pipeline.sender = original
+        pipeline.publishOutput("a", original)
+        pipeline.installRecovery(plan(hooks), client, { session }, null, "display", "a", racingPort, rebuildOnResourceReturn = true)
+
+        assertFalse(pipeline.suspendScreenOrNull()!!.invoke())
+        assertEquals(3, ownershipChecks)
+        assertTrue("归还后跳过 TEARDOWN", delegate.calls.isEmpty())
+        assertNull(pipeline.sender)
+        assertNull(pipeline.currentOutput())
+        assertFalse("已摘除的 sender 必须无条件 stop", original.isRunning)
+    }
+
+    @Test
     fun suspendScreenIsNotInstalledWithoutRebuildPolicyAndClearedByClearRecovery() {
         val port = FakeRecoveryPort().apply { phoneOwns = false }
         prepare(port, rebuildOnResourceReturn = false)

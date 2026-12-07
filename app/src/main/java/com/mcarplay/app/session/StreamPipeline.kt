@@ -310,8 +310,10 @@ internal class StreamPipeline(
 
                     if (!canSuspend()) return@suspend false
                     var previousSender: VideoSender? = null
+                    var allowed = false
                     ports.withControllerLock {
                         if (!canSuspend()) return@withControllerLock
+                        allowed = true
                         val previous = sender
                         if (previous != null) {
                             clearOutputIf(previous)
@@ -319,7 +321,7 @@ internal class StreamPipeline(
                             previousSender = previous
                         }
                     }
-                    if (!canSuspend()) return@suspend false
+                    if (!allowed) return@suspend false
                     if (previousSender != null) {
                         ports.log("SCREEN: 主屏已让出——关闭屏幕流并发送 TEARDOWN，保留 CarWith 与音频")
                         dashboard?.detachEncoder()
