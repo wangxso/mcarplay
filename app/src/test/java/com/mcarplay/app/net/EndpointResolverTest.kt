@@ -808,7 +808,7 @@ class EndpointResolverTest {
         assertEquals(
             listOf(
                 ">>> [BT] 0x4301 端点不完整（port=0 ips=[]），取 mDNS 车机 _airplay._tcp…",
-                ">>> [BT] mDNS 未发现，兜底使用网关地址 192.168.43.1:7000（车机热点网关=车机）",
+                ">>> [BT] mDNS 未发现，兜底使用车机网络地址 192.168.43.1:7000（默认网关或 DHCP 服务器）",
             ),
             harnessSingle.logs,
         )
@@ -828,7 +828,7 @@ class EndpointResolverTest {
         assertEquals(
             listOf(
                 ">>> [BT] 0x4301 端点不完整（port=5000 ips=[]），取 mDNS 车机 _airplay._tcp…",
-                ">>> [BT] mDNS 未发现，兜底使用网关地址 10.174.189.1:7000（车机热点网关=车机；其余默认路由网关 fe80::1%wlan0、10.0.0.1）",
+                ">>> [BT] mDNS 未发现，兜底使用车机网络地址 10.174.189.1:7000（默认网关或 DHCP 服务器；其余默认路由网关 fe80::1%wlan0、10.0.0.1）",
             ),
             harnessMulti.logs,
         )

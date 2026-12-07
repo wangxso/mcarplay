@@ -66,7 +66,14 @@ object EndpointHosts {
      * IPv6 链路本地网关，8 次重连都打在这个从没通过的地址上，而同一会话 mDNS 给过可用的
      * IPv4（`docs/RELATED-PROJECTS-2026-11-05.md` 第 2 项）。
      */
-    fun gatewayCandidates(defaultRouteGateways: List<String>): List<String> = candidates(defaultRouteGateways.filterNot(::isUnspecified))
+    fun gatewayCandidates(
+        defaultRouteGateways: List<String>,
+        dhcpServer: String? = null,
+    ): List<String> {
+        val gateways = candidates(defaultRouteGateways.filterNot(::isUnspecified))
+        if (gateways.isNotEmpty()) return gateways
+        return candidates(listOfNotNull(dhcpServer).filterNot(::isUnspecified))
+    }
 
     /** `0.0.0.0` 或 `::`（任意写法、可带 scope）。 */
     fun isUnspecified(host: String): Boolean {

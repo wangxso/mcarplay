@@ -2220,6 +2220,7 @@ class AirPlayClient(
                             }
                         },
                         alive = { isSessionAlive(epoch) },
+                        deviceUuid = { DeviceIdentity.iap2DeviceUuid(setupDeviceId()) },
                     ).also { created ->
                         created.pinnedMfiLength = receiverCompatibility().pinnedMfiChallengeLength
                         created.onMediaKey = { keyCode ->

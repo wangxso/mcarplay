@@ -27,6 +27,7 @@ object WifiConnectCommand {
         ssid: String,
         passphrase: String,
         securityType: Int,
+        macRandomization: String? = null,
     ): String {
         val open = passphrase.isEmpty() || securityType == 0
         val security =
@@ -36,6 +37,7 @@ object WifiConnectCommand {
                 else -> "wpa2"
             }
         val credentials = if (open) "" else " " + quote(passphrase)
-        return "cmd wifi connect-network " + quote(ssid) + " " + security + credentials
+        val randomization = macRandomization?.takeIf { it.isNotBlank() }?.let { " -r $it" } ?: ""
+        return "cmd wifi connect-network " + quote(ssid) + " " + security + credentials + randomization
     }
 }
