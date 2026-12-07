@@ -721,6 +721,27 @@ class EventCommandRouterTest {
     }
 
     @Test
+    fun h9CalibrationResidualIsUsedByTheOtherHidFallbackLog() {
+        val harness =
+            Harness(
+                descriptors = mapOf("other" to byteArrayOf(0x06, 0x00)),
+                hidCalibration = {
+                    com.mcarplay.app.input.HidCalibrationResult.Handled(
+                        emptyList(),
+                        byteArrayOf(0x03, 0x00),
+                    )
+                },
+            )
+
+        harness.send(hidCommand("other", byteArrayOf(0x99.toByte(), 0x00)))
+
+        assertEquals(
+            listOf("EVENT: 其他 HID 报告 uuid=other bytes=2 hex=03 00"),
+            harness.output.logs,
+        )
+    }
+
+    @Test
     fun a1IapRequiresNestedByteArrayAndFeedsTheSameInstanceAfterCounting() {
         val invalidParams =
             listOf(

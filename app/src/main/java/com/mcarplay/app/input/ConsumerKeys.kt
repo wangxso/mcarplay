@@ -82,6 +82,7 @@ object ConsumerKeys {
         val isArray: Boolean,
         val fields: List<InputField>,
         val hasReportIds: Boolean,
+        private val declaredReportIds: Set<Int>,
     ) {
         constructor(
             usages: List<Int>,
@@ -106,7 +107,22 @@ object ConsumerKeys {
                     )
                 },
             hasReportIds = false,
+            declaredReportIds = emptySet(),
         )
+
+        private fun reportLayout(report: ByteArray): Pair<Int, Int>? {
+            if (!hasReportIds) return 0 to 0
+            if (report.isEmpty()) return null
+            val first = report[0].toInt() and 0xFF
+            if (first in declaredReportIds && report.size > 1) return first to 1
+            val consumerReportIds = fields.map { it.reportId }.filter { it != 0 }.distinct()
+            // 非规范接收端可能声明 Report ID 却发送无前缀负载；单字节报文不可能是合法的
+            // “只有 Report ID、没有数据”的 Consumer 输入，因此仅在 Consumer Report ID 唯一时回退。
+            if (consumerReportIds.size == 1 && (first !in declaredReportIds || report.size == 1)) {
+                return consumerReportIds.single() to 0
+            }
+            return null
+        }
 
         /** 报告值 → Usage ID；0 或越界返回 null（0 = 无按键/释放）。 */
         fun usageFor(reportValue: Int): Int? {
@@ -139,8 +155,7 @@ object ConsumerKeys {
             changedBitMask: Int,
         ): Boolean {
             if (changedBitMask == 0 || report.isEmpty()) return false
-            val reportId = if (hasReportIds) (report[0].toInt() and 0xFF) else 0
-            val payloadStartByte = if (hasReportIds) 1 else 0
+            val (reportId, payloadStartByte) = reportLayout(report) ?: return false
             if (byteIndex < payloadStartByte || byteIndex >= report.size) return false
             for (bit in 0 until 8) {
                 if ((changedBitMask and (1 shl bit)) == 0) continue
@@ -172,16 +187,7 @@ object ConsumerKeys {
          */
         fun usagesFor(report: ByteArray): List<Int> {
             if (report.isEmpty()) return emptyList()
-            val reportId: Int
-            val payloadStartByte: Int
-            if (hasReportIds) {
-                reportId = report[0].toInt() and 0xFF
-                payloadStartByte = 1
-                if (report.size <= 1) return emptyList()
-            } else {
-                reportId = 0
-                payloadStartByte = 0
-            }
+            val (reportId, payloadStartByte) = reportLayout(report) ?: return emptyList()
             val pressed = ArrayList<Int>(4)
             for (field in fields) {
                 if (field.reportId != reportId) continue
@@ -269,6 +275,7 @@ object ConsumerKeys {
 
         val fields = ArrayList<InputField>()
         val summaryUsages = ArrayList<Int>()
+        val declaredReportIds = LinkedHashSet<Int>()
 
         fun clearLocal() {
             localUsages.clear()
@@ -322,7 +329,10 @@ object ConsumerKeys {
                         0x7 -> global = global.copy(reportSize = value)
                         0x8 -> {
                             val rid = value and 0xFF
-                            if (rid != 0) hasReportIds = true
+                            if (rid != 0) {
+                                hasReportIds = true
+                                declaredReportIds += rid
+                            }
                             global = global.copy(reportId = rid)
                         }
                         0x9 -> global = global.copy(reportCount = value)
@@ -416,6 +426,7 @@ object ConsumerKeys {
             isArray = primaryIsArray,
             fields = fields,
             hasReportIds = hasReportIds,
+            declaredReportIds = declaredReportIds,
         )
     }
 

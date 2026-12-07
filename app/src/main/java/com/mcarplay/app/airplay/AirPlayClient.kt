@@ -1614,7 +1614,7 @@ class AirPlayClient(
                             val isNav = HidNavigation.isNavigationDevice(descriptor)
                             val touchFmt = TouchReports.formatFromDescriptor(descriptor)?.name ?: "none"
                             log(
-                                "AIRPLAY: hidDescriptor[$index] summary uuid=${uuid ?: "null"} size=${descriptor.size} " +
+                                "AIRPLAY: hidDescriptor[$index] summary size=${descriptor.size} " +
                                     "consumer=$consumerDesc nav=$isNav touch=$touchFmt",
                             )
                             log(
@@ -2954,10 +2954,34 @@ class AirPlayClient(
         return declaredMs?.coerceAtLeast(AUDIO_LATENCY_FALLBACK_MS) ?: AUDIO_LATENCY_FALLBACK_MS
     }
 
+    private data class ReceiverIdentityMemo(
+        val value: String,
+        val info: Map<*, *>?,
+        val endpoint: Iap2SenderSession.CarPlayEndpoint,
+    )
+
+    @Volatile
+    private var receiverIdentityMemo: ReceiverIdentityMemo? = null
+
     /**
      * 按型号、制造商、固件、AirPlay 栈和音频能力隔离记忆；未知身份不持久化。
+     *
+     * HID 触摸帧可达约 100 Hz，身份在一次连接内稳定，因此缓存首个非空摘要，避免每帧重算
+     * 完整兼容策略与 SHA-256。未识别身份保持空串，后续信息补全后仍可重新计算。
      */
-    fun receiverIdentity(): String = receiverCompatibility().memoryKey.orEmpty()
+    fun receiverIdentity(): String {
+        val info = negotiatedInfo
+        val currentEndpoint = endpoint
+        val memo = receiverIdentityMemo
+        if (memo != null && memo.info === info && memo.endpoint === currentEndpoint) {
+            return memo.value
+        }
+        val identity = receiverCompatibility().memoryKey.orEmpty()
+        if (identity.isNotEmpty()) {
+            receiverIdentityMemo = ReceiverIdentityMemo(identity, info, currentEndpoint)
+        }
+        return identity
+    }
 
     /**
      * SETUP #2：协商主屏视频流（type 110）。streamConnectionID 由客户端指定，

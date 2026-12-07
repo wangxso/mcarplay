@@ -179,6 +179,8 @@ object HidCalibrationDialog {
                 }
 
         var latestSnapshot = HidCalibrationSession.LiveSnapshot()
+        var latestProfileIdentity = ""
+        var latestProfile = HidCalibrationMemory.Profile()
 
         fun render(snapshot: HidCalibrationSession.LiveSnapshot) {
             latestSnapshot = snapshot
@@ -192,7 +194,7 @@ object HidCalibrationDialog {
                     connected -> activity.getString(R.string.hid_cal_connected_unidentified)
                     else -> activity.getString(R.string.hid_cal_disconnected)
                 }
-            val profile = HidCalibrationMemory.load(activity, identity)
+            val profile = if (identity == latestProfileIdentity) latestProfile else HidCalibrationMemory.Profile()
             frameCounterView.text =
                 activity.getString(R.string.hid_cal_frames, snapshot.airplayFrames, snapshot.iap2Frames)
 
@@ -275,7 +277,11 @@ object HidCalibrationDialog {
                 }
 
                 override fun onRuleLearned(rule: HidKeyRule) {
+                    val identityNow = SessionController.currentCalibrationIdentity()
+                    val profile = HidCalibrationMemory.load(activity.applicationContext, identityNow)
                     handler.post {
+                        latestProfileIdentity = identityNow
+                        latestProfile = profile
                         Toast
                             .makeText(
                                 activity,
@@ -298,7 +304,9 @@ object HidCalibrationDialog {
                 }
             }
             row.clearBtn.setOnClickListener {
-                HidCalibrationMemory.removeAction(activity, SessionController.currentCalibrationIdentity(), row.action)
+                val identityNow = SessionController.currentCalibrationIdentity()
+                latestProfileIdentity = identityNow
+                latestProfile = HidCalibrationMemory.removeAction(activity, identityNow, row.action)
                 HidCalibrationSession.clearEdges()
                 render(latestSnapshot)
                 onChanged()
@@ -312,9 +320,12 @@ object HidCalibrationDialog {
                 .create()
 
         addFooterButton(activity.getString(R.string.hid_cal_btn_clear_all), primary = false) {
+            val identityNow = SessionController.currentCalibrationIdentity()
             HidCalibrationSession.cancelLearning()
             HidCalibrationSession.clearEdges()
-            HidCalibrationMemory.clear(activity, SessionController.currentCalibrationIdentity())
+            HidCalibrationMemory.clear(activity, identityNow)
+            latestProfileIdentity = identityNow
+            latestProfile = HidCalibrationMemory.Profile()
             Toast.makeText(activity, R.string.hid_cal_cleared_toast, Toast.LENGTH_SHORT).show()
             render(latestSnapshot)
             onChanged()
@@ -346,6 +357,18 @@ object HidCalibrationDialog {
             HidCalibrationSession.stopMonitoring(listener)
             onChanged()
         }
+        val initialIdentity = SessionController.currentCalibrationIdentity()
+        Thread(
+            {
+                val profile = HidCalibrationMemory.load(activity.applicationContext, initialIdentity)
+                handler.post {
+                    latestProfileIdentity = initialIdentity
+                    latestProfile = profile
+                    if (dialog.isShowing) render(latestSnapshot)
+                }
+            },
+            "hid-calibration-profile",
+        ).apply { isDaemon = true }.start()
         dialog.show()
         return dialog
     }

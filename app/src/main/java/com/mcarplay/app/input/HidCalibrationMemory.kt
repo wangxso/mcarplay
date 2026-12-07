@@ -9,7 +9,8 @@ import org.json.JSONObject
  * HID 按键校准配置的**按车机持久化记忆**（对标 [com.mcarplay.app.iap2.MfiLengthMemory] 与
  * [com.mcarplay.app.audio.AudioProfileMemory]）。
  *
- * 仅存储动作名、HID 通道、16 位 hex 描述符指纹及字节掩码/值规则，不含车机 MAC/SSID 等敏感信息。
+ * 仅存储动作名、HID 通道、16 位 hex 描述符指纹、源标识及字节掩码/值规则；记忆按接收端身份摘要
+ * 隔离，不含车机 MAC/SSID 等敏感信息。
  */
 object HidCalibrationMemory {
     data class Profile(
@@ -29,10 +30,12 @@ object HidCalibrationMemory {
 
     private val memory = HashMap<String, Profile>()
 
+    private val nonAlphanumeric = Regex("[^a-z0-9]+")
+
     private fun normalizeKey(identityText: String): String =
         identityText
             .lowercase()
-            .replace(Regex("[^a-z0-9]+"), "_")
+            .replace(nonAlphanumeric, "_")
             .trim('_')
             .take(64)
 

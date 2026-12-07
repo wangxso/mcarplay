@@ -482,6 +482,9 @@ object MediaSessionsState {
     /**
      * 向当前活跃媒体会话直接下发播放控制；优先命中 [nowPlaying] 对应包名，
      * 并在同一包名存在多个 Controller 时优先选择正在播放/缓冲的会话。
+     *
+     * `nowPlaying` 尚未同步或对应 Controller 暂时不可见时，回退到其他活跃会话；
+     * 这是车机媒体键直控路径的既定行为，避免元数据滞后时整个按键失效。
      */
     internal fun controlCurrentPlayer(
         context: Context,

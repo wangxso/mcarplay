@@ -209,6 +209,36 @@ class ConsumerKeysTest {
     }
 
     @Test
+    fun singleConsumerReportIdAcceptsNonCompliantUnprefixedReports() {
+        val descriptor =
+            hex(
+                "05 0c 09 01 a1 01 85 02 15 01 25 03 75 08 95 01 " +
+                    "09 cd 09 b5 09 b6 81 00 c0",
+            )
+        val map = ConsumerKeys.parseDescriptor(descriptor)!!
+
+        assertEquals(listOf(0xCD), map.usagesFor(byteArrayOf(0x02, 0x01)))
+        assertEquals(listOf(0xB5), map.usagesFor(byteArrayOf(0x02, 0x02)))
+        // Report ID 2 was omitted; 0x02 is the usage index and must still decode.
+        assertEquals(listOf(0xB5), map.usagesFor(byteArrayOf(0x02)))
+        assertEquals(listOf(0xB6), map.usagesFor(byteArrayOf(0x03)))
+    }
+
+    @Test
+    fun multipleReportIdsNeverGuessUnprefixedPayload() {
+        val descriptor =
+            hex(
+                "05 0c 09 01 a1 01 " +
+                    "85 02 15 01 25 03 75 08 95 01 09 cd 09 b5 09 b6 81 00 " +
+                    "85 03 15 01 25 02 75 08 95 01 09 b0 09 b1 81 00 c0",
+            )
+        val map = ConsumerKeys.parseDescriptor(descriptor)!!
+
+        assertEquals(emptyList<Int>(), map.usagesFor(byteArrayOf(0x03)))
+        assertEquals(listOf(0xB6), map.usagesFor(byteArrayOf(0x02, 0x03)))
+    }
+
+    @Test
     fun nestedLogicalCollectionUsageRangeAndPushPopDecodeCorrectly() {
         // Application -> Push(Consumer) -> Logical Collection -> UsageMin(0xB5)..UsageMax(0xB6) -> Pop
         val descriptor =

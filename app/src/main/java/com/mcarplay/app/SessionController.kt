@@ -508,7 +508,8 @@ object SessionController {
      *
      * 上一首/下一首在 CarWith 出画时作为 CarLife 硬按键交给 CarWith，由它决定控制哪个
      * 播放器（与原厂 CarLife 车机一致）；CarWith 未在出画或其余按键（播放/暂停/停止/快进）
-     * 走系统媒体键，AudioManager 派发给当前活跃的媒体会话——锁屏时同样生效。
+     * 优先直控当前 MediaSession，兼容只声明 ACTION_PLAY/PLAY_PAUSE 或 actions=0 的播放器；
+     * 无法确定目标会话时再交给 AudioManager。两条路都必须保持锁屏时可用。
      *
      * @param source 日志用来源（通路 + 按键名）
      */

@@ -186,9 +186,6 @@ object HidKeyCalibration {
         return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 
-    fun isVariableBitmapDescriptor(descriptor: ByteArray?): Boolean =
-        descriptor?.let(ConsumerKeys::parseDescriptor)?.let { !it.isArray } == true
-
     /**
      * 判断 HID 描述符是否声明了非 0 Report ID（全局项 `0x85`，出现时报文首字节为 Report ID 前缀）。
      */

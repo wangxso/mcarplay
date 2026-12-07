@@ -43,6 +43,7 @@ object HidCalibrationSession {
     private var monitoring = false
     private var learningAction: CalibratedAction? = null
     private var pendingPress: RawHidFrame? = null
+    private var pendingPressIdentity: String = ""
     private var learningStartMs = 0L
     private var framesAtLearningStart = 0
     private var airplayFrames = 0
@@ -72,6 +73,7 @@ object HidCalibrationSession {
             if (listeners.isEmpty()) {
                 monitoring = false
                 clearLearningLocked()
+                idleByScope.clear()
                 edgesByScope.clear()
                 activeCalibratedScopes.clear()
                 defaultDecoderActiveScopes.clear()
@@ -88,6 +90,7 @@ object HidCalibrationSession {
         synchronized(lock) {
             learningAction = action
             pendingPress = null
+            pendingPressIdentity = ""
             learningStartMs = nowMs
             framesAtLearningStart = airplayFrames + iap2Frames
             lastMatchedActions = emptyList()
@@ -113,6 +116,7 @@ object HidCalibrationSession {
 
     fun clearEdges() {
         synchronized(lock) {
+            idleByScope.clear()
             edgesByScope.clear()
             activeCalibratedScopes.clear()
             defaultDecoderActiveScopes.clear()
@@ -137,10 +141,11 @@ object HidCalibrationSession {
             if (nowMs - press.uptimeMs < PULSE_FINALIZE_MS) return null
 
             val base = idleByScope[press.reportScopeKey()] ?: syntheticIdleBaseline(press)
-            if (HidCalibrationMemory.isPersistableIdentity(receiverIdentity)) {
+            val pressIdentity = pendingPressIdentity.ifBlank { receiverIdentity }
+            if (HidCalibrationMemory.isPersistableIdentity(pressIdentity)) {
                 learned = HidKeyCalibration.inferRule(action, press, base)
                 if (learned != null) {
-                    HidCalibrationMemory.saveRule(context, receiverIdentity, learned!!)
+                    HidCalibrationMemory.saveRule(context, pressIdentity, learned!!)
                     lastMatchedActions = listOf(action)
                 }
             }
@@ -190,8 +195,12 @@ object HidCalibrationSession {
                 if (press == null) {
                     if (!idleFrame) {
                         pendingPress = frame
+                        pendingPressIdentity = receiverIdentity
                     }
-                } else if (press.reportScopeKey() == scope && !frame.bytes.contentEquals(press.bytes)) {
+                } else if (pendingPressIdentity == receiverIdentity &&
+                    press.reportScopeKey() == scope &&
+                    !frame.bytes.contentEquals(press.bytes)
+                ) {
                     // 收到同一（设备源 + 长度 + Report ID）的释放/变化帧，以此作为基线推断精确规则并立即完成学习。
                     idleByScope[scope] = frame.bytes.copyOf()
                     if (HidCalibrationMemory.isPersistableIdentity(receiverIdentity)) {
@@ -209,13 +218,15 @@ object HidCalibrationSession {
                     targets = listeners.toList()
                 }
             } else {
-                val profile = HidCalibrationMemory.load(context, receiverIdentity)
-                val matchedRules =
-                    if (profile.isEmpty || frame.isTouchDevice) {
-                        emptyList()
+                // 触摸帧是 HID 热路径且永远不会命中按键校准规则，不读取持久化缓存。
+                val profile =
+                    if (frame.isTouchDevice) {
+                        HidCalibrationMemory.Profile()
                     } else {
-                        profile.rules.filter { it.matches(frame) }
+                        HidCalibrationMemory.load(context, receiverIdentity)
                     }
+                val matchedRules =
+                    if (profile.isEmpty) emptyList() else profile.rules.filter { it.matches(frame) }
                 val matched = matchedRules.map { it.action }.distinct()
                 if (matched.isNotEmpty()) {
                     activeCalibratedScopes += scope
@@ -351,6 +362,7 @@ object HidCalibrationSession {
     private fun clearLearningLocked() {
         learningAction = null
         pendingPress = null
+        pendingPressIdentity = ""
         learningStartMs = 0L
         framesAtLearningStart = 0
     }

@@ -125,6 +125,24 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 - **用户兜底开关**（默认关，`compat/CompatibilityPrefs`，界面在「车机设置 → 显示」）：「配对失败后尝试明文」在已连上 RTSP 的普通配对失败后恢复明文降级，403 与未连通 RTSP 仍禁止，且不影响断蓝牙重试许可；「音频格式未声明时仍尝试」在清单为空或无可用媒体格式时恢复协议基线与非媒体 PCM 档；「实验：源画面尺寸不符时直接转码」（`compat.transcode-on-geometry-mismatch`）在本轮取得合法 `/info displays[0]` 几何且 CarWith 首个 SPS 尺寸仍与车机流尺寸不符时，不等待 `forceKeyFrame` 风暴即启动手机端转码（手动「通用」预设显式关闭）。三者均为用户按需排查开关，不改变默认策略矩阵。
 - **定点恢复**：用户选择开启声音而旧记忆已禁用音频时，仅复位当前作用域；不清除其他接收端的记录。
 
+### HID 媒体键与自助校准（2026-12-07）
+
+- **G0 公共缺陷**：`input/ConsumerKeys` 的 HID 1.11 Consumer 描述符解析补齐 Report ID、bit offset、signed
+  Logical Minimum、Usage Minimum/Maximum、Push/Pop、嵌套集合和 4 字节扩展 Usage；`input/ConsumerKeysTest` 覆盖
+  Audi Array、Honda bitmap、混合 Report ID、未知设备与前缀缺失负例。对声明 Report ID 却发送无前缀负载的非规范
+  接收端，仅在 Consumer Report ID 唯一时回退，多个 Consumer Report ID 时仍拒绝猜测。`VirtualIap2Link` 按
+  component id 隔离 StartHID/媒体边沿，避免后到的触摸组件覆盖 Consumer 描述符。
+- **G1/G2 通用行为**：媒体键和触摸继续由描述符能力决定；校准只消费本轮 AirPlay/iAP2 原始帧，按接收端身份摘要隔离，
+  没有厂商/型号分支或 G3 例外。学习支持位掩码、字节值和精确报文规则，重复按住按边沿去抖；位图部分命中后剥离已校准
+  bit，再把剩余报文交给默认解析链，避免自定义键吞掉未校准键。
+- **历史检查与证据边界**：实现前核对了 PR #237、本文件 C3G-P18、`ConsumerKeysTest`/`VirtualIap2LinkTest` 既有
+  Array/bitmap 回归，以及 `CARWITH-ENTRY-FINDINGS.md` 中已有的 HID/触摸记录；本次没有新的实车报文或设备版本证据。
+  `MediaControlActionTest` 只验证纯选择函数，不证明任何车机的 MediaSession 路由。2026-12-07 离线门禁为
+  standard 单测 2432 个、remote 过滤单测 114 个，均 0 失败 / 0 跳过；Spotless、Lint 和 standard debug APK
+  构建通过。
+- **待验**：真实方向盘/中控按键的 AirPlay 与 iAP2 上报、0.8 秒脉冲键、Report ID 非规范回退、校准持久化后重连、
+  MediaSession 目标选择。门禁通过不等于车辆兼容，未在 `CARWITH-ENTRY-FINDINGS.md` 登记前不得声明支持。
+
 ### L7 蓝牙默认关闭实验
 
 「车机设置 → 蓝牙连接增强（L7）」中的 8 个开关全部默认关闭。它们不是接收端身份例外，也不改变默认策略矩阵：

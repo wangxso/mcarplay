@@ -247,10 +247,10 @@ internal class EventCommandRouter(
                             }
                         }
                     }
-                } else if (report != null) {
+                } else if (effectiveReport != null) {
                     output.appendLog(
-                        "EVENT: 其他 HID 报告 uuid=$uuid bytes=${report.size}" +
-                            " hex=${report.joinToString(" ") { "%02x".format(it) }}",
+                        "EVENT: 其他 HID 报告 uuid=$uuid bytes=${effectiveReport.size}" +
+                            " hex=${effectiveReport.joinToString(" ") { "%02x".format(it) }}",
                     )
                 }
             }

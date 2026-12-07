@@ -1,6 +1,7 @@
 package com.mcarplay.app.airplay
 
 import android.content.Context
+import android.os.SystemClock
 import com.mcarplay.app.iap2.Iap2ControlStream
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
@@ -54,7 +55,7 @@ class VirtualIap2Link(
     /** MFi 长度记忆的持久化上下文；null = 进程内记忆（单测）。 */
     private val mfiContext: Context? = null,
     /** 时钟（单测可注入）。 */
-    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val nowMillis: () -> Long = { SystemClock.uptimeMillis() },
     /** true 表示控制 iAP 写回调在返回前已同步交给传输层；异步 POST 路径必须保持 false。 */
     private val controlIapOutputIsSynchronous: Boolean = false,
     notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
