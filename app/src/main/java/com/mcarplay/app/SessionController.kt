@@ -593,7 +593,7 @@ object SessionController {
     }
 
     private fun triggerCarVoiceKey(source: String) {
-        val sent = currentCarLifeSession?.sendHardKey(CarLifeProtocol.HARD_KEY_VR_START) == true
+        val sent = projectionControls.sendHardKey(CarLifeProtocol.HARD_KEY_VR_START)
         appendLog("EVENT: 方向盘语音键（$source）→ CarLife VR_START " + if (sent) "已发送" else "未发送")
     }
 

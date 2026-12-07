@@ -29,19 +29,19 @@ internal class CarWithProjectionSource(
 
     init {
         session =
-        CarLifeSession(
-            application = application,
-            onAccessUnit = { unit -> output.get()?.onVideoFrame(unit.toExternalVideoFrame()) },
-            onEnded = { reason -> output.get()?.onEnded(reason) },
-            onAudioEvent = { channel, event -> output.get()?.onAudioEvent(event.toSourceAudioEvent(channel)) },
-            log = log,
-            requestedVideoSize = requestedVideoSize,
-            preferVehicleResolution = preferVehicleResolution,
-            launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
-            onReturnToCar = { output.get()?.onReturnToCar() },
-            enableCarLifeHud = enableCarLifeHud,
-            onHudGuidance = { cue -> onHudGuidance(session, cue) },
-        )
+            CarLifeSession(
+                application = application,
+                onAccessUnit = { unit -> output.get()?.onVideoFrame(unit.toExternalVideoFrame()) },
+                onEnded = { reason -> output.get()?.onEnded(reason) },
+                onAudioEvent = { channel, event -> output.get()?.onAudioEvent(event.toSourceAudioEvent(channel)) },
+                log = log,
+                requestedVideoSize = requestedVideoSize,
+                preferVehicleResolution = preferVehicleResolution,
+                launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
+                onReturnToCar = { output.get()?.onReturnToCar() },
+                enableCarLifeHud = enableCarLifeHud,
+                onHudGuidance = { cue -> onHudGuidance(session, cue) },
+            )
     }
 
     override val displayWidth: Int get() = session.videoWidth

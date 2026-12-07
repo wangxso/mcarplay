@@ -1,6 +1,6 @@
 # 会话编排与通用兼容架构
 
-架构分析基线：`origin/dev` @ `d7fc19d`（2026-12-01），当前正式版 `v0.1.7`。
+架构分析基线：`origin/dev` @ `ef12e3b2`（2026-12-08），当前正式版 `v0.1.7`。
 
 状态：**Active**。Phase 0–3c、4a-1a、4a-1b 与 4a-2a 已合入 `dev`（PR #162 / #167）。
 Phase 4a-2b 已在 `r-track/phase4a2b-media-startup` 实现，待 T1 台架验收和合入。Phase 4b、4c 未开始。
@@ -597,6 +597,9 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 
 S1 在现产品源上先验证内容接入与通用发送链解耦，不改发送策略、状态权威或协议字节：
 
+- Rebase（2026-12-08）：本分支基于 `dev@ef12e3b2`（含 Waves 0–1 与 #233/#234/#235/#242）。
+  冲突解决保留宽屏协商回退、让出屏幕 TEARDOWN、媒体导航与 CarWith HUD 时序；HUD 是 CarWith
+  特定回调，经 `CarWithProjectionSource` 适配器透传，媒体与控制面仍共用统一投影契约。
 - `media/ProjectionSource` 定义源的生命周期绑定、要帧、触控/硬按键与日夜模式控制面；
   `media/ProjectionOutput` 定义视频访问单元、类型明确的 `SourceAudioEvent`（格式/PCM/结束）与结束/返回车机事件。
 - `carlife/CarWithProjectionSource` 把现有 `CarLifeSession` 七口、握手、解析与反控适配到契约；
@@ -628,7 +631,11 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   顺序/适配器形状（claim→初始夜间、armAutoPlay 守卫→发键、currentCarLife 绑定），属于源码
   契约而非运行行为证据；生产 claim 顺序、armAutoPlay 调用点和 currentCarLife 适配器仍未由
   SessionController 级运行测试覆盖。握手、字节序、心跳、媒体时序和接收端策略未改。
-- 回滚边界（按提交，候选为线性历史）：
+- 回滚边界（原始候选线性历史；rebase 后以当前分支为准）：
+  rebase 后当前分支只含 `ef12e3b2` 之后的 PR 提交。完整特性回滚：
+  `git revert --no-commit $(git rev-list --reverse ef12e3b2..<pr_head>)`，然后
+  `git commit -m "Revert #205 projection source chain"`；不要使用 rebase 前 SHA 或分支名。
+  以下原始候选 SHA 仅保留审计信息，当前分支不再包含：
   1. `9ad6aa3`：`ProjectionSource`/`ProjectionOutput`/`SourceAudioEvent` 契约与 CarWith/模拟源接入；
   2. `d2264e3`：生产与模拟源共享 `ProjectionMediaOutput`，引入当前输出/源绑定；
   3. `c4268be`：P1 未发布/恢复窗口音频与返回车机回退、P2 亚秒 PTS 与共享消费引用保留；
@@ -642,7 +649,7 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   10. `4222b6c`：仅回滚范围文档；
   11. 本轮复审提交：E2E VideoConfig/新 IDR/桥 worker/onReturnToCar 守卫与回滚命令文档
      （固定 SHA 见 PR #222 头部与本轮 worker 报告）。
-  固定 SHA 回滚（本 PR 未集成线性候选实测）：将 `<candidate_sha>` 替换为 PR #222 头部 SHA：
+  原始候选固定 SHA 回滚（rebase 前历史，仅作审计）：将 `<candidate_sha>` 替换为旧候选头部 SHA：
   `git revert --no-commit $(git rev-list 21b29b6..<candidate_sha>)`，然后
   `git commit -m "Revert #205 candidate chain"`。**不要**在 rebase/merge 后用
   `21b29b6..HEAD` 或分支名做范围，否则会把 #201/dev 等无关提交一起撤掉；集成后必须改用
@@ -681,18 +688,17 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   取消清理仍待实车复核，控制面迁移也未经实车验证；L3 前不得据此宣称实车支持。
 - PR 审计与授权（2026-12-04）：协调者在本轮任务中明确授权在 #205 旧 YAML `allowed_files`
   之外修改 `SessionController.kt` 与 `AttemptScreenPlanFactory.kt`；这是实际任务授权，不是
-  GitHub 批准。相对 `21b29b6` 的可观察变化：新增投影源契约与共享输出；P1 未发布/恢复窗口
+  GitHub 批准。原始候选相对 `21b29b6` 的可观察变化：新增投影源契约与共享输出；P1 未发布/恢复窗口
   音频与返回车机不再因 `output==null` 丢失；P2 共享消费保留亚秒 PTS 与引用；控制面要帧、
   触控、硬键、日夜（初始改为 claim 后应用）和 Siri 改经当前 `ProjectionSource`；
   `sendMediaStartIfCurrent` 在旧轮竞态下不发送而非误发旧源。握手、字节序、心跳、媒体时序、
   接收端策略与 #197 Remote USB 尾部未改。L3 例外边界：同一候选的首帧、音画同步、触控、
   原车恢复、取消清理仍无真机/台架证据，保持 Draft，不得宣称 Ready 或实车支持。
-- #201 集成：本候选相对 `21b29b6` 的 `SessionController` 差异是控制面源路由；若 #201
-  （`da59bb1`，R4b shadow）先合入，rebase 时保留其 `observeSessionShadow` 观察点，只把旧
-  CarLifeSession 控制调用替换为 `projectionControls`/当前 source，不改握手、字节序、心跳和
-  媒体时序。同一 SHA merge-tree 实测 `SessionController.kt` 自动合并，仅本文档需人工保留双方
-  Phase S1/4b 章节与修订记录；临时合并树定向运行 Phase4b/SessionShadow/SessionTransition/
-  ProjectionContract/ProjectionControlPlane 测试通过。
+- Dev 集成基线（2026-12-08）：`ef12e3b2` 已包含 Waves 0–1、#233 宽屏协商回退、#234 让出屏幕
+  TEARDOWN、#235 媒体导航与 #242 HUD。rebase 保留 `newPhysicalLayoutFallback`、`suspendScreen`、
+  当前 `ProjectionSource` 控制面与 HUD 回调；并修复 #235 Siri 路径遗留的旧
+  `CarLifeSession.sendHardKey` 直连，统一改经 `projectionControls`。不改握手、字节序、心跳和
+  媒体时序。完整 Android 门禁、`ArchitectureRulesTest`、`LogContractTest` 与投影审计通过。
 
 ### Phase 5：拆 `AirPlayClient`（可选）
 
@@ -771,7 +777,7 @@ python3 tools/compare_diagnostics.py 基准报告.txt 候选报告.txt
 
 ## 7. 与发布的关系
 
-- 当前发布基线是 `v0.1.7`，架构分析基线是 `dev` @ `d7fc19d`。Phase 0–3c 与 4a-1a 已合入 `dev`。
+- 当前发布基线是 `v0.1.7`，架构分析基线是 `dev` @ `ef12e3b2`。Phase 0–3c 与 4a-1a 已合入 `dev`。
   PR #167 已同步 `dev` @ `36ee246`，4a-1b 与 4a-2a 已实现，待 T1 台架验收和合入 `dev`。
 - R 轨道每个行为保持 PR 至少过 T1；每个 Phase 结束跑 T2 并更新本文和
   `IMPLEMENTATION_PLAN.md`。不能仅凭 JVM/Remote/Python 通过视为完成。
@@ -871,6 +877,14 @@ CarWith：<版本>    小米 CarLife：<版本>
 `AUDIO_PROFILE_PROBE_MS` 20 秒（2026-10-19，拆链发生在起流后 6.5 秒）、`WIFI_BIND_WAIT_S` 15 秒。
 
 ## 修订记录
+
+**2026-12-08 第四次修订**（Wave 2-C / Issue #205 rebase）：
+
+- 将 PR #222 的 13 笔提交 rebase 到 `dev@ef12e3b2`，合并 #233 宽屏回退、#234 屏幕让出 TEARDOWN、
+  #235 媒体导航与 #242 HUD；HUD 保持 CarWith 特定适配器回调，共享媒体/控制面继续使用
+  `ProjectionSource` 契约。
+- 修复 dev 侧 #235 Siri 仍直达 `CarLifeSession` 的遗漏，统一经当前 source 控制面；
+  `EndToEndVirtualCarPlayTest` 连续 3 次通过，standard 2516 测、remote 114 测与全量 lint/build 通过。
 
 **2026-12-04 第三次修订**（S1 / Issue #205）：
 
