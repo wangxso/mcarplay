@@ -15,6 +15,7 @@
   报告缺少 commit、固件或逐项确认时，在索引中保留为「待验」或「缺项」；旧构建仍只对其精确候选有效。
 - **验证：** 仅文档数据结构、ID/引用和链接审查；独立 Claude 复核按本任务要求执行，完整意见与修复记录
   随 PR 保留。无生产代码、Gradle、Python 或 Node 变更，因此不运行应用门禁。
+
 ## 2026-12-06 奔驰 MB_E-P-4（v0.1.8）：回原车桌面未 `TEARDOWN` 屏幕流且 `changeModes` 事件应答缺体——按 iOS 26.0 策略修复（未实车复测）
 
 - **来源：** 车主诊断报告 `mcarplay-log-20261206-143309-4dd117bc-diagnostics.txt`（报告不入库，主推流轮 `12ba8255`、手动断开对比轮 `be1a4f73`）。应用 `0.1.8` standard/release；手机 Xiaomi 24031PN0DC（HyperOS / Android 17），CarWith `4.0.23-20261016` / CarLife `8.8.5`；接收端 `Mercedes-Benz / MB_E-P-4`（固件 `E354.2_4221`、AirPlay `480.7.4`）。视频（`1624x1278@30`）与音频均正常，但按车机主页键返回车机桌面后无法重进 CarPlay。
@@ -28,6 +29,7 @@
   1. `AirPlayClient`：手动 `MERCEDES_MB_E` 预设开启实验时，事件通道收到 `type == "changeModes"` 先同步执行命令回调更新 `modes`，随后在 `RTSP/1.0 200 OK` 中返回 `{ "status": 0, "params": modesParams() }` bplist；`requestUI`、未开启实验的接收端与其他命令维持空体 `200 OK`。
   2. `StreamPipeline` + `ScreenOwnership` + `AttemptMediaStartup` / `AttemptScreenPlanFactory`：手动 `MERCEDES_MB_E` 预设启用该 iOS 实验，且主屏确实发生让出（`screenNeedsRebuild=true`）、`modesChanged` 已应答后，在控制器锁内摘除 `sender` / `output`（避免 `onEnded` 误触发整轮断开）、停止屏幕发送端并调用 `teardownScreenStream()` 发 `TEARDOWN type=110`，保留控制、事件、音频与 CarWith 会话等待车机发 `requestUI` / 归还主屏后重建；重建路径仍调用 `record()`，但 `AirPlayClient` 对同一会话的 RECORD 去重，不会重发会话级 `RECORD`。其它接收端默认保持原行为，`saic.roewe.490.0` 与 `ScreenReturnStrategy.NO_REBUILD` 始终禁用。
 - **验证边界：** 仅通过本地 JVM 单元测试与 CI 门禁（`AirPlayEventChannelReplyTest`、`ScreenOwnershipTest`、`StreamPipelineScreenTest` 及全套架构契约测试），**尚未在真实 `MB_E-P-4` 车机上复测**「按主页键回桌面 → 再点 CarPlay 重进」的完整链路。
+
 ## 2026-12-05：大众 ID MEB（VW3161 / Volkswagen）32B MFi 首帧导致 iAP2 停 ACK（#230）
 
 - **来源：** [issue #230](https://github.com/wangxso/mcarplay/issues/230) 的脱敏诊断与车主后续实车日志。手机
