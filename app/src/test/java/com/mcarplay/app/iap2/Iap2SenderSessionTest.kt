@@ -137,6 +137,7 @@ class Iap2SenderSessionTest {
         assertEquals(2, endpoint.securityType)
         assertEquals(49152, endpoint.airPlayPort)
         assertEquals("mock-device-id", endpoint.deviceIdentifier)
+        assertEquals(CarPlayDeviceIdentifierSource.IAP2, endpoint.deviceIdentifierSource)
         assertNotNull(endpoint.publicKey)
         assertEquals(listOf("192.168.49.1", "fd00::1"), endpoint.ipAddresses)
         assertEquals("MockCarPlay", endpoint.receiverSignals.name)
@@ -317,6 +318,7 @@ class Iap2SenderSessionTest {
         assertEquals(49152, late.airPlayPort)
         assertEquals(listOf("192.168.49.1", "fd00::1"), late.ipAddresses)
         assertEquals("mock-device-id", late.deviceIdentifier)
+        assertEquals(CarPlayDeviceIdentifierSource.IAP2, late.deviceIdentifierSource)
         assertEquals(phaseOne.receiverSignals, late.receiverSignals)
 
         phoneChannel.close()

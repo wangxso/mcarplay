@@ -131,15 +131,20 @@ OrangeCar 运行在带 OTG 双角色控制器（`dwc3`）的 Linux 单板机（O
   `MILESTONE:*` 及首次 `STAGE:*` 计算 `T_end - T_anchor` 的样本数、最小/最大/跨度、均值与总体标准差 `stddevMs`，按最小标准差排序并给出
   `bestAnchor`（至少 2 个样本时生效）。输出只含文件名 `basename` 与时间线统计量，不引入任何未脱敏字段。
 
-### 4.3 待有自有报告证据后再评估的候选方向
+### 4.3 默认关闭实验与待评估的候选方向
 
-按仓库「先在自有脱敏报告中确认同款现象，再改协议行为」的原则，以下两项暂不动生产代码：
+按仓库「先在自有脱敏报告中确认同款现象，再改默认协议行为」的原则，以下事项只能保持默认关闭实验或
+待评估状态，不能借外部实现观察直接扩大默认适用性：
 
 1. **AirPlay 多候选地址阶梯式竞速（Happy Eyeballs）**
-   - **现状**：[`AirPlayClient.ensureConnected`](../app/src/main/java/com/mcarplay/app/airplay/AirPlayClient.kt#L3087-L3137) 按
-     `EndpointHosts.candidates` 顺序串行连接（配对期每地址超时 `2_000 ms`，常规 `5_000 ms`）。
-   - **触发条件**：若后续某车型的支持报告明确出现「端点同时含 IPv4 与 `fe80::`，IPv4 吞 SYN 每次耗满超时、只有 `fe80::` 连通，
-     且串行等待错过了车机邀请窗口」，再引入 IPv4 先行 250–300 ms 后并发拨 `fe80::` 的有界竞速。
+   - **状态（2026-12-08）**：C2-2 已在 Draft PR #224 实现默认关闭实验并 rebase 到 `dev@ef12e3b2`；
+     `CompatibilityPrefs.ENDPOINT_CANDIDATE_RACE_DEFAULT` 仍为 `false`，关闭时
+     [`AirPlayClient.ensureConnected`](../app/src/main/java/com/mcarplay/app/airplay/AirPlayClient.kt) 保持原单路径顺序。
+   - **适用范围**：只在当前进程 Wi-Fi 绑定有效、链路本地 scope 可核对、期望身份来自 mDNS `deviceid` 且与蓝牙 peer
+     不同时启用；0x4301 参数 3 不授权硬身份排除。预算有界，无胜者完整回退旧候选，回滚为保持开关关闭。
+   - **未验证**：真实多地址车机、IPv4 吞 SYN/仅 `fe80::` 连通、probe 到控制连接的身份 TOCTOU 尚无 L3 实车证据；
+     OrangeCar 的有线观察不作为无线兼容结论。实验边界见
+     [`RECEIVER-COMPATIBILITY.md`](RECEIVER-COMPATIBILITY.md) 的 C2-2 小节。
 2. **非 MIB3 车机的额外 iAP2 订阅应答与问候兼容性核查**
    - **现状**：蓝牙阶段 [`Iap2SenderSession`](../app/src/main/java/com/mcarplay/app/iap2/Iap2SenderSession.kt) 暂存/记录订阅帧而不主动回空态
      （宝马 iD9 蓝牙发 `0xAE00`/`0x5000`/`0x5200`/`0x4157` 仍正常下发 `0x4301`）；虚拟链路 [`VirtualIap2Link`](../app/src/main/java/com/mcarplay/app/airplay/VirtualIap2Link.kt#L681-L715)
