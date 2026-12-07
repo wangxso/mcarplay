@@ -215,6 +215,41 @@ class SessionTransitionMatrixTest {
     }
 
     @Test
+    fun disconnectThenCancelledAttemptEndWithPendingEndpointCannotReplay() {
+        val identity = SessionIdentity(scope = Any(), client = Any(), generation = 21)
+        val disconnect =
+            transition(
+                input(
+                    phase = SessionPhase.STREAMING,
+                    identity = identity,
+                    event = SessionEvent.DisconnectRequested(identity, alreadyStopping = false),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.DISCONNECT_BEGIN_STOP, disconnect.branch)
+        assertEquals(setOf(SessionAction.BEGIN_STOP), disconnect.actions)
+
+        val attemptEnd =
+            transition(
+                input(
+                    phase = disconnect.nextPhase,
+                    identity = identity,
+                    event =
+                        SessionEvent.AttemptEnded(
+                            identity = identity,
+                            outcome = AttemptOutcome.PAIRING_FAILED,
+                            scopeActive = false,
+                            cancelled = true,
+                            recovered = false,
+                            pendingEndpoint = true,
+                        ),
+                ),
+            )
+        assertEquals(SessionTransitionBranch.ATTEMPT_END_CANCELLED, attemptEnd.branch)
+        assertEquals(SessionPhase.STOPPING, attemptEnd.nextPhase)
+        assertEquals(setOf(SessionAction.FINISH_CURRENT_ATTEMPT), attemptEnd.actions)
+    }
+
+    @Test
     fun ctrlInviteDuringDisconnectUsesExistingStopGuardsAndCannotRestart() {
         val identity = SessionIdentity(scope = Any(), client = Any(), generation = 8)
         val result =

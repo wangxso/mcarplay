@@ -470,7 +470,13 @@ class Phase4bShadowSourceContractTest {
         assertTrue(streamingReconnect.contains("clearStreamingInvite(client)"))
         assertTrue(streamingReconnect.indexOf("clearStreamingInvite(client)") < streamingReconnect.indexOf("retireSession()"))
         // 通用退役路径也必须清空，覆盖正常退役、失败、重连和取消。
-        assertTrue(functionBody(controller, "override fun clearEndedScreen()").contains("clearStreamingInvite()"))
+        val clearEndedScreen = functionBody(controller, "override fun clearEndedScreen()")
+        assertTrue(clearEndedScreen.contains("clearStreamingInvite()"))
+        assertTrue(clearEndedScreen.contains("mediaNavigationBridge.detach()"))
+        assertTrue(
+            clearEndedScreen.indexOf("mediaNavigationBridge.detach()") <
+                clearEndedScreen.indexOf("clearStreamingInvite()"),
+        )
         val retireRound = functionBody(controller, "override fun retireRound()")
         assertTrue(retireRound.contains("clearStreamingInvite()"))
         assertTrue(retireRound.indexOf("clearStreamingInvite()") < retireRound.indexOf("retireSession()"))
@@ -479,6 +485,19 @@ class Phase4bShadowSourceContractTest {
         val clear = functionBody(controller, "private fun clearStreamingInvite(")
         assertTrue(clear.contains("streamingInviteClient = null"))
         assertTrue(clear.contains("streamingInviteShadowRound = 0L"))
+    }
+
+    @Test
+    fun shadowInviteCleanupRunsInsideTheCurrentRoundRetirementPath() {
+        val roundRetirement =
+            KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("RoundRetirement.kt").readText()).code
+        val retire = functionBody(roundRetirement, "fun retire(")
+        val clearEndedScreen = retire.indexOf("slots.clearEndedScreen()")
+        val clearRecovery = retire.indexOf("slots.clearRecovery()")
+        assertTrue(clearEndedScreen >= 0)
+        assertTrue(clearRecovery >= 0)
+        assertTrue(clearEndedScreen < clearRecovery)
+        assertTrue(functionBody(controller, "override fun clearEndedScreen()").contains("clearStreamingInvite()"))
     }
 
     @Test
@@ -603,6 +622,11 @@ class Phase4bShadowSourceContractTest {
                     "pairingFailureReplaysMatchingPendingEndpointExactlyOnce",
                     listOf("ATTEMPT_END_REPLAY_PENDING"),
                     listOf("REPLAY_PENDING_ENDPOINT_ONCE"),
+                ),
+                TestContract(
+                    "disconnectThenCancelledAttemptEndWithPendingEndpointCannotReplay",
+                    listOf("DISCONNECT_BEGIN_STOP", "ATTEMPT_END_CANCELLED"),
+                    listOf("BEGIN_STOP", "FINISH_CURRENT_ATTEMPT"),
                 ),
                 TestContract(
                     "ctrlInviteDuringDisconnectUsesExistingStopGuardsAndCannotRestart",
