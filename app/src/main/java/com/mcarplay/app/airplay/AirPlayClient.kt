@@ -3345,17 +3345,22 @@ class AirPlayClient(
                             if (eventCommandCounts.merge(type, 1, Int::plus) == 1) {
                                 log("EVENT: 首次收到车机命令 type=$type 形状=${PlistShape.describe(command.filterKeys { it != "type" })}")
                             }
-                            if (type == "changeModes") {
+                            if (type == "changeModes" && receiverCompatibility().rebuildScreenOnResourceReturn) {
                                 try {
                                     onCommand(command)
                                 } catch (error: Exception) {
                                     log("EVENT: 命令处理异常 - ${error.message}")
                                 } finally {
-                                    respondEventRequest(
-                                        cseq,
-                                        changeModesReplyBody(),
-                                        contentType = "application/x-apple-binary-plist",
-                                    )
+                                    runCatching {
+                                        respondEventRequest(
+                                            cseq,
+                                            changeModesReplyBody(),
+                                            contentType = "application/x-apple-binary-plist",
+                                        )
+                                    }.onFailure { error ->
+                                        log("EVENT: changeModes 应答失败 - ${error.message}")
+                                        runCatching { respondEventRequest(cseq) }
+                                    }
                                 }
                             } else {
                                 respondEventRequest(cseq)

@@ -152,9 +152,10 @@ object ReceiverCompatibility {
         /**
          * iOS 26.0（AirPlaySender / MediaExperience）策略：主屏被车机拿走且 `modesChanged` 已应答后，
          * 挂起并 `TEARDOWN type=110` 屏幕流（保留控制/事件/音频与 CarWith），等归还时再 `SETUP type=110`
-         * 重建主屏流。除 [ScreenReturnStrategy.NO_REBUILD] 外默认开启。
+         * 重建主屏流。当前仅在手动 [VehiclePreset.MERCEDES_MB_E] 预设开启；其它接收端保持默认关闭，
+         * 待实车复测后再评估泛化。
          */
-        val rebuildScreenOnResourceReturn: Boolean = true,
+        val rebuildScreenOnResourceReturn: Boolean = false,
         /**
          * 回屏策略（原帕萨特「回主界面再进」实验）。只由用户在主页「车型适配」**手动**选择大众时经
          * [withScreenReturnPreference] 读取偏好叠加；[VehiclePreset.AUTO] 自动识别到大众也不启用。
@@ -357,7 +358,7 @@ object ReceiverCompatibility {
                     offerHevc = false,
                     repeatScreenModesDeclaration = false,
                     skipScreenHidArming = false,
-                    rebuildScreenOnResourceReturn = true,
+                    rebuildScreenOnResourceReturn = false,
                     iap2InitialMaxOutgoing = Iap2LinkEngine.DEFAULT_MAX_OUTGOING,
                     waitForIap2PeerMarker = false,
                     keepNetworkSessionDuringSetupHandoffOnBluetoothLoss = false,
@@ -671,7 +672,7 @@ object ReceiverCompatibility {
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
             transcodeOnAspectMismatch = !winPlay && !diPlay,
-            rebuildScreenOnResourceReturn = !roewe490,
+            rebuildScreenOnResourceReturn = false,
             screenReturn = if (roewe490) ScreenReturnStrategy.NO_REBUILD else ScreenReturnStrategy.OFF,
         )
     }

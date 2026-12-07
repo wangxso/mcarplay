@@ -242,7 +242,8 @@ class ScreenOwnershipTest {
     @Test
     fun resourceReturnRebuildsMbEScreenWithoutRequestUi() {
         val rig = Rig()
-        rig.runtime.receiverPolicyValue = rig.runtime.receiverPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        rig.runtime.screenReturnPolicyValue =
+            rig.runtime.screenReturnPolicyValue.copy(rebuildScreenOnResourceReturn = true)
         rig.client.needsScreenRebuild = true
         rig.client.ownsScreen = false
         rig.runtime.recoveryValue = {
@@ -287,11 +288,26 @@ class ScreenOwnershipTest {
         noRebuildStrategyOnly.scheduling.runNextControl()
         assertEquals(0, noRebuildStrategyOnly.runtime.suspendCalls)
 
-        val defaultIos = Rig()
-        defaultIos.client.ownsScreen = false
-        defaultIos.ownership.enqueueModesAssert(defaultIos.client, "yield with default iOS policy", requestKeyFrame = false)
-        defaultIos.scheduling.runNextControl()
-        assertEquals(1, defaultIos.runtime.suspendCalls)
+        val enabledPolicy = Rig()
+        enabledPolicy.runtime.screenReturnPolicyValue =
+            enabledPolicy.runtime.screenReturnPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        enabledPolicy.client.ownsScreen = false
+        enabledPolicy.client.needsScreenRebuild = true
+        enabledPolicy.ownership.enqueueModesAssert(enabledPolicy.client, "yield with enabled policy", requestKeyFrame = false)
+        enabledPolicy.scheduling.runNextControl()
+        assertEquals(1, enabledPolicy.runtime.suspendCalls)
+
+        val notRelinquished = Rig()
+        notRelinquished.runtime.screenReturnPolicyValue =
+            notRelinquished.runtime.screenReturnPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        notRelinquished.client.ownsScreen = false
+        notRelinquished.ownership.enqueueModesAssert(
+            notRelinquished.client,
+            "car owned screen from initial modes",
+            requestKeyFrame = false,
+        )
+        notRelinquished.scheduling.runNextControl()
+        assertEquals(0, notRelinquished.runtime.suspendCalls)
 
         val failedAssert = Rig()
         failedAssert.client.ownsScreen = false

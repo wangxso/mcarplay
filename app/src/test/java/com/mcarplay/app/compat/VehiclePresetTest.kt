@@ -124,7 +124,7 @@ class VehiclePresetTest {
         assertFalse(resolve(mbep, VehiclePreset.AUTO).offerHevc)
         assertFalse(resolve(mbep, VehiclePreset.AUTO).repeatScreenModesDeclaration)
         assertFalse(resolve(mbep, VehiclePreset.AUTO).skipScreenHidArming)
-        assertTrue(resolve(mbep, VehiclePreset.AUTO).rebuildScreenOnResourceReturn)
+        assertFalse(resolve(mbep, VehiclePreset.AUTO).rebuildScreenOnResourceReturn)
         // 已知是别家车机：守卫拒绝，只记录 blocked。
         listOf(chery, ReceiverProfile.Signals(manufacturer = "Volkswagen", model = "VW4131")).forEach { other ->
             val policy = resolve(other, VehiclePreset.MERCEDES_MB_E)
@@ -139,7 +139,7 @@ class VehiclePresetTest {
             assertFalse("${other.manufacturer} 默认也不提议未实现的 HEVC", policy.offerHevc)
             assertFalse("${other.manufacturer} 不应重发资源声明", policy.repeatScreenModesDeclaration)
             assertFalse("${other.manufacturer} 不应跳过 HID 武装", policy.skipScreenHidArming)
-            assertTrue("${other.manufacturer} 沿用全局 iOS 退屏重构策略", policy.rebuildScreenOnResourceReturn)
+            assertFalse("${other.manufacturer} 不应启用未泛化的 iOS 退屏重构策略", policy.rebuildScreenOnResourceReturn)
             assertFalse("${other.manufacturer} 不应标记 MBUX 专属重建规则", "manual.mercedes-mb-e.screen-rebuild" in policy.rules)
             assertFalse("${other.manufacturer} 不应套用奔驰 MFi 固定档", "manual.mercedes-mb-e.mfi-32" in policy.rules)
             assertTrue("manual.mercedes-mb-e-blocked" in policy.rules)
@@ -147,6 +147,7 @@ class VehiclePresetTest {
         // 通用预设关闭实验开关与尺寸协商策略。
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).usePanelVideoGeometry)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).preferVehicleResolution)
+        assertFalse(resolve(unknown, VehiclePreset.GENERIC).rebuildScreenOnResourceReturn)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).absoluteSessionUri)
         assertTrue(resolve(unknown, VehiclePreset.GENERIC).offerMainBufferedAudio)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).offerHevc)

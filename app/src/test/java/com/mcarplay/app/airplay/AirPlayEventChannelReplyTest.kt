@@ -1,6 +1,9 @@
 package com.mcarplay.app.airplay
 
+import com.mcarplay.app.compat.VehiclePreset
+import com.mcarplay.app.compat.VehiclePresetRuntime
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.iap2.ReceiverProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,15 +26,25 @@ class AirPlayEventChannelReplyTest {
 
     @Test
     fun changeModesRepliesWithBinaryPlistModesStateAndRequestUiRepliesEmptyPlaintext() {
-        runEventRoundTrip(sessionKey = null)
+        runEventRoundTrip(sessionKey = null, expectChangeModesBody = true)
     }
 
     @Test
     fun changeModesRepliesWithBinaryPlistModesStateAndRequestUiRepliesEmptyEncrypted() {
-        runEventRoundTrip(sessionKey = ByteArray(32) { (it + 3).toByte() })
+        runEventRoundTrip(sessionKey = ByteArray(32) { (it + 3).toByte() }, expectChangeModesBody = true)
     }
 
-    private fun runEventRoundTrip(sessionKey: ByteArray?) {
+    @Test
+    fun changeModesRepliesWithEmptyBodyForNonOptInReceiver() {
+        runEventRoundTrip(sessionKey = null, expectChangeModesBody = false)
+    }
+
+    private fun runEventRoundTrip(
+        sessionKey: ByteArray?,
+        expectChangeModesBody: Boolean,
+    ) {
+        val previousPreset = VehiclePresetRuntime.current
+        VehiclePresetRuntime.current = if (expectChangeModesBody) VehiclePreset.MERCEDES_MB_E else VehiclePreset.AUTO
         val peerCipher =
             sessionKey?.let { secret ->
                 val peerReadKey =
@@ -120,6 +133,12 @@ class AirPlayEventChannelReplyTest {
                         null,
                         null,
                         listOf("127.0.0.1"),
+                        receiverSignals =
+                            if (expectChangeModesBody) {
+                                ReceiverProfile.Signals(manufacturer = "Mercedes-Benz", model = "MB_E-P-4")
+                            } else {
+                                ReceiverProfile.Signals(manufacturer = "Example", model = "Unknown")
+                            },
                     )
                 val client = AirPlayClient(endpoint, log = {})
                 val setup =
@@ -143,17 +162,23 @@ class AirPlayEventChannelReplyTest {
 
                     assertEquals("RTSP/1.0 200 OK", changeModesReply.statusLine)
                     assertEquals("7", changeModesReply.headers["cseq"])
-                    assertEquals("application/x-apple-binary-plist", changeModesReply.headers["content-type"])
-                    assertTrue(changeModesReply.body.isNotEmpty())
-                    val plist = BinaryPlist.parse(changeModesReply.body) as Map<*, *>
-                    assertEquals(0L, plist["status"])
-                    val params = plist["params"] as Map<*, *>
-                    val appStates = params["appStates"] as List<*>
-                    assertEquals(3, appStates.size)
-                    val resources = (params["resources"] as List<*>).filterIsInstance<Map<*, *>>()
-                    val screen = resources.first { it["resourceID"] == ModeArbiter.SCREEN }
-                    assertEquals(ModeArbiter.Entity.ACCESSORY.code, screen["entity"])
-                    assertEquals(ModeArbiter.Entity.ACCESSORY.code, screen["permanentEntity"])
+                    if (expectChangeModesBody) {
+                        assertEquals("application/x-apple-binary-plist", changeModesReply.headers["content-type"])
+                        assertTrue(changeModesReply.body.isNotEmpty())
+                        val plist = BinaryPlist.parse(changeModesReply.body) as Map<*, *>
+                        assertEquals(0L, plist["status"])
+                        val params = plist["params"] as Map<*, *>
+                        val appStates = params["appStates"] as List<*>
+                        assertEquals(3, appStates.size)
+                        val resources = (params["resources"] as List<*>).filterIsInstance<Map<*, *>>()
+                        val screen = resources.first { it["resourceID"] == ModeArbiter.SCREEN }
+                        assertEquals(ModeArbiter.Entity.ACCESSORY.code, screen["entity"])
+                        assertEquals(ModeArbiter.Entity.ACCESSORY.code, screen["permanentEntity"])
+                    } else {
+                        assertEquals("0", changeModesReply.headers["content-length"])
+                        assertNull(changeModesReply.headers["content-type"])
+                        assertEquals(0, changeModesReply.body.size)
+                    }
 
                     assertEquals("RTSP/1.0 200 OK", requestUiReply.statusLine)
                     assertEquals("8", requestUiReply.headers["cseq"])
@@ -167,6 +192,7 @@ class AirPlayEventChannelReplyTest {
             }
         } finally {
             executor.shutdownNow()
+            VehiclePresetRuntime.current = previousPreset
         }
     }
 

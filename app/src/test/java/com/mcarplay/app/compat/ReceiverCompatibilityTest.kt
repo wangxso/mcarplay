@@ -811,22 +811,29 @@ class ReceiverCompatibilityTest {
             assertFalse(other.transcodeFromStart)
             assertFalse(other.rules.contains("saic.roewe.490.0.transcode-from-start"))
             assertEquals(ScreenReturnStrategy.OFF, other.screenReturn)
-            assertTrue(other.rebuildScreenOnResourceReturn)
+            assertFalse(other.rebuildScreenOnResourceReturn)
             assertFalse(other.rules.contains("saic.roewe.490.0.no-screen-rebuild"))
         }
         val generic = ReceiverCompatibility.resolve(roeweInfo, preset = VehiclePreset.GENERIC)
         assertFalse(generic.transcodeFromStart)
         assertEquals(ScreenReturnStrategy.OFF, generic.screenReturn)
-        assertTrue(generic.rebuildScreenOnResourceReturn)
+        assertFalse(generic.rebuildScreenOnResourceReturn)
 
         val vwBase = ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.VOLKSWAGEN)
-        assertTrue(vwBase.rebuildScreenOnResourceReturn)
+        assertFalse(vwBase.rebuildScreenOnResourceReturn)
         val vwNoRebuild =
             ReceiverCompatibility.withScreenReturnPreference(vwBase, VehiclePreset.VOLKSWAGEN) {
                 ScreenReturnStrategy.NO_REBUILD
             }
         assertEquals(ScreenReturnStrategy.NO_REBUILD, vwNoRebuild.screenReturn)
         assertFalse(vwNoRebuild.rebuildScreenOnResourceReturn)
+
+        val mercedes =
+            ReceiverCompatibility.resolve(
+                ReceiverProfile.Signals(manufacturer = "Mercedes-Benz", model = "MB_E-P-4"),
+                preset = VehiclePreset.MERCEDES_MB_E,
+            )
+        assertTrue(mercedes.rebuildScreenOnResourceReturn)
     }
 
     @Test

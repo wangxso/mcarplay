@@ -180,7 +180,11 @@ internal class ScreenOwnership<C : Any>(
                     }
                     RecoveryOutcome.RESTORED -> Unit
                 }
-            } else if (rebuildOnResourceReturn && asserted && !clients.phoneOwnsScreen(client)) {
+            } else if (rebuildOnResourceReturn &&
+                asserted &&
+                clients.screenNeedsRebuild(client) &&
+                !clients.phoneOwnsScreen(client)
+            ) {
                 runtime.suspendScreen()
             }
             if (runtime.connectCancelled ||
