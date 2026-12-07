@@ -124,44 +124,43 @@ class AirPlayLivenessMonitorTest {
     }
 
     @Test
-    fun udpKeepAliveThresholdsAlignWithFiveSecondSendIntervalAndStayAdvisory() {
+    fun udpKeepAliveThresholdsAlignWithTwoSecondSendIntervalAndStayAdvisory() {
         var now = 0L
         val monitor = AirPlayLivenessMonitor(nowMillis = { now })
         monitor.recordTcpConnected()
         monitor.recordRtspFeedbackOk()
         monitor.recordUdpKeepAliveSent()
 
-        // Normal 5 s UDP send cadence must stay HEALTHY past 2_017 ms and up to 6_999 ms
-        now = 2_017L
-        assertEquals(
-            AirPlayLivenessMonitor.State.HEALTHY,
-            monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
-        )
-        now = 5_000L
+        // The 2 s UDP send cadence stays HEALTHY instead of flapping at the 2,017 ms RTSP probe threshold.
+        now = 2_000L
         monitor.recordUdpKeepAliveSent()
-        monitor.recordRtspFeedbackOk()
-        assertEquals(
-            AirPlayLivenessMonitor.State.HEALTHY,
-            monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
-        )
-        now = 11_999L
-        monitor.recordRtspFeedbackOk()
+        now = 4_000L
+        monitor.recordUdpKeepAliveSent()
+        now = 6_000L
+        monitor.recordUdpKeepAliveSent()
         assertEquals(
             AirPlayLivenessMonitor.State.HEALTHY,
             monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
         )
 
-        // The 5 s send cadence gets its next probe 7 s after the last successful local send.
-        now = 12_000L
+        // Four seconds after the last local send, one missed 2 s cycle becomes probe due.
+        now = 9_999L
+        monitor.recordRtspFeedbackOk()
+        assertEquals(
+            AirPlayLivenessMonitor.State.HEALTHY,
+            monitor.snapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+        )
+        now = 10_000L
         monitor.recordRtspFeedbackOk()
         val probeSnap = monitor.snapshot()
+        assertEquals(4_000L, monitor.udpProbeThresholdMs)
         assertEquals(
             AirPlayLivenessMonitor.State.PROBE_DUE,
             probeSnap.channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
         )
         assertEquals(AirPlayLivenessMonitor.State.HEALTHY, probeSnap.overallState)
 
-        now = 14_999L
+        now = 15_999L
         monitor.recordRtspFeedbackOk()
         assertEquals(
             AirPlayLivenessMonitor.State.PROBE_DUE,
@@ -169,10 +168,11 @@ class AirPlayLivenessMonitorTest {
         )
 
         // UDP reaches its 10 s stalled mark while the independent RTSP channel remains healthy.
-        now = 15_000L
+        now = 16_000L
         monitor.recordRtspFeedbackOk()
         val stalledSnap = monitor.snapshot()
         val udpStalled = stalledSnap.channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]
+        assertEquals(10_000L, monitor.udpStalledThresholdMs)
         assertEquals(AirPlayLivenessMonitor.State.STALLED, udpStalled?.state)
         assertEquals(0, udpStalled?.stalledNotificationCount)
         assertEquals(AirPlayLivenessMonitor.State.HEALTHY, stalledSnap.overallState)
