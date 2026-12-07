@@ -9,6 +9,7 @@ import com.mcarplay.app.airplay.DisplaySurfaceReport
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
+import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import java.util.Collections
@@ -130,6 +131,9 @@ internal class AttemptScreenPlanFactory(
             Collections.synchronizedMap(
                 IdentityHashMap<VideoSender, Pair<Network?, CtrlInviteEvidence<Network>?>>(),
             )
+        val rebuildScreenOnReturn =
+            screenPolicy.rebuildScreenOnResourceReturn &&
+                screenPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
         val screenPlan =
             ScreenSenderPlan(
                 host = host,
@@ -142,7 +146,7 @@ internal class AttemptScreenPlanFactory(
                 externalVideoSource = carLifeSource.takeUnless { useDashboard },
                 phoneOwnsScreen = {
                     client.modes.phoneOwnsScreen &&
-                        !(screenPolicy.rebuildScreenOnResourceReturn && client.modes.screenNeedsRebuild)
+                        !(rebuildScreenOnReturn && client.modes.screenNeedsRebuild)
                 },
                 transcodeOnGeometryMismatch =
                     setup.displayFromInfo &&
@@ -193,7 +197,7 @@ internal class AttemptScreenPlanFactory(
                         override fun onEnded(sender: VideoSender) {
                             val (sessionNetwork, inviteBeforeStream) =
                                 senderContext.remove(sender) ?: (null to null)
-                            if (screenPolicy.rebuildScreenOnResourceReturn &&
+                            if (rebuildScreenOnReturn &&
                                 client.modes.screenNeedsRebuild &&
                                 port.isCurrentClient() &&
                                 port.isCurrentVideoSender(sender) &&

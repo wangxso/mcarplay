@@ -3825,6 +3825,8 @@ object SessionController {
                             }
                         }
 
+                    override fun suspendScreen(): Boolean = streamPipeline.suspendScreenOrNull()?.invoke() == true
+
                     override fun reprime() {
                         videoSender?.reprimeOnNextKeyFrame()
                     }
@@ -4718,6 +4720,9 @@ object SessionController {
                                 object : AttemptMediaStartupPort {
                                     override fun isCurrentClient(client: AirPlayClient): Boolean = currentClient === client
 
+                                    override fun screenReturnPolicy(client: AirPlayClient): ReceiverCompatibility.Policy =
+                                        currentScreenReturnPolicy(client)
+
                                     override fun onInitialNightMode(nightMode: Boolean?) {
                                         synchronized(receiverNightModeLock) {
                                             receiverNightMode = nightMode
@@ -5090,6 +5095,8 @@ object SessionController {
                                                 },
                                         )
                                     }
+
+                                    override fun suspendScreen(): Boolean = streamPipeline.suspendScreenOrNull()?.invoke() == true
 
                                     override fun startDashboardVideo(
                                         attempt: Attempt,

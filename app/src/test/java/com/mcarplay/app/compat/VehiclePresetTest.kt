@@ -139,13 +139,15 @@ class VehiclePresetTest {
             assertFalse("${other.manufacturer} 默认也不提议未实现的 HEVC", policy.offerHevc)
             assertFalse("${other.manufacturer} 不应重发资源声明", policy.repeatScreenModesDeclaration)
             assertFalse("${other.manufacturer} 不应跳过 HID 武装", policy.skipScreenHidArming)
-            assertFalse("${other.manufacturer} 不应套用 MBUX 主屏重建", policy.rebuildScreenOnResourceReturn)
+            assertFalse("${other.manufacturer} 不应启用未泛化的 iOS 退屏重构策略", policy.rebuildScreenOnResourceReturn)
+            assertFalse("${other.manufacturer} 不应标记 MBUX 专属重建规则", "manual.mercedes-mb-e.screen-rebuild" in policy.rules)
             assertFalse("${other.manufacturer} 不应套用奔驰 MFi 固定档", "manual.mercedes-mb-e.mfi-32" in policy.rules)
             assertTrue("manual.mercedes-mb-e-blocked" in policy.rules)
         }
         // 通用预设关闭实验开关与尺寸协商策略。
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).usePanelVideoGeometry)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).preferVehicleResolution)
+        assertFalse(resolve(unknown, VehiclePreset.GENERIC).rebuildScreenOnResourceReturn)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).absoluteSessionUri)
         assertTrue(resolve(unknown, VehiclePreset.GENERIC).offerMainBufferedAudio)
         assertFalse(resolve(unknown, VehiclePreset.GENERIC).offerHevc)

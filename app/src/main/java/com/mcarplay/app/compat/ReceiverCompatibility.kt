@@ -149,6 +149,12 @@ object ReceiverCompatibility {
          * `MERCEDES_MB_E` 跳过；其它接收端（奥迪等）继续靠该命令武装触摸。
          */
         val skipScreenHidArming: Boolean = false,
+        /**
+         * iOS 26.0（AirPlaySender / MediaExperience）策略：主屏被车机拿走且 `modesChanged` 已应答后，
+         * 挂起并 `TEARDOWN type=110` 屏幕流（保留控制/事件/音频与 CarWith），等归还时再 `SETUP type=110`
+         * 重建主屏流。当前仅在手动 [VehiclePreset.MERCEDES_MB_E] 预设开启；其它接收端保持默认关闭，
+         * 待实车复测后再评估泛化。
+         */
         val rebuildScreenOnResourceReturn: Boolean = false,
         /**
          * 回屏策略（原帕萨特「回主界面再进」实验）。只由用户在主页「车型适配」**手动**选择大众时经
@@ -473,15 +479,18 @@ object ReceiverCompatibility {
         policy: Policy,
         preset: VehiclePreset,
         readPreference: () -> ScreenReturnStrategy,
-    ): Policy =
-        policy.copy(
-            screenReturn =
-                if (preset == VehiclePreset.VOLKSWAGEN) {
-                    readPreference()
-                } else {
-                    policy.screenReturn
-                },
+    ): Policy {
+        val resolved =
+            if (preset == VehiclePreset.VOLKSWAGEN) {
+                readPreference()
+            } else {
+                policy.screenReturn
+            }
+        return policy.copy(
+            screenReturn = resolved,
+            rebuildScreenOnResourceReturn = policy.rebuildScreenOnResourceReturn && resolved != ScreenReturnStrategy.NO_REBUILD,
         )
+    }
 
     /** 手动奔驰预设的冲突守卫：厂商未知时放行，已知时必须自报 Mercedes-Benz。 */
     private fun manualMercedesAllowed(signals: ReceiverProfile.Signals): Boolean {
@@ -663,6 +672,7 @@ object ReceiverCompatibility {
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
             transcodeOnAspectMismatch = !winPlay && !diPlay,
+            rebuildScreenOnResourceReturn = false,
             screenReturn = if (roewe490) ScreenReturnStrategy.NO_REBUILD else ScreenReturnStrategy.OFF,
         )
     }

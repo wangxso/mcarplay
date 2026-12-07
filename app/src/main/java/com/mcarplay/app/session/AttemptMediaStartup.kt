@@ -6,6 +6,7 @@ import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
+import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.net.EndpointHosts
@@ -13,6 +14,8 @@ import com.mcarplay.app.video.VideoSender
 
 internal interface AttemptMediaStartupPort {
     fun isCurrentClient(client: AirPlayClient): Boolean
+
+    fun screenReturnPolicy(client: AirPlayClient): ReceiverCompatibility.Policy
 
     fun onInitialNightMode(nightMode: Boolean?)
 
@@ -67,6 +70,8 @@ internal interface AttemptMediaStartupPort {
         rebuildOnResourceReturn: Boolean,
         useDashboard: Boolean,
     )
+
+    fun suspendScreen(): Boolean
 
     fun startDashboardVideo(
         attempt: Attempt,
@@ -172,7 +177,10 @@ internal class AttemptMediaStartup {
                 }
             }
         }
-        val screenPolicy = client.receiverCompatibility()
+        val screenPolicy = port.screenReturnPolicy(client)
+        val rebuildScreenOnReturn =
+            screenPolicy.rebuildScreenOnResourceReturn &&
+                screenPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
         // 资源声明（must）：真车对未声明资源的屏幕流 SETUP 直接 400
         client.assertModes(acknowledgeInitialScreenClaim = true)
         if (screenPolicy.repeatScreenModesDeclaration) {
@@ -282,15 +290,28 @@ internal class AttemptMediaStartup {
                 )
             }
         }
-        port.installScreenRecovery(
-            plan = builtPlan.plan,
-            client = client,
-            carLife = { carLife },
-            sessionKey = sessionKey,
-            displayUuid = setup.displayUuid,
-            rebuildOnResourceReturn = screenPolicy.rebuildScreenOnResourceReturn,
-            useDashboard = useDashboard,
-        )
+
+        fun installScreenRecovery() {
+            port.installScreenRecovery(
+                plan = builtPlan.plan,
+                client = client,
+                carLife = { carLife },
+                sessionKey = sessionKey,
+                displayUuid = setup.displayUuid,
+                rebuildOnResourceReturn = rebuildScreenOnReturn,
+                useDashboard = useDashboard,
+            )
+        }
+
+        fun suspendScreenRelinquishedDuringStartup() {
+            if (rebuildScreenOnReturn &&
+                client.modes.screenNeedsRebuild &&
+                !client.modes.phoneOwnsScreen &&
+                port.suspendScreen()
+            ) {
+                port.appendLog("SCREEN: 媒体启动期间主屏已让出——等待归还后重建")
+            }
+        }
 
         val videoW = builtPlan.width
         val videoH = builtPlan.height
@@ -298,6 +319,8 @@ internal class AttemptMediaStartup {
             if (!port.startDashboardVideo(attempt, client, sessionVideoSender, videoW, videoH)) {
                 return false
             }
+            installScreenRecovery()
+            suspendScreenRelinquishedDuringStartup()
         } else {
             port.markCarWithStage()
             if (setup.experimentalPanelGeometry != null) {
@@ -327,7 +350,11 @@ internal class AttemptMediaStartup {
             carLife = createdCarLife
             val claimed = port.claimCarLife(createdCarLife)
             val videoStarted = claimed && sessionVideoSender.start {}
-            if (videoStarted) port.onCarWithVideoStarted(sessionVideoSender, createdCarLife)
+            if (videoStarted) {
+                installScreenRecovery()
+                port.onCarWithVideoStarted(sessionVideoSender, createdCarLife)
+                suspendScreenRelinquishedDuringStartup()
+            }
             val carLifeStarted = videoStarted && port.startCarLife(createdCarLife)
             port.appendLog(
                 "MODE: CarWith ${if (carLifeStarted) "已请求连接，等待真实视频" else "连接请求失败"} " +

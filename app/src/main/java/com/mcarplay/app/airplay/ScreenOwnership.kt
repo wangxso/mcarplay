@@ -137,7 +137,10 @@ internal class ScreenOwnership<C : Any>(
                 return@control
             }
             // 用户点图标时主屏本就归手机：车机停在原车界面却不认这个归属，先报让出、再报拿回
-            val rebuildOnResourceReturn = runtime.receiverPolicy(client).rebuildScreenOnResourceReturn
+            val receiverPolicy = runtime.screenReturnPolicy(client)
+            val rebuildOnResourceReturn =
+                receiverPolicy.rebuildScreenOnResourceReturn &&
+                    receiverPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
             if (request.retakeScreen &&
                 clients.phoneOwnsScreen(client) &&
                 !(rebuildOnResourceReturn && clients.screenNeedsRebuild(client))
@@ -163,9 +166,10 @@ internal class ScreenOwnership<C : Any>(
             ) {
                 return@control
             }
-            val rebuildScreen = if (rebuildOnResourceReturn) clients.screenNeedsRebuild(client) else request.rebuildStream
+            val resourceReturned = rebuildOnResourceReturn && clients.screenNeedsRebuild(client)
+            val rebuildScreen = request.rebuildStream || resourceReturned
             val restoreScreen =
-                (request.requestKeyFrame || (rebuildOnResourceReturn && rebuildScreen)) && asserted && clients.phoneOwnsScreen(client)
+                (request.requestKeyFrame || resourceReturned) && asserted && clients.phoneOwnsScreen(client)
             val recovery = runtime.readRecovery()
             if (restoreScreen && rebuildScreen && recovery != null) {
                 when (recovery()) {
@@ -176,6 +180,12 @@ internal class ScreenOwnership<C : Any>(
                     }
                     RecoveryOutcome.RESTORED -> Unit
                 }
+            } else if (rebuildOnResourceReturn &&
+                asserted &&
+                clients.screenNeedsRebuild(client) &&
+                !clients.phoneOwnsScreen(client)
+            ) {
+                runtime.suspendScreen()
             }
             if (runtime.connectCancelled ||
                 clients.isCancelled(client) ||
@@ -336,7 +346,7 @@ internal interface ScreenOwnershipClient<C : Any> {
  * 编排层的活读端口：每个 getter 都在原读取点活读，构造时不触碰会话、sender、context 或计数。
  *
  * [receiverPolicy] 原样返回客户端兼容策略，供邀请防抖使用，**不读取用户偏好**；
- * [screenReturnPolicy] 才叠加动态回屏偏好，只供原回屏策略读取点使用，两者不可合并。
+ * [screenReturnPolicy] 才叠加动态回屏偏好，供所有回屏策略读取点使用，两者不可合并。
  */
 internal interface ScreenOwnershipRuntime<C : Any> {
     val currentClient: C?
@@ -347,6 +357,8 @@ internal interface ScreenOwnershipRuntime<C : Any> {
     val forceKeyFrameCount: Int
 
     fun readRecovery(): (() -> RecoveryOutcome)?
+
+    fun suspendScreen(): Boolean = false
 
     fun reprime()
 

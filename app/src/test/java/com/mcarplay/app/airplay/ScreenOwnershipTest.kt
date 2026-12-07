@@ -41,6 +41,8 @@ class ScreenOwnershipTest {
         var keyFrameReads: ArrayDeque<Int>? = null
         var recoveryValue: (() -> RecoveryOutcome)? = null
         var recoveryCalls = 0
+        var suspendCalls = 0
+        var suspendResult = true
         var reprimeCount = 0
         var localKeyFrameResult = true
         var localKeyFrameCalls = 0
@@ -68,6 +70,11 @@ class ScreenOwnershipTest {
                     recover()
                 }
             }
+
+        override fun suspendScreen(): Boolean {
+            suspendCalls++
+            return suspendResult
+        }
 
         override fun reprime() {
             reprimeCount++
@@ -235,7 +242,8 @@ class ScreenOwnershipTest {
     @Test
     fun resourceReturnRebuildsMbEScreenWithoutRequestUi() {
         val rig = Rig()
-        rig.runtime.receiverPolicyValue = rig.runtime.receiverPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        rig.runtime.screenReturnPolicyValue =
+            rig.runtime.screenReturnPolicyValue.copy(rebuildScreenOnResourceReturn = true)
         rig.client.needsScreenRebuild = true
         rig.client.ownsScreen = false
         rig.runtime.recoveryValue = {
@@ -246,6 +254,7 @@ class ScreenOwnershipTest {
         rig.ownership.enqueueModesAssert(rig.client, "screen borrowed", requestKeyFrame = false)
         rig.scheduling.runNextControl()
         assertEquals(0, rig.runtime.recoveryCalls)
+        assertEquals(1, rig.runtime.suspendCalls)
 
         rig.client.ownsScreen = true
         rig.ownership.enqueueModesAssert(rig.client, "screen returned", requestKeyFrame = false)
@@ -254,7 +263,58 @@ class ScreenOwnershipTest {
         rig.scheduling.runNextControl()
 
         assertEquals(1, rig.runtime.recoveryCalls)
+        assertEquals(1, rig.runtime.suspendCalls)
         assertEquals(List(3) { false to 1L }, rig.client.assertCalls)
+    }
+
+    @Test
+    fun screenYieldSuspendsOnlyWhenRebuildEnabledAndAssertAccepted() {
+        val noRebuild = Rig()
+        noRebuild.runtime.screenReturnPolicyValue =
+            samplePolicy(ScreenReturnStrategy.NO_REBUILD).copy(rebuildScreenOnResourceReturn = false)
+        noRebuild.client.ownsScreen = false
+        noRebuild.ownership.enqueueModesAssert(noRebuild.client, "yield with no_rebuild", requestKeyFrame = false)
+        noRebuild.scheduling.runNextControl()
+        assertEquals(0, noRebuild.runtime.suspendCalls)
+
+        val noRebuildStrategyOnly = Rig()
+        noRebuildStrategyOnly.runtime.screenReturnPolicyValue = samplePolicy(ScreenReturnStrategy.NO_REBUILD)
+        noRebuildStrategyOnly.client.ownsScreen = false
+        noRebuildStrategyOnly.ownership.enqueueModesAssert(
+            noRebuildStrategyOnly.client,
+            "yield with strategy guard",
+            requestKeyFrame = false,
+        )
+        noRebuildStrategyOnly.scheduling.runNextControl()
+        assertEquals(0, noRebuildStrategyOnly.runtime.suspendCalls)
+
+        val enabledPolicy = Rig()
+        enabledPolicy.runtime.screenReturnPolicyValue =
+            enabledPolicy.runtime.screenReturnPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        enabledPolicy.client.ownsScreen = false
+        enabledPolicy.client.needsScreenRebuild = true
+        enabledPolicy.ownership.enqueueModesAssert(enabledPolicy.client, "yield with enabled policy", requestKeyFrame = false)
+        enabledPolicy.scheduling.runNextControl()
+        assertEquals(1, enabledPolicy.runtime.suspendCalls)
+
+        val notRelinquished = Rig()
+        notRelinquished.runtime.screenReturnPolicyValue =
+            notRelinquished.runtime.screenReturnPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        notRelinquished.client.ownsScreen = false
+        notRelinquished.ownership.enqueueModesAssert(
+            notRelinquished.client,
+            "car owned screen from initial modes",
+            requestKeyFrame = false,
+        )
+        notRelinquished.scheduling.runNextControl()
+        assertEquals(0, notRelinquished.runtime.suspendCalls)
+
+        val failedAssert = Rig()
+        failedAssert.client.ownsScreen = false
+        failedAssert.client.plainResult = false
+        failedAssert.ownership.enqueueModesAssert(failedAssert.client, "assert rejected", requestKeyFrame = false)
+        failedAssert.scheduling.runNextControl()
+        assertEquals(0, failedAssert.runtime.suspendCalls)
     }
 
     @Test
@@ -572,10 +632,11 @@ class ScreenOwnershipTest {
         val switched = Rig()
         switched.ownership.enqueueModesAssert(switched.client, "x", requestKeyFrame = true)
         switched.scheduling.runNextControl()
+        val screenReturnReads = switched.runtime.screenReturnPolicyReads
         switched.runtime.currentClientValue = FakeClient("other")
         switched.scheduling.runBackground("takeback-check")
         assertFalse(switched.logs.any { it.startsWith("SESSION:") })
-        assertEquals(0, switched.runtime.screenReturnPolicyReads)
+        assertEquals(screenReturnReads, switched.runtime.screenReturnPolicyReads)
     }
 
     @Test
@@ -583,10 +644,11 @@ class ScreenOwnershipTest {
         val r = Rig()
         r.ownership.enqueueModesAssert(r.client, "x", requestKeyFrame = true)
         r.scheduling.runNextControl()
+        val screenReturnReads = r.runtime.screenReturnPolicyReads
         r.scheduling.sleepThenThrow = InterruptedException()
         r.scheduling.runBackground("takeback-check")
         assertFalse(r.logs.any { it.startsWith("SESSION:") })
-        assertEquals(0, r.runtime.screenReturnPolicyReads)
+        assertEquals(screenReturnReads, r.runtime.screenReturnPolicyReads)
     }
 
     // ---- 回屏策略动作 ----

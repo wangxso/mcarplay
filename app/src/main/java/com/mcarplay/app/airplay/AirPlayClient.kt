@@ -1172,16 +1172,28 @@ class AirPlayClient(
      * 回出畸形行 "OK 200 OK"；我们再回 → 无限回声，日志雪崩且空耗加密通道。
      * 通道写与 postEventCommand 共用一把锁，避免两线程加密帧交叉。
      */
-    private fun respondEventRequest(cseq: String?) {
+    private fun respondEventRequest(
+        cseq: String?,
+        body: ByteArray = ByteArray(0),
+        contentType: String? = null,
+    ) {
         val socket = eventCommandSocket ?: return
         val cipher = eventCommandCipher
         try {
             synchronized(eventCommandLock) {
                 if (eventCommandSocket !== socket) return
                 val head =
-                    "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n" +
-                        (cseq?.let { "CSeq: $it\r\n" } ?: "") + "\r\n"
-                val plaintext = head.toByteArray(Charsets.US_ASCII)
+                    buildString {
+                        append("RTSP/1.0 200 OK\r\n")
+                        if (contentType != null && body.isNotEmpty()) {
+                            append("Content-Type: ").append(contentType).append("\r\n")
+                        }
+                        append("Content-Length: ").append(body.size).append("\r\n")
+                        cseq?.let { append("CSeq: ").append(it).append("\r\n") }
+                        append("\r\n")
+                    }
+                val headBytes = head.toByteArray(Charsets.US_ASCII)
+                val plaintext = if (body.isEmpty()) headBytes else headBytes + body
                 socket.getOutputStream().apply {
                     write(cipher?.encrypt(plaintext) ?: plaintext)
                     flush()
@@ -1195,29 +1207,42 @@ class AirPlayClient(
     internal val modes = ModeArbiter()
     private val initialScreenClaimAwaitingAck = AtomicBoolean(false)
 
+    private fun modesParams(releaseScreen: Boolean = false): LinkedHashMap<String, Any?> =
+        linkedMapOf(
+            "appStates" to
+                listOf(
+                    linkedMapOf<String, Any?>("appStateID" to 2L, "entity" to 0L),
+                    linkedMapOf<String, Any?>("appStateID" to 3L, "entity" to 0L),
+                    linkedMapOf<String, Any?>("appStateID" to 1L, "entity" to 0L, "speechMode" to -1L),
+                ),
+            "resources" to modes.resourcesPayload(releaseScreen),
+        )
+
+    private fun changeModesReplyBody(): ByteArray =
+        BinaryPlist.encode(
+            linkedMapOf(
+                "status" to 0L,
+                "params" to modesParams(releaseScreen = false),
+            ),
+        )
+
     fun assertModes(
         releaseScreen: Boolean = false,
         expectedEpoch: Long = connectionEpoch,
         acknowledgeInitialScreenClaim: Boolean = false,
     ): Boolean {
-        val resources = modes.resourcesPayload(releaseScreen)
+        val params = modesParams(releaseScreen)
+        val resources = params["resources"] as? List<*>
         val announcesPhoneScreen =
-            resources.firstOrNull { it["resourceID"] == ModeArbiter.SCREEN }?.get("entity") ==
-                ModeArbiter.Entity.CONTROLLER.code
+            resources
+                ?.filterIsInstance<Map<*, *>>()
+                ?.firstOrNull { it["resourceID"] == ModeArbiter.SCREEN }
+                ?.get("entity") == ModeArbiter.Entity.CONTROLLER.code
         val body =
             BinaryPlist.encode(
                 linkedMapOf(
                     "type" to "modesChanged",
-                    "params" to
-                        linkedMapOf(
-                            "appStates" to
-                                listOf(
-                                    linkedMapOf<String, Any?>("appStateID" to 2L, "entity" to 0L),
-                                    linkedMapOf<String, Any?>("appStateID" to 3L, "entity" to 0L),
-                                    linkedMapOf<String, Any?>("appStateID" to 1L, "entity" to 0L, "speechMode" to -1L),
-                                ),
-                            "resources" to resources,
-                        ),
+                    "params" to params,
                 ),
             )
         return try {
@@ -3268,10 +3293,10 @@ class AirPlayClient(
                             val tokens = firstLine.split(" ")
                             val isRequest = tokens.size >= 2 && tokens[1].startsWith("/")
                             if (!isRequest) continue
-                            // 车机请求：立即回 200（echo 请求 CSeq）；/command 走分发，其余节流留痕
+                            // 车机请求：echo 请求 CSeq 回 200 OK；changeModes 在更新仲裁后带 bplist 应答体，其余命令回空体。
                             val cseq = CSEQ_REGEX.find(message.head)?.groupValues?.get(1)
-                            respondEventRequest(cseq)
                             if (!firstLine.contains("/command")) {
+                                respondEventRequest(cseq)
                                 unknownEventRequests++
                                 if (unknownEventRequests <= 10) {
                                     log("EVENT: 未知请求 [$firstLine] body=${message.body.size}B")
@@ -3294,6 +3319,7 @@ class AirPlayClient(
                                 }
                             val command = parsed as? Map<*, *>
                             if (command == null) {
+                                respondEventRequest(cseq)
                                 // 车机每秒都会 POST 一条解不出来的 /command——按「体型指纹」
                                 // 去重，每种体型留一次全文（原因 + 报文头 + 完整 hex），其余只计数。
                                 badEventCommands++
@@ -3319,10 +3345,30 @@ class AirPlayClient(
                             if (eventCommandCounts.merge(type, 1, Int::plus) == 1) {
                                 log("EVENT: 首次收到车机命令 type=$type 形状=${PlistShape.describe(command.filterKeys { it != "type" })}")
                             }
-                            try {
-                                onCommand(command)
-                            } catch (error: Exception) {
-                                log("EVENT: 命令处理异常 - ${error.message}")
+                            if (type == "changeModes" && receiverCompatibility().rebuildScreenOnResourceReturn) {
+                                try {
+                                    onCommand(command)
+                                } catch (error: Exception) {
+                                    log("EVENT: 命令处理异常 - ${error.message}")
+                                } finally {
+                                    runCatching {
+                                        respondEventRequest(
+                                            cseq,
+                                            changeModesReplyBody(),
+                                            contentType = "application/x-apple-binary-plist",
+                                        )
+                                    }.onFailure { error ->
+                                        log("EVENT: changeModes 应答失败 - ${error.message}")
+                                        runCatching { respondEventRequest(cseq) }
+                                    }
+                                }
+                            } else {
+                                respondEventRequest(cseq)
+                                try {
+                                    onCommand(command)
+                                } catch (error: Exception) {
+                                    log("EVENT: 命令处理异常 - ${error.message}")
+                                }
                             }
                         }
                     }

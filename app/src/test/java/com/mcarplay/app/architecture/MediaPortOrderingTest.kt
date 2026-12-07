@@ -31,7 +31,7 @@ class MediaPortOrderingTest {
     @Test
     fun mbuxAlignmentRepeatsModesAndSkipsHidBeforeScreenSetup() {
         val code = SourceTree.scan("session/AttemptMediaStartup.kt").code
-        val anchor = code.indexOf("val screenPolicy = client.receiverCompatibility()")
+        val anchor = code.indexOf("val screenPolicy = port.screenReturnPolicy(client)")
         val screen = code.indexOf("val screen = client.runScreenStream", anchor)
         val firstModes = code.indexOf("client.assertModes(acknowledgeInitialScreenClaim = true)", anchor)
         val secondModes = code.indexOf("client.assertModes()", firstModes + 1)
