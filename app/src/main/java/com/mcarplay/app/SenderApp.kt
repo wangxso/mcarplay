@@ -14,10 +14,10 @@ import com.mcarplay.app.util.DebugFileLog
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 进程级安全网：
- *  1. 进程启动时检测上次是否异常退出（未完成 TEARDOWN），并触发一次性后台恢复；
- *  2. 注册未捕获异常处理器与 `SIGTERM` ShutdownHook：先在有界窗口（~500ms）内向车机发送
- *     `0x4E0D` + `TEARDOWN`，再在 `finally` 中无条件链式回调原默认处理器（绝不吞掉崩溃）。
+ * 进程级安全网：任一线程的未捕获异常只记录并让该线程结束，
+ * 不再走默认处理器杀死整个进程（连接会话横跨多个后台线程，
+ * 一个套接字异常不应毁掉全部链路与前台服务）。
+ * 各线程自身仍应尽量用 try/catch 精确处理；这里是最后防线。
  */
 open class SenderApp : Application() {
     override fun onCreate() {
@@ -36,28 +36,12 @@ open class SenderApp : Application() {
         BtRootEnhancements.restoreAfterCrash(this) { DebugFileLog.append(this, it) }
         // 界面语言：未选过时落到默认中文（不跟随系统语言）
         AppLanguage.applyAtStartup(this)
-        installGracefulCrashHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching { ConnectionDiagnostics.uncaught(thread, throwable) }
+            Log.e(TAG, "未捕获异常（线程 ${thread.name}，已吞掉保进程）", throwable)
+            // 不调用 previous：默认处理器会 killProcess 杀死整个 app
+        }
         installShutdownHook()
-    }
-
-    private fun installGracefulCrashHandler() {
-        if (!crashHandlerInstalled.compareAndSet(false, true)) return
-        val app = applicationContext ?: this
-        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler(
-            GracefulCrashHandler(
-                previousHandler = previousHandler,
-                onUncaught = { thread, throwable ->
-                    ConnectionDiagnostics.uncaught(thread, throwable)
-                    Log.e(TAG, "未捕获异常（线程 ${thread.name}）", throwable)
-                },
-                teardown = {
-                    if (SessionController.hasActiveAirPlaySession()) {
-                        SessionController.boundedGracefulTeardown(app)
-                    }
-                },
-            ),
-        )
     }
 
     private fun installShutdownHook() {
@@ -81,7 +65,6 @@ open class SenderApp : Application() {
 
     companion object {
         private const val TAG = "CarPlaySender"
-        private val crashHandlerInstalled = AtomicBoolean(false)
         private val shutdownHookInstalled = AtomicBoolean(false)
     }
 }
