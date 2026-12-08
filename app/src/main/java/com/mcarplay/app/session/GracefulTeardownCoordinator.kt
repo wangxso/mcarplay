@@ -16,11 +16,13 @@ internal interface GracefulTeardownTarget {
         requestTimeoutMs: Int,
     ): Boolean
 
+    fun clearMarker()
+
     fun closeQuietly()
 }
 
 /**
- * 进程级有界优雅断开协调器（用于 `UncaughtExceptionHandler`、`SIGTERM` ShutdownHook 与 `CarPlayService.onDestroy`）。
+ * 进程级有界优雅断开协调器（用于 ShutdownHook 与 `CarPlayService.onDestroy`）。
  *
  * 设计约束：
  *  - 绝不获取控制器大锁，避免与正在持有控制器锁的线程发生死锁；
@@ -31,7 +33,6 @@ internal class GracefulTeardownCoordinator(
     private val isDisconnecting: () -> Boolean,
     private val currentTarget: () -> GracefulTeardownTarget?,
     private val onBeforeStop: () -> Unit = {},
-    private val onMarkerCleared: () -> Unit = {},
     private val stepPauseMs: Long = DEFAULT_STEP_PAUSE_MS,
     private val requestTimeoutMs: Int = DEFAULT_REQUEST_TIMEOUT_MS,
 ) {
@@ -67,19 +68,18 @@ internal class GracefulTeardownCoordinator(
         }
 
         val timedOut = AtomicBoolean(false)
+        var confirmed = false
         val worker =
             Thread(
                 {
-                    var stopFinished = false
                     try {
                         runCatching { onBeforeStop() }
                         runCatching { target.quiesceOutput() }
-                        runCatching { target.stopOrderly(stepPauseMs, requestTimeoutMs) }
-                        stopFinished = true
-                    } finally {
-                        if (stopFinished && !timedOut.get()) {
-                            runCatching { onMarkerCleared() }
+                        confirmed = runCatching { target.stopOrderly(stepPauseMs, requestTimeoutMs) }.getOrDefault(false)
+                        if (confirmed && !timedOut.get()) {
+                            runCatching { target.clearMarker() }
                         }
+                    } finally {
                         runCatching { target.closeQuietly() }
                         synchronized(lock) {
                             if (inFlightIdentity === targetId) {
@@ -114,7 +114,7 @@ internal class GracefulTeardownCoordinator(
             runCatching { target.closeQuietly() }
             worker.interrupt()
         }
-        return completed
+        return completed && confirmed
     }
 
     private fun awaitQuietly(

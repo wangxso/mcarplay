@@ -1459,7 +1459,7 @@ class AirPlayClient(
                     allowDuringStop = true,
                 )
             log("AIRPLAY: TEARDOWN（$label）[$statusLine]")
-            statusLine.contains("200")
+            statusLine.substringAfter(' ', "").substringBefore(' ') == "200"
         } catch (error: IOException) {
             log("AIRPLAY: TEARDOWN（$label）失败 - ${error.message}")
             false
@@ -3251,11 +3251,14 @@ class AirPlayClient(
         return success
     }
 
-    fun teardownSession(): Boolean {
+    fun teardownSession(onConfirmed: () -> Unit = {}): Boolean {
         if (!sessionSetupAccepted && screenStreamUuid == null) return true
         val screenStopped = teardownScreenStream()
         val sessionStopped = sendTeardown(linkedMapOf(), "会话")
-        if (sessionStopped) sessionSetupAccepted = false
+        if (sessionStopped) {
+            sessionSetupAccepted = false
+            onConfirmed()
+        }
         return screenStopped && sessionStopped
     }
 
@@ -3274,7 +3277,7 @@ class AirPlayClient(
                     allowDuringStop = true,
                 )
             log("AIRPLAY: TEARDOWN（$target）[$status]")
-            status.contains("200")
+            status.substringAfter(' ', "").substringBefore(' ') == "200"
         } catch (error: IOException) {
             log("AIRPLAY: TEARDOWN（$target）失败 - ${error.message}")
             false

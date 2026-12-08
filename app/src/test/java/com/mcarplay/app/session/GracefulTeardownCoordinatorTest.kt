@@ -2,23 +2,38 @@ package com.mcarplay.app.session
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class GracefulTeardownCoordinatorTest {
     private class FakeTarget(
         override var isSessionActive: Boolean = true,
         private val stopDelayMs: Long = 0L,
+        private val stopResult: () -> Boolean = { true },
     ) : GracefulTeardownTarget {
         override val identity: Any get() = this
 
         val quiesceCalls = AtomicInteger(0)
         val stopCalls = AtomicInteger(0)
         val closeCalls = AtomicInteger(0)
+        val markerClears = AtomicInteger(0)
+        val marker =
+            ActiveSessionMarkerStore(
+                object : MarkerBacking {
+                    private var value: String? = null
+
+                    override fun read(): String? = value
+
+                    override fun writeSync(value: String?) {
+                        this.value = value
+                    }
+                },
+            ).apply { markActive(null, "192.0.2.1", 7000, null) }
         val stopStarted = CountDownLatch(1)
         val releaseStop = CountDownLatch(1)
 
@@ -35,7 +50,12 @@ class GracefulTeardownCoordinatorTest {
             if (stopDelayMs > 0L) {
                 releaseStop.await(stopDelayMs, TimeUnit.MILLISECONDS)
             }
-            return true
+            return stopResult()
+        }
+
+        override fun clearMarker() {
+            marker.clear()
+            markerClears.incrementAndGet()
         }
 
         override fun closeQuietly() {
@@ -49,14 +69,12 @@ class GracefulTeardownCoordinatorTest {
     fun runsOrderlyStopOnceAndIsIdempotentAcrossSequentialAndConcurrentCalls() {
         var disconnecting = false
         val target = FakeTarget(stopDelayMs = 150L)
-        val markerCleared = AtomicInteger(0)
         val beforeStop = AtomicInteger(0)
         val coordinator =
             GracefulTeardownCoordinator(
                 isDisconnecting = { disconnecting },
                 currentTarget = { target },
                 onBeforeStop = { beforeStop.incrementAndGet() },
-                onMarkerCleared = { markerCleared.incrementAndGet() },
             )
 
         val secondThreadDone = CountDownLatch(1)
@@ -79,19 +97,18 @@ class GracefulTeardownCoordinatorTest {
         assertEquals(1, beforeStop.get())
         assertEquals(1, target.quiesceCalls.get())
         assertEquals(1, target.stopCalls.get())
-        assertEquals(1, markerCleared.get())
+        assertEquals(1, target.markerClears.get())
+        assertNull(target.marker.consumeIfDirty())
         assertEquals(1, target.closeCalls.get())
     }
 
     @Test
     fun returnsWithinBoundedTimeoutAndClosesHungTarget() {
         val target = FakeTarget(stopDelayMs = 5_000L)
-        val markerCleared = AtomicBoolean(false)
         val coordinator =
             GracefulTeardownCoordinator(
                 isDisconnecting = { false },
                 currentTarget = { target },
-                onMarkerCleared = { markerCleared.set(true) },
             )
 
         val startedNs = System.nanoTime()
@@ -101,7 +118,21 @@ class GracefulTeardownCoordinatorTest {
         assertFalse(completed)
         assertTrue("Expected bounded timeout <= 450ms, got ${elapsedMs}ms", elapsedMs < 450L)
         assertTrue("Hung target must be closed on timeout", target.closeCalls.get() >= 1)
-        assertFalse("Timed out teardown should keep dirty marker for next-boot recovery", markerCleared.get())
+        assertNotNull(target.marker.consumeIfDirty())
+    }
+
+    @Test
+    fun unconfirmedOrFailedTeardownKeepsRecoveryMarkerAndClosesTarget() {
+        val outcomes = listOf({ false }, { throw java.io.IOException("TEARDOWN failed") })
+        for (outcome in outcomes) {
+            val target = FakeTarget(stopResult = outcome)
+            val coordinator = GracefulTeardownCoordinator(isDisconnecting = { false }, currentTarget = { target })
+
+            assertFalse(coordinator.teardown())
+            assertNotNull(target.marker.consumeIfDirty())
+            assertEquals(0, target.markerClears.get())
+            assertEquals(1, target.closeCalls.get())
+        }
     }
 
     @Test

@@ -46,14 +46,13 @@ open class SenderApp : Application() {
 
     private fun installShutdownHook() {
         if (!shutdownHookInstalled.compareAndSet(false, true)) return
-        val app = applicationContext ?: this
         runCatching {
             Runtime.getRuntime().addShutdownHook(
                 Thread(
                     {
                         runCatching {
                             if (SessionController.hasActiveAirPlaySession()) {
-                                SessionController.boundedGracefulTeardown(app)
+                                SessionController.boundedGracefulTeardown()
                             }
                         }
                     },

@@ -1041,7 +1041,6 @@ object SessionController {
             override fun cleanupShellFallback() = cleanupShellFallbackNetwork()
 
             override fun completeOuter(completed: java.util.concurrent.CountDownLatch) {
-                clearActiveSessionMarker(appContext)
                 teardownCoordination.complete(completed) {
                     appendLog("SESSION: 旧会话 TEARDOWN 与蓝牙/WiFi 清理完成")
                 }
@@ -1119,9 +1118,7 @@ object SessionController {
     private val dirtySessionRecoveryRef =
         java.util.concurrent.atomic
             .AtomicReference<DirtySessionRecovery?>(null)
-    private val pendingTeardownContext =
-        java.util.concurrent.atomic
-            .AtomicReference<Context?>(null)
+    private var markerClient: java.lang.ref.WeakReference<AirPlayClient>? = null
 
     private fun markerStore(context: Context? = appContext): ActiveSessionMarkerStore? {
         activeSessionMarkerRef.get()?.let { return it }
@@ -1164,26 +1161,34 @@ object SessionController {
         client: AirPlayClient,
     ) {
         val info = client.activeSessionInfo()
-        markerStore(context)?.markActive(
-            peerBtAddress = peerAddress ?: activePeerAddress,
-            receiverHost = info.host,
-            receiverPort = info.port,
-            pairingId = info.pairingId,
-            receiverPairingId = info.receiverPairingId,
-            receiverPublicKeyBase64 =
-                info.receiverPublicKey?.let {
-                    java.util.Base64
-                        .getEncoder()
-                        .encodeToString(it)
-                },
-            controlEncrypted = info.controlEncrypted,
-            hkpHeader = info.hkpHeader,
-            sessionUri = info.sessionUri,
-        )
+        val store = markerStore(context) ?: return
+        synchronized(activeSessionMarkerLock) {
+            store.markActive(
+                peerBtAddress = peerAddress ?: activePeerAddress,
+                receiverHost = info.host,
+                receiverPort = info.port,
+                pairingId = info.pairingId,
+                receiverPairingId = info.receiverPairingId,
+                receiverPublicKeyBase64 =
+                    info.receiverPublicKey?.let {
+                        java.util.Base64
+                            .getEncoder()
+                            .encodeToString(it)
+                    },
+                controlEncrypted = info.controlEncrypted,
+                hkpHeader = info.hkpHeader,
+                sessionUri = info.sessionUri,
+            )
+            markerClient = java.lang.ref.WeakReference(client)
+        }
     }
 
-    private fun clearActiveSessionMarker(context: Context? = appContext) {
-        markerStore(context)?.clear()
+    private fun clearActiveSessionMarker(client: AirPlayClient) {
+        synchronized(activeSessionMarkerLock) {
+            if (markerClient?.get() !== client) return
+            markerStore()?.clear()
+            markerClient = null
+        }
     }
 
     private val gracefulTeardownCoordinator =
@@ -1207,6 +1212,8 @@ object SessionController {
                             requestTimeoutMs: Int,
                         ): Boolean = client.stopLikeIphone(stepPauseMs, requestTimeoutMs)
 
+                        override fun clearMarker() = clearActiveSessionMarker(client)
+
                         override fun closeQuietly() {
                             client.close()
                         }
@@ -1217,7 +1224,6 @@ object SessionController {
                 connectCancelled = true
                 sessionCancelSignal.cancel()
             },
-            onMarkerCleared = { clearActiveSessionMarker(pendingTeardownContext.get() ?: appContext) },
         )
 
     /** 当前是否仍有活跃且控制通道未关闭的 AirPlay 会话（无锁读取，供崩溃/销毁钩子快速判定）。 */
@@ -1225,21 +1231,10 @@ object SessionController {
 
     /**
      * 有界同步优雅断开（默认 500ms 上限，幂等且不获取控制器锁）：
-     * 供未捕获异常处理器、`SIGTERM` ShutdownHook 与 `CarPlayService.onDestroy` 安全调用。
+     * 供 ShutdownHook 与 `CarPlayService.onDestroy` 调用。
      */
-    fun boundedGracefulTeardown(
-        context: Context? = appContext,
-        timeoutMs: Long = GracefulTeardownCoordinator.DEFAULT_TIMEOUT_MS,
-    ): Boolean {
-        if (context != null) {
-            pendingTeardownContext.set(context.applicationContext ?: context)
-        }
-        return try {
-            gracefulTeardownCoordinator.teardown(timeoutMs)
-        } finally {
-            pendingTeardownContext.set(null)
-        }
-    }
+    fun boundedGracefulTeardown(timeoutMs: Long = GracefulTeardownCoordinator.DEFAULT_TIMEOUT_MS): Boolean =
+        gracefulTeardownCoordinator.teardown(timeoutMs)
 
     /** 供 `CarPlayService.ACTION_GRACEFUL_STOP` 等待在途断开完成（有界阻塞，避免阻塞过久）。 */
     internal fun awaitDisconnect(timeoutMs: Long): Boolean {
@@ -3634,10 +3629,14 @@ object SessionController {
     ) : RetiringClient {
         override val sessionActive: Boolean get() = client.sessionActive
 
-        override fun stopLikeIphone(): Boolean = client.stopLikeIphone()
+        override fun stopLikeIphone(): Boolean {
+            val confirmed = client.stopLikeIphone()
+            if (confirmed) clearActiveSessionMarker(client)
+            return confirmed
+        }
 
         override fun teardownSession() {
-            client.teardownSession()
+            client.teardownSession { clearActiveSessionMarker(client) }
         }
 
         override fun close() {
@@ -5736,7 +5735,9 @@ object SessionController {
                                     videoSender.also { retireSession(closeClient = false, preserveScreenSocket = true) }
                                 }
                             try {
-                                if (!client.controlChannelClosed) client.teardownSession()
+                                if (!client.controlChannelClosed) {
+                                    client.teardownSession { clearActiveSessionMarker(client) }
+                                }
                             } finally {
                                 try {
                                     sender?.stop()
