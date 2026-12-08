@@ -53,7 +53,7 @@ internal class SharedPreferencesMarkerBacking(
 /**
  * 进程级活跃 AirPlay 会话持久化标记。
  *
- * `RECORD` 成功后写入 `active=true`（同步落盘），正常断开 / `TEARDOWN` 时清为 `active=false`。
+ * `RECORD` 成功后写入 `active=true`（同步落盘），整会话 `TEARDOWN` 获得确认后清为 `active=false`。
  * 若上次进程因 `SIGKILL` 或未恢复崩溃直接终止，下次启动通过 [consumeIfDirty] 一次性消费该标记并触发后台兜底清理。
  */
 internal class ActiveSessionMarkerStore(

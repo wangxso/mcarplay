@@ -436,7 +436,7 @@ class CarPlayService : Service() {
         CarLifeDiagnostics.stop()
         if (!SessionController.isDisconnecting() && SessionController.hasActiveAirPlaySession()) {
             fileLog("SVC: onDestroy 时仍有活跃 AirPlay 会话——执行有界优雅断开")
-            SessionController.boundedGracefulTeardown(effectiveContext())
+            SessionController.boundedGracefulTeardown()
         }
         releaseLocks()
         // Android 14+：MediaProjection 与前台的 mediaProjection 类型绑定——

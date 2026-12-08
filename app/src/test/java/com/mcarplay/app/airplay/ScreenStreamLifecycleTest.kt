@@ -39,8 +39,10 @@ class ScreenStreamLifecycleTest {
                 assertNotNull(second)
                 assertNotEquals(first!!.streamConnectionId, second!!.streamConnectionId)
                 assertTrue(client.record())
-                assertTrue(client.teardownSession())
-                assertTrue(client.teardownSession())
+                var confirmations = 0
+                assertTrue(client.teardownSession { confirmations++ })
+                assertTrue(client.teardownSession { confirmations++ })
+                assertEquals(1, confirmations)
             }
         assertEquals(
             listOf(
@@ -71,10 +73,23 @@ class ScreenStreamLifecycleTest {
                 assertTrue(client.record())
                 assertNotNull(client.runScreenStream(null, "display-test"))
                 client.cancelled = true
-                assertFalse(client.teardownSession())
+                var confirmed = false
+                assertFalse(client.teardownSession { confirmed = true })
+                assertTrue(confirmed)
             }
         assertEquals(listOf("RECORD", "SETUP", "TEARDOWN", "TEARDOWN"), requests.map { it.method })
         assertTrue(requests.last().body.isEmpty())
+    }
+
+    @Test
+    fun rejectedSessionTeardownDoesNotConfirm() {
+        exchange(3, sessionTeardownStatus = "500 failure 200") { client ->
+            assertNotNull(client.runSetup())
+            var confirmed = false
+
+            assertFalse(client.teardownSession { confirmed = true })
+            assertFalse(confirmed)
+        }
     }
 
     @Test
@@ -126,6 +141,7 @@ class ScreenStreamLifecycleTest {
     private fun exchange(
         requestCount: Int,
         rejectScreenTeardown: Boolean = false,
+        sessionTeardownStatus: String = "200 OK",
         run: (AirPlayClient) -> Unit,
     ): List<Request> {
         val executor = Executors.newSingleThreadExecutor()
@@ -172,11 +188,17 @@ class ScreenStreamLifecycleTest {
                                             else -> emptyMap<String, Any>()
                                         }
                                     val responseBody = BinaryPlist.encode(response)
-                                    val status = if (rejectScreenTeardown && method == "TEARDOWN" && body.isNotEmpty()) 500 else 200
+                                    val status =
+                                        when {
+                                            method != "TEARDOWN" -> "200 OK"
+                                            body.isEmpty() -> sessionTeardownStatus
+                                            rejectScreenTeardown -> "500 Rejected"
+                                            else -> "200 OK"
+                                        }
                                     peer.getOutputStream().apply {
                                         write(
                                             (
-                                                "RTSP/1.0 $status response\r\nCSeq: ${headers["cseq"]}\r\n" +
+                                                "RTSP/1.0 $status\r\nCSeq: ${headers["cseq"]}\r\n" +
                                                     "Content-Length: ${responseBody.size}\r\n\r\n"
                                             ).toByteArray(),
                                         )
