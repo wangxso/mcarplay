@@ -83,7 +83,6 @@ class Iap2BluetoothServer(
         )
 
     private var diagnosticsEpoch = 0L
-    private var sdpEpoch = 0L
     private val listenerLifecycle = BluetoothListenerLifecycle()
 
     @Volatile
@@ -138,7 +137,11 @@ class Iap2BluetoothServer(
     fun listenerGeneration(): Long = listenerLifecycle.currentGeneration()
 
     /** Must run on a worker thread because the cross-package lease performs loopback socket I/O. */
-    fun start(expectedGeneration: Long? = null): StartResult {
+    fun start(
+        expectedGeneration: Long? = null,
+        confirmedSdpAddress: String? = null,
+        isSdpCancelled: () -> Boolean = { false },
+    ): StartResult {
         if (preemptionInProgress) return StartResult.STALE_START
         val operation = operation@{
             if (listener.isRunning) return@operation StartResult.ALREADY_RUNNING
@@ -152,12 +155,12 @@ class Iap2BluetoothServer(
             }
             if (!listenerLease.isHeld) return@operation StartResult.FAILED
             try {
-                if (listener.start()) {
-                    StartResult.STARTED
-                } else {
-                    listenerLease.close()
-                    StartResult.FAILED
+                listener.start { records ->
+                    bmwSdpSlotPromoter.promoteIfConfirmed(confirmedSdpAddress, targetProvider) {
+                        !isSdpCancelled() && listener.isCurrent(records)
+                    }
                 }
+                StartResult.STARTED
             } catch (error: IOException) {
                 log("BT: 监听失败 - ${BluetoothFailure.describe(error)}")
                 listener.recoveryToken()?.let(::recoverListener) ?: listenerLease.close()
@@ -276,7 +279,6 @@ class Iap2BluetoothServer(
         diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, listening = true)
         diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.CARPLAY, listening = true)
         diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.WIRELESS_IAP, listening = true)
-        bmwSdpSlotPromoter.promoteIfNeeded(++sdpEpoch, targetProvider()?.name) { listener.isCurrent(records) }
         Thread({
             acceptLoop(records, diagnosticEpoch, records.wirelessIap, BluetoothDiagnostics.Service.WIRELESS_IAP)
         }, "wireless-iap-accept").apply {

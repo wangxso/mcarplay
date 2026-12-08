@@ -161,7 +161,7 @@
     <string name="ma_overlay_body">%1$s\n\nUsed to turn the panel off when idle without locking the phone, so car touch keeps working. It does not read or cover other apps; tap the screen to restore.</string>
     <string name="ma_connected_usb_subline">Connected · USB wired · %1$02d:%2$02d · streaming video</string>
     <string name="ma_sdp_confirm_title">Adjust Bluetooth service order</string>
-    <string name="ma_sdp_confirm_body">Some receivers save a limited number of Bluetooth services, which can prevent reconnection. If you confirm, Shizuku will force-stop Xiaomi connectivity, MiLink and Google Play services to change the service order. This can affect connectivity, notifications and other functions. The services may not restart automatically; you may need to open the related apps or restart your phone. Continue?</string>
+    <string name="ma_sdp_confirm_body">Adjust the Bluetooth service order for %1$s to help restore iDrive 8 reconnection. If you confirm, Shizuku will force-stop Xiaomi connectivity, MiLink and Google Play services to change the service order. This can affect connectivity, notifications and other functions. The services may not restart automatically; you may need to open the related apps or restart your phone. Continue?</string>
     <string name="ma_sdp_skip">Connect without adjusting</string>
     <string name="ma_sdp_accept">Adjust services</string>
 </resources>

@@ -11,7 +11,6 @@ import android.content.Context
  * [MERCEDES_MB_E] 是 issue #62（`MB_E-P-4 / 480.7.4`）的**实验开关**：保持 `displays[0]` 车机几何；
  * issue #127 起 `DISABLE_RESOLUTION_OPTION=1` 已是所有接收端在取得合法 displays[0] 几何时的自动策略，
  * 本预设保留显式置位，不代表该车型已验证。
- * 宝马没有可开关的品牌例外（现有 BMW 改动都是按协议事实分派的通用路径），因此不设宝马预设。
  */
 enum class VehiclePreset {
     AUTO,
@@ -34,6 +33,9 @@ enum class VehiclePreset {
      * 预设保留显式置位，并启用 H.264 主屏协商与资源归还后的主屏重建。
      */
     MERCEDES_MB_E,
+
+    /** 允许对选定的 iDrive 8 车机在手动连接时询问是否调整 SDP 槽位。 */
+    BMW_IDRIVE_8,
     ;
 
     companion object {

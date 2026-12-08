@@ -2280,6 +2280,8 @@ object SessionController {
         automaticPeerAddress: String? = null,
         /** 延迟重试最终被取消/超时时通知调用方释放空闲服务；真正启动时不会调用。 */
         onDeferredStartAbandoned: (() -> Unit)? = null,
+        /** 本次手动启动确认调整 SDP 的目标地址。 */
+        confirmedSdpAddress: String? = null,
     ): Boolean {
         if (automatic) {
             if (!AutoConnectPrefs.enabled(context)) {
@@ -2344,6 +2346,7 @@ object SessionController {
                             automatic = automatic,
                             automaticPeerAddress = automaticPeerAddress,
                             onDeferredStartAbandoned = onDeferredStartAbandoned,
+                            confirmedSdpAddress = confirmedSdpAddress,
                         )
                     if (automatic && !started) onDeferredStartAbandoned?.invoke()
                 },
@@ -2512,6 +2515,10 @@ object SessionController {
         // 真车路径：手机主动连车机（SDP …caff 配件服务）
         // 测试台路径：监听手机侧 iPhone UUID，等 DiPlay/xcertplay 回连
         val listenerGeneration = bluetoothServer?.listenerGeneration()
+        val sdpAddress =
+            confirmedSdpAddress?.takeIf {
+                !automatic && !alreadyRunning && ReceiverCompatibility.resolve(ReceiverProfile.Signals()).adjustSdpSlots
+            }
         Bg.run("bt-start") {
             fun cancelled(): Boolean =
                 BluetoothListenerStartPolicy.shouldAbort(
@@ -2520,7 +2527,10 @@ object SessionController {
                 )
 
             if (cancelled()) return@run
-            val listenerStart = bluetoothServer?.start(listenerGeneration)
+            val listenerStart =
+                bluetoothServer?.start(listenerGeneration, sdpAddress) {
+                    connectCancelled || sessionCancelSignal.isCancelled
+                }
             if (cancelled()) {
                 bluetoothServer?.stop()
                 return@run
