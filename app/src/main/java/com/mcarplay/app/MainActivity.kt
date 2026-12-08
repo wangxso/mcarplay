@@ -33,6 +33,7 @@ import com.mcarplay.app.carlife.CarLifeDiagnostics
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.ExternalHuController
 import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverDetection
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.VehiclePreset
@@ -44,6 +45,7 @@ import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.DiagnosticRedactor
 import com.mcarplay.app.diagnostics.DiagnosticText
 import com.mcarplay.app.i18n.AppLanguage
+import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.legal.DisclaimerDialog
 import com.mcarplay.app.legal.DisclaimerPrefs
 import com.mcarplay.app.legal.needsDisclaimerAtLaunch
@@ -294,7 +296,7 @@ class MainActivity : AppCompatActivity() {
                 SessionController.maybeStartAudioNow(applicationContext)
                 // 「启动连接」时选了开启声音、投屏授权在此刻才拿到：接着启动连接
                 if (pendingStartAfterProjection.compareAndSet(true, false)) {
-                    startConnectionNow()
+                    continueConnectionChecks()
                 }
             }
         }
@@ -604,12 +606,12 @@ class MainActivity : AppCompatActivity() {
         SessionController.audioPreferCompat = false
         if (!enabled) {
             log("MODE: 本次连接仅推视频（未开启车机侧声音）")
-            startConnectionNow()
+            continueConnectionChecks()
             return
         }
         if (usesCarWith() || CarPlayService.mediaProjection != null) {
             log("MODE: 已选择开启声音（音频来源已就绪）")
-            startConnectionNow()
+            continueConnectionChecks()
             return
         }
         // 开启声音需要投屏权限（播放捕获的授权来源）：先申请，授权完成后再启动连接
@@ -640,44 +642,6 @@ class MainActivity : AppCompatActivity() {
                 manager.createScreenCaptureIntent()
             }
         projectionLauncher.launch(intent)
-    }
-
-    /**
-     * CarWith 入口在 RECORD 之后、应用多半已在后台时才打开：小米未允许「后台弹出界面」时
-     * 会被静默拒绝（7240 一直 ECONNREFUSED），故连接前先提示授权，用户仍可选择继续。
-     */
-    private fun startConnectionNow() {
-        runOnUiThread {
-            val target = TargetDevicePrefs.get(this)
-            if (target != null &&
-                com.mcarplay.app.bt.BmwSdpSlotPromoter
-                    .isBmwTarget(target.name) &&
-                ShizukuGate.state(this) == ShizukuGate.State.READY
-            ) {
-                DarkMessageDialog.show(
-                    this,
-                    title = getString(R.string.ma_sdp_confirm_title),
-                    message = getString(R.string.ma_sdp_confirm_body),
-                    actions =
-                        listOf(
-                            DarkMessageDialog.Action(getString(R.string.ma_sdp_skip)) {
-                                com.mcarplay.app.bt.BmwSdpSlotPromoter
-                                    .clearConfirmation()
-                                continueConnectionChecks()
-                            },
-                            DarkMessageDialog.Action(getString(R.string.ma_sdp_accept)) {
-                                com.mcarplay.app.bt.BmwSdpSlotPromoter
-                                    .confirm()
-                                continueConnectionChecks()
-                            },
-                        ),
-                )
-            } else {
-                com.mcarplay.app.bt.BmwSdpSlotPromoter
-                    .clearConfirmation()
-                continueConnectionChecks()
-            }
-        }
     }
 
     private fun continueConnectionChecks() {
@@ -809,9 +773,41 @@ class MainActivity : AppCompatActivity() {
                 snack(getString(R.string.ma_detection_not_started))
                 return@runOnUiThread
             }
-            SessionController.startConnection(this)
-            if (detectionTarget != null) showReceiverDetection()
+            if (detectionTarget != null) {
+                SessionController.startConnection(this)
+                showReceiverDetection()
+            } else {
+                startManualConnection()
+            }
         }
+    }
+
+    private fun startManualConnection() {
+        val target = TargetDevicePrefs.get(this)
+        val policy = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        if (target == null ||
+            !policy.adjustSdpSlots ||
+            ShizukuGate.state(this) != ShizukuGate.State.READY ||
+            SessionController.isSessionRunning()
+        ) {
+            SessionController.startConnection(this)
+            return
+        }
+
+        DarkMessageDialog.show(
+            this,
+            title = getString(R.string.ma_sdp_confirm_title),
+            message = getString(R.string.ma_sdp_confirm_body, target.name),
+            actions =
+                listOf(
+                    DarkMessageDialog.Action(getString(R.string.ma_sdp_skip)) {
+                        SessionController.startConnection(this)
+                    },
+                    DarkMessageDialog.Action(getString(R.string.ma_sdp_accept)) {
+                        SessionController.startConnection(this, confirmedSdpAddress = target.address)
+                    },
+                ),
+        )
     }
 
     private fun resumeConnectionChecks() {
@@ -851,6 +847,7 @@ class MainActivity : AppCompatActivity() {
                 VehiclePreset.CLASSIC_MIB3 -> R.string.vehicle_preset_classic_mib3
                 VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW -> R.string.vehicle_preset_trumpchi_gs3_iap2_window
                 VehiclePreset.MERCEDES_MB_E -> R.string.vehicle_preset_mercedes_mb_e
+                VehiclePreset.BMW_IDRIVE_8 -> R.string.vehicle_preset_bmw_idrive_8
             },
         )
 

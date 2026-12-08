@@ -2995,3 +2995,12 @@ Android `connect()` 在 socket 关闭后仍未返回的超时路径由并发单�
   看 `requestUI（手机→车机）ok=true`、`modesChanged` 是否回显归属、`sourceVideoFrames/videoFramesSent`
   是否同步增长、触摸是否到达，以及音频 `6011` 是否仍 `ECONNREFUSED`。SETUP 隧道应答 `streams=null`
   与音频 controlPort 拒绝暂不改代码。
+
+## 2026-12-08 BMW iDrive 8 SDP 回连
+
+[PR #241](https://github.com/wangxso/mcarplay/pull/241) 记录的 2023 款宝马 4 系搭载 iDrive 8.0，车机协议自报
+`MGU-44`。该字符串是这台车的观察值，尚无证据表明它是标准型号名。前 20 个去重 UUID 的缓存上限来自
+iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复车机重启后的回连；其他 iDrive 8 版本与车型仍待验证。
+
+回归模型按公告顺序填满 20 个 UUID 槽位，模拟后台服务重注册后 iAP2 与 CarPlay UUID 进入缓存窗口。
+当前手动预设及单次确认流程尚未实车复测。

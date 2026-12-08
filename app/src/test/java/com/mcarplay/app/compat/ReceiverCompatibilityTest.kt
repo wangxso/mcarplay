@@ -495,10 +495,60 @@ class ReceiverCompatibilityTest {
         assertFalse(ReceiverCompatibility.resolve(idMeb, preset = VehiclePreset.GENERIC).preferLegacyMfi20First)
     }
 
+    @Test
+    fun sdpAdjustmentRequiresTheManualIdrive8Preset() {
+        val reported = ReceiverProfile.Signals(name = "BMW", model = "MGU-44", manufacturer = "BMW Group")
+        val unknown = ReceiverProfile.Signals()
+        val observed =
+            listOf(
+                reported,
+                ReceiverProfile.Signals(name = "BMW 12345"),
+                ReceiverProfile.Signals(model = "MGU21", manufacturer = "BMW Group"),
+                ReceiverProfile.Signals(model = "iDrive 7", manufacturer = "BMW Group"),
+                ReceiverProfile.Signals(model = "VW4131", manufacturer = "Volkswagen"),
+                unknown,
+            )
+        val otherPresets = VehiclePreset.entries - VehiclePreset.BMW_IDRIVE_8
+        observed.forEach { signals ->
+            otherPresets.forEach { preset ->
+                assertFalse(ReceiverCompatibility.resolve(signals, preset = preset).adjustSdpSlots)
+            }
+        }
+        listOf(reported, unknown).forEach { signals ->
+            val auto = ReceiverCompatibility.resolve(signals, preset = VehiclePreset.AUTO)
+            val manual = ReceiverCompatibility.resolve(signals, preset = VehiclePreset.BMW_IDRIVE_8)
+            assertEquals(
+                auto.copy(adjustSdpSlots = true, rules = auto.rules + "manual.bmw-idrive-8.adjust-sdp-slots"),
+                manual,
+            )
+        }
+    }
+
+    @Test
+    fun idrive8SdpPresetKeepsTheObservedAirPlayProfileScoped() {
+        val observed = ReceiverProfile.Signals(model = "MGU-44", manufacturer = "BMW Group")
+        val policy = ReceiverCompatibility.resolve(observed, preset = VehiclePreset.AUTO)
+        assertTrue(policy.claimScreenWhenVideoReady)
+        assertFalse(policy.refreshWifiConfiguration)
+        assertEquals(32, policy.pinnedMfiChallengeLength)
+
+        listOf(
+            observed.copy(model = "MGU21"),
+            observed.copy(model = "iDrive 8"),
+            observed.copy(manufacturer = null),
+        ).forEach { signals ->
+            val manual = ReceiverCompatibility.resolve(signals, preset = VehiclePreset.BMW_IDRIVE_8)
+            assertTrue(manual.adjustSdpSlots)
+            assertFalse(manual.claimScreenWhenVideoReady)
+            assertTrue(manual.refreshWifiConfiguration)
+            assertNull(manual.pinnedMfiChallengeLength)
+        }
+    }
+
     // ---- Phase 2e：回屏策略只由「手动大众 + 保存值 + context 可用」决定 ----
 
     @Test
-    fun screenReturnMatrixCoversAllNinePresetsWithLazyPreferenceRead() {
+    fun screenReturnMatrixCoversAllPresetsWithLazyPreferenceRead() {
         assertEquals(
             "车型预设清单变化必须同步更新回屏资格矩阵",
             setOf(
@@ -511,6 +561,7 @@ class ReceiverCompatibilityTest {
                 VehiclePreset.CLASSIC_MIB3,
                 VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW,
                 VehiclePreset.MERCEDES_MB_E,
+                VehiclePreset.BMW_IDRIVE_8,
             ),
             VehiclePreset.entries.toSet(),
         )

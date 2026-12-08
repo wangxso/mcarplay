@@ -96,6 +96,7 @@
     <string name="vehicle_preset_classic_mib3">Audi classic MIB3</string>
     <string name="vehicle_preset_trumpchi_gs3_iap2_window">GAC Trumpchi GS3 (Bluetooth probe before sync, experimental)</string>
     <string name="vehicle_preset_mercedes_mb_e">Mercedes-Benz MB_E-P / GLC (experimental: vehicle display size, unverified)</string>
+    <string name="vehicle_preset_bmw_idrive_8">BMW iDrive 8 (experimental Bluetooth reconnection)</string>
     <string name="main_internet_car_default_offline">The car hotspot is the default with no verified Internet. Offline maps still work.</string>
     <string name="main_internet_car_default">Android is using the car hotspot for Internet instead of mobile data.</string>
     <string name="main_internet_cellular_offline">Mobile data has no verified Internet yet. Offline maps still work.</string>

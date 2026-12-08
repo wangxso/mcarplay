@@ -199,6 +199,8 @@ object ReceiverCompatibility {
          * 可自行缩放，手动「通用」预设也会关闭。
          */
         val transcodeOnAspectMismatch: Boolean = true,
+        /** 在取得车机协议身份前，由手动车型预设提供调整 SDP 槽位的资格。 */
+        val adjustSdpSlots: Boolean = false,
     )
 
     data class PairingFallback(
@@ -249,6 +251,11 @@ object ReceiverCompatibility {
     ): Policy =
         when (preset) {
             VehiclePreset.AUTO -> policy
+            VehiclePreset.BMW_IDRIVE_8 ->
+                policy.copy(
+                    adjustSdpSlots = true,
+                    rules = policy.rules + "manual.bmw-idrive-8.adjust-sdp-slots",
+                )
             // 通用：关闭所有按车机登记的例外，走协议基线
             VehiclePreset.GENERIC ->
                 policy.copy(
@@ -511,6 +518,7 @@ object ReceiverCompatibility {
             (normalizedManufacturer == "saic" || normalizedManufacturer.startsWith("saicmotor")) &&
                 normalize(signals.model) == "roewe" &&
                 normalize(signals.srcvers) == "490.0"
+        // 单台实车的自报画像，用于该车上的 AirPlay 行为观察。
         val bmwMgu44 = normalizedManufacturer == "bmw group" && normalize(signals.model) == "mgu-44"
         // 大众车机型号自报 VWxxxx（ID7 VW4131、帕萨特 2025 VW4211），厂商字段并不统一（帕萨特报 Toppower）
         val normalizedModel = normalize(signals.model)
