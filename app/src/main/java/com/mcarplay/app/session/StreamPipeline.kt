@@ -22,6 +22,7 @@ import com.mcarplay.app.media.ProjectionSource
 import com.mcarplay.app.media.SourceAudioEvent
 import com.mcarplay.app.video.ExternalVideoFrame
 import com.mcarplay.app.video.ExternalVideoSource
+import com.mcarplay.app.video.MonotonicVideoFrameTimestamp
 import com.mcarplay.app.video.VideoSender
 
 /**
@@ -227,6 +228,7 @@ internal class StreamPipeline(
                 },
                 onPhysicalLayoutTranscodeFailed = restartSource?.let { restart -> { restart(created) } },
             )
+        created.frameTimestampAllocator = plan.frameTimestampAllocator
         // 实验（issue #62，PR #78 评审 P2）：只在 VideoConfig 真正写出后判定，且尺寸变化时重新判定。
         // 观察器按 sender 各取一份，保留「最近上报尺寸」的逐 sender 语义。
         plan.hooks.newVideoConfigObserver()?.let { observer -> created.onVideoConfigSent = observer }
@@ -762,6 +764,8 @@ internal class ScreenSenderPlan(
     val hooks: ScreenSenderHooks,
     val transcodeOnGeometryMismatch: Boolean = false,
     val transcodeOnAspectMismatch: Boolean = false,
+    /** 初始 sender 与同一计划的所有恢复 replacement 共用，保证重建后 PTS 不重置。 */
+    val frameTimestampAllocator: MonotonicVideoFrameTimestamp = MonotonicVideoFrameTimestamp(),
 )
 
 /**

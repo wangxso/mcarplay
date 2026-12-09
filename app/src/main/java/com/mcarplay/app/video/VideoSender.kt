@@ -82,6 +82,9 @@ class VideoSender(
     private val uptimeMs: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val onPhysicalLayoutTranscodeFailed: (() -> Unit)? = null,
 ) {
+    /** 由 [ScreenSenderPlan] 注入；同一轮 recovery 的 replacement sender 共用。 */
+    internal var frameTimestampAllocator = MonotonicVideoFrameTimestamp()
+
     /**
      * 画布尺寸 + 是否转码：两者必须原子地一起读写（评审 P2）。
      * 见 [VideoCanvasState]：源尺寸更新与转码发布经同一把锁，避免「源线程判断未转码 → 转码线程
@@ -1814,7 +1817,7 @@ class VideoSender(
         header[2] = ((bodyLength ushr 16) and 0xFF).toByte()
         header[3] = ((bodyLength ushr 24) and 0xFF).toByte()
         header[4] = opcode.toByte()
-        writeFrameTimestamp(header, TimingServer.ntpNanosNow())
+        writeFrameTimestamp(header, frameTimestampAllocator.nextNanos())
         return header
     }
 

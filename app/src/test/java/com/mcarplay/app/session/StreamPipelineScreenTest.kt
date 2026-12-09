@@ -45,6 +45,23 @@ class StreamPipelineScreenTest {
     }
 
     @Test
+    fun recoveryReplacementSharesMonotonicFrameTimestampSequence() {
+        val senderPlan = plan(hooks)
+        val first = pipeline.newScreenSender(senderPlan, AirPlayClient.ScreenStreamInfo(1L, 9, cipher()))
+        val replacement = pipeline.newScreenSender(senderPlan, AirPlayClient.ScreenStreamInfo(2L, 9, cipher()))
+        try {
+            assertSame(first.frameTimestampAllocator, replacement.frameTimestampAllocator)
+            val beforeRebuild = first.frameTimestampAllocator.nextNanos()
+            val afterRebuild = replacement.frameTimestampAllocator.nextNanos()
+            assertTrue("重建后的 sender 必须继续严格递增 PTS", afterRebuild > beforeRebuild)
+            assertTrue("PTS 至少前进 1 微秒", afterRebuild >= beforeRebuild + 1_000L)
+        } finally {
+            first.stop()
+            replacement.stop()
+        }
+    }
+
+    @Test
     fun abortsBeforeAnySideEffectWhenScopeInactive() {
         val port = FakeRecoveryPort().apply { scopeActive = false }
         val original = prepare(port)

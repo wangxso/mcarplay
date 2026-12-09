@@ -623,6 +623,8 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   输出绑定层，以及 `StreamPipeline` 的 video、audio、return-to-car、onEnded 各事件入口。
   生产视频与 internal `handleAccessUnit` 共用 `deliverVideoFrameIfCurrent`，在输出锁内复核
   `formal`/`output`/`sourceEnded`，避免结束与逐帧回调竞态在时间线结束后继续提交。
+  帧头 `video:main` PTS 由每次 attempt 的 `MonotonicVideoFrameTimestamp` 分配，初始与恢复
+  replacement sender 共用并保证至少前进 1 微秒，避免系统时钟同值/回退造成重复 PTS。
 - 控制面已迁移：`AttemptScreenPlanFactory` 的 `ExternalVideoSource` 要帧与 `SessionController`
   的触控、硬键、夜间初始/变更（含 HARD_KEY_MEDIA_START、Siri/导航键）都经
   `StreamPipeline.currentFormalSource()` 的当前 `ProjectionSource`；停止/重连后 provider 解析
@@ -886,7 +888,8 @@ CarWith：<版本>    小米 CarLife：<版本>
   #235 媒体导航与 #242 HUD；HUD 保持 CarWith 特定适配器回调，共享媒体/控制面继续使用
   `ProjectionSource` 契约。
 - 修复 dev 侧 #235 Siri 仍直达 `CarLifeSession` 的遗漏，统一经当前 source 控制面；
-  `EndToEndVirtualCarPlayTest` 连续 3 次通过，standard 2517 测、remote 114 测与全量 lint/build 通过。
+  帧头 PTS 增加 attempt 级微秒单调分配器；`EndToEndVirtualCarPlayTest` 连续 3 次通过，
+  standard 2519 测、remote 114 测与全量 lint/build 通过。
 
 **2026-12-04 第三次修订**（S1 / Issue #205）：
 
