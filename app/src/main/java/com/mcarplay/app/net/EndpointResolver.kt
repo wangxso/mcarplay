@@ -1,5 +1,6 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.iap2.CarPlayDeviceIdentifierSource
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.WifiCredentialSource
@@ -214,7 +215,13 @@ internal class EndpointResolver(
             txtValue(info, "pk")?.let { result = result.copy(publicKey = it) }
         }
         if (result.deviceIdentifier == null) {
-            txtValue(info, "deviceid")?.let { result = result.copy(deviceIdentifier = it) }
+            txtValue(info, "deviceid")?.let {
+                result =
+                    result.copy(
+                        deviceIdentifier = it,
+                        deviceIdentifierSource = CarPlayDeviceIdentifierSource.MDNS,
+                    )
+            }
         }
         if (result.sourceVersion == null) {
             txtValue(info, "srcvers")?.let { result = result.copy(sourceVersion = it) }
@@ -251,7 +258,13 @@ internal class EndpointResolver(
             txtValue(info, "pk")?.let { result = result.copy(publicKey = it) }
         }
         if (result.deviceIdentifier == null) {
-            txtValue(info, "deviceid")?.let { result = result.copy(deviceIdentifier = it) }
+            txtValue(info, "deviceid")?.let {
+                result =
+                    result.copy(
+                        deviceIdentifier = it,
+                        deviceIdentifierSource = CarPlayDeviceIdentifierSource.MDNS,
+                    )
+            }
         }
         if (result.sourceVersion == null) {
             txtValue(info, "srcvers")?.let { result = result.copy(sourceVersion = it) }
@@ -308,10 +321,17 @@ internal class EndpointResolver(
                 ipAddresses = (late.ipAddresses + fallback.ipAddresses).distinct(),
                 publicKey = late.publicKey ?: fallback.publicKey,
                 deviceIdentifier = late.deviceIdentifier ?: fallback.deviceIdentifier,
+                deviceIdentifierSource =
+                    if (late.deviceIdentifier != null) {
+                        late.deviceIdentifierSource
+                    } else {
+                        fallback.deviceIdentifierSource
+                    },
                 sourceVersion = late.sourceVersion ?: fallback.sourceVersion,
                 advertisedFeatures = late.advertisedFeatures ?: fallback.advertisedFeatures,
                 wifiCredentialSource =
                     if (wifiFromFallback) fallback.wifiCredentialSource else late.wifiCredentialSource,
+                peerAddress = late.peerAddress ?: fallback.peerAddress,
                 receiverSignals =
                     if (late.receiverSignals == ReceiverProfile.Signals()) fallback.receiverSignals else late.receiverSignals,
             )

@@ -32,7 +32,18 @@ internal enum class WifiHandoffAction {
  *
  * `liveSsidMatches = null` 表示系统没有给出可读 SSID（常见于未授予精确定位的手机），
  * 此时只有新鲜邀请或用户确认才能证明当前网络的归属。
+ *
+ * `staleCachedCredentials` 只由 C2-3 身份实验在确认缓存与本轮网络身份冲突时置 true；
+ * 旧调用保持默认 false，行为与原先一致。
  */
+
+/** 本轮目标 binding 与最近成功绑定的车机是否一致；旧调用默认 MATCH。 */
+internal enum class WifiBindingMatch {
+    MATCH,
+    UNKNOWN,
+    DIFFERENT,
+}
+
 internal object WifiHandoffPolicy {
     fun decide(
         source: WifiCredentialSource,
@@ -41,25 +52,45 @@ internal object WifiHandoffPolicy {
         liveWifiPresent: Boolean,
         freshInvite: Boolean,
         cachedCredentials: Boolean,
+        staleCachedCredentials: Boolean = false,
+        bindingMatch: WifiBindingMatch = WifiBindingMatch.MATCH,
     ): WifiHandoffAction {
         if (!targetCurrent) return WifiHandoffAction.IGNORE
         return when (source) {
             WifiCredentialSource.ACCESSORY -> WifiHandoffAction.JOIN_ACCESSORY
-            WifiCredentialSource.CURRENT_NETWORK -> WifiHandoffAction.BIND_CURRENT
+            WifiCredentialSource.CURRENT_NETWORK ->
+                when (bindingMatch) {
+                    WifiBindingMatch.MATCH -> WifiHandoffAction.BIND_CURRENT
+                    WifiBindingMatch.UNKNOWN -> WifiHandoffAction.ASK_CONFIRM_CURRENT
+                    WifiBindingMatch.DIFFERENT -> WifiHandoffAction.ASK_JOIN_KNOWN
+                }
             WifiCredentialSource.KNOWN_SSID ->
                 when {
-                    cachedCredentials -> WifiHandoffAction.JOIN_CACHED
-                    liveSsidMatches == true -> WifiHandoffAction.BIND_KNOWN
+                    cachedCredentials && !staleCachedCredentials && bindingMatch == WifiBindingMatch.MATCH ->
+                        WifiHandoffAction.JOIN_CACHED
+                    liveSsidMatches == true ->
+                        when (bindingMatch) {
+                            WifiBindingMatch.MATCH -> WifiHandoffAction.BIND_KNOWN
+                            WifiBindingMatch.UNKNOWN -> WifiHandoffAction.ASK_CONFIRM_CURRENT
+                            WifiBindingMatch.DIFFERENT -> WifiHandoffAction.ASK_JOIN_KNOWN
+                        }
                     liveSsidMatches == false -> WifiHandoffAction.ASK_JOIN_KNOWN
-                    freshInvite && liveWifiPresent -> WifiHandoffAction.BIND_CURRENT
+                    freshInvite && liveWifiPresent ->
+                        when (bindingMatch) {
+                            WifiBindingMatch.MATCH -> WifiHandoffAction.BIND_CURRENT
+                            WifiBindingMatch.UNKNOWN -> WifiHandoffAction.ASK_CONFIRM_CURRENT
+                            WifiBindingMatch.DIFFERENT -> WifiHandoffAction.ASK_JOIN_KNOWN
+                        }
+                    bindingMatch == WifiBindingMatch.DIFFERENT -> WifiHandoffAction.ASK_JOIN_KNOWN
                     liveWifiPresent -> WifiHandoffAction.ASK_CONFIRM_CURRENT
                     else -> WifiHandoffAction.ASK_JOIN_KNOWN
                 }
             WifiCredentialSource.NONE ->
-                if (freshInvite && liveWifiPresent) {
-                    WifiHandoffAction.BIND_CURRENT
-                } else {
-                    WifiHandoffAction.WAIT
+                when {
+                    bindingMatch == WifiBindingMatch.DIFFERENT -> WifiHandoffAction.WAIT
+                    freshInvite && liveWifiPresent && bindingMatch == WifiBindingMatch.MATCH -> WifiHandoffAction.BIND_CURRENT
+                    bindingMatch == WifiBindingMatch.UNKNOWN && liveWifiPresent -> WifiHandoffAction.ASK_CONFIRM_CURRENT
+                    else -> WifiHandoffAction.WAIT
                 }
         }
     }

@@ -57,6 +57,9 @@ const BARE_NETWORK = /(ssid)\s*[:=：]\s*([^<,;；）（→\r\n]+?)(?=\s+[\p{L}_
 const NAMED_PEER = /(?<![A-Za-z0-9_])(name|服务消失|发现服务|目标设备|车机名称)\s*[:=： ]\s*([^,;；\s]+)/gi;
 const ANGLE_NAME = /「([^」]+)」/g;
 const WIRE_DUMP = /(?:RAW\s+(?:rx|tx)|wireHex|bodyHex|原始体|原始帧|hex\s*=|0x4301.*(?:参数|组参数))/i;
+const NET_ID_LIST = /(?<![A-Za-z0-9_])(netId)\s*[:=：]\s*[0-9]+(?:\s*[,，]\s*[0-9]+)*/gi;
+const ENDPOINT_IDENTITY = /(?:device(?:Identifier)?|publicKey|endpointFingerprint|endpointUuid|endpointId|endpointIdentifier)\s*[:=：]/i;
+const ENDPOINT_UUID = /(?<![A-Za-z0-9_])(uuid|endpointId|endpointIdentifier)\s*[:=：]\s*[^\s,;；）}]+/gi;
 /** Fixed values the app advertises itself (the `_carplay-ctrl` TXT `name=sender`); they identify no one. */
 const APP_CONSTANTS = new Set(['sender']);
 
@@ -108,7 +111,9 @@ export function createRedactor(secrets = [], knownNames = []) {
         return stamp ? `${stamp} [wire payload omitted]` : '[wire payload omitted]';
       }
       line = line.replace(/authorization\s*[:=]\s*(?:Bearer|Basic)\s+[^\s]+/gi, 'Authorization=<redacted>');
-      line = line.replace(/(pass(?:word|phrase)?|psk|secret|token|authorization|privateKey|publicKey|aesKey|sessionKey|writeKey|readKey|seed|deviceId|androidId|serial(?:Number)?|pairingId|pairingIdentifier|identifier|authKey|userId|imei|imsi|cuid|nonce|signature|binding|receiverBinding|bindingId|capabilityDigest|environmentDigest|密码|密钥|配对码)["']?\s*[:=：]\s*(?:"[^"]*"|'[^']*'|[^\s,;；）}]+)/gi, '$1=<redacted>');
+      line = line.replace(NET_ID_LIST, '$1=<redacted>');
+      if (ENDPOINT_IDENTITY.test(line)) line = line.replace(ENDPOINT_UUID, '$1=<redacted>');
+      line = line.replace(/(pass(?:word|phrase)?|psk|secret|token|authorization|privateKey|publicKey|aesKey|sessionKey|writeKey|readKey|seed|deviceId|androidId|serial(?:Number)?|pairingId|pairingIdentifier|identifier|authKey|userId|imei|imsi|cuid|nonce|signature|binding|receiverBinding|bindingId|targetBinding|wifiBinding|networkIdentity|credentialDigest|credentialFingerprint|identityKey|endpointFingerprint|ownedNetwork|netId|device(?:Identifier)?|endpointUuid|receiverUuid|deviceUuid|capabilityDigest|environmentDigest|密码|密钥|配对码)["']?\s*[:=：]\s*(?:"[^"]*"|'[^']*'|[^\s,;；）}]+)/gi, '$1=<redacted>');
       line = line.replace(QUOTED_NETWORK, (_, key, value) => `${key}=${name(value)}`);
       line = line.replace(BARE_NETWORK, (_, key, value) => `${key}=${name(value)}`);
       line = line.replace(NAMED_PEER, (_, key, value) => `${key}=${name(value)}`);
