@@ -11,10 +11,13 @@
   iAP2，两者命中同一 G0 缺陷：保存的标识不符走普通 I/O 重试，始终使用同一条记录。[#230](https://github.com/wangxso/mcarplay/issues/230)
   的静默发生在 iAP2 MFi 挑战阶段，[#62](https://github.com/wangxso/mcarplay/issues/62) 已走到媒体会话；两者不经过这个分支。
   核对了接收端兼容策略、`AirPlayPairingTest` 的签名及传输负例，以及 `PairingRejectionTest` 的 TLV 拒绝分类。
-- **回归与边界：** `SavedPairingRecoveryTest` 用未知接收端和 Volkswagen 标记的 TCP 模拟接收端重放
+- **回归与边界：** `SavedPairingRecoveryTest` 接入 L2 AirPlay RTSP 虚拟台架，用未知接收端和 Volkswagen 标记重放
   `verify M1 → setup M1/M3/M5 → verify M1/M3`。受信公钥签署新标识时最多恢复一次，通过 M4 后才替换记录。
   签名不能由旧公钥验证或重新注册失败时保留旧记录，并给本轮时间线写入配对原因。实车报告没有确认长期公钥是否变化。
   若确认车机确实被重置，可在应用前台按提示只清除这台车机的配对，再重新连接。回环同时覆盖确认后换用新公钥以及取消和端点更替。
+  台架检查重新配对后同一 TCP 上的加密 `SETUP → /info → RECORD`，以及下一次连接直接复用配对。台架记录省略配对报文体。
+  用例随标准版 JVM 门禁运行，也可单独执行
+  `./gradlew :app:testStandardDebugUnitTest --tests 'com.mcarplay.app.replay.SavedPairingRecoveryTest'`。
   待实车复测：先成功配对，再在车机删除手机记录，检查能否走完 `PAIR_SETUP` 和 `PAIR_VERIFY`，并核对音画与触控。
 
 ## 2026-12-07：CarWith HUD 导航收敛到 #235（仅离线，未实车）
