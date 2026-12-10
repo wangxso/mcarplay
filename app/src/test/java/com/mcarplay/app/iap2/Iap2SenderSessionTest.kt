@@ -15,6 +15,7 @@ import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -252,8 +253,10 @@ class Iap2SenderSessionTest {
                 allowInSessionRestart = true,
             )
         val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-keepalive-restart")
-        val generations = CountDownLatch(2)
-        val endpointUpdates = CountDownLatch(1)
+        val generations = CountDownLatch(3)
+        val firstEndpointUpdate = CountDownLatch(1)
+        val secondEndpointUpdate = CountDownLatch(1)
+        val endpointUpdateCount = AtomicInteger()
         val renewedEndpoints = java.util.Collections.synchronizedList(ArrayList<Iap2SenderSession.CarPlayEndpoint>())
         val accessory =
             MockAccessory(
@@ -270,7 +273,11 @@ class Iap2SenderSessionTest {
                 log = { line -> println("PHONE-KEEPALIVE $line") },
                 onEndpointUpdate = {
                     renewedEndpoints += it
-                    endpointUpdates.countDown()
+                    if (endpointUpdateCount.incrementAndGet() == 1) {
+                        firstEndpointUpdate.countDown()
+                    } else {
+                        secondEndpointUpdate.countDown()
+                    }
                 },
             )
         var pump: Thread? = null
@@ -282,9 +289,13 @@ class Iap2SenderSessionTest {
             pump.start()
             accessoryChannel.restartNegotiationForTest()
 
+            assertTrue("第一次恢复必须发布新端点", firstEndpointUpdate.await(10_000L, TimeUnit.MILLISECONDS))
+
+            accessoryChannel.restartNegotiationForTest()
+
             assertTrue("第二代认证未完成", generations.await(10_000L, TimeUnit.MILLISECONDS))
-            assertTrue("重启恢复后必须发布新端点", endpointUpdates.await(10_000L, TimeUnit.MILLISECONDS))
-            assertEquals("MockAP", renewedEndpoints.single().ssid)
+            assertTrue("第二次恢复必须发布新端点", secondEndpointUpdate.await(10_000L, TimeUnit.MILLISECONDS))
+            assertEquals(listOf("MockAP", "MockAP"), renewedEndpoints.map { it.ssid })
         } finally {
             phoneChannel.close()
             accessoryChannel.close()

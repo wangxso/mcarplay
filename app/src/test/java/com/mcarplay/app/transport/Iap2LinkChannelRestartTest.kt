@@ -68,4 +68,26 @@ class Iap2LinkChannelRestartTest {
             accessoryChannel.close()
         }
     }
+
+    @Test
+    fun defaultChannelStillClosesOnNewSynForConsumersWithoutReauthentication() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "wired-like-phone")
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "wired-like-peer")
+        try {
+            assertTrue(phoneChannel.awaitReady(5_000))
+            assertTrue(accessoryChannel.awaitReady(5_000))
+            assertTrue(accessoryChannel.sendControl(byteArrayOf(7, 7, 7)))
+            accessoryChannel.restartNegotiationForTest()
+
+            assertTrue(phoneChannel.awaitTerminated(2_000))
+            assertTrue(
+                "默认通道必须保留 fail-fast，实际 ${phoneChannel.terminationReason}",
+                phoneChannel.terminationReason?.contains("restarted iAP2 negotiation") == true,
+            )
+        } finally {
+            phoneChannel.close()
+            accessoryChannel.close()
+        }
+    }
 }

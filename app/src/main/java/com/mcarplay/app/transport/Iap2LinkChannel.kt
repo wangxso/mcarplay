@@ -115,6 +115,7 @@ class Iap2LinkChannel(
             }
         }
         engine.rebuildOnNewSyn = allowInSessionRestart
+        engine.closeOnNewSyn = !allowInSessionRestart
         Thread({ runReader() }, "$name-reader").apply {
             isDaemon = true
             start()

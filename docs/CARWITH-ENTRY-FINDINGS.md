@@ -24,10 +24,11 @@
   重跑识别/MFi；重启代先短暂观察 `0xAA06` 再发首个 `0xAA00`，证书等待期间若收到 `0xAA06` 仍会重发，并清理
   上一代热点、EA、订阅与解析状态。没有新增车型/品牌分支。
 - **验证：** `Iap2LinkEngineTest` 覆盖新 SYN 不断链、旧事件清除、采纳新表、回显与最终 ACK；
-  `Iap2LinkChannelRestartTest` 覆盖通道保活与重启事件；`Iap2SenderSessionTest` 以 Cadillac/Cinemo 身份在
-  同一内存 RFCOMM 上完成两代识别/MFi、第二次 `0xAA06` 重发和两次 `0x5702`。既有 unknown/Volkswagen
-  正常流程继续作为负例。上述均为 JVM/协议回放证据，不等于该固件已实车通过；需要在列出的精确版本上复测
-  画面、声音、触控和重连后才能升级结论。
+  `Iap2LinkChannelRestartTest` 覆盖通道保活、重启事件、旧控制帧清空和未启用重认证通道的 fail-fast；
+  `Iap2SenderSessionTest` 以 Cadillac/Cinemo 身份在同一内存 RFCOMM 上完成两代识别/MFi、重启代单次
+  `0xAA06 → 0xAA00` 顺序、四次重启上限以及端点交付后连续两次保活重启。既有 unknown/Volkswagen 正常流程
+  继续作为负例。上述均为 JVM/协议回放证据，不等于该固件已实车通过；需要在列出的精确版本上复测画面、
+  声音、触控和重连后才能升级结论。
 
 ## 2026-12-10：奇瑞艾瑞泽 8 G2-L3 实车验收（0a88efaa，人工判定通过）
 

@@ -170,12 +170,18 @@ class Iap2SenderSession(
     private var awaitingMfiCertificate = false
 
     private class SentRequest {
-        @Volatile
-        var sequence: Int? = null
+        private val sequences =
+            java.util.concurrent.ConcurrentHashMap
+                .newKeySet<Int>()
+
+        fun record(sequence: Int) {
+            sequences += sequence
+        }
 
         fun matches(received: Iap2ControlStream.Message): Boolean {
-            val sent = sequence ?: return false
-            return sent == received.firstAcknowledgement && sent == received.lastAcknowledgement
+            val acknowledgement = received.firstAcknowledgement ?: return false
+            if (acknowledgement != received.lastAcknowledgement) return false
+            return acknowledgement in sequences
         }
     }
 
@@ -955,6 +961,7 @@ class Iap2SenderSession(
                         waitForAuthSerialBeforeMfi = true,
                     )
                 onEndpointUpdate?.invoke(renewed)
+                recoveryDeadline = null
                 pumping = true
             } catch (restart: Iap2NegotiationRestarted) {
                 restarts++
@@ -1393,7 +1400,7 @@ class Iap2SenderSession(
             val end = minOf(offset + limit, frame.size)
             val onSent =
                 request?.takeIf { end == frame.size }?.let { sent ->
-                    { sequence: Int -> sent.sequence = sequence }
+                    { sequence: Int -> sent.record(sequence) }
                 }
             if (!channel.sendControl(frame.copyOfRange(offset, end), onSent = onSent)) {
                 throw IOException(sendFailureText(messageId))
@@ -1564,10 +1571,8 @@ class Iap2SenderSession(
      */
     private fun handleAuthSerialWhileAwaitingCertificate(control: Iap2ControlStream.Message): Boolean {
         if (!awaitingMfiCertificate || control.frame.messageId != Iap2MessageIds.MFI_AUTH_SERIAL) return false
-        val retry = mfiCertificateRequest?.let { SentRequest() }
-        mfiCertificateRequest = retry
         log("iap2 rx=0xaa06 auth-serial——重发 0xaa00 证书请求")
-        send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE, request = retry)
+        send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE, request = mfiCertificateRequest)
         return true
     }
 

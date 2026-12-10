@@ -173,6 +173,9 @@ class Iap2LinkEngine(
      */
     var rebuildOnNewSyn: Boolean = false
 
+    /** 不支持上层重认证的通道保持旧行为：数据后收到新代 SYN 时关闭链路。 */
+    var closeOnNewSyn: Boolean = false
+
     /** 诊断：首次采纳对端会话表时回调（打印对端提议的会话表，便于真车排查）。 */
     var onPeerSynchronizationAdopted: ((SynchronizationPayload) -> Unit)? = null
 
@@ -587,7 +590,12 @@ class Iap2LinkEngine(
             // 发起方 SYN，属于「它已应答」的信号（见下方 ACK 分支），再回一条就会形成
             // 双方互回 SYN|ACK 的无限乒乓（单测暴露：两个引擎互相喂帧时协商永不收敛）。
             val isPureSyn = (control and CONTROL_ACKNOWLEDGEMENT) == 0
-            if (sync != null && isPureSyn && state == State.NORMAL && !echoFirst && rebuildOnNewSyn) {
+            if (sync != null &&
+                isPureSyn &&
+                state == State.NORMAL &&
+                !echoFirst &&
+                (rebuildOnNewSyn || closeOnNewSyn)
+            ) {
                 val sameAdoptedSyn =
                     sequence == lastEchoPeerSequence &&
                         sync == lastEchoPeerSync
@@ -613,13 +621,14 @@ class Iap2LinkEngine(
                     // 0x5702 后由车机主动重启 iAP2；RFCOMM 保持连接，车机要求手机
                     // 先回显新 SYN，再在同一 socket 上重跑识别与 MFi。
                     val sessions = sync.sessions.joinToString(",") { "${it.id}/k${it.kind}/v${it.version}" }
-                    restartNegotiation(
-                        sync,
-                        sequence,
-                        nowMillis,
+                    val reason =
                         "peer restarted iAP2 negotiation (seq=$sequence oldSeq=${lastEchoPeerSequence ?: "?"} " +
-                            "sessions=$sessions)",
-                    )
+                            "sessions=$sessions)"
+                    if (closeOnNewSyn) {
+                        die(reason)
+                    } else {
+                        restartNegotiation(sync, sequence, nowMillis, reason)
+                    }
                 }
                 return
             }
