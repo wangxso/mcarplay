@@ -8,6 +8,17 @@ internal class PairingRejectedException(
     val errorCode: Int,
 ) : IOException("$path state=$state TLV error=$errorCode(${PairingErrorCode.of(errorCode).label})")
 
+internal class PairVerifyPeerMismatchException(
+    val identifierChanged: Boolean,
+    val signatureVerified: Boolean,
+) : IOException(
+        if (identifierChanged) "pair-verify: 接收端身份与已保存配对不符" else "pair-verify: 接收端签名校验失败",
+    )
+
+internal class SavedPairingRecoveryException(
+    cause: IOException,
+) : IOException("已保存的配对无法恢复 - ${cause.message}", cause)
+
 internal fun decodePairingResponse(
     path: String,
     expectedState: Int,
@@ -27,7 +38,8 @@ internal class PairingHandshake(
     private val reconnect: () -> Unit,
     private val log: (String) -> Unit,
     private val onSetupForbidden: () -> Unit = {},
-    private val onTrustInvalidated: () -> Unit = {},
+    /** 已保存的配对无法复用时，报告固定原因。恢复成功后由调用方替换记录。 */
+    private val onSavedPairingIssue: (String) -> Unit = {},
     /** pair-setup 完成（M6 通过）；复用已保存信任或 403 后直接 verify 时不调用。 */
     private val onSetupComplete: () -> Unit = {},
 ) {
@@ -40,28 +52,50 @@ internal class PairingHandshake(
         remembered: PairSetupClient.ReceiverIdentity?,
         advertisedKey: ByteArray?,
     ): Result {
-        if (remembered != null) {
-            log("PAIRING: stage=VERIFY reuse=true")
+        if (remembered == null) return register(advertisedKey)
+
+        log("PAIRING: stage=VERIFY reuse=true")
+        val reason =
             try {
                 return Result(verify(remembered.publicKey, remembered.pairingId), remembered)
+            } catch (error: PairVerifyPeerMismatchException) {
+                onSavedPairingIssue(if (error.identifierChanged) "identity_mismatch" else "signature_mismatch")
+                if (!error.signatureVerified) throw SavedPairingRecoveryException(error)
+                "已保存的信任与接收端身份不符"
             } catch (error: PairingRejectedException) {
-                if (error.errorCode != 2) throw error
-                onTrustInvalidated()
-                log("PAIRING: 已保存的信任被明确拒绝——换新连接重新注册一次")
-                reconnect()
+                if (error.code != PairingErrorCode.AUTHENTICATION) throw error
+                onSavedPairingIssue("authentication_rejected")
+                "已保存的信任被明确拒绝"
             }
+        log("PAIRING: $reason——换新连接重新注册一次")
+        try {
+            reconnect()
+            return register(advertisedKey, remembered.publicKey)
+        } catch (error: IOException) {
+            // 恢复只试一次。旧记录保留到同一长期密钥签署的新配对通过 M4。
+            throw SavedPairingRecoveryException(error)
         }
+    }
+
+    private fun register(
+        advertisedKey: ByteArray?,
+        savedKey: ByteArray? = null,
+    ): Result {
         log("PAIRING: stage=SETUP reuse=false")
         val receiver =
             try {
-                PairSetupClient(identity, transport(), log).run().also { onSetupComplete() }
+                PairSetupClient(identity, transport(), log).run()
             } catch (error: IOException) {
-                if (!error.message.orEmpty().contains("403")) throw error
+                if (savedKey != null || !error.message.orEmpty().contains("403")) throw error
                 onSetupForbidden()
                 log("PAIRING: pair-setup 被 403 拒绝——换新连接尝试 pair-verify")
                 reconnect()
                 return Result(verify(advertisedKey, null), null)
             }
+        if (savedKey != null && (receiver == null || receiver.pairingId.isBlank() || !receiver.publicKey.contentEquals(savedKey))) {
+            throw IOException("pair-setup: 接收端未提供由原长期密钥签署的有效身份")
+        }
+        onSetupComplete()
         log("PAIRING: stage=VERIFY reuse=false")
         return Result(verify(receiver?.publicKey ?: advertisedKey, receiver?.pairingId), receiver)
     }

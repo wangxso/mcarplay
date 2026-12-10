@@ -1,5 +1,21 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-10：已保存的 AirPlay 配对标识不符后重复校验（#245）
+
+- **设备与报告：** 2026-11-28 的脱敏报告来自 Xiaomi `2211133C`（Android 17 / SDK 37，HyperOS 版本未报告），
+  CarWith `4.0.23-20261016`、小米 CarLife `8.8.5`，应用 `0.1.6` standard/release。接收端型号与固件未知。
+  `ec51a42f` 入网并建立 AirPlay TCP 后连续 23 次 `pair-verify` 返回 `200 OK` / `159B`，手机报告标识不符；
+  `03553be0` 又出现 18 次后 iAP2 关闭。两份报告都卡在 `PAIRING:HOMEKIT_PAIRING`，未进入音画与触控验收。
+  `e5ff896c` 的热点加入失败发生在 AirPlay 之前。详见 [#245](https://github.com/wangxso/mcarplay/issues/245)。
+- **历史与分类：** [#79](https://github.com/wangxso/mcarplay/issues/79) 的 BMW F34 NBT Evo 报告也先出现标识不符再拆
+  iAP2，两者命中同一 G0 缺陷：保存的标识不符走普通 I/O 重试，始终使用同一条记录。[#230](https://github.com/wangxso/mcarplay/issues/230)
+  的静默发生在 iAP2 MFi 挑战阶段，[#62](https://github.com/wangxso/mcarplay/issues/62) 已走到媒体会话；两者不经过这个分支。
+  核对了接收端兼容策略、`AirPlayPairingTest` 的签名及传输负例，以及 `PairingRejectionTest` 的 TLV 拒绝分类。
+- **回归与边界：** `SavedPairingRecoveryTest` 用未知接收端和 Volkswagen 标记的 TCP 模拟接收端重放
+  `verify M1 → setup M1/M3/M5 → verify M1/M3`。受信公钥签署新标识时最多恢复一次，通过 M4 后才替换记录。
+  签名不能由旧公钥验证或重新注册失败时保留旧记录，并给本轮时间线写入配对原因。实车报告没有确认长期公钥是否变化。
+  待实车复测：先成功配对，再在车机删除手机记录，检查是否在车机拆链前走完 `PAIR_SETUP` 和 `PAIR_VERIFY`，并核对音画与触控。
+
 ## 2026-12-07：CarWith HUD 导航收敛到 #235（仅离线，未实车）
 
 - 将 #227 的 CarLife 模块查询/能力确认/订阅和 `CarLifeHudSource` 适配到 #235 的 `MediaNavigationBridge` 第三路输入，统一经 `RouteGuidanceSession`/`RouteGuidanceCodec` 下发。删除重复的 `RouteGuidancePublisher` 路径；默认构建保持 `mcarplay.carWithRouteGuidance=false`，关闭时不查询、不订阅、不推送。

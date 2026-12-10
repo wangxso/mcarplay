@@ -4166,6 +4166,7 @@ object SessionController {
         ).also { created ->
             created.onControlChannelClosed = { retryBufferedInvite(created) }
             created.onMilestone = onMilestone
+            created.onSavedPairingIssue = { detail -> ConnectionDiagnostics.timeline.note(attempt.diagnosticAttempt, detail) }
             // 车机媒体键（iAP2 0x6802 通路）：方向盘/面板的上一曲、下一曲。
             // 放在这里而不是调用点，保证重连重建 client 时也挂得上。
             created.onMediaKey = { keyCode -> routeCarMediaKey(keyCode, "iAP2 0x6802") }

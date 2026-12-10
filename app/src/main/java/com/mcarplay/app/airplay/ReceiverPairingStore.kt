@@ -44,18 +44,6 @@ internal class ReceiverPairingStore(
             ?.apply()
     }
 
-    fun remove(
-        endpoint: Iap2SenderSession.CarPlayEndpoint,
-        controllerId: String,
-    ) {
-        val key = key(endpoint, controllerId) ?: return
-        context
-            ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            ?.edit()
-            ?.remove(key)
-            ?.apply()
-    }
-
     companion object {
         private const val PREFS = "airplay_receiver_pairings"
 

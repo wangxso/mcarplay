@@ -147,13 +147,13 @@ class AirPlayPairingTest {
         val receiver = MockReceiver()
         val requests = ArrayList<String>()
         var reconnects = 0
-        var invalidations = 0
+        val issues = mutableListOf<String>()
         val transport =
             TlvTransport { path, body ->
                 requests.add(path)
                 receiver.handle(path, body)
             }
-        val handshake = PairingHandshake(newIdentity(), { transport }, { reconnects++ }, {}, onTrustInvalidated = { invalidations++ })
+        val handshake = PairingHandshake(newIdentity(), { transport }, { reconnects++ }, {}, onSavedPairingIssue = { issues += it })
         val remembered = PairSetupClient.ReceiverIdentity(receiver.pairingId, receiver.staticKey.publicKey)
         val result = handshake.run(remembered, null)
         assertEquals(
@@ -169,7 +169,7 @@ class AirPlayPairingTest {
             requests,
         )
         assertEquals(1, reconnects)
-        assertEquals(1, invalidations)
+        assertEquals(listOf("authentication_rejected"), issues)
         assertArrayEquals(receiver.lastReadKey, result.keys.phoneWriteKey)
     }
 
@@ -192,7 +192,7 @@ class AirPlayPairingTest {
                     { transport },
                     { error("unexpected reconnect") },
                     {},
-                    onTrustInvalidated = { error("trust must survive ${failure.message}") },
+                    onSavedPairingIssue = { error("trust must survive ${failure.message}") },
                 )
             assertThrows(IOException::class.java) { handshake.run(remembered, null) }
         }
@@ -210,8 +210,12 @@ class AirPlayPairingTest {
         val receiver = MockReceiver()
         val transport = TlvTransport { path, body -> receiver.handle(path, body) }
         val identity = newIdentity()
-        assertThrows(IOException::class.java) { PairVerifyClient(identity, transport) {}.run(receiver.staticKey.publicKey, "other-id") }
-        assertThrows(IOException::class.java) { PairVerifyClient(identity, transport) {}.run(newIdentity().publicKey, receiver.pairingId) }
+        val client = PairVerifyClient(identity, transport) {}
+        val changedId =
+            assertThrows(PairVerifyPeerMismatchException::class.java) { client.run(receiver.staticKey.publicKey, "other-id") }
+        assertTrue(changedId.identifierChanged)
+        assertTrue(changedId.signatureVerified)
+        assertThrows(PairVerifyPeerMismatchException::class.java) { client.run(newIdentity().publicKey, receiver.pairingId) }
     }
 
     @Test
@@ -254,7 +258,7 @@ class AirPlayPairingTest {
         private val badSetupSignature: Boolean = false,
     ) {
         val staticKey = AirPlayCrypto.ed25519Generate()
-        val pairingId = "3e6f5739-b2bf-4ebf-bb87-5b6b57cc42e5"
+        var pairingId = "3e6f5739-b2bf-4ebf-bb87-5b6b57cc42e5"
         val pairings = HashMap<String, ByteArray>()
         var lastReadKey: ByteArray? = null
             private set
