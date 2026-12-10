@@ -214,7 +214,7 @@ still-redacted recent runtime history.
     remains `stopping=true` until the local socket closes. RTSP `/feedback` waits one second after a successful response
     before its next request (request latency adds to the start-to-start interval); silence is `PROBE_DUE` at 2,017 ms,
     `STALLED` at 10 s, and emits repeat stall notices every 180 s while it remains silent. UDP keepAlive sends a 4-byte
-    datagram every 5 s and has no reply; its 7 s probe and 10 s stalled states are advisory and cannot confirm disconnect.
+    datagram every 2 s and has no reply; its 4 s probe and 10 s stalled states are advisory and cannot confirm disconnect.
     The monitor only observes local send success or error, so a successful UDP `send()` does not prove receiver delivery.
     An intentional media pause makes `MEDIA_STREAM` idle; it does not suppress an independent RTSP or TCP failure.
     L1 virtual-clock tests cover 1 s feedback events, thresholds and channel priority in `AirPlayLivenessMonitorTest`;

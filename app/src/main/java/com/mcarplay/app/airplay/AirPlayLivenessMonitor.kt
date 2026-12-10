@@ -12,9 +12,9 @@ import java.util.EnumMap
  * `UDP_KEEPALIVE`). Real transport failures arrive through independent disconnect callbacks
  * and immediately produce [State.CONFIRMED_DISCONNECTED] without waiting for any timeout.
  *
- * `UDP_KEEPALIVE` thresholds are calibrated against mcarplay's `5_000 ms` UDP send cadence
- * (rather than `2_017 ms`) so normal heartbeat cycles do not flap into `PROBE_DUE`, while
- * keeping UDP advisory-only.
+ * `UDP_KEEPALIVE` thresholds are calibrated against mcarplay's `2_000 ms` UDP send cadence:
+ * a send stays healthy through `3_999 ms`, becomes `PROBE_DUE` at `4_000 ms` (interval plus
+ * `2_000 ms` grace), and `STALLED` at `10_000 ms`, while remaining advisory-only.
  */
 class AirPlayLivenessMonitor(
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -379,7 +379,7 @@ class AirPlayLivenessMonitor(
         const val PROBE_THRESHOLD_MS = 2_017L
         const val STALLED_THRESHOLD_MS = 10_000L
         const val STALLED_REPEAT_NOTIFY_INTERVAL_MS = 180_000L
-        const val DEFAULT_UDP_KEEPALIVE_INTERVAL_MS = 5_000L
+        const val DEFAULT_UDP_KEEPALIVE_INTERVAL_MS = 2_000L
         const val UDP_KEEPALIVE_PROBE_GRACE_MS = 2_000L
         const val UDP_KEEPALIVE_PROBE_THRESHOLD_MS = DEFAULT_UDP_KEEPALIVE_INTERVAL_MS + UDP_KEEPALIVE_PROBE_GRACE_MS
         const val UDP_KEEPALIVE_STALLED_THRESHOLD_MS = STALLED_THRESHOLD_MS
