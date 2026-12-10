@@ -53,6 +53,9 @@ class CarDashboardActivity :
     private var canChooseCardLayout = false
     private lateinit var glassBackdrop: DashboardGlassBackdrop
     private lateinit var appView: TextureView
+    private lateinit var ucarAppView: TextureView
+    private var foregroundAppView: TextureView? = null
+    private var appLaunchInProgress = false
     private lateinit var homeView: View
     private lateinit var appDrawer: View
     private lateinit var dashboardContent: View
@@ -97,6 +100,7 @@ class CarDashboardActivity :
     private var panelOverlay: View? = null
     private var dashboardStarted = false
     private val statusHandler = Handler(Looper.getMainLooper())
+    private var compactMediaTarget: DashboardCompactMediaKeys.Target? = null
     private val playerResume by lazy {
         DashboardPlayerResume(
             tryPlay = { playerPackage, isActive, result ->
@@ -193,7 +197,6 @@ class CarDashboardActivity :
             "DASHBOARD: 布局=${paneLayout.name} stream=${projection.width}x${projection.height} " +
                 "screenWidthDp=${resources.configuration.screenWidthDp} threePaneMap=${threePaneMapSize.widthPx}x${threePaneMapSize.heightPx}",
         )
-        val showSideMusic = paneLayout.hasSideMusic
         val area =
             FrameLayout(this)
                 .apply {
@@ -205,14 +208,11 @@ class CarDashboardActivity :
                 }.themed {
                     background = glassDrawable(this, LiquidGlassVariant.CARD, 20)
                 }
-        appView =
-            TextureView(this).apply {
-                surfaceTextureListener = this@CarDashboardActivity
-                addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateAppInputBounds() }
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }
+        appView = createAppView()
+        ucarAppView = createAppView()
         area.addView(appView, FrameLayout.LayoutParams(-1, -1))
-        homeView = createHome(showSideMusic)
+        area.addView(ucarAppView, FrameLayout.LayoutParams(-1, -1))
+        homeView = createHome()
         area.addView(homeView, FrameLayout.LayoutParams(-1, -1))
         val dashboard: View =
             if (paneLayout == DashboardPaneLayout.THREE_PANES) {
@@ -220,7 +220,7 @@ class CarDashboardActivity :
                     context = this,
                     mapPane = area,
                     clockPane = createCenterPlaceholder(),
-                    musicPane = createMusic(expanded = true),
+                    musicPane = createMusic(),
                     gapPx = gap,
                     initialOrder = projection.cardLayout.threePaneOrder,
                 ).also {
@@ -229,7 +229,7 @@ class CarDashboardActivity :
             } else {
                 LinearLayout(this).also { row ->
                     dashboardContent = row
-                    paneLayout.arrange(row, area, gap, ::createCenterPlaceholder) { createMusic(expanded = true) }
+                    paneLayout.arrange(row, area, gap, ::createCenterPlaceholder, ::createMusic)
                 }
             }
         appDrawer =
@@ -243,7 +243,7 @@ class CarDashboardActivity :
                 addView(dashboard, FrameLayout.LayoutParams(-1, -1))
                 addView(appDrawer, FrameLayout.LayoutParams(-1, -1))
             }
-        root.addView(createDock(showSideMusic), LinearLayout.LayoutParams(dockWidth, -1).apply { setMargins(dockStartMargin, gap, 0, gap) })
+        root.addView(createDock(), LinearLayout.LayoutParams(dockWidth, -1).apply { setMargins(dockStartMargin, gap, 0, gap) })
         root.addView(content, LinearLayout.LayoutParams(0, -1, 1f))
         root.doOnAttach { view ->
             view.windowInsetsController?.let {
@@ -271,7 +271,7 @@ class CarDashboardActivity :
         setContentView(screen)
         MediaSessionsState.addListener(refreshMedia)
         renderMedia()
-        if (showSideMusic) homeMap?.let(::selectApp)
+        homeMap?.let(::selectApp)
     }
 
     private fun createCenterPlaceholder(): View {
@@ -368,7 +368,7 @@ class CarDashboardActivity :
         return true
     }
 
-    private fun createHome(showSideMusic: Boolean): View {
+    private fun createHome(): View {
         val content =
             LinearLayout(this)
                 .apply {
@@ -381,16 +381,13 @@ class CarDashboardActivity :
         } else {
             content.addView(button(getString(R.string.car_choose_map), ::chooseMap))
         }
-        if (!showSideMusic) {
-            content.addView(createMusic(expanded = false), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
-        }
         return ScrollView(this).apply {
             isFillViewport = true
             addView(content)
         }
     }
 
-    private fun createMusic(expanded: Boolean): View {
+    private fun createMusic(): View {
         val panel = glassColumn(LiquidGlassVariant.CARD)
         artwork =
             ImageView(this)
@@ -402,32 +399,25 @@ class CarDashboardActivity :
                 }
         val metadata = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         title = label("", 19, bold = true)
-        artist = label("", 14, muted = true).apply { if (expanded) maxLines = 1 }
+        artist = label("", 14, muted = true).apply { maxLines = 1 }
         metadata.addView(title)
         metadata.addView(artist)
-        if (expanded) {
-            // The footer is measured first, so extra metadata lines reduce the cover area.
-            val details = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            val coverArea = FrameLayout(this)
-            coverArea.addView(artwork, FrameLayout.LayoutParams(dp(104), dp(104), Gravity.CENTER))
-            coverArea.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
-                val size = minOf(view.width, view.height)
-                val params = artwork.layoutParams
-                if (params.width != size) {
-                    params.width = size
-                    params.height = size
-                    artwork.layoutParams = params
-                }
+        // The footer is measured first, so extra metadata lines reduce the cover area.
+        val details = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val coverArea = FrameLayout(this)
+        coverArea.addView(artwork, FrameLayout.LayoutParams(dp(104), dp(104), Gravity.CENTER))
+        coverArea.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            val size = minOf(view.width, view.height)
+            val params = artwork.layoutParams
+            if (params.width != size) {
+                params.width = size
+                params.height = size
+                artwork.layoutParams = params
             }
-            details.addView(coverArea, LinearLayout.LayoutParams(-1, 0, 1f))
-            details.addView(metadata, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-            panel.addView(details, LinearLayout.LayoutParams(-1, 0, 1f))
-        } else {
-            val media = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-            media.addView(artwork, LinearLayout.LayoutParams(dp(64), dp(64)))
-            media.addView(metadata, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(12) })
-            panel.addView(media, LinearLayout.LayoutParams(-1, -2))
         }
+        details.addView(coverArea, LinearLayout.LayoutParams(-1, 0, 1f))
+        details.addView(metadata, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        panel.addView(details, LinearLayout.LayoutParams(-1, 0, 1f))
         musicProgress =
             ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
                 .apply {
@@ -461,7 +451,7 @@ class CarDashboardActivity :
         return panel
     }
 
-    private fun createDock(showSideMusic: Boolean): View =
+    private fun createDock(): View =
         LinearLayout(this)
             .apply {
                 orientation = LinearLayout.VERTICAL
@@ -501,7 +491,7 @@ class CarDashboardActivity :
                 backButton = dockButton(R.string.car_back, R.drawable.ic_chev_left, withPlate = true, pressed = ::returnFromApp)
                 backButton.isEnabled = false
                 mapButton =
-                    dockButton(R.string.car_navigation, R.drawable.ic_dashboard_map) { openNavigation(showSideMusic) }
+                    dockButton(R.string.car_navigation, R.drawable.ic_dashboard_map, pressed = ::openNavigation)
                         .themed { renderMapButton(this) }
                 playerButton =
                     dockButton(R.string.car_open_player, R.drawable.ic_music, pressed = ::openDockPlayer)
@@ -649,20 +639,16 @@ class CarDashboardActivity :
             if (visible) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     }
 
-    private fun openNavigation(showSideMusic: Boolean) {
+    private fun openNavigation() {
         dismissPanel(restoreInput = false)
         playerResume.cancel()
         setAppDrawerVisible(false)
-        if (showSideMusic) {
-            val map = homeMap
-            if (map != null && pendingApp != map) {
-                pendingApp = map
-                launchPendingApp(reuseVisibleApp = map == foregroundApp)
-            }
-            updateAppInputBounds()
-        } else {
-            showHome()
+        val map = homeMap ?: return showHome()
+        if (pendingApp != map) {
+            pendingApp = map
+            launchPendingApp(reuseVisibleApp = map == foregroundApp)
         }
+        updateAppInputBounds()
     }
 
     override fun onStart() {
@@ -671,7 +657,18 @@ class CarDashboardActivity :
         if (::networkStatus.isInitialized) {
             simSignals.start()
             statusHandler.post(refreshStatus)
-            statusHandler.post(refreshProgress)
+            if (::musicProgress.isInitialized) statusHandler.post(refreshProgress)
+        }
+        if (::paneLayout.isInitialized && paneLayout == DashboardPaneLayout.COMPACT) {
+            val target =
+                DashboardCompactMediaKeys.Target(
+                    selectedPlayer = ::preferredPlayerPackage,
+                    post = { task -> statusHandler.post { task() } },
+                    play = { if (!finishIfStale()) playerResume.play(it) },
+                    cancel = { playerResume.cancel() },
+                )
+            compactMediaTarget = target
+            projection.compactMediaKeys.attach(target)
         }
         centerClock?.startUpdates()
         updateCenterWidgetActivity()
@@ -679,6 +676,8 @@ class CarDashboardActivity :
 
     override fun onStop() {
         dashboardStarted = false
+        compactMediaTarget?.let { projection.compactMediaKeys.detach(it) }
+        compactMediaTarget = null
         playerResume.cancel()
         statusHandler.removeCallbacks(refreshStatus)
         statusHandler.removeCallbacks(refreshProgress)
@@ -885,8 +884,10 @@ class CarDashboardActivity :
 
     private fun showHome() {
         ++launchGeneration
+        appLaunchInProgress = false
         pendingApp = null
         foregroundApp = null
+        foregroundAppView = null
         projection.setAppInputBounds(null)
         homeView.visibility = View.VISIBLE
         backButton.isEnabled = false
@@ -925,27 +926,46 @@ class CarDashboardActivity :
         canLaunch: () -> Boolean = { true },
         onLaunched: ((Boolean) -> Unit)? = null,
     ): Boolean {
-        val texture = appView.surfaceTexture ?: return false
+        val standardTexture = appView.surfaceTexture ?: return false
+        val ucarTexture = ucarAppView.surfaceTexture ?: return false
         if (appView.width <= 0 || appView.height <= 0) return false
         val generation = ++launchGeneration
+        appLaunchInProgress = true
+        projection.setAppInputBounds(null)
         projection.openApp(
             component,
-            texture,
+            DashboardAppTextures(standardTexture, ucarTexture),
             appView.width,
             appView.height,
             reuseVisibleApp,
             isMap,
             canLaunch = { generation == launchGeneration && canLaunch() },
             preferPortraitMapEntry = isMap && paneLayout.preferPortraitMapEntry,
-        ) { ok ->
+        ) { texture ->
             runOnUiThread {
-                if (isDestroyed || isFinishing || generation != launchGeneration || !canLaunch() || finishIfStale()) {
+                if (isDestroyed || isFinishing || generation != launchGeneration || finishIfStale()) {
                     onLaunched?.invoke(false)
                     return@runOnUiThread
                 }
-                if (ok) {
+                appLaunchInProgress = false
+                if (!canLaunch()) {
+                    updateAppInputBounds()
+                    onLaunched?.invoke(false)
+                    return@runOnUiThread
+                }
+                val visibleView =
+                    when {
+                        texture == null -> null
+                        texture === appView.surfaceTexture -> appView
+                        texture === ucarAppView.surfaceTexture -> ucarAppView
+                        else -> null
+                    }
+                if (visibleView != null) {
                     pendingApp = null
                     foregroundApp = component
+                    foregroundAppView = visibleView
+                    appView.alpha = if (visibleView === appView) 1f else 0f
+                    ucarAppView.alpha = if (visibleView === ucarAppView) 1f else 0f
                     setAppDrawerVisible(false)
                     homeView.visibility = View.GONE
                     backButton.isEnabled = true
@@ -953,8 +973,10 @@ class CarDashboardActivity :
                 } else if (onLaunched == null) {
                     showHome()
                     notice(if (isMap) R.string.car_map_start_failed_retry else R.string.car_app_start_failed)
+                } else {
+                    updateAppInputBounds()
                 }
-                onLaunched?.invoke(ok)
+                onLaunched?.invoke(visibleView != null)
             }
         }
         return true
@@ -974,19 +996,28 @@ class CarDashboardActivity :
     }
 
     private fun updateAppInputBounds() {
-        if (foregroundApp == null || appView.width == 0 || appView.height == 0) return
+        val view = foregroundAppView ?: return
+        val texture = view.surfaceTexture ?: return
+        if (appLaunchInProgress || view.width == 0 || view.height == 0) return
         if (panelOverlay != null || appDrawer.visibility == View.VISIBLE) return
         val origin = IntArray(2)
-        appView.getLocationOnScreen(origin)
-        projection.setAppInputBounds(Rect(origin[0], origin[1], origin[0] + appView.width, origin[1] + appView.height))
+        view.getLocationOnScreen(origin)
+        projection.setAppInputBounds(Rect(origin[0], origin[1], origin[0] + view.width, origin[1] + view.height), texture)
     }
+
+    private fun createAppView(): TextureView =
+        TextureView(this).apply {
+            surfaceTextureListener = this@CarDashboardActivity
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateAppInputBounds() }
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
 
     override fun onSurfaceTextureAvailable(
         texture: SurfaceTexture,
         width: Int,
         height: Int,
     ) {
-        launchPendingApp()
+        if (!appLaunchInProgress) launchPendingApp()
     }
 
     override fun onSurfaceTextureSizeChanged(
@@ -998,9 +1029,14 @@ class CarDashboardActivity :
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
 
     override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-        val resumeApp = pendingApp ?: foregroundApp
-        showHome()
-        pendingApp = resumeApp
+        if (foregroundAppView?.surfaceTexture === texture || appLaunchInProgress) {
+            val resumeApp = pendingApp ?: foregroundApp
+            showHome()
+            pendingApp = resumeApp
+        }
+        // Let a hidden view draw to recreate its texture if Android reattaches it.
+        if (appView.surfaceTexture === texture) appView.alpha = 1f
+        if (ucarAppView.surfaceTexture === texture) ucarAppView.alpha = 1f
         projection.releaseTexture(texture)
         return false
     }
@@ -1070,6 +1106,7 @@ class CarDashboardActivity :
         if (dockPlayerIconPackage != (state?.pkg ?: preferredPlayerPackage())) renderPlayerButton(playerButton)
         val playing = state?.playing == true
         centerWidget?.setMediaState(playing)
+        if (!::musicPlay.isInitialized) return
         val action = getString(if (playing) R.string.car_pause else R.string.car_play)
         val icon = if (playing) R.drawable.ic_dashboard_pause else R.drawable.ic_play
         musicPlay.setImageResource(icon)

@@ -42,6 +42,20 @@ internal enum class DashboardAppEntryKind {
     STANDARD,
 }
 
+/** Virtual displays may be parked independently, but must never share a BufferQueue producer. */
+internal class DashboardAppTextures(
+    private val standard: SurfaceTexture,
+    private val ucar: SurfaceTexture,
+) {
+    init {
+        require(standard !== ucar)
+    }
+
+    fun forAppDisplay(destroyContentOnRemoval: Boolean): SurfaceTexture = if (destroyContentOnRemoval) ucar else standard
+
+    fun contains(texture: SurfaceTexture): Boolean = texture === standard || texture === ucar
+}
+
 private const val AMAP_CAR_ENTRY = "com.autonavi.minimap/com.autonavi.map.activity.UcarSplashActivity"
 
 internal data class DashboardAppLaunchAttempt(
@@ -132,6 +146,7 @@ internal class DashboardProjection(
     EventCommandRouter.TouchTarget {
     // A recreated dashboard or encoder surface reattachment must not apply a pending choice.
     val cardLayout = DashboardCardLayoutPrefs.read(context)
+    val compactMediaKeys = DashboardCompactMediaKeys()
     private val dpi = dashboardDisplayDpi(width, height)
     private val closed = AtomicBoolean(false)
     private val worker =
@@ -159,7 +174,12 @@ internal class DashboardProjection(
     private val appDisplays = mutableMapOf<Boolean, AppDisplay>()
 
     @Volatile
-    private var appInputBounds: Rect? = null
+    private var appInputBounds: AppInputBounds? = null
+
+    private data class AppInputBounds(
+        val rect: Rect,
+        val texture: SurfaceTexture,
+    )
 
     private data class TouchTarget(
         val id: Int,
@@ -218,8 +238,11 @@ internal class DashboardProjection(
     fun displayIds(): Set<Int> =
         synchronized(displayLock) { (listOf(carDisplay).filter { it > 0 } + appDisplays.values.map { it.id }).toSet() }
 
-    fun setAppInputBounds(bounds: Rect?) {
-        appInputBounds = bounds
+    fun setAppInputBounds(
+        bounds: Rect?,
+        texture: SurfaceTexture? = null,
+    ) {
+        appInputBounds = if (bounds != null && texture != null) AppInputBounds(bounds, texture) else null
     }
 
     fun detachEncoder(): Boolean =
@@ -261,14 +284,16 @@ internal class DashboardProjection(
     ): TouchTarget {
         val bounds = appInputBounds
         val app = appDisplay
-        if (bounds != null && app != null && bounds.contains(x, y)) return TouchTarget(app.id, bounds, app.width, app.height)
+        if (bounds != null && app != null && bounds.texture === app.texture && bounds.rect.contains(x, y)) {
+            return TouchTarget(app.id, bounds.rect, app.width, app.height)
+        }
         return TouchTarget(carDisplay, dashboardBounds, width, height)
     }
 
     fun key(keyCode: Int): Boolean =
         synchronized(displayLock) {
             if (closed.get() || carDisplay <= 0) return@synchronized false
-            val app = if (keyCode != KeyEvent.KEYCODE_BACK && appInputBounds != null) appDisplay else null
+            val app = if (keyCode != KeyEvent.KEYCODE_BACK) appDisplay?.takeIf { it.texture === appInputBounds?.texture } else null
             runCatching {
                 input?.keyEvent(app?.id ?: carDisplay, keyCode) == true
             }.getOrDefault(false)
@@ -276,35 +301,35 @@ internal class DashboardProjection(
 
     fun openApp(
         component: ComponentName,
-        texture: SurfaceTexture,
+        textures: DashboardAppTextures,
         width: Int,
         height: Int,
         reuseVisibleApp: Boolean,
         verifyMap: Boolean,
         canLaunch: () -> Boolean = { true },
         preferPortraitMapEntry: Boolean = false,
-        completed: (Boolean) -> Unit,
+        completed: (SurfaceTexture?) -> Unit,
     ) {
-        fun finish(success: Boolean) {
-            if (!success && !closed.get() && canLaunch()) log("DASHBOARD: 应用打开失败 ${component.packageName}")
-            completed(success)
+        fun finish(texture: SurfaceTexture?) {
+            if (texture == null && !closed.get() && canLaunch()) log("DASHBOARD: 应用打开失败 ${component.packageName}")
+            completed(texture)
         }
         if (!enqueue {
-                if (closed.get() || !canLaunch()) return@enqueue completed(false)
+                if (closed.get() || !canLaunch()) return@enqueue completed(null)
                 val display = appDisplay
                 if (reuseVisibleApp &&
                     display != null &&
-                    display.texture === texture &&
+                    textures.contains(display.texture) &&
                     display.width == width &&
                     display.height == height &&
                     hasVisibleApp(display, component.packageName) != false
                 ) {
-                    return@enqueue finish(true)
+                    return@enqueue finish(display.texture)
                 }
-                launchApp(component, texture, width, height, preferPortraitMapEntry, verifyMap, canLaunch, ::finish)
+                launchApp(component, textures, width, height, preferPortraitMapEntry, verifyMap, canLaunch, ::finish)
             }
         ) {
-            finish(false)
+            finish(null)
         }
     }
 
@@ -461,18 +486,18 @@ internal class DashboardProjection(
 
     private fun launchApp(
         component: ComponentName,
-        texture: SurfaceTexture,
+        textures: DashboardAppTextures,
         width: Int,
         height: Int,
         preferPortraitMapEntry: Boolean,
         verifyMap: Boolean,
         canLaunch: () -> Boolean,
-        completed: (Boolean) -> Unit,
+        completed: (SurfaceTexture?) -> Unit,
     ) {
         val attempts =
             runCatching {
                 dashboardAppLaunchAttempts(component.packageName, component.flattenToString(), preferPortraitMapEntry)
-            }.getOrElse { return completed(false) }
+            }.getOrElse { return completed(null) }
         val isCurrent = { !closed.get() && canLaunch() }
         var launchedDisplay: AppDisplay? = null
         val verify: (((Boolean) -> Unit) -> Unit)? =
@@ -494,6 +519,7 @@ internal class DashboardProjection(
             start = { attempt ->
                 val started =
                     runCatching {
+                        val texture = textures.forAppDisplay(attempt.destroyContentOnRemoval)
                         val display = ensureAppDisplay(texture, width, height, attempt.destroyContentOnRemoval)
                         launchedDisplay = display
                         isCurrent() && startActivity(attempt.command(display.id))
@@ -517,7 +543,7 @@ internal class DashboardProjection(
                     }
                 log(fallback)
             },
-            completed = completed,
+            completed = { ok -> completed(if (ok) launchedDisplay?.texture else null) },
         )
     }
 
@@ -537,6 +563,7 @@ internal class DashboardProjection(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        compactMediaKeys.clear()
         synchronized(displayLock) {
             appDisplay = null
             appInputBounds = null
