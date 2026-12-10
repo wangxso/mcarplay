@@ -17,7 +17,17 @@ internal class PairVerifyPeerMismatchException(
 
 internal class SavedPairingRecoveryException(
     cause: IOException,
-) : IOException("已保存的配对无法恢复 - ${cause.message}", cause)
+) : IOException("已保存的配对无法恢复 - ${cause.message}", cause) {
+    val receiverKeyRejected: Boolean
+        get() =
+            when (val error = cause) {
+                is PairVerifyPeerMismatchException -> !error.signatureVerified
+                is PairSetupKeyMismatchException -> true
+                else -> false
+            }
+}
+
+private class PairSetupKeyMismatchException : IOException("pair-setup: 接收端公钥与原长期公钥不符")
 
 internal fun decodePairingResponse(
     path: String,
@@ -59,7 +69,7 @@ internal class PairingHandshake(
             try {
                 return Result(verify(remembered.publicKey, remembered.pairingId), remembered)
             } catch (error: PairVerifyPeerMismatchException) {
-                onSavedPairingIssue(if (error.identifierChanged) "identity_mismatch" else "signature_mismatch")
+                onSavedPairingIssue(if (error.signatureVerified) "identity_mismatch" else "signature_mismatch")
                 if (!error.signatureVerified) throw SavedPairingRecoveryException(error)
                 "已保存的信任与接收端身份不符"
             } catch (error: PairingRejectedException) {
@@ -92,8 +102,12 @@ internal class PairingHandshake(
                 reconnect()
                 return Result(verify(advertisedKey, null), null)
             }
-        if (savedKey != null && (receiver == null || receiver.pairingId.isBlank() || !receiver.publicKey.contentEquals(savedKey))) {
-            throw IOException("pair-setup: 接收端未提供由原长期密钥签署的有效身份")
+        if (savedKey != null) {
+            if (receiver == null || receiver.pairingId.isBlank()) throw IOException("pair-setup: 接收端未提供可验证的身份")
+            if (!receiver.publicKey.contentEquals(savedKey)) {
+                onSavedPairingIssue("recovery_key_mismatch")
+                throw PairSetupKeyMismatchException()
+            }
         }
         onSetupComplete()
         log("PAIRING: stage=VERIFY reuse=false")

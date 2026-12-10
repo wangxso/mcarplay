@@ -173,6 +173,7 @@ import com.mcarplay.app.util.DebugFileLog
 import com.mcarplay.app.video.VideoSender
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -1472,6 +1473,35 @@ object SessionController {
     private val dialogRequestIds =
         java.util.concurrent.atomic
             .AtomicLong()
+
+    private val savedPairingResetDialogId = AtomicLong()
+
+    private fun offerSavedPairingReset(
+        attempt: Attempt,
+        forget: () -> Boolean,
+    ) {
+        if (!attempt.scope.isActive) return
+        val requestId = dialogRequestIds.incrementAndGet()
+        val previous = savedPairingResetDialogId.getAndSet(requestId)
+        if (previous != 0L) ui.dismiss(previous)
+        val shown =
+            ui.ask(
+                DialogSpec(
+                    title = t(R.string.sc_pairing_reset_title),
+                    message = t(R.string.sc_pairing_reset_body),
+                    positive = t(R.string.sc_pairing_reset_action),
+                    negative = t(R.string.sc_cancel),
+                    requestId = requestId,
+                ),
+            ) { confirmed ->
+                if (savedPairingResetDialogId.compareAndSet(requestId, 0L) && confirmed == true) {
+                    Bg.run("forget-airplay-pairing") {
+                        if (forget()) ui.hint { t(R.string.sc_pairing_reset_done) }
+                    }
+                }
+            }
+        if (!shown) savedPairingResetDialogId.compareAndSet(requestId, 0L)
+    }
 
     private fun ensureSessionObjects(context: Context) {
         if (bluetoothServer != null) return
@@ -4167,6 +4197,7 @@ object SessionController {
             created.onControlChannelClosed = { retryBufferedInvite(created) }
             created.onMilestone = onMilestone
             created.onSavedPairingIssue = { detail -> ConnectionDiagnostics.timeline.note(attempt.diagnosticAttempt, detail) }
+            created.onSavedPairingResetAvailable = { forget -> offerSavedPairingReset(attempt, forget) }
             // 车机媒体键（iAP2 0x6802 通路）：方向盘/面板的上一曲、下一曲。
             // 放在这里而不是调用点，保证重连重建 client 时也挂得上。
             created.onMediaKey = { keyCode -> routeCarMediaKey(keyCode, "iAP2 0x6802") }

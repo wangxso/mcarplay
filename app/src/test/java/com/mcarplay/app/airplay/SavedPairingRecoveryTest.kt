@@ -106,16 +106,32 @@ class SavedPairingRecoveryTest {
     }
 
     @Test
-    fun identifierChangeWithoutTheSavedSignatureCannotStartRecovery() {
+    fun rotatedKeyRequiresConfirmationToForgetOnlyTheRejectedPairing() {
         Fixture().use { fixture ->
             val old = fixture.pairFirst()
             val receiver = MockReceiver().apply { pairingId = "different-receiver-id" }
             fixture.peer.reply = { fixture.respond(it, receiver) }
+            var forget: (() -> Boolean)? = null
+            fixture.client.onSavedPairingResetAvailable = { forget = it }
 
             assertNull(fixture.pair())
             fixture.expect(VERIFY)
             assertTrue(fixture.client.pairingForbidden)
+            assertEquals(listOf("PAIRING:HOMEKIT_PAIRING(signature_mismatch)"), fixture.issues)
             fixture.assertSaved(old)
+
+            val confirm = requireNotNull(forget)
+            fixture.saveDifferentReceiver(old)
+            assertTrue(confirm())
+            assertNull(fixture.saved())
+            assertArrayEquals(old.publicKey, fixture.differentReceiver()?.publicKey)
+
+            assertNotNull(fixture.pair())
+            fixture.expect(SETUP, SETUP, SETUP, VERIFY, VERIFY)
+            assertEquals(receiver.pairingId, fixture.saved()?.pairingId)
+            assertArrayEquals(receiver.staticKey.publicKey, fixture.saved()?.publicKey)
+            assertFalse("A stale prompt must leave a newer pairing intact", confirm())
+            assertArrayEquals(receiver.staticKey.publicKey, fixture.saved()?.publicKey)
         }
     }
 
@@ -126,11 +142,33 @@ class SavedPairingRecoveryTest {
             val receiver = MockReceiver().apply { pairingId = "new-receiver-id" }
             fixture.receiver.pairingId = receiver.pairingId
             fixture.peer.reply = { fixture.respond(it, if (it.path == SETUP) receiver else fixture.receiver) }
+            var resetOffered = false
+            fixture.client.onSavedPairingResetAvailable = { resetOffered = true }
 
             assertNull(fixture.pair())
             fixture.expect(VERIFY, SETUP, SETUP, SETUP)
             assertTrue(fixture.client.pairingForbidden)
+            assertTrue(resetOffered)
+            assertEquals("PAIRING:HOMEKIT_PAIRING(recovery_key_mismatch)", fixture.issues.last())
             fixture.assertSaved(old)
+        }
+    }
+
+    @Test
+    fun cancellationAndEndpointReplacementDuringRecoveryKeepTheSavedRecord() {
+        for (cancel in listOf(true, false)) {
+            Fixture().use { fixture ->
+                val old = fixture.pairFirst()
+                fixture.receiver.pairingId = "new-receiver-id"
+                fixture.client.onSavedPairingIssue = {
+                    if (cancel) fixture.client.cancelled = true else fixture.replaceEndpoint()
+                }
+                fixture.client.onSavedPairingResetAvailable = { error("no receiver key mismatch") }
+
+                assertNull(fixture.pair())
+                fixture.expect(VERIFY)
+                fixture.assertSaved(old)
+            }
         }
     }
 
@@ -180,6 +218,14 @@ class SavedPairingRecoveryTest {
                 .also { assertNull("Unexpected extra pairing request", peer.next(0)) }
 
         fun saved(): PairSetupClient.ReceiverIdentity? = store.load(endpoint, controllerId)
+
+        private val otherEndpoint = endpoint.copy(deviceIdentifier = UUID.randomUUID().toString())
+
+        fun saveDifferentReceiver(pairing: PairSetupClient.ReceiverIdentity) = store.save(otherEndpoint, controllerId, pairing)
+
+        fun differentReceiver(): PairSetupClient.ReceiverIdentity? = store.load(otherEndpoint, controllerId)
+
+        fun replaceEndpoint() = client.updateEndpoint(otherEndpoint, "test")
 
         fun assertSaved(old: PairSetupClient.ReceiverIdentity) {
             assertEquals(old.pairingId, saved()?.pairingId)

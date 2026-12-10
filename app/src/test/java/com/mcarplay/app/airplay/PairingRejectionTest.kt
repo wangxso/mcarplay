@@ -33,15 +33,15 @@ class PairingRejectionTest {
     fun authenticationStopsOnlyWhenReRegistrationAfterRejectedTrustFails() {
         assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection("/pair-setup", 0x02)))
         assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection("/pair-verify", 0x02)))
-        assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection("/pair-verify", 0x02), trustInvalidated = true))
-        assertEquals(PairingRejectionAction.STOP, pairingRejectionAction(rejection("/pair-setup", 0x02), trustInvalidated = true))
+        assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection("/pair-verify", 0x02), recoveringSavedPairing = true))
+        assertEquals(PairingRejectionAction.STOP, pairingRejectionAction(rejection("/pair-setup", 0x02), recoveringSavedPairing = true))
     }
 
     @Test
     fun transientAndUnknownCodesKeepRetrying() {
         for (code in listOf(0x01, 0x03, 0x06, 0x07, 0x42)) {
             for (path in listOf("/pair-setup", "/pair-verify")) {
-                assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection(path, code), trustInvalidated = true))
+                assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection(path, code), recoveringSavedPairing = true))
             }
         }
     }
@@ -95,6 +95,6 @@ class PairingRejectionTest {
         val error = failure.cause as PairingRejectedException
         assertEquals(listOf("authentication_rejected"), issues)
         assertEquals("/pair-setup", error.path)
-        assertEquals(PairingRejectionAction.STOP, pairingRejectionAction(error, trustInvalidated = true))
+        assertEquals(PairingRejectionAction.STOP, pairingRejectionAction(error, recoveringSavedPairing = true))
     }
 }

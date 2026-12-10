@@ -639,9 +639,10 @@ class AirPlayClient(
                 continue
             }
             attemptedPairing = true
+            val pairingGeneration = endpointGeneration
+            val pairingEndpoint = endpoint
+            val remembered = pairings.load(pairingEndpoint, identity.pairingId)
             try {
-                val pairingGeneration = endpointGeneration
-                val pairingEndpoint = endpoint
                 var pairingEpoch = connectionEpoch
                 val transport = TlvTransport { path, body -> postPairing(path, body, pairingEpoch) }
                 val handshake =
@@ -665,7 +666,6 @@ class AirPlayClient(
                         },
                         onSetupComplete = { milestone(ConnectionMilestone.PAIR_SETUP) },
                     )
-                val remembered = pairings.load(pairingEndpoint, identity.pairingId)
                 val result = handshake.run(remembered, pairingEndpoint.publicKey?.let(::hexToBytes))
                 if (cancelled) return null
                 val reusedTrust = remembered != null && result.receiver === remembered
@@ -687,18 +687,25 @@ class AirPlayClient(
                     return null
                 }
                 val message = error.message.orEmpty()
-                val recoveryFailed = error is SavedPairingRecoveryException
+                val recoveryFailure = error as? SavedPairingRecoveryException
                 // verify/认证段的 403 与 pair-setup 403 同源（车机信任已建立），
                 // 见 pairingForbidden 注释：标记后主控不再断 BT / 不降级明文
-                if (recoveryFailed || message.contains("403")) pairingForbidden = true
+                if (recoveryFailure != null || message.contains("403")) pairingForbidden = true
                 log("AIRPLAY: 配对第 $attempt 次尝试失败 - $message")
-                val rejection = (if (recoveryFailed) error.cause else error) as? PairingRejectedException
-                if (rejection != null && pairingRejectionAction(rejection, recoveryFailed) == PairingRejectionAction.STOP) {
+                val rejection = (recoveryFailure?.cause ?: error) as? PairingRejectedException
+                if (rejection != null && pairingRejectionAction(rejection, recoveryFailure != null) == PairingRejectionAction.STOP) {
                     pairingRejection = rejection
                     log("AIRPLAY: ⚠ 车机确定性拒绝配对（${rejection.message}），停止重试——${pairingRejectionHint(rejection.code)}")
                 }
-                if (recoveryFailed || pairingRejection != null) {
+                if (recoveryFailure != null || pairingRejection != null) {
                     close()
+                    if (recoveryFailure?.receiverKeyRejected == true && remembered != null && pairingGeneration == endpointGeneration) {
+                        runCatching {
+                            onSavedPairingResetAvailable?.invoke {
+                                pairings.forgetIfUnchanged(pairingEndpoint, identity.pairingId, remembered)
+                            }
+                        }
+                    }
                     return null
                 }
                 if (!iphonePairingTypeFailed && receiverCompatibility().iphoneAuthSequence) {
@@ -2289,6 +2296,9 @@ class AirPlayClient(
     var onMilestone: ((ConnectionMilestone, String) -> Unit)? = null
 
     internal var onSavedPairingIssue: ((String) -> Unit)? = null
+
+    /** 提供仅限本条记录的清除操作，由可见界面获得用户确认后执行。 */
+    internal var onSavedPairingResetAvailable: ((forget: () -> Boolean) -> Unit)? = null
 
     internal var onControlChannelClosed: (() -> Unit)? = null
 

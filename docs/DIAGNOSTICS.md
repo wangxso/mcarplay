@@ -56,11 +56,14 @@ still-redacted recent runtime history.
   certificates/signatures and still proceeds to SETUP after auth-setup errors.
   Bluetooth milestones belong to the attempt that was current when
   they arrived, so an attempt that a receiver restart began at Wi-Fi may lack them.
-- A saved pairing rejected during `pair-verify` records a `NOTE` with
-  `PAIRING:HOMEKIT_PAIRING(identity_mismatch)`, `signature_mismatch`, or
-  `authentication_rejected` as the reason inside the parentheses. The note stays
-  attached to the attempt if Bluetooth later closes. A successful re-registration
-  records `PAIR_SETUP` followed by `PAIR_VERIFY` with `savedTrust=false`.
+- A saved pairing rejected during `pair-verify` records a `NOTE` using
+  `PAIRING:HOMEKIT_PAIRING(reason)`. The reason is `identity_mismatch` for a changed
+  identifier signed by the saved key, `signature_mismatch` when the saved key cannot
+  verify the signature, or `authentication_rejected` for the TLV rejection. Recovery
+  can also report `recovery_key_mismatch` if `pair-setup` returns a different verified
+  public key. The notes stay attached to the attempt if Bluetooth later closes.
+  A successful re-registration records `PAIR_SETUP` followed by `PAIR_VERIFY` with
+  `savedTrust=false`.
 - `AUTO_CONNECT` events cover the interval before a connection attempt exists.
   `ACL_TRIGGER` records accepted or duplicate Bluetooth wakeups, `FOREGROUND_SERVICE`
   records the background start request/result, `SESSION_START` links the request to
