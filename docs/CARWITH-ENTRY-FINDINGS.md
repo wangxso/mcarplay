@@ -21,8 +21,8 @@
   `CLASSIC_MIB3` 分支都是另一形态，不能复用。
 - **对应修改：** 链路引擎丢弃上一代未交付控制事件、发送积压和重传状态，采纳新会话表并回显 `SYN|ACK`，
   通过显式重启事件交给会话层；通道保留 RFCOMM 并重新等待 `NORMAL`。`Iap2SenderSession` 在总期限内有界
-  重跑识别/MFi，处理等待证书期间的 `0xAA06 → 0xAA00`，并清理上一代热点、EA、订阅与解析状态。没有新增
-  车型/品牌分支。
+  重跑识别/MFi；重启代先短暂观察 `0xAA06` 再发首个 `0xAA00`，证书等待期间若收到 `0xAA06` 仍会重发，并清理
+  上一代热点、EA、订阅与解析状态。没有新增车型/品牌分支。
 - **验证：** `Iap2LinkEngineTest` 覆盖新 SYN 不断链、旧事件清除、采纳新表、回显与最终 ACK；
   `Iap2LinkChannelRestartTest` 覆盖通道保活与重启事件；`Iap2SenderSessionTest` 以 Cadillac/Cinemo 身份在
   同一内存 RFCOMM 上完成两代识别/MFi、第二次 `0xAA06` 重发和两次 `0x5702`。既有 unknown/Volkswagen

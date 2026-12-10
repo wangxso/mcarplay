@@ -168,8 +168,8 @@ class Iap2LinkEngine(
 
     /**
      * NORMAL 下收到新序号/新会话表 SYN 时是否允许结束旧链路。
-     * 只有具备上层重建能力的传输启用；AirPlay 虚拟链路收到 Dead 后只记日志，
-     * 继续沿用旧的忽略语义，避免视频期间丢失触控/控制消息。
+     * 具备同 socket 重认证能力的传输启用后原地进入新协商代；AirPlay 虚拟链路
+     * 继续忽略新 SYN，避免视频期间丢失触控/控制消息。
      */
     var rebuildOnNewSyn: Boolean = false
 
@@ -209,6 +209,7 @@ class Iap2LinkEngine(
     private var markerDeadline: Long? = null
     private var syncDeadline: Long? = null
     private var retransmitDeadline: Long? = null
+    private var restartHandshakeDeadline: Long? = null
     private var peerMarkerReceived = false
 
     /** 上一次回显 SYN 时对端的 SYN 序号与我方序号（重传同一 SYN 时原样重放）。 */
@@ -270,12 +271,22 @@ class Iap2LinkEngine(
      */
     internal fun restartNegotiation(nowMillis: Long) {
         if (state == State.DEAD) return
+        pendingEvents.clear()
+        sendBacklog.clear()
+        unacknowledged.clear()
+        packetsInFlight = 0
+        retransmitDeadline = null
+        output.reset()
+        lastSentAcknowledged = null
+        lastPeerAcknowledgement = null
         state = State.NEGOTIATING
         restartOriginated = true
         originatedSyn = true
         markerDeadline = nowMillis + MARKER_RESEND_MILLIS
         syncDeadline = nowMillis + SYNC_RESEND_MILLIS
+        restartHandshakeDeadline = nowMillis + RESTART_HANDSHAKE_TIMEOUT_MILLIS
         appendOutput(MARKER)
+        sentSequence = nextSequence(sentSequence)
         originateSynchronization(nowMillis)
     }
 
@@ -389,10 +400,15 @@ class Iap2LinkEngine(
 
     fun pollEvent(): Event? = if (pendingEvents.isEmpty()) null else pendingEvents.removeFirst()
 
-    fun nextDeadlineMillis(): Long? = listOfNotNull(markerDeadline, syncDeadline, retransmitDeadline).minOrNull()
+    fun nextDeadlineMillis(): Long? = listOfNotNull(markerDeadline, syncDeadline, retransmitDeadline, restartHandshakeDeadline).minOrNull()
 
     fun advanceTime(nowMillis: Long) {
         if (state == State.DEAD) return
+        if (restartHandshakeDeadline != null && restartHandshakeDeadline!! <= nowMillis) {
+            restartHandshakeDeadline = null
+            die("in-session iAP2 negotiation restart timed out")
+            return
+        }
         if (markerDeadline != null && markerDeadline!! <= nowMillis) {
             markerDeadline = null
             if (state == State.NEGOTIATING && appendOutput(MARKER)) {
@@ -600,6 +616,7 @@ class Iap2LinkEngine(
                     restartNegotiation(
                         sync,
                         sequence,
+                        nowMillis,
                         "peer restarted iAP2 negotiation (seq=$sequence oldSeq=${lastEchoPeerSequence ?: "?"} " +
                             "sessions=$sessions)",
                     )
@@ -719,6 +736,7 @@ class Iap2LinkEngine(
     private fun restartNegotiation(
         sync: SynchronizationPayload,
         peerSequence: Int,
+        nowMillis: Long,
         reason: String,
     ) {
         pendingEvents.clear()
@@ -727,7 +745,8 @@ class Iap2LinkEngine(
         packetsInFlight = 0
         retransmitDeadline = null
         markerDeadline = null
-        syncDeadline = null
+        syncDeadline = nowMillis + SYNC_RESEND_MILLIS
+        restartHandshakeDeadline = nowMillis + RESTART_HANDSHAKE_TIMEOUT_MILLIS
         lastSentAcknowledged = null
         lastPeerAcknowledgement = null
         output.reset()
@@ -747,10 +766,13 @@ class Iap2LinkEngine(
     }
 
     private fun completeNegotiationIfPending(nowMillis: Long) {
+        // 主动重启方必须等到对端 SYN|ACK；旧代迟到 ACK 不能提前结束新协商。
+        if (restartOriginated) return
         if (state == State.NEGOTIATING && peerSynchronization != null) {
             state = State.NORMAL
             markerDeadline = null
             syncDeadline = null
+            restartHandshakeDeadline = null
             drainSendWindow(nowMillis)
         }
     }
@@ -1057,6 +1079,7 @@ class Iap2LinkEngine(
         markerDeadline = null
         syncDeadline = null
         retransmitDeadline = null
+        restartHandshakeDeadline = null
         output.reset()
         pendingEvents.clear()
         sendBacklog.clear()
@@ -1177,6 +1200,7 @@ class Iap2LinkEngine(
         private const val ACK_SLACK = 10
         private const val ACK_RETENTION_LIMIT = 0x7F
         private const val STOP_AND_WAIT_HOLD_MILLIS = 500L
+        private const val RESTART_HANDSHAKE_TIMEOUT_MILLIS = 5_000L
 
         private fun sequenceDistance(
             sequence: Int,

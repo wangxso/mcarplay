@@ -167,7 +167,7 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 
 - **G0 公共缺陷：** #247 的 GM/Cinemo 车机在已建立链路中发送新 `SYN`，旧实现立即关闭 RFCOMM。修复在链路层
   保留同一 socket，清掉上一代未交付/未确认状态，采纳新车机会话表并回显 `SYN|ACK`；会话层随后有界重跑识别、
-  MFi 与 Wi-Fi 请求，并处理认证序列 `0xAA06`。这里没有 `ReceiverCompatibility` 身份谓词或 G3 例外。
+  MFi 与 Wi-Fi 请求，并在重启代先观察认证序列 `0xAA06`。这里没有 `ReceiverCompatibility` 身份谓词或 G3 例外。
 - **回归范围：** 未知接收端和既有 Volkswagen 正常连接不受重启分支影响；引擎负例仍保留“协商期同表换序号只重放、
   已承载数据后新代才重启”，虚拟链路在未启用重建能力时维持原语义。详见 `CARWITH-ENTRY-FINDINGS.md` 的
   2026-12-10 Cadillac 条目。

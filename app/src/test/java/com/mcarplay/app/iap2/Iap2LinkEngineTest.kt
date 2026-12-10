@@ -386,6 +386,34 @@ class Iap2LinkEngineTest {
     }
 
     @Test
+    fun restartedNegotiationRetriesAcknowledgementAndTimesOutWhenPeerStops() {
+        val handshake = normalHandshake()
+        val phone = handshake.phone
+        phone.rebuildOnNewSyn = true
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), tick()))
+        handshake.accessory.feed(phone.takeOutput(), tick())
+        val restartAt = tick()
+
+        phone.feed(synFrame(peerSequence = 161), restartAt)
+        phone.takeOutput()
+        assertTrue(phone.pollEvent() is Iap2LinkEngine.Event.NegotiationRestarted)
+
+        phone.advanceTime(restartAt + 500L)
+        val retry = parseFrames(phone.takeOutput()).single()
+        assertEquals(0x40, retry.control)
+        assertEquals(161, retry.ack)
+        assertFalse(phone.isDead)
+
+        phone.advanceTime(restartAt + 5_001L)
+        assertTrue(phone.isDead)
+        val dead =
+            generateSequence { phone.pollEvent() }
+                .filterIsInstance<Iap2LinkEngine.Event.Dead>()
+                .single()
+        assertTrue(dead.reason?.contains("restart timed out") == true)
+    }
+
+    @Test
     fun virtualLinkDoesNotTearDownOnNewSynWithoutRebuildCapability() {
         val handshake = normalHandshake()
         val phone = handshake.phone

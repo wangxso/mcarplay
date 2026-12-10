@@ -8,8 +8,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -157,7 +159,12 @@ class Iap2SenderSessionTest {
     @Test
     fun sameSocketRestartReplaysIdentificationAndMfiThenHandlesAuthSerial() {
         val pair = InMemoryStreamPair()
-        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone-in-session-restart")
+        val phoneChannel =
+            Iap2LinkChannel(
+                pair.sideA,
+                name = "phone-in-session-restart",
+                allowInSessionRestart = true,
+            )
         val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-in-session-restart")
         val restartStarted = AtomicBoolean(false)
         val accessory =
@@ -186,7 +193,7 @@ class Iap2SenderSessionTest {
 
             assertTrue("车机必须触发同 socket 重启", restartStarted.get())
             assertEquals("两代都必须完成 Wi-Fi 请求", 2, accessory.wifiRequestCount)
-            assertEquals("0xAA06 必须触发一次 0xAA00 重发", 1, accessory.authSerialCount)
+            assertEquals("重启代必须先等待 0xAA06", 1, accessory.authSerialCount)
             assertEquals("两代都必须完成 MFi 挑战", 2, accessory.mfiChallengeSizes.size)
             assertEquals("MockAP", endpoint.ssid)
             assertTrue(phoneChannel.isAlive)
@@ -194,6 +201,95 @@ class Iap2SenderSessionTest {
             phoneChannel.close()
             accessoryChannel.close()
             accessoryThread.join(2_000)
+        }
+    }
+
+    @Test
+    fun repeatedSameSocketRestartStopsAtTheConfiguredLimit() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel =
+            Iap2LinkChannel(
+                pair.sideA,
+                name = "phone-restart-limit",
+                allowInSessionRestart = true,
+            )
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-restart-limit")
+        val accessory =
+            MockAccessory(
+                accessoryChannel,
+                restartAfterWifiRequest = true,
+                restartCount = 4,
+                onRestart = accessoryChannel::restartNegotiationForTest,
+            )
+        val accessoryThread = Thread({ runCatching(accessory::run) }, "mock-accessory-restart-limit")
+        accessoryThread.isDaemon = true
+        accessoryThread.start()
+
+        try {
+            val failure =
+                assertThrows(IOException::class.java) {
+                    Iap2SenderSession(phoneChannel, log = {}).run(timeoutMillis = 20_000L)
+                }
+            assertTrue(
+                "失败文本必须指出上限，实际 ${failure.message}",
+                failure.message.orEmpty().contains("第 4 次重启超过上限 3"),
+            )
+            assertEquals(4, accessory.wifiRequestCount)
+        } finally {
+            phoneChannel.close()
+            accessoryChannel.close()
+            accessoryThread.join(2_000)
+        }
+    }
+
+    @Test
+    fun keepAliveRestartReauthenticatesAndPublishesTheRenewedEndpoint() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel =
+            Iap2LinkChannel(
+                pair.sideA,
+                name = "phone-keepalive-restart",
+                allowInSessionRestart = true,
+            )
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-keepalive-restart")
+        val generations = CountDownLatch(2)
+        val endpointUpdates = CountDownLatch(1)
+        val renewedEndpoints = java.util.Collections.synchronizedList(ArrayList<Iap2SenderSession.CarPlayEndpoint>())
+        val accessory =
+            MockAccessory(
+                accessoryChannel,
+                serveRestartsAfterHandoff = true,
+                onGenerationComplete = { generations.countDown() },
+            )
+        val accessoryThread = Thread({ accessory.run() }, "mock-accessory-keepalive-restart")
+        accessoryThread.isDaemon = true
+        accessoryThread.start()
+        val session =
+            Iap2SenderSession(
+                phoneChannel,
+                log = { line -> println("PHONE-KEEPALIVE $line") },
+                onEndpointUpdate = {
+                    renewedEndpoints += it
+                    endpointUpdates.countDown()
+                },
+            )
+        var pump: Thread? = null
+
+        try {
+            assertEquals("MockAP", session.run(timeoutMillis = 10_000L).ssid)
+            pump = Thread({ session.pumpIncomingForever() }, "phone-keepalive-restart-pump")
+            pump.isDaemon = true
+            pump.start()
+            accessoryChannel.restartNegotiationForTest()
+
+            assertTrue("第二代认证未完成", generations.await(10_000L, TimeUnit.MILLISECONDS))
+            assertTrue("重启恢复后必须发布新端点", endpointUpdates.await(10_000L, TimeUnit.MILLISECONDS))
+            assertEquals("MockAP", renewedEndpoints.single().ssid)
+        } finally {
+            phoneChannel.close()
+            accessoryChannel.close()
+            pump?.join(2_000L)
+            accessoryThread.join(2_000L)
         }
     }
 
@@ -1440,9 +1536,13 @@ class Iap2SenderSessionTest {
         private val closeAfterMfiChallenge: Boolean = false,
         /** 第一次收到 0x5702 后由车机在同一 socket 发新 SYN，并从头重跑 mock 流程。 */
         private val restartAfterWifiRequest: Boolean = false,
+        private val restartCount: Int = if (restartAfterWifiRequest) 1 else 0,
         /** 重启后的识别完成时先发 0xAA06，要求发送端重发 0xAA00。 */
         private val sendAuthSerialAfterRestart: Boolean = false,
         private val onRestart: (() -> Unit)? = null,
+        /** 首个 CarPlay 端点完成后继续服务外部触发的同 socket 重启。 */
+        private val serveRestartsAfterHandoff: Boolean = false,
+        private val onGenerationComplete: ((Int) -> Unit)? = null,
         private val reportedName: String? = null,
         private val reportedModel: String? = null,
         private val reportedManufacturer: String? = null,
@@ -1535,7 +1635,7 @@ class Iap2SenderSessionTest {
         fun run() {
             check(channel.awaitReady(10_000)) { "mock link not ready" }
             val currentGeneration = generation++
-            val restartThisGeneration = restartAfterWifiRequest && currentGeneration == 0
+            val restartThisGeneration = currentGeneration < restartCount
             val sendAuthSerial = sendAuthSerialAfterRestart && currentGeneration > 0
 
             expect(Iap2MessageIds.START_IDENTIFICATION)
@@ -1555,8 +1655,7 @@ class Iap2SenderSessionTest {
             if (sendAuthSerial) {
                 authSerialCount++
                 send(Iap2MessageIds.MFI_AUTH_SERIAL, Iap2Csm.param(0, byteArrayOf(1)))
-                // 初始请求可能已入队；0xAA06 到达后发送端必须再发一次。
-                expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
+                // 重启代先等 auth serial，再只发一次 0xAA00。
                 expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
             } else {
                 expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
@@ -1721,6 +1820,17 @@ class Iap2SenderSessionTest {
                 // 车机打开 CarPlay 窗口后补发（Phase 1 早已结束）
                 Thread.sleep(150)
                 sendStartSession()
+            }
+            onGenerationComplete?.invoke(currentGeneration)
+            if (serveRestartsAfterHandoff) {
+                while (true) {
+                    val next = recvFrame(30_000L) ?: return
+                    if (next.messageId == Iap2MessageIds.START_IDENTIFICATION) {
+                        pending.addFirst(next)
+                        run()
+                        return
+                    }
+                }
             }
         }
 

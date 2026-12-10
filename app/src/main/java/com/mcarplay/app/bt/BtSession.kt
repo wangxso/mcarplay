@@ -27,6 +27,7 @@ internal fun createIap2BluetoothLinkChannel(
         role = role,
         initialMaxOutgoing = policy.iap2InitialMaxOutgoing,
         waitForPeerMarker = policy.waitForIap2PeerMarker,
+        allowInSessionRestart = true,
         log = log,
     )
 }

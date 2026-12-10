@@ -17,6 +17,7 @@ class Iap2LinkChannel(
     private val role: Role = Role.INITIATOR,
     private val initialMaxOutgoing: Int = Iap2LinkEngine.DEFAULT_MAX_OUTGOING,
     private val waitForPeerMarker: Boolean = false,
+    private val allowInSessionRestart: Boolean = false,
     private val log: (String) -> Unit = {},
 ) : Closeable {
     internal sealed class ReceiveEvent {
@@ -77,6 +78,10 @@ class Iap2LinkChannel(
     @Volatile
     internal var beforeOutputHandoff: ((ByteArray) -> Unit)? = null
 
+    /** 测试用读线程栅栏：旧代控制已清除且重启事件已入队。 */
+    @Volatile
+    internal var afterNegotiationRestart: (() -> Unit)? = null
+
     init {
         log("LINK: local initial maxOutgoing=$initialMaxOutgoing waitForPeerMarker=$waitForPeerMarker")
         if (waitForPeerMarker) engine.onPeerMarkerReceived = { log("LINK probe rx: peer marker") }
@@ -109,8 +114,7 @@ class Iap2LinkChannel(
                 )
             }
         }
-        // RFCOMM/蓝牙通道由 BtSession 负责关闭 socket 并在车机重连后重建。
-        engine.rebuildOnNewSyn = true
+        engine.rebuildOnNewSyn = allowInSessionRestart
         Thread({ runReader() }, "$name-reader").apply {
             isDaemon = true
             start()
@@ -307,6 +311,7 @@ class Iap2LinkChannel(
                     // 新代消息保持不变。
                     receiveEvents.removeIf { it is ReceiveEvent.Control }
                     receiveEvents.offer(ReceiveEvent.NegotiationRestarted(event.reason))
+                    afterNegotiationRestart?.invoke()
                     log("LINK: ${event.reason}——保留 socket，等待上层重跑认证")
                 }
 

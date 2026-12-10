@@ -327,6 +327,9 @@ class Iap2SenderSession(
 
         /** 同一 RFCOMM 会话内允许的有界识别/认证重跑次数。 */
         const val MAX_IN_SESSION_RESTARTS = 3
+
+        /** 重启代等待车机 0xAA06 的短窗口；未出现时继续常规 0xAA00。 */
+        const val AUTH_SERIAL_PROBE_MILLIS = 500L
     }
 
     /** 从 0x1D01 提取接收端身份文本（name/model/manufacturer 小写拼接）——MFi 挑战长度选择用。 */
@@ -382,11 +385,17 @@ class Iap2SenderSession(
         var restarts = 0
         while (true) {
             try {
-                return runGeneration(deadline, allowIdentificationDowngrade)
+                return runGeneration(
+                    deadline,
+                    allowIdentificationDowngrade,
+                    waitForAuthSerialBeforeMfi = restarts > 0,
+                )
             } catch (restart: Iap2NegotiationRestarted) {
                 restarts++
                 if (restarts > MAX_IN_SESSION_RESTARTS) {
-                    throw IOException("iAP2 同一链路连续重启 ${restarts - 1} 次，停止无界重认证")
+                    throw IOException(
+                        "iAP2 同一链路第 $restarts 次重启超过上限 $MAX_IN_SESSION_RESTARTS，停止无界重认证",
+                    )
                 }
                 resetForPeerRestart()
                 log(
@@ -400,6 +409,7 @@ class Iap2SenderSession(
     private fun runGeneration(
         deadline: Long,
         allowIdentificationDowngrade: Boolean,
+        waitForAuthSerialBeforeMfi: Boolean,
     ): CarPlayEndpoint {
         if (!channel.awaitReady(remainingMillis(deadline))) {
             throw IOException("iAP2 链路协商超时")
@@ -444,6 +454,16 @@ class Iap2SenderSession(
         val receiverPolicy = ReceiverCompatibility.resolve(receiverSignals)
         if (receiverPolicy.preferLegacyMfi20First) {
             log("iap2 识别为真车系（$identityText）——MFi 首选 20B（真 iPhone 实录长度；32B 对真车处置不稳定）")
+        }
+        if (waitForAuthSerialBeforeMfi) {
+            val authSerial =
+                expectOrNull(
+                    Iap2MessageIds.MFI_AUTH_SERIAL,
+                    minOf(deadline, System.nanoTime() + AUTH_SERIAL_PROBE_MILLIS * 1_000_000L),
+                )
+            if (authSerial != null) {
+                log("iap2 rx=0xaa06 auth-serial（重启代）——随后发送 0xaa00")
+            }
         }
         val certificateRequest = if (rejected != null) SentRequest() else null
         val certificate =
@@ -920,22 +940,38 @@ class Iap2SenderSession(
      */
     fun pumpIncomingForever() {
         var restarts = 0
+        var pumping = true
+        var recoveryDeadline: Long? = null
         while (true) {
             try {
-                pumpIncomingGenerationUntilRestart()
-                return
+                if (pumping) {
+                    pumpIncomingGenerationUntilRestart()
+                    return
+                }
+                val renewed =
+                    runGeneration(
+                        checkNotNull(recoveryDeadline),
+                        allowIdentificationDowngrade = false,
+                        waitForAuthSerialBeforeMfi = true,
+                    )
+                onEndpointUpdate?.invoke(renewed)
+                pumping = true
             } catch (restart: Iap2NegotiationRestarted) {
                 restarts++
                 if (restarts > MAX_IN_SESSION_RESTARTS) {
-                    throw IOException("iAP2 保活期间连续重启 ${restarts - 1} 次，停止无界重认证")
+                    throw IOException(
+                        "iAP2 保活期间第 $restarts 次重启超过上限 $MAX_IN_SESSION_RESTARTS，停止无界重认证",
+                    )
                 }
                 resetForPeerRestart()
                 log(
                     "iap2 保活期间同一 RFCOMM 链路重启（第 $restarts/${MAX_IN_SESSION_RESTARTS} 次）：" +
                         "${restart.reason}——重跑识别与 MFi",
                 )
-                val renewed = runGeneration(System.nanoTime() + 60_000L * 1_000_000L, allowIdentificationDowngrade = false)
-                onEndpointUpdate?.invoke(renewed)
+                if (recoveryDeadline == null) {
+                    recoveryDeadline = System.nanoTime() + 60_000L * 1_000_000L
+                }
+                pumping = false
             }
         }
     }
