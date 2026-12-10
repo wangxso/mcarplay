@@ -1,7 +1,6 @@
 package com.mcarplay.app.ui.car
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,6 +10,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
@@ -23,6 +23,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.TextureView
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.Button
@@ -48,12 +49,16 @@ class CarDashboardActivity :
     Activity(),
     TextureView.SurfaceTextureListener {
     private lateinit var projection: DashboardProjection
+    private lateinit var paneLayout: DashboardPaneLayout
+    private lateinit var glassBackdrop: DashboardGlassBackdrop
     private lateinit var appView: TextureView
     private lateinit var homeView: View
     private lateinit var appDrawer: View
+    private lateinit var dashboardContent: View
     private lateinit var mapButton: ImageButton
+    private lateinit var playerButton: ImageButton
+    private var dockPlayerIconPackage: String? = null
     private lateinit var backButton: ImageButton
-    private lateinit var dockPlay: ImageButton
     private lateinit var musicPlay: ImageButton
     private lateinit var title: TextView
     private lateinit var artist: TextView
@@ -65,6 +70,10 @@ class CarDashboardActivity :
     private lateinit var batteryIndicator: LinearLayout
     private lateinit var batteryStatusIcon: ImageView
     private lateinit var batteryStatus: TextView
+    private var centerClock: DashboardClockView? = null
+    private var centerWidget: DashboardCenterWidgetHost? = null
+    private var threePaneRow: DashboardThreePaneRow? = null
+    private val sessionStartedAtMs = SystemClock.elapsedRealtime()
     private var lastPhoneStatus: DashboardStatus? = null
     private var simStatuses = emptyList<DashboardSimSignal>()
     private val simSignals by lazy {
@@ -77,12 +86,16 @@ class CarDashboardActivity :
     }
     private var palette = DashboardPalette.LIGHT
     private val themeUpdates = mutableListOf<() -> Unit>()
-    private var launchGeneration = 0
+
+    @Volatile private var launchGeneration = 0
     private var pendingApp: ComponentName? = null
     private var foregroundApp: ComponentName? = null
     private lateinit var installedMaps: List<Pair<Int, ComponentName>>
     private var homeMap: ComponentName? = null
-    private var panelDialog: AlertDialog? = null
+    private lateinit var panelHost: FrameLayout
+    private lateinit var panelFocus: DashboardPanelFocus
+    private var panelOverlay: View? = null
+    private var dashboardStarted = false
     private val statusHandler = Handler(Looper.getMainLooper())
     private val playerResume by lazy {
         DashboardPlayerResume(
@@ -145,6 +158,7 @@ class CarDashboardActivity :
         projection = source
         SessionController.appendLog("DASHBOARD: 仪表盘绑定当前会话 display=${display?.displayId ?: -1}")
         palette = paletteFor(resources.configuration)
+        glassBackdrop = DashboardGlassBackdrop(this)
         installedMaps =
             DashboardMaps.apps.mapNotNull { (name, packages) ->
                 packages.firstNotNullOfOrNull(::launcher)?.let { name to it }
@@ -158,21 +172,36 @@ class CarDashboardActivity :
             LinearLayout(this)
                 .apply {
                     orientation = LinearLayout.HORIZONTAL
-                }.themed {
-                    background =
-                        GradientDrawable(
-                            GradientDrawable.Orientation.TL_BR,
-                            palette.backdrop,
-                        )
                 }
-        // A 16:9 dashboard with a 440 dp short edge is about 782 dp wide.
-        val showSideMusic = resources.configuration.screenWidthDp >= 780
+        val wallpaper = createDashboardWallpaper(this).themed { updateDashboardWallpaper(palette === DashboardPalette.DARK) }
+        val gap = dp(DashboardPaneLayout.PANE_GAP_DP)
+        val dockWidth = dp(DashboardPaneLayout.DOCK_WIDTH_DP)
+        val dockStartMargin = dp(DashboardPaneLayout.DOCK_START_MARGIN_DP)
+        val dockInset = dockWidth + dockStartMargin
+        paneLayout =
+            DashboardPaneLayout.select(
+                projection.width,
+                projection.height,
+                resources.configuration.screenWidthDp,
+                dockInset,
+                gap,
+            )
+        val threePaneMapSize = DashboardPaneLayout.threePaneMapSize(projection.width, projection.height, dockInset, gap)
+        SessionController.appendLog(
+            "DASHBOARD: 布局=${paneLayout.name} stream=${projection.width}x${projection.height} " +
+                "screenWidthDp=${resources.configuration.screenWidthDp} threePaneMap=${threePaneMapSize.widthPx}x${threePaneMapSize.heightPx}",
+        )
+        val showSideMusic = paneLayout.hasSideMusic
         val area =
             FrameLayout(this)
                 .apply {
                     clipToOutline = true
+                    addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                        updateAppInputBounds()
+                        if (::dashboardContent.isInitialized) invalidateGlassSubtree(dashboardContent)
+                    }
                 }.themed {
-                    background = rounded(palette.card, 18)
+                    background = glassDrawable(this, LiquidGlassVariant.CARD, 20)
                 }
         appView =
             TextureView(this).apply {
@@ -183,28 +212,39 @@ class CarDashboardActivity :
         area.addView(appView, FrameLayout.LayoutParams(-1, -1))
         homeView = createHome(showSideMusic)
         area.addView(homeView, FrameLayout.LayoutParams(-1, -1))
-        val dashboard = LinearLayout(this)
-        dashboard.addView(
-            area,
-            LinearLayout.LayoutParams(0, -1, if (showSideMusic) 0.69f else 1f).apply {
-                setMargins(dp(10), dp(10), if (showSideMusic) 0 else dp(10), dp(10))
-            },
-        )
-        if (showSideMusic) {
-            val sideMusic =
-                FrameLayout(this).apply {
-                    setPadding(dp(10), dp(10), dp(10), dp(10))
-                    addView(createMusic(expanded = true), FrameLayout.LayoutParams(-1, -1))
+        val dashboard: View =
+            if (paneLayout == DashboardPaneLayout.THREE_PANES) {
+                val savedOrder =
+                    DashboardThreePaneOrder.fromId(getPreferences(MODE_PRIVATE).getString(THREE_PANE_ORDER, null))
+                DashboardThreePaneRow(
+                    context = this,
+                    mapPane = area,
+                    clockPane = createCenterPlaceholder(),
+                    musicPane = createMusic(expanded = true),
+                    gapPx = gap,
+                    initialOrder = savedOrder,
+                ).also {
+                    threePaneRow = it
+                    dashboardContent = it
                 }
-            dashboard.addView(sideMusic, LinearLayout.LayoutParams(0, -1, 0.31f))
-        }
-        appDrawer = createAppDrawer().apply { visibility = View.GONE }
+            } else {
+                LinearLayout(this).also { row ->
+                    dashboardContent = row
+                    paneLayout.arrange(row, area, gap, ::createCenterPlaceholder) { createMusic(expanded = true) }
+                }
+            }
+        appDrawer =
+            FrameLayout(this).apply {
+                visibility = View.GONE
+                isClickable = true
+                addView(createAppDrawer(), FrameLayout.LayoutParams(-1, -1).apply { setMargins(gap, gap, gap, gap) })
+            }
         val content =
             FrameLayout(this).apply {
                 addView(dashboard, FrameLayout.LayoutParams(-1, -1))
-                addView(appDrawer, FrameLayout.LayoutParams(-1, -1).apply { setMargins(dp(10), dp(10), dp(10), dp(10)) })
+                addView(appDrawer, FrameLayout.LayoutParams(-1, -1))
             }
-        root.addView(createDock(showSideMusic), LinearLayout.LayoutParams(dp(96), -1).apply { setMargins(dp(6), dp(10), 0, dp(10)) })
+        root.addView(createDock(showSideMusic), LinearLayout.LayoutParams(dockWidth, -1).apply { setMargins(dockStartMargin, gap, 0, gap) })
         root.addView(content, LinearLayout.LayoutParams(0, -1, 1f))
         root.doOnAttach { view ->
             view.windowInsetsController?.let {
@@ -212,15 +252,90 @@ class CarDashboardActivity :
                 it.hide(WindowInsets.Type.systemBars())
             }
         }
-        setContentView(root)
+        panelHost = FrameLayout(this).apply { visibility = View.GONE }
+        panelFocus = DashboardPanelFocus(root)
+        val screen =
+            FrameLayout(this)
+                .apply {
+                    addView(wallpaper, FrameLayout.LayoutParams(-1, -1))
+                    addView(root, FrameLayout.LayoutParams(-1, -1))
+                    addView(panelHost, FrameLayout.LayoutParams(-1, -1))
+                }.themed {
+                    background = GradientDrawable(GradientDrawable.Orientation.TL_BR, palette.backdrop)
+                }
+        glassBackdrop.attach(screen)
+        screen.addOnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                invalidateGlassSubtree(view)
+            }
+        }
+        setContentView(screen)
         MediaSessionsState.addListener(refreshMedia)
         renderMedia()
         if (showSideMusic) homeMap?.let(::selectApp)
     }
 
+    private fun createCenterPlaceholder(): View {
+        val prefs = getPreferences(MODE_PRIVATE)
+        val savedMode =
+            prefs.getString(CENTER_CLOCK_MODE, null)?.let { name ->
+                runCatching { DashboardClockMode.valueOf(name) }.getOrNull()
+            } ?: DashboardClockMode.HYBRID
+        val clock =
+            DashboardClockView(this)
+                .apply {
+                    mode = savedMode
+                    setPadding(dp(14), dp(14), dp(14), dp(4))
+                    onModeChanged = { nextMode ->
+                        prefs.edit().putString(CENTER_CLOCK_MODE, nextMode.name).apply()
+                    }
+                }.themed {
+                    updateTheme(palette, palette === DashboardPalette.DARK)
+                }
+        val savedWidget = DashboardCenterWidget.fromId(prefs.getString(CENTER_WIDGET, null))
+        val widgetHost =
+            DashboardCenterWidgetHost(this, sessionStartedAtMs)
+                .apply {
+                    onWidgetChanged = { nextWidget ->
+                        prefs.edit().putString(CENTER_WIDGET, nextWidget.id).apply()
+                        Toast
+                            .makeText(
+                                this@CarDashboardActivity,
+                                getString(R.string.car_widget_switched, getString(nextWidget.labelRes)),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                    }
+                    selectWidget(savedWidget)
+                }.themed {
+                    updateTheme(palette, palette === DashboardPalette.DARK)
+                }
+        val divider =
+            View(this).themed {
+                setBackgroundColor(if (palette === DashboardPalette.DARK) 0x20ffffff else 0x18162c45)
+            }
+        centerClock = clock
+        centerWidget = widgetHost
+        return LinearLayout(this)
+            .apply {
+                orientation = LinearLayout.VERTICAL
+                clipToOutline = true
+                addView(clock, LinearLayout.LayoutParams(-1, 0, 0.50f))
+                addView(
+                    divider,
+                    LinearLayout.LayoutParams(-1, dp(1).coerceAtLeast(1)).apply {
+                        setMargins(dp(18), 0, dp(18), 0)
+                    },
+                )
+                addView(widgetHost, LinearLayout.LayoutParams(-1, 0, 0.50f))
+            }.themed {
+                background = glassDrawable(this, LiquidGlassVariant.SUBTLE_CARD, 22)
+            }
+    }
+
     override fun onResume() {
         super.onResume()
-        finishIfStale()
+        if (finishIfStale()) return
+        centerClock?.refreshNow()
     }
 
     private fun finishIfStale(): Boolean {
@@ -235,8 +350,9 @@ class CarDashboardActivity :
         val next = paletteFor(newConfig)
         if (palette === next) return
         palette = next
+        glassBackdrop.onThemeChanged(palette === DashboardPalette.DARK)
         themeUpdates.forEach { it() }
-        panelDialog?.dismiss()
+        dismissPanel()
         lastPhoneStatus?.let(::renderStatus)
         if (::artwork.isInitialized) renderMedia()
     }
@@ -244,7 +360,11 @@ class CarDashboardActivity :
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode != KeyEvent.KEYCODE_BACK || !::projection.isInitialized) return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
-            returnFromApp()
+            if (panelOverlay != null) {
+                dismissPanel()
+            } else {
+                returnFromApp()
+            }
         }
         return true
     }
@@ -256,8 +376,6 @@ class CarDashboardActivity :
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER
                     setPadding(dp(20), dp(16), dp(20), dp(16))
-                }.themed {
-                    setBackgroundColor(palette.card)
                 }
         if (installedMaps.isEmpty()) {
             content.addView(label(getString(R.string.car_no_maps), 20, bold = true))
@@ -274,7 +392,7 @@ class CarDashboardActivity :
     }
 
     private fun createMusic(expanded: Boolean): View {
-        val panel = column()
+        val panel = glassColumn(LiquidGlassVariant.CARD)
         artwork =
             ImageView(this)
                 .apply {
@@ -330,9 +448,13 @@ class CarDashboardActivity :
         val actions = LinearLayout(this)
         musicPlay = iconButton(R.string.car_play, R.drawable.ic_play, prominent = true, pressed = ::togglePlayback)
         listOf(
-            iconButton(R.string.car_previous, R.drawable.ic_dashboard_previous) { mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS) },
+            iconButton(R.string.car_previous, R.drawable.ic_dashboard_previous, liquidGlass = true) {
+                mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+            },
             musicPlay,
-            iconButton(R.string.car_next, R.drawable.ic_dashboard_next) { mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT) },
+            iconButton(R.string.car_next, R.drawable.ic_dashboard_next, liquidGlass = true) {
+                mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+            },
         ).forEach { icon ->
             actions.addView(icon, LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) })
         }
@@ -355,6 +477,7 @@ class CarDashboardActivity :
                             gravity = Gravity.CENTER
                         }.themed {
                             setTextColor(palette.text)
+                            addWallpaperTextShadow(this)
                         },
                     LinearLayout.LayoutParams(-1, -2),
                 )
@@ -366,79 +489,171 @@ class CarDashboardActivity :
                         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                     }
                 batteryStatusIcon = ImageView(context).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
-                batteryStatus = label("", 12).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+                batteryStatus =
+                    label("", 12)
+                        .apply {
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        }.themed {
+                            addWallpaperTextShadow(this)
+                        }
                 batteryIndicator.addView(batteryStatusIcon, LinearLayout.LayoutParams(dp(26), dp(24)))
                 batteryIndicator.addView(batteryStatus, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
                 addView(batteryIndicator, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
-                backButton = iconButton(R.string.car_back, R.drawable.ic_chev_left, pressed = ::returnFromApp)
+                backButton = dockButton(R.string.car_back, R.drawable.ic_chev_left, withPlate = true, pressed = ::returnFromApp)
                 backButton.isEnabled = false
-                dockPlay = iconButton(R.string.car_play, R.drawable.ic_play, pressed = ::togglePlayback)
                 mapButton =
-                    iconButton(R.string.car_navigation, R.drawable.ic_dashboard_map) { openNavigation(showSideMusic) }
+                    dockButton(R.string.car_navigation, R.drawable.ic_dashboard_map) { openNavigation(showSideMusic) }
                         .themed { renderMapButton(this) }
-                val apps = iconButton(R.string.car_apps, R.drawable.ic_menu_grid, pressed = ::showAppDrawer)
-                val settings = iconButton(R.string.car_dashboard_settings, R.drawable.ic_tab_settings, pressed = ::showSettings)
-                listOf(mapButton, dockPlay, backButton, settings, apps).forEach {
-                    addView(it, LinearLayout.LayoutParams(dp(60), dp(48)).apply { setMargins(0, dp(3), 0, dp(3)) })
+                playerButton =
+                    dockButton(R.string.car_open_player, R.drawable.ic_music, pressed = ::openDockPlayer)
+                        .themed { renderPlayerButton(this) }
+                val apps = dockButton(R.string.car_apps, R.drawable.ic_menu_grid, withPlate = true, pressed = ::showAppDrawer)
+                val settings =
+                    dockButton(R.string.car_dashboard_settings, R.drawable.ic_tab_settings, pressed = ::showSettings)
+                        .themed { renderSettingsButton(this) }
+                listOf(mapButton, playerButton, settings, backButton, apps).forEach {
+                    addView(
+                        it,
+                        LinearLayout.LayoutParams(dp(DOCK_TOUCH_WIDTH_DP), dp(DOCK_TOUCH_HEIGHT_DP)).apply {
+                            setMargins(0, dp(3), 0, dp(3))
+                        },
+                    )
                 }
-            }.themed {
-                background = rounded(palette.dock, 20)
             }
 
     private fun createAppDrawer(): View {
-        val apps = column()
+        val gridPadding = dp(DashboardAppGridLayout.GRID_PADDING_DP)
+        val apps =
+            DashboardAppGridLayout(
+                context = this,
+                cellWidthPx = dp(DashboardAppGridLayout.CELL_WIDTH_DP),
+                minCellHeightPx = dp(DashboardAppGridLayout.MIN_CELL_HEIGHT_DP),
+                horizontalGapPx = dp(DashboardAppGridLayout.HORIZONTAL_GAP_DP),
+                verticalGapPx = dp(DashboardAppGridLayout.VERTICAL_GAP_DP),
+            ).apply {
+                setPadding(gridPadding, gridPadding, gridPadding, gridPadding)
+            }
+        val returnToCar =
+            appDrawerItem(R.string.car_return_to_car, R.drawable.ic_car) {
+                if (!SessionController.returnDashboardToCar(projection)) notice(R.string.car_return_to_car_unavailable)
+            }
         val mapButtons =
             installedMaps.map { (name, component) ->
-                button(getString(name)) { selectMap(component) }.apply {
-                    isSingleLine = false
-                    maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                    setPadding(dp(7), dp(8), dp(7), dp(8))
-                    runCatching { packageManager.getActivityIcon(component) }.getOrNull()?.let {
-                        it.setBounds(0, 0, dp(42), dp(42))
-                        setCompoundDrawables(null, it, null, null)
-                        compoundDrawablePadding = dp(5)
-                    }
+                val appIcon = runCatching { packageManager.getActivityIcon(component) }.getOrNull()
+                appDrawerItem(name, R.drawable.ic_dashboard_map, appIcon) {
+                    selectMap(component)
                 }
             }
-        val actions =
-            listOf(
-                button(getString(R.string.car_return_to_car)) {
-                    if (!SessionController.returnDashboardToCar(projection)) notice(R.string.car_return_to_car_unavailable)
-                }.apply {
-                    gravity = Gravity.CENTER
-                    setCompoundDrawablesWithIntrinsicBounds(0, R.drawable.ic_car, 0, 0)
-                    compoundDrawablePadding = dp(4)
-                    setPadding(dp(12), dp(8), dp(12), dp(8))
-                }.themed {
-                    compoundDrawableTintList = ColorStateList.valueOf(palette.text)
-                },
-                button(getString(R.string.car_choose_player), ::choosePlayer),
-                button(getString(R.string.car_dashboard_settings), ::showSettings),
-            )
-        for ((buttons, height) in listOf(mapButtons to 112, actions to 80)) {
-            if (buttons.isEmpty()) continue
-            val row = LinearLayout(this).apply { isBaselineAligned = false }
-            buttons.forEach {
-                row.addView(it, LinearLayout.LayoutParams(0, dp(height), 1f).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
-            }
-            apps.addView(row, LinearLayout.LayoutParams(-1, -2))
-        }
+        orderAppDrawerItems(returnToCar, mapButtons, emptyList()).forEach(apps::addView)
         return ScrollView(this).apply {
             isFillViewport = true
-            addView(apps)
+            addView(apps, FrameLayout.LayoutParams(-1, -2))
+            setOnScrollChangeListener { _, _, _, _, _ -> invalidateGlassSubtree(apps) }
         }
+    }
+
+    private fun appDrawerItem(
+        name: Int,
+        fallbackIcon: Int,
+        appIcon: Drawable? = null,
+        pressed: () -> Unit,
+    ): View =
+        LinearLayout(this)
+            .apply {
+                val caption = getString(name)
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                contentDescription = caption
+                isFocusable = true
+                setOnClickListener { pressed() }
+                val icon =
+                    ImageView(context)
+                        .apply {
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            clipToOutline = true
+                            elevation = dp(4).toFloat()
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                            if (appIcon != null) {
+                                setImageDrawable(appIcon)
+                            } else {
+                                setImageResource(fallbackIcon)
+                                setPadding(dp(10), dp(10), dp(10), dp(10))
+                            }
+                        }.themed {
+                            if (appIcon == null) {
+                                background = glassDrawable(this, LiquidGlassVariant.ICON_TILE, 13)
+                                foreground = null
+                                imageTintList = ColorStateList.valueOf(palette.text)
+                            } else {
+                                background = rounded(Color.TRANSPARENT, 13)
+                                foreground =
+                                    GlassIconRimDrawable(
+                                        cornerRadiusPx = dp(13).toFloat(),
+                                        borderWidthPx = dp(1).toFloat(),
+                                        isDark = { palette === DashboardPalette.DARK },
+                                    )
+                            }
+                        }
+                addView(icon, LinearLayout.LayoutParams(dp(48), dp(48)))
+                val nameLabel =
+                    label(caption, 15, bold = true)
+                        .apply {
+                            gravity = Gravity.CENTER
+                            setPadding(dp(2), 0, dp(2), 0)
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        }.themed {
+                            val style = appDrawerLabelStyle(palette === DashboardPalette.DARK)
+                            val density = resources.displayMetrics.density
+                            setTextColor(style.textColor)
+                            setShadowLayer(style.shadowRadiusDp * density, 0f, style.shadowDyDp * density, style.shadowColor)
+                        }
+                addView(nameLabel, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) })
+            }.themed {
+                background = actionBackground(Color.TRANSPARENT)
+            }
+
+    private fun dockButton(
+        description: Int,
+        icon: Int,
+        withPlate: Boolean = false,
+        pressed: () -> Unit,
+    ): ImageButton =
+        iconButton(description, icon, surfaceAlpha = 0, pressed = pressed)
+            .themed { styleDockButton(this, withPlate) }
+
+    private fun styleDockButton(
+        view: ImageButton,
+        withPlate: Boolean,
+    ) = view.applyDashboardDockTile(withPlate, ::dp) {
+        if (withPlate) glassRipple(view, LiquidGlassVariant.ICON_TILE, DOCK_TILE_CORNER_DP) else actionBackground(Color.TRANSPARENT)
+    }
+
+    private fun addWallpaperTextShadow(text: TextView) {
+        val shadow = if (palette === DashboardPalette.DARK) 0xcc000000.toInt() else 0xd9ffffff.toInt()
+        text.setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), shadow)
     }
 
     private fun showAppDrawer() {
+        dismissPanel(restoreInput = false)
         playerResume.cancel()
         projection.setAppInputBounds(null)
-        appDrawer.visibility = View.VISIBLE
+        setAppDrawerVisible(true)
+    }
+
+    private fun setAppDrawerVisible(visible: Boolean) {
+        appDrawer.visibility = if (visible) View.VISIBLE else View.GONE
+        updateCenterWidgetActivity()
+        // Hide the map below the selector without detaching its live TextureView.
+        dashboardContent.alpha = if (visible) 0f else 1f
+        dashboardContent.importantForAccessibility =
+            if (visible) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     }
 
     private fun openNavigation(showSideMusic: Boolean) {
+        dismissPanel(restoreInput = false)
         playerResume.cancel()
-        appDrawer.visibility = View.GONE
+        setAppDrawerVisible(false)
         if (showSideMusic) {
             val map = homeMap
             if (map != null && pendingApp != map) {
@@ -453,19 +668,29 @@ class CarDashboardActivity :
 
     override fun onStart() {
         super.onStart()
+        dashboardStarted = true
         if (::networkStatus.isInitialized) {
             simSignals.start()
             statusHandler.post(refreshStatus)
             statusHandler.post(refreshProgress)
         }
+        centerClock?.startUpdates()
+        updateCenterWidgetActivity()
     }
 
     override fun onStop() {
+        dashboardStarted = false
         playerResume.cancel()
         statusHandler.removeCallbacks(refreshStatus)
         statusHandler.removeCallbacks(refreshProgress)
+        centerClock?.stopUpdates()
+        updateCenterWidgetActivity()
         if (::networkStatus.isInitialized) simSignals.stop()
         super.onStop()
+    }
+
+    private fun updateCenterWidgetActivity() {
+        centerWidget?.setActive(dashboardStarted && ::appDrawer.isInitialized && appDrawer.visibility != View.VISIBLE)
     }
 
     private fun renderStatus(state: DashboardStatus) {
@@ -535,8 +760,13 @@ class CarDashboardActivity :
         showPanel(R.string.car_choose_map, mapOptions())
     }
 
-    private fun mapOptions(): List<Pair<String, () -> Unit>> =
-        installedMaps.map { (name, component) -> getString(name) to { selectMap(component) } }
+    private fun mapOptions(): List<DashboardPanelOption> =
+        installedMaps.map { (name, component) ->
+            DashboardPanelOption(
+                label = getString(name),
+                selected = component == homeMap,
+            ) { selectMap(component) }
+        }
 
     private fun selectMap(component: ComponentName) {
         homeMap = component
@@ -546,39 +776,108 @@ class CarDashboardActivity :
     }
 
     private fun showSettings() {
+        val items =
+            mutableListOf(
+                DashboardPanelOption(label = getString(R.string.car_choose_map), hasChevron = true, onSelect = ::chooseMap),
+                DashboardPanelOption(label = getString(R.string.car_choose_player), hasChevron = true, onSelect = ::choosePlayer),
+            )
+        if (centerWidget != null) {
+            items +=
+                DashboardPanelOption(
+                    label = getString(R.string.car_choose_center_widget),
+                    hasChevron = true,
+                    onSelect = ::chooseCenterWidget,
+                )
+        }
+        if (threePaneRow != null) {
+            items +=
+                DashboardPanelOption(
+                    label = getString(R.string.car_choose_pane_order),
+                    hasChevron = true,
+                    onSelect = ::choosePaneOrder,
+                )
+        }
+        showPanel(R.string.car_dashboard_settings, items)
+    }
+
+    private fun choosePaneOrder() {
+        val current = threePaneRow?.paneOrder ?: DashboardThreePaneOrder.MAP_CLOCK_MUSIC
         showPanel(
-            R.string.car_dashboard_settings,
-            listOf(getString(R.string.car_choose_map) to ::chooseMap, getString(R.string.car_choose_player) to ::choosePlayer),
+            R.string.car_choose_pane_order,
+            DashboardThreePaneOrder.entries.map { order ->
+                DashboardPanelOption(
+                    label = order.slots.joinToString("  ·  ") { slot -> getString(slot.labelRes) },
+                    selected = order == current,
+                ) {
+                    getPreferences(MODE_PRIVATE).edit().putString(THREE_PANE_ORDER, order.id).apply()
+                    threePaneRow?.setPaneOrder(order)
+                    dashboardContent.post {
+                        updateAppInputBounds()
+                        invalidateGlassSubtree(dashboardContent)
+                    }
+                }
+            },
+        )
+    }
+
+    private fun chooseCenterWidget() {
+        val current = centerWidget?.currentWidget() ?: DashboardCenterWidget.WEATHER
+        showPanel(
+            R.string.car_choose_center_widget,
+            DashboardCenterWidget.entries.map { widget ->
+                DashboardPanelOption(
+                    label = getString(widget.labelRes),
+                    selected = widget == current,
+                ) {
+                    getPreferences(MODE_PRIVATE).edit().putString(CENTER_WIDGET, widget.id).apply()
+                    centerWidget?.selectWidget(widget)
+                }
+            },
         )
     }
 
     private fun showPanel(
         heading: Int,
-        options: List<Pair<String, () -> Unit>>,
+        options: List<DashboardPanelOption>,
     ) {
-        panelDialog?.dismiss()
-        val dialog =
-            AlertDialog
-                .Builder(
-                    this,
-                    if (palette === DashboardPalette.DARK) {
-                        android.R.style.Theme_Material_Dialog_Alert
-                    } else {
-                        android.R.style.Theme_Material_Light_Dialog_Alert
-                    },
-                ).setTitle(heading)
-                .setItems(options.map { it.first }.toTypedArray()) { _, selected -> options[selected].second() }
-                .setNegativeButton(R.string.action_close, null)
-                .create()
-        panelDialog = dialog
+        dismissPanel(restoreInput = false)
+        val containerWidth = panelHost.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val containerHeight = panelHost.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        var initialFocus: View? = null
+        val overlay =
+            createDashboardGlassPanel(
+                context = this,
+                heading = getString(heading),
+                closeDescription = getString(R.string.action_close),
+                options = options,
+                palette = palette,
+                dark = palette === DashboardPalette.DARK,
+                backdrop = glassBackdrop,
+                containerWidthPx = containerWidth,
+                containerHeightPx = containerHeight,
+                onDismiss = ::dismissPanel,
+                onOptionClick = { option ->
+                    dismissPanel(restoreInput = false)
+                    option.onSelect()
+                    if (panelOverlay == null) updateAppInputBounds()
+                },
+                onInvalidateSubtree = ::invalidateGlassSubtree,
+                onInitialFocus = { initialFocus = it },
+            )
+        panelHost.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        panelHost.visibility = View.VISIBLE
+        panelOverlay = overlay
         projection.setAppInputBounds(null)
-        dialog.setOnDismissListener {
-            if (panelDialog === dialog) {
-                panelDialog = null
-                updateAppInputBounds()
-            }
-        }
-        dialog.show()
+        initialFocus?.let(panelFocus::enter)
+    }
+
+    private fun dismissPanel(restoreInput: Boolean = true) {
+        if (panelOverlay == null) return
+        panelHost.removeAllViews()
+        panelHost.visibility = View.GONE
+        panelOverlay = null
+        panelFocus.exit()
+        if (restoreInput) updateAppInputBounds()
     }
 
     private fun showHome() {
@@ -626,7 +925,16 @@ class CarDashboardActivity :
         val texture = appView.surfaceTexture ?: return false
         if (appView.width <= 0 || appView.height <= 0) return false
         val generation = ++launchGeneration
-        projection.openApp(component, texture, appView.width, appView.height, reuseVisibleApp, isMap, canLaunch) { ok ->
+        projection.openApp(
+            component,
+            texture,
+            appView.width,
+            appView.height,
+            reuseVisibleApp,
+            isMap,
+            canLaunch = { generation == launchGeneration && canLaunch() },
+            preferPortraitMapEntry = isMap && paneLayout.preferPortraitMapEntry,
+        ) { ok ->
             runOnUiThread {
                 if (isDestroyed || isFinishing || generation != launchGeneration || !canLaunch() || finishIfStale()) {
                     onLaunched?.invoke(false)
@@ -635,7 +943,7 @@ class CarDashboardActivity :
                 if (ok) {
                     pendingApp = null
                     foregroundApp = component
-                    appDrawer.visibility = View.GONE
+                    setAppDrawerVisible(false)
                     homeView.visibility = View.GONE
                     backButton.isEnabled = true
                     updateAppInputBounds()
@@ -664,7 +972,7 @@ class CarDashboardActivity :
 
     private fun updateAppInputBounds() {
         if (foregroundApp == null || appView.width == 0 || appView.height == 0) return
-        if (panelDialog != null || appDrawer.visibility == View.VISIBLE) return
+        if (panelOverlay != null || appDrawer.visibility == View.VISIBLE) return
         val origin = IntArray(2)
         appView.getLocationOnScreen(origin)
         projection.setAppInputBounds(Rect(origin[0], origin[1], origin[0] + appView.width, origin[1] + appView.height))
@@ -697,6 +1005,19 @@ class CarDashboardActivity :
     private fun launcher(packageName: String): ComponentName? =
         runCatching { packageManager.getLaunchIntentForPackage(packageName)?.component }.getOrNull()
 
+    private fun preferredPlayerPackage(): String? = getPreferences(MODE_PRIVATE).getString(PREFERRED_PLAYER, null)
+
+    private fun dockPlayerPackage(): String? = MediaSessionsState.nowPlaying?.pkg ?: preferredPlayerPackage()
+
+    private fun openDockPlayer() {
+        val component = dockPlayerPackage()?.let(::launcher) ?: preferredPlayerPackage()?.let(::launcher)
+        if (component == null) {
+            choosePlayer()
+        } else {
+            selectApp(component)
+        }
+    }
+
     private fun choosePlayer() {
         val manager = packageManager
         val mediaIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MUSIC)
@@ -723,11 +1044,16 @@ class CarDashboardActivity :
                     notice(R.string.car_no_players)
                     return@runOnUiThread
                 }
+                val preferred = preferredPlayerPackage()
                 showPanel(
                     R.string.car_choose_player,
                     players.map { (name, component) ->
-                        name to {
+                        DashboardPanelOption(
+                            label = name,
+                            selected = component.packageName == preferred,
+                        ) {
                             getPreferences(MODE_PRIVATE).edit().putString(PREFERRED_PLAYER, component.packageName).apply()
+                            renderPlayerButton(playerButton)
                             selectApp(component)
                         }
                     },
@@ -738,14 +1064,14 @@ class CarDashboardActivity :
 
     private fun renderMedia() {
         val state = MediaSessionsState.nowPlaying
+        if (dockPlayerIconPackage != (state?.pkg ?: preferredPlayerPackage())) renderPlayerButton(playerButton)
         val playing = state?.playing == true
+        centerWidget?.setMediaState(playing)
         val action = getString(if (playing) R.string.car_pause else R.string.car_play)
         val icon = if (playing) R.drawable.ic_dashboard_pause else R.drawable.ic_play
-        listOf(musicPlay, dockPlay).forEach { button ->
-            button.setImageResource(icon)
-            button.contentDescription = action
-            button.tooltipText = action
-        }
+        musicPlay.setImageResource(icon)
+        musicPlay.contentDescription = action
+        musicPlay.tooltipText = action
         title.text = state?.title ?: getString(R.string.car_music_idle)
         artist.text =
             state?.artist ?: if (MediaSessionsState.accessGranted) "" else getString(R.string.car_media_access)
@@ -799,23 +1125,77 @@ class CarDashboardActivity :
 
     private fun renderMapButton(view: ImageButton) {
         val icon = homeMap?.let { runCatching { packageManager.getActivityIcon(it) }.getOrNull() }
-        if (icon == null) {
-            view.imageTintList = ColorStateList.valueOf(palette.text)
-            view.setImageResource(R.drawable.ic_dashboard_map)
-        } else {
-            view.imageTintList = null
-            view.setImageDrawable(icon)
+        renderDockIcon(view, icon, R.drawable.ic_dashboard_map, plateOnFallback = true)
+    }
+
+    private fun renderSettingsButton(view: ImageButton) {
+        val icon =
+            runCatching { packageManager.getApplicationIcon("com.android.settings") }.getOrNull()
+                ?: getDrawable(R.drawable.ic_dashboard_settings_badge)
+        renderDockIcon(view, icon, R.drawable.ic_tab_settings)
+    }
+
+    private fun renderPlayerButton(view: ImageButton) {
+        val pkg = dockPlayerPackage()
+        dockPlayerIconPackage = pkg
+        val icon = pkg?.let { runCatching { packageManager.getApplicationIcon(it) }.getOrNull() }
+        renderDockIcon(view, icon, R.drawable.ic_music, plateOnFallback = true)
+    }
+
+    private fun renderDockIcon(
+        view: ImageButton,
+        icon: Drawable?,
+        fallbackIcon: Int,
+        plateOnFallback: Boolean = false,
+    ) {
+        view.renderDashboardDockIcon(icon, fallbackIcon, palette.text, plateOnFallback) { withPlate ->
+            styleDockButton(view, withPlate)
         }
     }
 
-    private fun column() =
+    private fun glassColumn(variant: LiquidGlassVariant) =
         LinearLayout(this)
             .apply {
                 orientation = LinearLayout.VERTICAL
+                clipToOutline = true
                 setPadding(dp(16), dp(16), dp(16), dp(16))
             }.themed {
-                background = rounded(palette.card, 18)
+                background = glassDrawable(this, variant, 22)
             }
+
+    private fun glassDrawable(
+        host: View,
+        variant: LiquidGlassVariant,
+        radiusDp: Int,
+    ): Drawable =
+        LiquidGlassDrawable(
+            hostView = host,
+            backdrop = glassBackdrop,
+            variant = variant,
+            cornerRadiusPx = dp(radiusDp).toFloat(),
+            borderWidthPx = dp(1).toFloat(),
+            isDark = { palette === DashboardPalette.DARK },
+        )
+
+    private fun glassRipple(
+        host: View,
+        variant: LiquidGlassVariant,
+        radiusDp: Int,
+    ): RippleDrawable =
+        RippleDrawable(
+            ColorStateList.valueOf(palette.ripple),
+            glassDrawable(host, variant, radiusDp),
+            rounded(Color.WHITE, radiusDp),
+        )
+
+    private fun invalidateGlassSubtree(view: View) {
+        view.invalidate()
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                invalidateGlassSubtree(view.getChildAt(index))
+            }
+        }
+    }
 
     private fun button(
         label: String,
@@ -838,6 +1218,8 @@ class CarDashboardActivity :
         description: Int,
         icon: Int,
         prominent: Boolean = false,
+        surfaceAlpha: Int = 255,
+        liquidGlass: Boolean = false,
         pressed: () -> Unit,
     ) = ImageButton(this)
         .apply {
@@ -853,7 +1235,13 @@ class CarDashboardActivity :
                     arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
                     intArrayOf(palette.track, if (prominent) palette.onAccent else palette.text),
                 )
-            background = actionBackground(if (prominent) palette.accent else palette.control)
+            background =
+                if (liquidGlass) {
+                    glassRipple(this, LiquidGlassVariant.CONTROL_BUTTON, 12)
+                } else {
+                    val color = if (prominent) palette.accent else palette.control
+                    actionBackground((color and 0x00ffffff) or (surfaceAlpha shl 24))
+                }
         }
 
     private fun actionBackground(color: Int) =
@@ -899,15 +1287,27 @@ class CarDashboardActivity :
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     override fun onDestroy() {
+        ++launchGeneration
         playerResume.cancel()
+        centerClock?.stopUpdates()
+        centerWidget?.release()
         MediaSessionsState.removeListener(refreshMedia)
-        panelDialog?.dismiss()
+        if (::panelHost.isInitialized) dismissPanel(restoreInput = false)
+        if (::glassBackdrop.isInitialized) glassBackdrop.release()
         super.onDestroy()
     }
 
-    private companion object {
-        const val PREFERRED_PLAYER = "music_player_package"
-        val MEDIA_PACKAGES =
+    internal companion object {
+        const val DOCK_TOUCH_WIDTH_DP = 60
+        const val DOCK_TOUCH_HEIGHT_DP = 56
+        const val DOCK_TILE_DP = 54
+        const val DOCK_TILE_CORNER_DP = 14
+        const val DOCK_PLATE_GLYPH_INSET_DP = 13
+        private const val CENTER_CLOCK_MODE = "center_clock_mode"
+        private const val CENTER_WIDGET = "center_widget"
+        private const val THREE_PANE_ORDER = "three_pane_order"
+        private const val PREFERRED_PLAYER = "music_player_package"
+        private val MEDIA_PACKAGES =
             listOf(
                 "com.spotify.music",
                 "com.google.android.apps.youtube.music",

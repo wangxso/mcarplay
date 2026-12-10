@@ -357,6 +357,7 @@ class AudioSender(
         thread = null
         restorePhoneMedia()
         externalPcm.clear()
+        AudioSpectrumState.reset()
         log("AUDIO: 已停止（共发 $packetsSent 包 / ${bytesSent / 1024}KB）")
     }
 
@@ -530,6 +531,7 @@ class AudioSender(
         real: Boolean,
         sendGate: UdpSendGate,
     ): Boolean {
+        if (real) AudioSpectrumState.publishPcm(pcm, pcm.size, sampleRate)
         val payloads = if (codec == AudioCodec.AAC_LC) aacEncoder?.encode(pcm, pcm.size).orEmpty() else listOf(pcm)
         for (payload in payloads) {
             if (!running.get() || !sendPayload(payload, sendGate)) return false
@@ -742,6 +744,7 @@ class AudioSender(
                         }
                     }
                 }
+                AudioSpectrumState.publishPcm(pcm, read, sampleRate)
 
                 // 内容诊断（2026-10-17）：播放捕获可能拿到全零（app 禁止捕获 / 音频路由
                 // 到蓝牙 / 无音频播放）。全零时车机静音但手机仍在响，用户会报「声音在

@@ -16,6 +16,11 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal fun dashboardDisplayDpi(
+    width: Int,
+    height: Int,
+): Int = (minOf(width, height) * 160 / 440).coerceIn(96, 640)
+
 /** The app pane needs enough logical space without increasing the encoded dashboard resolution. */
 internal fun dashboardAppDisplayDpi(
     appWidth: Int,
@@ -32,6 +37,91 @@ internal fun dashboardAppDisplayDpi(
     return targetDpi.coerceIn(minOf(120, dashboardDpi), dashboardDpi)
 }
 
+internal enum class DashboardAppEntryKind {
+    CAR_LANDSCAPE,
+    STANDARD,
+}
+
+private const val AMAP_CAR_ENTRY = "com.autonavi.minimap/com.autonavi.map.activity.UcarSplashActivity"
+
+internal data class DashboardAppLaunchAttempt(
+    val kind: DashboardAppEntryKind,
+    val component: String,
+) {
+    // The normal AMap entry can reuse a phone task. Never put it on the disposable UCAR display.
+    val destroyContentOnRemoval: Boolean
+        get() = kind == DashboardAppEntryKind.CAR_LANDSCAPE && component == AMAP_CAR_ENTRY
+
+    fun command(displayId: Int): String {
+        require(displayId > 0)
+        return when (kind) {
+            DashboardAppEntryKind.STANDARD -> "am start --display $displayId -n '$component'"
+            DashboardAppEntryKind.CAR_LANDSCAPE ->
+                "am start --display $displayId --activity-single-top " +
+                    "-n $component " +
+                    "-a com.ucar.intent.action.UCAR -c com.ucar.intent.category.UCAR " +
+                    "--ez isUcarMode true --ei displayId $displayId --ei screenMode 1 " +
+                    "--ez isUCarNaviUseVerticalScreenLayout false"
+        }
+    }
+}
+
+internal fun dashboardAppLaunchAttempts(
+    packageName: String,
+    flattenedComponent: String,
+    preferPortraitMapEntry: Boolean,
+): List<DashboardAppLaunchAttempt> {
+    require(flattenedComponent.matches(Regex("[a-zA-Z0-9_.$/]+"))) { "Invalid Android component" }
+    val standard = DashboardAppLaunchAttempt(DashboardAppEntryKind.STANDARD, flattenedComponent)
+    val carEntry =
+        when (packageName) {
+            "com.autonavi.minimap" -> AMAP_CAR_ENTRY
+            "com.baidu.BaiduMap" -> "com.baidu.BaiduMap/com.baidu.hicar.HiCarWelcomeScreen"
+            else -> null
+        } ?: return listOf(standard)
+    val carLandscape = DashboardAppLaunchAttempt(DashboardAppEntryKind.CAR_LANDSCAPE, carEntry)
+    return if (preferPortraitMapEntry) {
+        listOf(standard, carLandscape)
+    } else {
+        listOf(carLandscape, standard)
+    }
+}
+
+/** A start is provisional until the map is visible on the requested display. */
+internal fun runDashboardAppLaunchAttempts(
+    attempts: List<DashboardAppLaunchAttempt>,
+    isCurrent: () -> Boolean,
+    start: (DashboardAppLaunchAttempt) -> Boolean,
+    verify: ((reportVisible: (Boolean) -> Unit) -> Unit)?,
+    onFallback: (DashboardAppLaunchAttempt) -> Unit = {},
+    completed: (Boolean) -> Unit,
+) {
+    fun tryNext(index: Int) {
+        val attempt = attempts.getOrNull(index)
+        if (!isCurrent() || attempt == null) {
+            completed(false)
+            return
+        }
+
+        fun onResult(visible: Boolean) {
+            if (!isCurrent()) {
+                completed(false)
+            } else if (visible) {
+                completed(true)
+            } else {
+                if (index + 1 < attempts.size) onFallback(attempt)
+                tryNext(index + 1)
+            }
+        }
+        when {
+            !start(attempt) -> onResult(false)
+            verify == null -> onResult(true)
+            else -> verify(::onResult)
+        }
+    }
+    tryNext(0)
+}
+
 /** A car UI display feeding the encoder and an app display feeding the UI's TextureView. */
 internal class DashboardProjection(
     private val context: Context,
@@ -40,7 +130,7 @@ internal class DashboardProjection(
     private val log: (String) -> Unit,
 ) : AutoCloseable,
     EventCommandRouter.TouchTarget {
-    private val dpi = (minOf(width, height) * 160 / 440).coerceIn(96, 640)
+    private val dpi = dashboardDisplayDpi(width, height)
     private val closed = AtomicBoolean(false)
     private val worker =
         ScheduledThreadPoolExecutor(1) { task -> Thread(task, "car-dashboard-apps").apply { isDaemon = true } }.apply {
@@ -62,6 +152,9 @@ internal class DashboardProjection(
 
     @Volatile
     private var appDisplay: AppDisplay? = null
+
+    // The normal app pane and AMap UCAR cannot share a display removal policy.
+    private val appDisplays = mutableMapOf<Boolean, AppDisplay>()
 
     @Volatile
     private var appInputBounds: Rect? = null
@@ -120,7 +213,8 @@ internal class DashboardProjection(
     // Read the published display ID without waiting for the input event to finish.
     fun ownsDisplay(displayId: Int): Boolean = displayId > 0 && carDisplay == displayId && !closed.get()
 
-    fun displayIds(): Set<Int> = synchronized(displayLock) { listOfNotNull(carDisplay.takeIf { it > 0 }, appDisplay?.id).toSet() }
+    fun displayIds(): Set<Int> =
+        synchronized(displayLock) { (listOf(carDisplay).filter { it > 0 } + appDisplays.values.map { it.id }).toSet() }
 
     fun setAppInputBounds(bounds: Rect?) {
         appInputBounds = bounds
@@ -186,29 +280,26 @@ internal class DashboardProjection(
         reuseVisibleApp: Boolean,
         verifyMap: Boolean,
         canLaunch: () -> Boolean = { true },
+        preferPortraitMapEntry: Boolean = false,
         completed: (Boolean) -> Unit,
     ) {
         fun finish(success: Boolean) {
-            if (!success && !closed.get()) log("DASHBOARD: 应用打开失败 ${component.packageName}")
+            if (!success && !closed.get() && canLaunch()) log("DASHBOARD: 应用打开失败 ${component.packageName}")
             completed(success)
         }
         if (!enqueue {
                 if (closed.get() || !canLaunch()) return@enqueue completed(false)
-                val previousDisplay = appDisplay?.id
-                val display =
-                    runCatching { ensureAppDisplay(texture, width, height) }.getOrNull()
-                if (display == null || closed.get()) return@enqueue finish(false)
-                if (!canLaunch()) return@enqueue completed(false)
-                if (reuseVisibleApp && previousDisplay == display.id && hasVisibleApp(display, component.packageName) != false) {
+                val display = appDisplay
+                if (reuseVisibleApp &&
+                    display != null &&
+                    display.texture === texture &&
+                    display.width == width &&
+                    display.height == height &&
+                    hasVisibleApp(display, component.packageName) != false
+                ) {
                     return@enqueue finish(true)
                 }
-                if (!runCatching { launchApp(component, display.id) }.getOrDefault(false)) return@enqueue finish(false)
-                if (verifyMap) {
-                    // A successful am start can still be followed by the map immediately exiting.
-                    checkAfterMapLaunch(display, component.packageName, ::finish)
-                } else {
-                    finish(true)
-                }
+                launchApp(component, texture, width, height, preferPortraitMapEntry, verifyMap, canLaunch, ::finish)
             }
         ) {
             finish(false)
@@ -218,17 +309,18 @@ internal class DashboardProjection(
     private fun checkAfterMapLaunch(
         display: AppDisplay,
         packageName: String,
+        isCurrent: () -> Boolean,
         completed: (Boolean) -> Unit,
         remaining: Int = 3,
     ) {
         try {
             worker.schedule({
-                if (closed.get() || appDisplay?.id != display.id) {
+                if (!isCurrent() || appDisplay !== display) {
                     completed(false)
                 } else if (hasVisibleApp(display, packageName) != false) {
                     completed(true)
                 } else if (remaining > 1) {
-                    checkAfterMapLaunch(display, packageName, completed, remaining - 1)
+                    checkAfterMapLaunch(display, packageName, isCurrent, completed, remaining - 1)
                 } else {
                     completed(false)
                 }
@@ -242,9 +334,11 @@ internal class DashboardProjection(
     fun releaseTexture(texture: SurfaceTexture) {
         if (!enqueue {
                 synchronized(displayLock) {
-                    appDisplay?.takeIf { it.texture === texture }?.let { display ->
-                        appDisplay = null
-                        display.release()
+                    appDisplays.entries.filter { it.value.texture === texture }.map { it.key }.forEach { key ->
+                        appDisplays.remove(key)?.let { display ->
+                            if (appDisplay === display) appDisplay = null
+                            display.release()
+                        }
                     }
                 }
                 texture.release()
@@ -302,68 +396,127 @@ internal class DashboardProjection(
         texture: SurfaceTexture,
         width: Int,
         height: Int,
+        destroyContentOnRemoval: Boolean,
     ): AppDisplay =
         synchronized(displayLock) {
             check(!closed.get()) { "Dashboard already closed" }
-            val previous = appDisplay
+            val active = appDisplay
+            if (active != null && active !== appDisplays[destroyContentOnRemoval]) {
+                pointerTarget?.takeIf { it.id == active.id }?.let {
+                    runCatching { active.controller.pointerUp(active.id, pointerX, pointerY) }
+                    pointerTarget = null
+                }
+                check(active.controller.setDisplaySurface(active.id, null)) { "Could not park the app display" }
+                appDisplay = null
+            }
             val appDpi = dashboardAppDisplayDpi(width, height, dpi)
             texture.setDefaultBufferSize(width, height)
-            if (previous?.texture === texture && previous.width == width && previous.height == height && previous.dpi == appDpi) {
-                return previous
-            }
-            if (previous?.texture === texture && previous.controller.resizeDisplay(previous.id, width, height, appDpi)) {
-                return previous.copy(width = width, height = height, dpi = appDpi).also { appDisplay = it }
-            }
-            appDisplay = null
-            previous?.release()
-            val controller = checkNotNull(input)
-            val surface = Surface(texture)
             try {
-                val id = controller.createOwnedDisplay("CarPlayDashboardApp", width, height, appDpi, surface, true, false, displayOwner)
-                check(id > 0) { "Could not create the app display" }
-                log("DASHBOARD: 应用屏就绪 ${width}x$height @$appDpi dpi (主屏=$dpi dpi), display=$id")
-                return AppDisplay(controller, id, texture, surface, width, height, appDpi).also { appDisplay = it }
+                val previous = appDisplays[destroyContentOnRemoval]
+                if (previous?.texture === texture) {
+                    val sameSize = previous.width == width && previous.height == height && previous.dpi == appDpi
+                    if (sameSize || previous.controller.resizeDisplay(previous.id, width, height, appDpi)) {
+                        if (appDisplay !== previous) {
+                            check(
+                                previous.controller.setDisplaySurface(previous.id, previous.surface),
+                            ) { "Could not restore the app display" }
+                        }
+                        val display = if (sameSize) previous else previous.copy(width = width, height = height, dpi = appDpi)
+                        appDisplays[destroyContentOnRemoval] = display
+                        appDisplay = display
+                        return display
+                    }
+                }
+                if (appDisplay === previous) appDisplay = null
+                appDisplays.remove(destroyContentOnRemoval)?.release()
+                val controller = checkNotNull(input)
+                val surface = Surface(texture)
+                val id =
+                    try {
+                        val name = if (destroyContentOnRemoval) "CarPlayDashboardAmapUcar" else "CarPlayDashboardApp"
+                        controller
+                            .createOwnedDisplay(name, width, height, appDpi, surface, true, destroyContentOnRemoval, displayOwner)
+                            .also { check(it > 0) { "Could not create the app display" } }
+                    } catch (error: Exception) {
+                        surface.release()
+                        throw error
+                    }
+                log("DASHBOARD: 应用屏就绪 ${width}x$height @$appDpi dpi (主屏=$dpi dpi), display=$id, ucar=$destroyContentOnRemoval")
+                val display = AppDisplay(controller, id, texture, surface, width, height, appDpi)
+                appDisplays[destroyContentOnRemoval] = display
+                appDisplay = display
+                return display
             } catch (error: Exception) {
-                surface.release()
+                if (active != null && appDisplay == null && appDisplays.values.any { it === active }) {
+                    runCatching {
+                        active.texture.setDefaultBufferSize(active.width, active.height)
+                        if (active.controller.setDisplaySurface(active.id, active.surface)) appDisplay = active
+                    }
+                }
                 throw error
             }
         }
 
-    private fun launch(
-        component: ComponentName,
-        displayId: Int,
-    ): Boolean {
-        val name = component.flattenToString()
-        require(name.matches(Regex("[a-zA-Z0-9_.$/]+"))) { "Invalid Android component" }
-        return startActivity("am start --display $displayId -n '$name'")
-    }
-
     private fun launchApp(
         component: ComponentName,
-        displayId: Int,
-    ): Boolean {
-        val carEntry =
-            when (component.packageName) {
-                "com.autonavi.minimap" -> "com.autonavi.minimap/com.autonavi.map.activity.UcarSplashActivity"
-                "com.baidu.BaiduMap" -> "com.baidu.BaiduMap/com.baidu.hicar.HiCarWelcomeScreen"
-                else -> null
+        texture: SurfaceTexture,
+        width: Int,
+        height: Int,
+        preferPortraitMapEntry: Boolean,
+        verifyMap: Boolean,
+        canLaunch: () -> Boolean,
+        completed: (Boolean) -> Unit,
+    ) {
+        val attempts =
+            runCatching {
+                dashboardAppLaunchAttempts(component.packageName, component.flattenToString(), preferPortraitMapEntry)
+            }.getOrElse { return completed(false) }
+        val isCurrent = { !closed.get() && canLaunch() }
+        var launchedDisplay: AppDisplay? = null
+        val verify: (((Boolean) -> Unit) -> Unit)? =
+            if (verifyMap) {
+                { reportVisible ->
+                    val display = launchedDisplay
+                    if (display == null) {
+                        reportVisible(false)
+                    } else {
+                        checkAfterMapLaunch(display, component.packageName, isCurrent, reportVisible)
+                    }
+                }
+            } else {
+                null
             }
-        if (carEntry != null) {
-            val startsCarMode =
-                startActivity(
-                    "am start --display $displayId --activity-single-top " +
-                        "-n $carEntry " +
-                        "-a com.ucar.intent.action.UCAR -c com.ucar.intent.category.UCAR " +
-                        "--ez isUcarMode true --ei displayId $displayId --ei screenMode 1 " +
-                        "--ez isUCarNaviUseVerticalScreenLayout false",
-                )
-            if (startsCarMode) {
-                log("DASHBOARD: 已启动车载横屏入口 ${component.packageName}")
-                return true
-            }
-            log("DASHBOARD: 车载入口不可用，尝试普通地图入口 ${component.packageName}")
-        }
-        return launch(component, displayId)
+        runDashboardAppLaunchAttempts(
+            attempts = attempts,
+            isCurrent = isCurrent,
+            start = { attempt ->
+                val started =
+                    runCatching {
+                        val display = ensureAppDisplay(texture, width, height, attempt.destroyContentOnRemoval)
+                        launchedDisplay = display
+                        isCurrent() && startActivity(attempt.command(display.id))
+                    }.getOrDefault(false)
+                if (started && attempts.size > 1) {
+                    val entry =
+                        when (attempt.kind) {
+                            DashboardAppEntryKind.CAR_LANDSCAPE -> "车载横屏入口"
+                            DashboardAppEntryKind.STANDARD -> "普通手机版入口"
+                        }
+                    log("DASHBOARD: 已请求启动$entry ${component.packageName}")
+                }
+                started
+            },
+            verify = verify,
+            onFallback = { attempt ->
+                val fallback =
+                    when (attempt.kind) {
+                        DashboardAppEntryKind.CAR_LANDSCAPE -> "DASHBOARD: 车载入口不可用，尝试普通地图入口 ${component.packageName}"
+                        DashboardAppEntryKind.STANDARD -> "DASHBOARD: 普通手机版入口不可用，回退车载入口 ${component.packageName}"
+                    }
+                log(fallback)
+            },
+            completed = completed,
+        )
     }
 
     private fun startActivity(command: String): Boolean {
@@ -383,10 +536,10 @@ internal class DashboardProjection(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         synchronized(displayLock) {
-            val app = appDisplay
             appDisplay = null
             appInputBounds = null
-            app?.release()
+            appDisplays.remove(true)?.release()
+            appDisplays.remove(false)?.release()
             if (carDisplay > 0) runCatching { input?.releaseDisplay(carDisplay) }
             carDisplay = -1
             input = null
