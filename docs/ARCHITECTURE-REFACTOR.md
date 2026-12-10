@@ -5,7 +5,9 @@
 状态：**Active**。Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。
 Phase S1（#205）、R4b-1 shadow（#201/#243）与 C2 UDP 2s（#244）已在候选 `0a88efaa` 上完成
 G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPlay 6/6 L2 与 JVM 回放覆盖，
-2026-12-10 人工判定通过，待合入 `dev` 并发布 `v0.1.9-test.1`。Phase 4c 未开始。
+2026-12-10 人工判定通过；R4b-1 已由 PR #243 合入（`76b74ff6`）。R4b-2（#207）从实际
+`origin/dev` 基线 `4de41315` 开始（任务拆分基线 `f956ee62` 已由该提交继承），当前状态为
+本地权威切换候选；同候选 L3 尚待验收。Phase 4c 未开始。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
@@ -18,7 +20,7 @@ G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPla
 | 项 | 当前值 |
 | --- | --- |
 | R 轨道 | Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。Phase 4b 首阶段为本地 shadow 候选 |
-| Phase 4b/4c | Phase 4b 只投影与比较，尚未切换权威；Phase 4c UI 快照未开始 |
+| Phase 4b/4c | R4b-1 shadow 已合入；R4b-2（#207）切换权威的本地候选待验证；Phase 4c UI 快照未开始 |
 | C 轨道 | C0 zero-retry 审计与 C1-1 SYN 真值表为 P0；C2–C4 待拆 |
 | 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
 
@@ -802,6 +804,29 @@ ScreenOwnership 的延迟重连策略；下游 `reconnectEndedSessionOnInvite`/`
 6. 旧首帧：重连后旧 client 的 `onFirstVideoFrame` 到达时，日志出现 `MEDIA_READY_STALE` 分歧（预测 IGNORE、实际 MARK），
    现有副作用顺序不变。
 7. 重连：新旧 `scope`/`client`/generation 并存时，旧轮 `AttemptEnded` 只归老轮，不结束当前轮。
+
+#### R4b-2（#207）状态写入权威切换
+
+- 前置 R4b-1 已通过 PR #243 合入，提交 `76b74ff6668c5a873b76086552e7f9e221f9f079`；本任务按实际开始时的
+  `origin/dev` `4de41315571bf10fb522cc9db50673e64feec8e3` 实施，任务拆分基线 `f956ee62` 是其祖先。
+- `ConnectionSession` 只装配一个 `SessionStateHolder`。holder 在同一把锁内读当前 phase、计算 reducer 决策，并一起发布
+  新 phase、revision 和 `lastDecision`；身份仍由 `AttemptRegistry`/`AttemptScope`、client generation、handoff 和源 lease
+  提供。`legacySessionPhase()` 只读现有字段，作为 shadow 对照的 observed 值，不能写入或替代 holder 状态。
+- `SessionController` 的 `startConnection()`、`disconnect()` 在同步入口返回前提交状态；`cancelConnecting()` 同步调用
+  `disconnect()`，所以也在返回前发布 STOPPING。state lock 内不执行资源操作、磁盘写入或外部回调；start/disconnect
+  随后的副作用在 commit 返回后运行。回调入口在各自既有决策边界提交，保留原副作用顺序；shadow 在锁外记录与实际动作的差异。
+- `ROUND_RESET` 在 `RoundRetirement.retire()` 读取或改变资源槽之前提交，并保留当前 BT 会话；不会把 BT detach 搬进每轮清理。
+  `RECEIVER_ENDED` 在视频结束清理动作之前提交，按实时 BT 运行状态决定回到 LISTENING 或 IDLE；终态 `disconnect()` 先提交
+  STOPPING，USB/media teardown 和 BT detach 仍由原 `DisconnectTail` 顺序执行，完成回调在清空 completion latch 前提交 IDLE。
+- 回归覆盖 phase/action 同次提交、旧首帧、旧 attempt end、同 client 新 generation 的旧 ctrl invite、三类退役边界、Wi-Fi
+  取消后端点隔离、无线重启及 dispatch 锁外执行。共享 USB cleanup 仍由原路径运行，Remote bridge/USB 测试在任务门禁中执行。
+- 2026-12-11 当前工作候选的本地门禁通过：`spotlessCheck`、standard JVM 2,732/2,732、`lintStandardDebug`、
+  `assembleStandardDebug`、filtered remote JVM 114/114。精确命令和独立复审结果记入 #207 Draft PR。
+- 本地候选的 L0/L1/L2 门禁结果及精确候选 SHA 在任务 PR 记录。#164 §14.3 的同候选实车/台架场景仍为合入门槛；包括音频冷启动、
+  立即重连和 Wi-Fi 入网取消。没有设备证据时只维持 Draft，不能声称 #207 完成或车辆兼容。
+- 2026-12-11 执行本任务时用户确认没有可用 receiver/vehicle。虽有 ADB 手机连接，本候选未做现场操作，也没有同候选 L3
+  时间线或协议顺序对照；音频冷启动、立即重连、Wi-Fi 入网取消及 #164 §14.3 三个 L3 场景均标记待验。
+- 回滚只撤回 R4b-2 权威切换提交，恢复 R4b-1 shadow 与原状态路径；不撤回 R4b-1、USB 清理或独立协议/媒体变更。
 
 ### Phase 5：拆 `AirPlayClient`（可选）
 

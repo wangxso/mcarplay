@@ -95,8 +95,23 @@ internal class SessionShadow {
         observedPhase: SessionPhase,
         observedActions: Set<SessionAction>,
         round: Long,
+    ): SessionShadowObservation = observe(input, transition(input), observedPhase, observedActions, round)
+
+    /** Compare the committed authority decision with the old side-effect path without reducing a second time. */
+    fun observe(
+        commit: SessionStateCommit,
+        observedPhase: SessionPhase,
+        observedActions: Set<SessionAction>,
+        round: Long,
+    ): SessionShadowObservation = observe(commit.input, commit.decision, observedPhase, observedActions, round)
+
+    private fun observe(
+        input: SessionTransitionInput,
+        prediction: SessionTransition,
+        observedPhase: SessionPhase,
+        observedActions: Set<SessionAction>,
+        round: Long,
     ): SessionShadowObservation {
-        val prediction = transition(input)
         val observation =
             SessionShadowObservation(
                 event = input.event::class.simpleName ?: "SessionEvent",
