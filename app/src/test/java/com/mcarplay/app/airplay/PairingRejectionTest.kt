@@ -33,15 +33,15 @@ class PairingRejectionTest {
     fun authenticationStopsOnlyWhenReRegistrationAfterRejectedTrustFails() {
         assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection("/pair-setup", 0x02)))
         assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection("/pair-verify", 0x02)))
-        assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection("/pair-verify", 0x02), trustInvalidated = true))
-        assertEquals(PairingRejectionAction.STOP, pairingRejectionAction(rejection("/pair-setup", 0x02), trustInvalidated = true))
+        assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection("/pair-verify", 0x02), recoveringSavedPairing = true))
+        assertEquals(PairingRejectionAction.STOP, pairingRejectionAction(rejection("/pair-setup", 0x02), recoveringSavedPairing = true))
     }
 
     @Test
     fun transientAndUnknownCodesKeepRetrying() {
         for (code in listOf(0x01, 0x03, 0x06, 0x07, 0x42)) {
             for (path in listOf("/pair-setup", "/pair-verify")) {
-                assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection(path, code), trustInvalidated = true))
+                assertEquals(PairingRejectionAction.RETRY, pairingRejectionAction(rejection(path, code), recoveringSavedPairing = true))
             }
         }
     }
@@ -68,7 +68,7 @@ class PairingRejectionTest {
         assertTrue(rejection("/pair-verify", 0x02).message.orEmpty().contains("error=2(Authentication)"))
     }
 
-    /** 车机忘了本机又拒绝重新注册：握手以 pair-setup 的 Authentication 收尾，且信任已作废。 */
+    /** 车机忘了本机并拒绝重新注册：保留拒绝阶段、错误码和已有信任。 */
     @Test
     fun rejectedTrustAndRejectedReRegistrationEndInStop() {
         val rejectAll =
@@ -80,7 +80,7 @@ class PairingRejectionTest {
                     ),
                 )
             }
-        var trustInvalidated = false
+        val issues = mutableListOf<String>()
         val keyPair = AirPlayCrypto.ed25519Generate()
         val handshake =
             PairingHandshake(
@@ -88,12 +88,13 @@ class PairingRejectionTest {
                 { rejectAll },
                 {},
                 {},
-                onTrustInvalidated = { trustInvalidated = true },
+                onSavedPairingIssue = { issues += it },
             )
         val remembered = PairSetupClient.ReceiverIdentity("receiver", AirPlayCrypto.ed25519Generate().publicKey)
-        val error = assertThrows(PairingRejectedException::class.java) { handshake.run(remembered, null) }
-        assertTrue(trustInvalidated)
+        val failure = assertThrows(SavedPairingRecoveryException::class.java) { handshake.run(remembered, null) }
+        val error = failure.cause as PairingRejectedException
+        assertEquals(listOf("authentication_rejected"), issues)
         assertEquals("/pair-setup", error.path)
-        assertEquals(PairingRejectionAction.STOP, pairingRejectionAction(error, trustInvalidated))
+        assertEquals(PairingRejectionAction.STOP, pairingRejectionAction(error, recoveringSavedPairing = true))
     }
 }

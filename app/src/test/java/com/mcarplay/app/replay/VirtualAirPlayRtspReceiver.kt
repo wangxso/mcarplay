@@ -1,6 +1,7 @@
 package com.mcarplay.app.replay
 
 import com.mcarplay.app.airplay.BinaryPlist
+import com.mcarplay.app.airplay.ControlCipher
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
@@ -25,6 +26,8 @@ import java.util.concurrent.atomic.AtomicLong
  * TCP connections on ephemeral loopback ports, can emit `GET /ctrl-int/1/connect`
  * streaming invites, supports mid-stream fault drops (`dropAfterMethod` /
  * `dropBeforeRespondingToMethod`), and records [ProtocolTranscript] entries.
+ * Pairing scenarios supply TLV replies through [Config.onRequest] and can start
+ * encrypted control traffic after sending pair-verify M4.
  */
 class VirtualAirPlayRtspReceiver(
     val config: Config = Config(),
@@ -60,6 +63,8 @@ class VirtualAirPlayRtspReceiver(
         val cseq: String,
         val headers: Map<String, String>,
         val body: ByteArray,
+        val connectionId: Int,
+        val encrypted: Boolean,
     ) {
         override fun equals(other: Any?): Boolean =
             other is RtspRequest &&
@@ -67,7 +72,9 @@ class VirtualAirPlayRtspReceiver(
                 other.path == path &&
                 other.cseq == cseq &&
                 other.headers == headers &&
-                other.body.contentEquals(body)
+                other.body.contentEquals(body) &&
+                other.connectionId == connectionId &&
+                other.encrypted == encrypted
 
         override fun hashCode(): Int = method.hashCode() * 31 + path.hashCode()
     }
@@ -76,12 +83,14 @@ class VirtualAirPlayRtspReceiver(
         val status: Int,
         val body: ByteArray = ByteArray(0),
         val contentType: String? = null,
+        val cipherAfterResponse: ControlCipher? = null,
     ) {
         override fun equals(other: Any?): Boolean =
             other is RtspResponse &&
                 other.status == status &&
                 other.contentType == contentType &&
-                other.body.contentEquals(body)
+                other.body.contentEquals(body) &&
+                other.cipherAfterResponse === cipherAfterResponse
 
         override fun hashCode(): Int = status * 31 + body.contentHashCode()
     }
@@ -121,6 +130,7 @@ class VirtualAirPlayRtspReceiver(
     private val eventChannelSignal = Object()
     private val eventSendLock = Any()
     private val eventCseq = AtomicInteger(1)
+    private val controlConnectionCount = AtomicInteger()
 
     @Volatile
     private var eventClientSocket: Socket? = null
@@ -471,11 +481,30 @@ class VirtualAirPlayRtspReceiver(
         try {
             val input = socket.getInputStream()
             val output = socket.getOutputStream()
+            val connectionId = controlConnectionCount.incrementAndGet()
+            var cipher: ControlCipher? = null
+            var plaintext = ByteArray(0)
+            var offset = 0
+
+            fun readByte(): Int {
+                val activeCipher = cipher ?: return input.read()
+                while (offset == plaintext.size) {
+                    val header = input.readNBytes(2)
+                    if (header.size != 2) throw EOFException()
+                    val length = (header[0].toInt() and 0xFF) or ((header[1].toInt() and 0xFF) shl 8)
+                    val sealed = input.readNBytes(length + 16)
+                    if (sealed.size != length + 16) throw EOFException()
+                    plaintext = activeCipher.decrypt(header + sealed).data
+                    offset = 0
+                }
+                return plaintext[offset++].toInt() and 0xFF
+            }
+
             while (!closed && !socket.isClosed) {
                 val header = ByteArrayOutputStream()
                 var tail = ""
                 while (!tail.endsWith("\r\n\r\n")) {
-                    val next = input.read()
+                    val next = readByte()
                     if (next < 0) throw EOFException()
                     header.write(next)
                     tail = (tail + next.toChar()).takeLast(4)
@@ -497,19 +526,26 @@ class VirtualAirPlayRtspReceiver(
                 val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
                 val body =
                     ByteArray(contentLength) {
-                        val next = input.read()
+                        val next = readByte()
                         if (next < 0) throw EOFException()
                         next.toByte()
                     }
-                val request = RtspRequest(method, path, cseq, headers, body)
+                val request = RtspRequest(method, path, cseq, headers, body, connectionId, cipher != null)
                 _receivedRequests += request
                 synchronized(requestSignal) { requestSignal.notifyAll() }
-                val rawRequest = headerText.encodeToByteArray() + body
+                val pairing = path == "/pair-setup" || path == "/pair-verify"
+                val connectionFields =
+                    mapOf(
+                        "path" to path,
+                        "cseq" to cseq,
+                        "connectionId" to connectionId,
+                        "encrypted" to request.encrypted,
+                    )
                 recordEntry(
                     dir = ProtocolTranscript.Direction.RX,
                     kind = "RTSP_REQUEST",
-                    fields = mapOf("method" to method, "path" to path, "cseq" to cseq, "bodyBytes" to body.size),
-                    payloadHex = rawRequest.toHexString(),
+                    fields = connectionFields + mapOf("method" to method, "bodyBytes" to body.size),
+                    payloadHex = if (pairing) null else (headerText.encodeToByteArray() + body).toHexString(),
                 )
 
                 if (config.dropBeforeRespondingToMethod == method) {
@@ -537,18 +573,18 @@ class VirtualAirPlayRtspReceiver(
                         }
                         append("Content-Length: ").append(response.body.size).append("\r\n\r\n")
                     }
-                val headBytes = responseHead.encodeToByteArray()
-                val rawResponse = headBytes + response.body
+                val rawResponse = responseHead.encodeToByteArray() + response.body
                 recordEntry(
                     dir = ProtocolTranscript.Direction.TX,
                     kind = "RTSP_RESPONSE",
-                    fields = mapOf("status" to response.status, "cseq" to cseq, "bodyBytes" to response.body.size),
-                    payloadHex = rawResponse.toHexString(),
+                    fields = connectionFields + mapOf("status" to response.status, "bodyBytes" to response.body.size),
+                    payloadHex = if (pairing) null else rawResponse.toHexString(),
                 )
                 synchronized(socket) {
-                    output.write(rawResponse)
+                    output.write(cipher?.encrypt(rawResponse) ?: rawResponse)
                     output.flush()
                 }
+                response.cipherAfterResponse?.let { cipher = it }
 
                 if (config.dropAfterMethod == method) {
                     recordEntry(

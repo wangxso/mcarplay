@@ -37,19 +37,19 @@ internal enum class PairingRejectionAction {
  * 按 TLV 错误码决定是否继续在配对窗口（默认 120 s）里重试。
  *
  * - MaxPeers / MaxTries：车机配对表已满或尝试次数用尽，只有车机侧操作或其计时器能解除；
- * - 本轮已保存的信任被 pair-verify 以 Authentication 拒绝（[trustInvalidated]），重新注册的
- *   pair-setup 又被 Authentication 拒绝：车机既不认这台手机，也不接受重新配对；
+ * - 本轮尝试恢复已保存的配对（[recoveringSavedPairing]），重新注册的 pair-setup 被 Authentication 拒绝：
+ *   车机既不认这台手机，也不接受重新配对；
  * - 其余（Backoff / Busy / Unavailable / 单独的 Authentication / 私有码）：宁可多试，
  *   不把可能连得上的车机判死。
  */
 internal fun pairingRejectionAction(
     rejection: PairingRejectedException,
-    trustInvalidated: Boolean = false,
+    recoveringSavedPairing: Boolean = false,
 ): PairingRejectionAction =
     when (rejection.code) {
         PairingErrorCode.MAX_PEERS, PairingErrorCode.MAX_TRIES -> PairingRejectionAction.STOP
         PairingErrorCode.AUTHENTICATION ->
-            if (trustInvalidated && rejection.path == "/pair-setup") PairingRejectionAction.STOP else PairingRejectionAction.RETRY
+            if (recoveringSavedPairing && rejection.path == "/pair-setup") PairingRejectionAction.STOP else PairingRejectionAction.RETRY
 
         else -> PairingRejectionAction.RETRY
     }

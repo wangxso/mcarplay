@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * 五通道 UI 写入经 SessionUiPort 接线后的完整清单：
- * 生产点保持 48 phase + 13 hint + 2 SSID + 1 ask + 1 dismiss（零减少），
+ * 生产点合计 48 phase + 14 hint + 2 SSID + 2 ask + 2 dismiss，
  * 另计 SessionController 装配 CarWifiJoiner 的窄 UI 桥接边（1 phase + 1 hint，惰性直传）。
  */
 private object SourceUiPortInventory {
@@ -102,6 +102,7 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.car_dashboard_unavailable) }"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.hint { t(R.string.sc_setup_rejected_hint) }"),
             UiWriteSite(CONTROLLER, "startConnection", "ui.hint { t(R.string.sc_bt_listener_conflict_hint) }"),
+            UiWriteSite(CONTROLLER, "offerSavedPairingReset", "ui.hint { t(R.string.sc_pairing_reset_done) }"),
             UiWriteSite(JOINER, "waitForManualWifiThenContinue", "ui.hint { t(R.string.sc_not_joined_hint, wifi.ssid) }"),
         )
 
@@ -317,6 +318,25 @@ class SessionUiPortInventoryTest {
             "askWifiJoinChoice",
             "if (!answered.get()) runCatching { ui.dismiss(requestId) }",
         )
+        requireIn(
+            SourceUiPortInventory.CONTROLLER,
+            "offerSavedPairingReset",
+            "ui.ask( DialogSpec( title = t(R.string.sc_pairing_reset_title)",
+        )
+        requireIn(SourceUiPortInventory.CONTROLLER, "offerSavedPairingReset", "if (previous != 0L) ui.dismiss(previous)")
+        requireOrder(SourceUiPortInventory.CONTROLLER, "offerSavedPairingReset", "confirmed == true", "if (forget())")
+        requireExactOccurrences(
+            strippedController,
+            "created.onSavedPairingIssue = { detail -> ConnectionDiagnostics.timeline.note(attempt.diagnosticAttempt, detail) }",
+            1,
+            "createAttemptClient",
+        )
+        requireExactOccurrences(
+            strippedController,
+            "created.onSavedPairingResetAvailable = { forget -> offerSavedPairingReset(attempt, forget) }",
+            1,
+            "createAttemptClient",
+        )
         requireOrder(
             SourceUiPortInventory.CONTROLLER,
             "onWifiCredentials",
@@ -448,18 +468,18 @@ class SessionUiPortInventoryTest {
         assertEquals(48, SourceUiPortInventory.PHASE_WRITES.size)
         assertEquals(48, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
 
-        assertEquals(10, controllerProductionHint)
+        assertEquals(11, controllerProductionHint)
         assertEquals(3, joinerProductionHint)
         assertEquals(1, controllerBridgeHint)
         assertEquals(0, joinerParenHint)
-        assertEquals(13, SourceUiPortInventory.HINT_WRITES.size)
-        assertEquals(13, controllerProductionHint + joinerProductionHint)
+        assertEquals(14, SourceUiPortInventory.HINT_WRITES.size)
+        assertEquals(14, controllerProductionHint + joinerProductionHint)
 
         assertEquals(2, controllerSsidCount)
         assertEquals(0, joinerSsidCount)
-        assertEquals(1, controllerAskCount)
+        assertEquals(2, controllerAskCount)
         assertEquals(0, joinerAskCount)
-        assertEquals(1, controllerDismissCount)
+        assertEquals(2, controllerDismissCount)
         assertEquals(0, joinerDismissCount)
 
         // 全树扫描：其它主源码文件不得出现任何未登记的 ui.<channel> 调用

@@ -226,7 +226,7 @@ class AirPlayClient(
         private set
 
     /**
-     * 配对期间**任意阶段**出现 403（pair-setup / pair-verify / 认证段）。
+     * 配对期间出现 403，或已保存的配对无法安全恢复。两种情况均禁止断蓝牙重试和明文降级。
      *
      * 真机抓包定谳（2026-10-21 奥迪 MMI 3315_5GHz sysdiagnose）：真 iPhone 首次
      * 连接在 pair-verify 通过后被车机 403 拒（MFi 认证段），车机 **18~20s 自行重发
@@ -621,7 +621,6 @@ class AirPlayClient(
         pairingRejection = null
         while (System.currentTimeMillis() < deadline && !cancelled) {
             attempt++
-            var trustInvalidated = false
             // 每轮重试前吸收一次 mDNS 新结果：网关兜底地址连不通时，车机的
             // _airplay._tcp 可能已经在后台发现到，及时换过去比空转 120s 强。
             endpointRefresher?.invoke(endpoint)?.let { refreshed ->
@@ -640,37 +639,47 @@ class AirPlayClient(
                 continue
             }
             attemptedPairing = true
-            val transport = TlvTransport { path, body -> postPairing(path, body) }
+            val pairingGeneration = endpointGeneration
+            val pairingEndpoint = endpoint
+            val remembered = pairings.load(pairingEndpoint, identity.pairingId)
             try {
-                val pairingEndpoint = endpoint
+                var pairingEpoch = connectionEpoch
+                val transport = TlvTransport { path, body -> postPairing(path, body, pairingEpoch) }
                 val handshake =
                     PairingHandshake(
                         identity = identity,
                         transport = { transport },
                         reconnect = {
+                            if (pairingGeneration != endpointGeneration) throw IOException("pairing: 接收端端点已更替")
                             close()
                             if (!ensureConnected(2_000)) throw IOException("pairing: 重新连接控制通道失败")
+                            if (pairingGeneration != endpointGeneration) throw IOException("pairing: 接收端端点已更替")
+                            pairingEpoch = connectionEpoch
                         },
                         log = log,
                         onSetupForbidden = {
                             pairSetupRejected = true
                             pairingForbidden = true
                         },
-                        onTrustInvalidated = {
-                            trustInvalidated = true
-                            pairings.remove(pairingEndpoint, identity.pairingId)
+                        onSavedPairingIssue = { reason ->
+                            runCatching { onSavedPairingIssue?.invoke("PAIRING:HOMEKIT_PAIRING($reason)") }
                         },
                         onSetupComplete = { milestone(ConnectionMilestone.PAIR_SETUP) },
                     )
-                val remembered = pairings.load(pairingEndpoint, identity.pairingId)
                 val result = handshake.run(remembered, pairingEndpoint.publicKey?.let(::hexToBytes))
                 if (cancelled) return null
-                result.receiver?.let { pairings.save(pairingEndpoint, identity.pairingId, it) }
+                val reusedTrust = remembered != null && result.receiver === remembered
+                if (pairingGeneration != endpointGeneration || pairingEpoch != connectionEpoch) {
+                    val error = IOException("pairing: 接收端控制连接已更替")
+                    if (remembered != null && !reusedTrust) throw SavedPairingRecoveryException(error)
+                    throw error
+                }
+                if (!reusedTrust) result.receiver?.let { pairings.save(pairingEndpoint, identity.pairingId, it) }
                 val keys = result.keys
                 // pair-verify 之后双方立即启用加密（接收端在 M4 应答后开启）
                 cipher = ControlCipher(keys.phoneReadKey, keys.phoneWriteKey)
                 log("AIRPLAY: 控制通道加密已启用")
-                milestone(ConnectionMilestone.PAIR_VERIFY, "savedTrust=${remembered != null}")
+                milestone(ConnectionMilestone.PAIR_VERIFY, "savedTrust=$reusedTrust")
                 return keys
             } catch (error: IOException) {
                 if (cancelled) {
@@ -678,16 +687,25 @@ class AirPlayClient(
                     return null
                 }
                 val message = error.message.orEmpty()
+                val recoveryFailure = error as? SavedPairingRecoveryException
                 // verify/认证段的 403 与 pair-setup 403 同源（车机信任已建立），
                 // 见 pairingForbidden 注释：标记后主控不再断 BT / 不降级明文
-                if (message.contains("403")) pairingForbidden = true
+                if (recoveryFailure != null || message.contains("403")) pairingForbidden = true
                 log("AIRPLAY: 配对第 $attempt 次尝试失败 - $message")
-                if (error is PairingRejectedException &&
-                    pairingRejectionAction(error, trustInvalidated) == PairingRejectionAction.STOP
-                ) {
-                    pairingRejection = error
-                    log("AIRPLAY: ⚠ 车机确定性拒绝配对（${error.message}），停止重试——${pairingRejectionHint(error.code)}")
+                val rejection = (recoveryFailure?.cause ?: error) as? PairingRejectedException
+                if (rejection != null && pairingRejectionAction(rejection, recoveryFailure != null) == PairingRejectionAction.STOP) {
+                    pairingRejection = rejection
+                    log("AIRPLAY: ⚠ 车机确定性拒绝配对（${rejection.message}），停止重试——${pairingRejectionHint(rejection.code)}")
+                }
+                if (recoveryFailure != null || pairingRejection != null) {
                     close()
+                    if (recoveryFailure?.receiverKeyRejected == true && remembered != null && pairingGeneration == endpointGeneration) {
+                        runCatching {
+                            onSavedPairingResetAvailable?.invoke {
+                                pairings.forgetIfUnchanged(pairingEndpoint, identity.pairingId, remembered)
+                            }
+                        }
+                    }
                     return null
                 }
                 if (!iphonePairingTypeFailed && receiverCompatibility().iphoneAuthSequence) {
@@ -2276,6 +2294,11 @@ class AirPlayClient(
      */
     @Volatile
     var onMilestone: ((ConnectionMilestone, String) -> Unit)? = null
+
+    internal var onSavedPairingIssue: ((String) -> Unit)? = null
+
+    /** 提供仅限本条记录的清除操作，由可见界面获得用户确认后执行。 */
+    internal var onSavedPairingResetAvailable: ((forget: () -> Boolean) -> Unit)? = null
 
     internal var onControlChannelClosed: (() -> Unit)? = null
 
@@ -3876,6 +3899,7 @@ class AirPlayClient(
     private fun postPairing(
         path: String,
         body: ByteArray,
+        expectedEpoch: Long,
     ): ByteArray {
         val extra =
             buildList {
@@ -3889,6 +3913,7 @@ class AirPlayClient(
                 body,
                 contentType = "application/pairing+tlv8",
                 extraHeaders = extra,
+                expectedEpoch = expectedEpoch,
             )
         // 诊断（真车 403 排查）：请求长度 + 应答状态行/长度/头部字节
         val headHex = responseBody.take(16).joinToString(" ") { "%02x".format(it) }
