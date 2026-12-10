@@ -3,8 +3,9 @@
 架构分析基线：`origin/dev` @ `ef12e3b2`（2026-12-08），当前正式版 `v0.1.7`。
 
 状态：**Active**。Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。
-Phase S1（#205）已在 PR #222 rebase 到 `dev@ef12e3b2`，待 L3。Phase 4b 首阶段 shadow 本地候选已建立，
-仍由现有字段与 `AttemptRegistry` 持有真实状态；Phase 4c 未开始。
+Phase S1（#205）、R4b-1 shadow（#201/#243）与 C2 UDP 2s（#244）已在候选 `0a88efaa` 上完成
+G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPlay 6/6 L2 与 JVM 回放覆盖，
+2026-12-10 人工判定通过，待合入 `dev` 并发布 `v0.1.9-test.1`。Phase 4c 未开始。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标

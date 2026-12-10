@@ -1,5 +1,13 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-10：奇瑞艾瑞泽 8 G2-L3 实车验收（0a88efaa，人工判定通过）
+
+- **候选/构建：** `0a88efaa`；standard `com.mcarplay.app` `0.1.8-debug`（versionCode 1080000），APK SHA-256 `41e70247adc43ecf6973ce53aec719dbab4442c540d869dc6f8337b4ac4d172d`；手机 Xiaomi 17 Pro Max / HyperOS；CarWith `4.0.23-20261016`、Xiaomi CarLife `8.8.5`；接收端 CHERY / Tiggo `320.17.7`，1920×720@30。
+- **7 场景：** ①带音频冷启动；②推流中回原车界面再重进；③断开后立即重连；④Wi-Fi 入网途中取消；⑤同 SSID 凭据/热点重连；⑥配对断蓝牙/晚到端点；⑦宽屏/HID。7/7 通过；其中 ①/②/③/⑤/⑦ 为实车，④/⑥ 由 WinPlay `201-r4b-03/05/06/07` + `203`/`204`（6/6 `L2_PASS`）与 App JVM 6 个相关套件 74 tests / 0 failures 覆盖，按台架/回放证据登记，不标为实车。
+- **已知项：** 场景⑤修改 Wi-Fi 密码后首次提示重试、第二次连接成功；场景⑦ ViewArea 切换未暴露（按“如适用”记录），宽屏/触控/HID 正常；Strict 的 `H264_IDR_MISSING_PARAMETER_SETS`、1 ms receiver timestamp artifact、feedback/clock 指标、音频毛刺和 WinPlay bench-only 记录为已知，不影响本次人工 L3。
+- **证据：** 两份脱敏 support report（20:19 / 20:26）+ 场景⑤导出一份；`main_debug.log` / `connection-diagnostics` 本地留档（原始日志含环境标识，不入库）；日志记录 `CARLIFE: VIDEO_INIT_DONE 1920x720@30`、`AUDIO: CarWith 原生 PCM 接入 #1 7056B nonzero=true`、`SCOPE_MISMATCH=0`。
+- **边界：** 人工 L3 判定；④/⑥ 为台架/回放证据；不据此声明更广车型；后续按 `#222 → #243 → #244` 合入并发布 `v0.1.9-test.1`。
+
 ## 2026-12-07：CarWith HUD 导航收敛到 #235（仅离线，未实车）
 
 - 将 #227 的 CarLife 模块查询/能力确认/订阅和 `CarLifeHudSource` 适配到 #235 的 `MediaNavigationBridge` 第三路输入，统一经 `RouteGuidanceSession`/`RouteGuidanceCodec` 下发。删除重复的 `RouteGuidancePublisher` 路径；默认构建保持 `mcarplay.carWithRouteGuidance=false`，关闭时不查询、不订阅、不推送。

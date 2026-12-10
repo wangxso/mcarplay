@@ -17,6 +17,22 @@
 
 ## 接收端兼容证据知识库
 
+### KB-2026-12-10 — 奇瑞艾瑞泽 8 / 0a88efaa / G2-L3
+
+| 字段 | 内容 |
+| --- | --- |
+| 样本 ID | `RCV-CHERY-ARRIZO8` |
+| 固件 | CHERY / Tiggo，`sourceVersion 320.17.7`，1920×720@30 |
+| 候选 | `0a88efaa`，standard `0.1.8-debug (1080000)`，APK SHA-256 `41e70247adc43ecf6973ce53aec719dbab4442c540d869dc6f8337b4ac4d172d` |
+| 手机与源 | Xiaomi 17 Pro Max / HyperOS；CarWith `4.0.23-20261016`；Xiaomi CarLife `8.8.5` |
+| 场景 | G2-L3 7 场景：冷启动带音频、回原车再重进、断开立即重连、Wi-Fi 入网取消、同 SSID/热点重连、配对断蓝牙/晚到端点、宽屏/HID |
+| 结果 | 画面/声音/触控/重连通过；场景⑤改 Wi-Fi 密码首次重试后成功；场景⑦ ViewArea 未暴露，宽屏/触控/HID 正常 |
+| 层级 | L3 实车（①/②/③/⑤/⑦）+ L2 台架/回放（④/⑥：WinPlay 6/6 L2_PASS、App JVM 74/74） |
+| 状态 | 回归通过（人工 L3，2026-12-10） |
+| 来源 | `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-10；脱敏 support report 20:19 / 20:26；WinPlay `201-r4b-03/05/06/07`、`203`、`204` |
+| 规则 | 无新增 G3 例外；WinPlay bench-only，不替代实车 |
+| 有效期 | 2027-06-10；候选 SHA、固件或场景变化即重评 |
+
 本节是 #208 / TI-9 的可追溯索引。它沿用 [Issue #164](https://github.com/wangxso/mcarplay/issues/164)
 §10.2 的字段建议、§12 的评审边界和 §14 的 L0–L4 验证层级，不新增设备结论。索引快照为
 `KB-2026-12-07`，代码基线是 `dev @ 08d3d44d2973449bb5bcac6267f25bd9d30351ad`

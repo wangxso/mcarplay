@@ -3,6 +3,57 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.9-test.1] - 2026-12-10
+
+> Test prerelease for the G2-L3 Integration Train on candidate `0a88efaa`. It ships the S1
+> projection contract (#222), the R4b-1 shadow state machine (#243) and the 2-second
+> AirPlay UDP keepalive (#244). The Chery Arrizo 8 L3 passed 7/7 with the known exceptions
+> below; scenarios 4/6 were additionally covered by WinPlay L2 and JVM replay. This is a
+> test prerelease, not a stable, and does not establish broader vehicle compatibility.
+
+### English
+- **S1 projection contract (#222):** unified CarWith and the simulated source under one
+  `ProjectionSource`/`ProjectionOutput` contract, preserved the #233 wide-screen fallback,
+  #234 screen-return TEARDOWN and #235 media/navigation paths, and added the attempt-scoped
+  microsecond-monotonic frame PTS allocator (shared by the initial and recovery senders).
+- **R4b-1 shadow state machine (#243):** added the cross-round session shadow and event
+  transition matrix used to review attempt ownership, late endpoints and stale media-ready
+  events without taking over the live state.
+- **UDP keepalive (#244):** aligned the AirPlay UDP keepalive to 2 seconds, leaving multiple
+  send opportunities inside the receiver's 10-second watchdog window.
+- **Chery Arrizo 8 L3:** 7/7 scenarios passed (cold start with audio, return/re-enter,
+  immediate reconnect, Wi-Fi join cancel, same-SSID/credential reconnect, pairing/BT loss
+  or late endpoint, wide/HID). Scenarios 4/6 used WinPlay `201-r4b-03/05/06/07` + `203`/`204`
+  6/6 `L2_PASS` and JVM 74/74 as bench/replay evidence. Known: the Wi-Fi password change
+  needed a first retry on scenario 5, ViewArea switching was not exposed on scenario 7,
+  Strict still reports the known IDR/1 ms receiver artifact and feedback/clock items, and
+  the bench audio roughness is being tracked separately.
+- **Validation:** the dev gate passed (`spotlessCheck`, standard JVM tests, `lintStandardDebug`,
+  `assembleStandardDebug`, filtered remote bridge/USB tests) plus WinPlay `npm test 407/407`,
+  `bench:fixtures 15/15`, `test:bench 39/39`, the audio-host event-flow and the UI backpressure
+  test; the L3 evidence is recorded in `docs/CARWITH-ENTRY-FINDINGS.md` and
+  `docs/VEHICLE-COVERAGE.md#KB-2026-12-10`.
+
+### 简体中文
+- **S1 投影契约（#222）：** 将 CarWith 与模拟源统一到 `ProjectionSource`/`ProjectionOutput`
+  契约，保留 #233 宽屏回退、#234 让出屏幕 TEARDOWN 与 #235 媒体/导航路径，并为帧头 PTS
+  增加 attempt 级微秒单调分配器（初始与恢复 sender 共用）。
+- **R4b-1 shadow 状态机（#243）：** 增加跨轮会话 shadow 与事件迁移矩阵，用于复核轮次归属、
+  晚到端点与旧媒体就绪事件，不接管在线状态。
+- **UDP keepalive（#244）：** AirPlay UDP keepalive 对齐到 2 秒，在接收端 10 秒看门狗窗口内
+  保留多次发送机会。
+- **奇瑞艾瑞泽 8 L3：** 7/7 场景通过（带音频冷启动、回原车再重进、立即重连、Wi-Fi 入网取消、
+  同 SSID/凭据重连、配对断蓝牙/晚到端点、宽屏/HID）。第 4/6 场景由 WinPlay
+  `201-r4b-03/05/06/07` + `203`/`204` 6/6 `L2_PASS` 与 JVM 74/74 覆盖。已知：第 5 场景改
+  Wi-Fi 密码首次需重试、第 7 场景 ViewArea 未暴露、Strict 仍报告既有的 IDR/1 ms 接收端
+  artifact 与 feedback/clock 项，台架音频毛刺另行跟踪。
+- **验证：** dev 门禁通过（`spotlessCheck`、standard JVM 测试、`lintStandardDebug`、
+  `assembleStandardDebug`、过滤后的 remote bridge/USB 测试），以及 WinPlay `npm test 407/407`、
+  `bench:fixtures 15/15`、`test:bench 39/39`、audio-host event-flow 与 UI backpressure；L3 证据见
+  `docs/CARWITH-ENTRY-FINDINGS.md` 与 `docs/VEHICLE-COVERAGE.md#KB-2026-12-10`。
+
+Full changes / 完整变更: [v0.1.8...v0.1.9-test.1](https://github.com/wangxso/mcarplay/compare/v0.1.8...v0.1.9-test.1)
+
 ## [v0.1.8] - 2026-12-05
 
 > Stable release collecting changes since `v0.1.7` from the current `dev` line and the
