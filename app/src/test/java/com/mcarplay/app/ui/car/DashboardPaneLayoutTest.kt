@@ -185,15 +185,14 @@ class DashboardPaneLayoutTest {
     }
 
     @Test
-    fun threePaneRowReordersAllSixPermutationsWithEqualWidthsAndNoChildDetachment() {
+    fun threePaneRowUsesEachSavedOrderWithEqualWidths() {
         val context = RuntimeEnvironment.getApplication()
-        val map = View(context)
-        val clock = View(context)
-        val music = View(context)
-        val row = DashboardThreePaneRow(context, map, clock, music, gapPx = 25)
 
         DashboardThreePaneOrder.entries.forEach { order ->
-            row.setPaneOrder(order)
+            val map = View(context)
+            val clock = View(context)
+            val music = View(context)
+            val row = DashboardThreePaneRow(context, map, clock, music, gapPx = 25, initialOrder = order)
             row.measure(
                 View.MeasureSpec.makeMeasureSpec(1719, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),

@@ -38,7 +38,9 @@
     <string name="car_center_clock_digital">Digital clock, tap to switch style</string>
     <string name="car_choose_center_widget">Clock card</string>
     <string name="car_widget_switched">Switched clock card: %1$s</string>
-    <string name="car_choose_pane_order">Card order</string>
+    <string name="car_choose_card_layout">Card layout</string>
+    <string name="car_pane_map_music_dual">Map + music (two panes)</string>
+    <string name="car_card_layout_next_connection">Card layout saved. Applies on the next connection.</string>
     <string name="car_pane_map">Map</string>
     <string name="car_pane_clock">Clock</string>
     <string name="car_pane_music">Music</string>

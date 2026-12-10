@@ -50,6 +50,7 @@ class CarDashboardActivity :
     TextureView.SurfaceTextureListener {
     private lateinit var projection: DashboardProjection
     private lateinit var paneLayout: DashboardPaneLayout
+    private var canChooseCardLayout = false
     private lateinit var glassBackdrop: DashboardGlassBackdrop
     private lateinit var appView: TextureView
     private lateinit var homeView: View
@@ -72,7 +73,6 @@ class CarDashboardActivity :
     private lateinit var batteryStatus: TextView
     private var centerClock: DashboardClockView? = null
     private var centerWidget: DashboardCenterWidgetHost? = null
-    private var threePaneRow: DashboardThreePaneRow? = null
     private val sessionStartedAtMs = SystemClock.elapsedRealtime()
     private var lastPhoneStatus: DashboardStatus? = null
     private var simStatuses = emptyList<DashboardSimSignal>()
@@ -178,7 +178,7 @@ class CarDashboardActivity :
         val dockWidth = dp(DashboardPaneLayout.DOCK_WIDTH_DP)
         val dockStartMargin = dp(DashboardPaneLayout.DOCK_START_MARGIN_DP)
         val dockInset = dockWidth + dockStartMargin
-        paneLayout =
+        val automaticLayout =
             DashboardPaneLayout.select(
                 projection.width,
                 projection.height,
@@ -186,6 +186,8 @@ class CarDashboardActivity :
                 dockInset,
                 gap,
             )
+        canChooseCardLayout = automaticLayout == DashboardPaneLayout.THREE_PANES
+        paneLayout = projection.cardLayout.resolve(automaticLayout)
         val threePaneMapSize = DashboardPaneLayout.threePaneMapSize(projection.width, projection.height, dockInset, gap)
         SessionController.appendLog(
             "DASHBOARD: 布局=${paneLayout.name} stream=${projection.width}x${projection.height} " +
@@ -214,17 +216,14 @@ class CarDashboardActivity :
         area.addView(homeView, FrameLayout.LayoutParams(-1, -1))
         val dashboard: View =
             if (paneLayout == DashboardPaneLayout.THREE_PANES) {
-                val savedOrder =
-                    DashboardThreePaneOrder.fromId(getPreferences(MODE_PRIVATE).getString(THREE_PANE_ORDER, null))
                 DashboardThreePaneRow(
                     context = this,
                     mapPane = area,
                     clockPane = createCenterPlaceholder(),
                     musicPane = createMusic(expanded = true),
                     gapPx = gap,
-                    initialOrder = savedOrder,
+                    initialOrder = projection.cardLayout.threePaneOrder,
                 ).also {
-                    threePaneRow = it
                     dashboardContent = it
                 }
             } else {
@@ -789,34 +788,38 @@ class CarDashboardActivity :
                     onSelect = ::chooseCenterWidget,
                 )
         }
-        if (threePaneRow != null) {
+        if (canChooseCardLayout) {
             items +=
                 DashboardPanelOption(
-                    label = getString(R.string.car_choose_pane_order),
+                    label = getString(R.string.car_choose_card_layout),
                     hasChevron = true,
-                    onSelect = ::choosePaneOrder,
+                    onSelect = ::chooseCardLayout,
                 )
         }
         showPanel(R.string.car_dashboard_settings, items)
     }
 
-    private fun choosePaneOrder() {
-        val current = threePaneRow?.paneOrder ?: DashboardThreePaneOrder.MAP_CLOCK_MUSIC
+    private fun chooseCardLayout() {
+        val saved = DashboardCardLayoutPrefs.read(this)
+
+        fun save(order: DashboardThreePaneOrder?) {
+            DashboardCardLayoutPrefs.save(this, saved.choosing(order))
+            notice(R.string.car_card_layout_next_connection)
+        }
+        val twoPanes =
+            DashboardPanelOption(
+                label = getString(R.string.car_pane_map_music_dual),
+                selected = saved.twoPanes,
+            ) { save(null) }
         showPanel(
-            R.string.car_choose_pane_order,
-            DashboardThreePaneOrder.entries.map { order ->
-                DashboardPanelOption(
-                    label = order.slots.joinToString("  ·  ") { slot -> getString(slot.labelRes) },
-                    selected = order == current,
-                ) {
-                    getPreferences(MODE_PRIVATE).edit().putString(THREE_PANE_ORDER, order.id).apply()
-                    threePaneRow?.setPaneOrder(order)
-                    dashboardContent.post {
-                        updateAppInputBounds()
-                        invalidateGlassSubtree(dashboardContent)
-                    }
-                }
-            },
+            R.string.car_choose_card_layout,
+            listOf(twoPanes) +
+                DashboardThreePaneOrder.entries.map { order ->
+                    DashboardPanelOption(
+                        label = order.slots.joinToString("  ·  ") { slot -> getString(slot.labelRes) },
+                        selected = !saved.twoPanes && order == saved.threePaneOrder,
+                    ) { save(order) }
+                },
         )
     }
 
@@ -1305,7 +1308,6 @@ class CarDashboardActivity :
         const val DOCK_PLATE_GLYPH_INSET_DP = 13
         private const val CENTER_CLOCK_MODE = "center_clock_mode"
         private const val CENTER_WIDGET = "center_widget"
-        private const val THREE_PANE_ORDER = "three_pane_order"
         private const val PREFERRED_PLAYER = "music_player_package"
         private val MEDIA_PACKAGES =
             listOf(

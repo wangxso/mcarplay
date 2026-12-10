@@ -130,6 +130,8 @@ internal class DashboardProjection(
     private val log: (String) -> Unit,
 ) : AutoCloseable,
     EventCommandRouter.TouchTarget {
+    // A recreated dashboard or encoder surface reattachment must not apply a pending choice.
+    val cardLayout = DashboardCardLayoutPrefs.read(context)
     private val dpi = dashboardDisplayDpi(width, height)
     private val closed = AtomicBoolean(false)
     private val worker =

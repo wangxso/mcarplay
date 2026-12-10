@@ -38,7 +38,9 @@
     <string name="car_center_clock_digital">数字时钟，点按切换样式</string>
     <string name="car_choose_center_widget">时钟卡片</string>
     <string name="car_widget_switched">已切换时钟卡片：%1$s</string>
-    <string name="car_choose_pane_order">卡片顺序</string>
+    <string name="car_choose_card_layout">卡片布局</string>
+    <string name="car_pane_map_music_dual">地图＋音乐（双栏）</string>
+    <string name="car_card_layout_next_connection">卡片布局已保存，下次连接生效</string>
     <string name="car_pane_map">地图</string>
     <string name="car_pane_clock">时钟</string>
     <string name="car_pane_music">音乐</string>

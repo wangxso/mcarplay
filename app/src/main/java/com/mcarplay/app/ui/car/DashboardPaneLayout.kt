@@ -1,6 +1,7 @@
 package com.mcarplay.app.ui.car
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -32,9 +33,49 @@ internal enum class DashboardThreePaneOrder(
     }
 }
 
+internal data class DashboardCardLayoutPreference(
+    val twoPanes: Boolean = false,
+    val threePaneOrder: DashboardThreePaneOrder = DashboardThreePaneOrder.MAP_CLOCK_MUSIC,
+) {
+    fun resolve(automatic: DashboardPaneLayout): DashboardPaneLayout =
+        if (twoPanes && automatic == DashboardPaneLayout.THREE_PANES) DashboardPaneLayout.MAP_AND_MUSIC else automatic
+
+    fun choosing(order: DashboardThreePaneOrder?): DashboardCardLayoutPreference =
+        if (order == null) copy(twoPanes = true) else copy(twoPanes = false, threePaneOrder = order)
+}
+
+internal object DashboardCardLayoutPrefs {
+    private const val TWO_PANES = "prefer_two_panes"
+    private const val THREE_PANE_ORDER = "three_pane_order"
+
+    // Keep the same file used by Activity.getPreferences(), including existing orders.
+    private fun preferences(context: Context): SharedPreferences {
+        val name = CarDashboardActivity::class.java.name.removePrefix("${context.packageName}.")
+        return context.getSharedPreferences(name, Context.MODE_PRIVATE)
+    }
+
+    fun read(context: Context): DashboardCardLayoutPreference {
+        val prefs = preferences(context)
+        return DashboardCardLayoutPreference(
+            twoPanes = prefs.getBoolean(TWO_PANES, false),
+            threePaneOrder = DashboardThreePaneOrder.fromId(prefs.getString(THREE_PANE_ORDER, null)),
+        )
+    }
+
+    fun save(
+        context: Context,
+        preference: DashboardCardLayoutPreference,
+    ) {
+        preferences(context)
+            .edit()
+            .putBoolean(TWO_PANES, preference.twoPanes)
+            .putString(THREE_PANE_ORDER, preference.threePaneOrder.id)
+            .apply()
+    }
+}
+
 /**
- * Equal-width 3-pane row that reorders MAP / CLOCK / MUSIC in onLayout without detaching views,
- * preventing TextureView surface destruction and map flicker.
+ * Equal-width three-pane row whose order is fixed for the current projection.
  */
 internal class DashboardThreePaneRow(
     context: Context,
@@ -44,20 +85,12 @@ internal class DashboardThreePaneRow(
     private val gapPx: Int,
     initialOrder: DashboardThreePaneOrder = DashboardThreePaneOrder.MAP_CLOCK_MUSIC,
 ) : ViewGroup(context) {
-    var paneOrder: DashboardThreePaneOrder = initialOrder
-        private set
+    private val paneOrder = initialOrder
 
     init {
         addView(mapPane)
         addView(clockPane)
         addView(musicPane)
-    }
-
-    fun setPaneOrder(order: DashboardThreePaneOrder) {
-        if (paneOrder == order) return
-        paneOrder = order
-        requestLayout()
-        invalidate()
     }
 
     override fun onMeasure(
