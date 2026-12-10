@@ -97,6 +97,14 @@ class Iap2LinkEngine(
             val acknowledgement: Int?,
         ) : Event()
 
+        /**
+         * 已建立的数据链路收到新 SYN。链路层保留同一字节流并采纳新会话表，
+         * 上层必须丢弃旧代识别/认证状态并重跑 bring-up。
+         */
+        class NegotiationRestarted(
+            val reason: String,
+        ) : Event()
+
         class Dead(
             val reason: String?,
         ) : Event()
@@ -220,6 +228,7 @@ class Iap2LinkEngine(
     /** 本引擎是否发起过 SYN（start=发起方；enterNegotiating/startResponder=响应方）。 */
     private var originatedSyn = false
     private var bluetoothResponder = false
+    private var restartOriginated = false
 
     private val configuredMaxOutgoing = maxOutgoing.coerceIn(1, MAX_OUTGOING_LIMIT)
 
@@ -252,6 +261,21 @@ class Iap2LinkEngine(
         if (state == State.IDLE) state = State.NEGOTIATING
         appendOutput(MARKER)
         markerDeadline = nowMillis + MARKER_RESEND_MILLIS
+        originateSynchronization(nowMillis)
+    }
+
+    /**
+     * 从已建立的链路主动开始新一轮协商。发送序号继续前进，随后首条 CSM 使用
+     * 新代序号；用于受控模拟或明确的主动恢复。
+     */
+    internal fun restartNegotiation(nowMillis: Long) {
+        if (state == State.DEAD) return
+        state = State.NEGOTIATING
+        restartOriginated = true
+        originatedSyn = true
+        markerDeadline = nowMillis + MARKER_RESEND_MILLIS
+        syncDeadline = nowMillis + SYNC_RESEND_MILLIS
+        appendOutput(MARKER)
         originateSynchronization(nowMillis)
     }
 
@@ -569,11 +593,13 @@ class Iap2LinkEngine(
                     lastReceivedInOrder = sequence
                     sendSynchronizationEcho(sync, sequence)
                 } else {
-                    // 序号或会话表变了，无法证明只是旧 SYN 重传。继续沿用旧认证/热点
-                    // 状态发送请求会把两代协议混在一起；选择有界重建：终止本链路，
-                    // 由 Iap2LinkChannel 关闭 socket，上层释放本轮并等待车机重新连接。
+                    // 序号或会话表变了，无法证明只是旧 SYN 重传。GF/Cinemo 真机在
+                    // 0x5702 后由车机主动重启 iAP2；RFCOMM 保持连接，车机要求手机
+                    // 先回显新 SYN，再在同一 socket 上重跑识别与 MFi。
                     val sessions = sync.sessions.joinToString(",") { "${it.id}/k${it.kind}/v${it.version}" }
-                    die(
+                    restartNegotiation(
+                        sync,
+                        sequence,
                         "peer restarted iAP2 negotiation (seq=$sequence oldSeq=${lastEchoPeerSequence ?: "?"} " +
                             "sessions=$sessions)",
                     )
@@ -612,7 +638,7 @@ class Iap2LinkEngine(
             } else if (sync != null &&
                 !isPureSyn &&
                 !bluetoothResponder &&
-                adoptedSynchronization == null &&
+                (adoptedSynchronization == null || restartOriginated) &&
                 state == State.NEGOTIATING
             ) {
                 // 发起方收到 SYN|ACK（对端对我们 SYN 的应答，载荷=对端表）：
@@ -633,7 +659,10 @@ class Iap2LinkEngine(
                 // the initiator treats the responder's first data frame as an "expired frame", only re-sending ack=0 —
                 // the responder's send window gets poisoned by this bogus ack (backlog never flushes, unit test located)
                 lastReceivedInOrder = sequence
+                val completingRestart = restartOriginated
+                restartOriginated = false
                 completeNegotiationIfPending(nowMillis)
+                if (completingRestart) sendAcknowledgement()
             }
         }
         if (bluetoothResponder &&
@@ -678,6 +707,43 @@ class Iap2LinkEngine(
                 reportUnknownSessionData(sessionId, payload!!.size)
             }
         }
+    }
+
+    /**
+     * 采纳对端在同一传输上的新一轮协商。
+     *
+     * 旧代尚未交付的控制事件、发送积压和重传状态都属于上一个 CSM 会话，不能跨代
+     * 交给上层；新代随后到达的数据帧仍保留在事件队列中。发送序号继续向前推进，
+     * 停车与重发水位则从本代 SYN 重新建立。
+     */
+    private fun restartNegotiation(
+        sync: SynchronizationPayload,
+        peerSequence: Int,
+        reason: String,
+    ) {
+        pendingEvents.clear()
+        sendBacklog.clear()
+        unacknowledged.clear()
+        packetsInFlight = 0
+        retransmitDeadline = null
+        markerDeadline = null
+        syncDeadline = null
+        lastSentAcknowledged = null
+        lastPeerAcknowledgement = null
+        output.reset()
+        restartOriginated = false
+
+        state = State.NEGOTIATING
+        peerSynchronization = sync
+        adoptedSynchronization = sync
+        adoptedPeerControlSessionId = sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.id
+        adoptedPeerFileTransferSessionId = sync.sessions.firstOrNull { it.kind == FILE_TRANSFER_KIND }?.id
+        adoptedPeerFileTransferVersion =
+            sync.sessions.firstOrNull { it.kind == FILE_TRANSFER_KIND }?.version
+        lastReceivedInOrder = peerSequence
+        sendSynchronizationEcho(sync, peerSequence)
+        pendingEvents += Event.NegotiationRestarted(reason)
+        onPeerSynchronizationAdopted?.invoke(sync)
     }
 
     private fun completeNegotiationIfPending(nowMillis: Long) {

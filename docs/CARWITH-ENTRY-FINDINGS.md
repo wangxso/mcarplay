@@ -1,5 +1,34 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-10：Cadillac myCadillac（GM/Cinemo）同 socket 协商重启（#247，修复待实车复测）
+
+- **来源：** [issue #247](https://github.com/wangxso/mcarplay/issues/247)。应用 `0.1.8 (1080000)`，报告
+  `3bdda31d-11e4-4111-8b2a-2f6665f99fd2`，APK SHA-256
+  `8e8b76be3ee65c715042d02feee525f136cc23b5aa7ece17e7d670fd7a08958f`。手机 Xiaomi 17 Pro Max，
+  HyperOS `OS4.0.4.0.XPBCNXM` / Android 17，CarWith `4.0.23-20261016`，Xiaomi CarLife `1.2.7 (321)`。
+  接收端 `Cadillac myCadillac` / `General Motors (Cinemo)`，固件 `W39E-V164.3.1-MIHC21A-227`，
+  `0x1D01 name=Cadillac model=myCadillac`。
+- **失败事实：** 车机删除手机配对、双方重新配对后，MFi `0xAA02(20B) → 0xAA03(132B)` 约 300 ms 完成；
+  手机发送 `0x5702` 后，车机约 700 ms 关闭 RFCOMM，诊断停在 `BLOCKED_AT BLUETOOTH:WIFI_INFO`。
+  重连稳定复现。
+- **真 iPhone 对照：** issue 中记录的 sysdiagnose / PacketLogger 显示，车机在已建立会话中发送链路
+  `ctl=0x80`，要求手机①同 socket 回显 `SYN|ACK`；②重跑 `0x1D00 → 0x1D01`；③重跑
+  `0xAA00 → 0xAA01 → 0xAA02 → 0xAA03 → 0xAA05`；④再发 `0x5702` 后才回 `0x5703`。重启后的捕获还显示
+  `0x1D01` 后、`0xAA00` 前有车机主动下发的 `0xAA06`。
+- **根因分类：** **G0 公共协议缺陷**。`Iap2LinkEngine` 在 `NORMAL` 收到新序号/会话表的纯 SYN 时直接
+  `die("peer restarted iAP2 negotiation")`，`Iap2LinkChannel` 随即关闭 socket；上层没有机会在同一链路上
+  重跑识别与 MFi。既有 #247 检索与协议回归中没有相同根因记录；宝马协商期“换序号重发同一表”和奥迪
+  `CLASSIC_MIB3` 分支都是另一形态，不能复用。
+- **对应修改：** 链路引擎丢弃上一代未交付控制事件、发送积压和重传状态，采纳新会话表并回显 `SYN|ACK`，
+  通过显式重启事件交给会话层；通道保留 RFCOMM 并重新等待 `NORMAL`。`Iap2SenderSession` 在总期限内有界
+  重跑识别/MFi，处理等待证书期间的 `0xAA06 → 0xAA00`，并清理上一代热点、EA、订阅与解析状态。没有新增
+  车型/品牌分支。
+- **验证：** `Iap2LinkEngineTest` 覆盖新 SYN 不断链、旧事件清除、采纳新表、回显与最终 ACK；
+  `Iap2LinkChannelRestartTest` 覆盖通道保活与重启事件；`Iap2SenderSessionTest` 以 Cadillac/Cinemo 身份在
+  同一内存 RFCOMM 上完成两代识别/MFi、第二次 `0xAA06` 重发和两次 `0x5702`。既有 unknown/Volkswagen
+  正常流程继续作为负例。上述均为 JVM/协议回放证据，不等于该固件已实车通过；需要在列出的精确版本上复测
+  画面、声音、触控和重连后才能升级结论。
+
 ## 2026-12-10：奇瑞艾瑞泽 8 G2-L3 实车验收（0a88efaa，人工判定通过）
 
 - **候选/构建：** `0a88efaa`；standard `com.mcarplay.app` `0.1.8-debug`（versionCode 1080000），APK SHA-256 `41e70247adc43ecf6973ce53aec719dbab4442c540d869dc6f8337b4ac4d172d`；手机 Xiaomi 17 Pro Max / HyperOS；CarWith `4.0.23-20261016`、Xiaomi CarLife `8.8.5`；接收端 CHERY / Tiggo `320.17.7`，1920×720@30。

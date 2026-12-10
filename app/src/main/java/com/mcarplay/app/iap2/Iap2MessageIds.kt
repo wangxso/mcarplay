@@ -60,6 +60,7 @@ object Iap2MessageIds {
     // 本仓库只处理入站（车机拒绝本次挑战）；其他实现也可能出站，勿据此反向推断。
     const val MFI_AUTHENTICATION_FAILED = 0xAA04 // 配件 → 手机（车机拒绝本次挑战）
     const val MFI_AUTHENTICATION_SUCCEEDED = 0xAA05 // 手机 → 配件（自报结果）
+    const val MFI_AUTH_SERIAL = 0xAA06 // 配件 → 手机（认证序列/重发 0xAA00 提示）
 
     // ---- Now Playing / Route Guidance（媒体卡与仪表盘导航）----
     const val START_NOW_PLAYING_UPDATES = 0x5000 // 配件 → 手机
@@ -107,6 +108,7 @@ object Iap2MessageIds {
             MFI_RESPONSE,
             MFI_AUTHENTICATION_FAILED,
             MFI_AUTHENTICATION_SUCCEEDED,
+            MFI_AUTH_SERIAL,
             START_NOW_PLAYING_UPDATES,
             NOW_PLAYING_UPDATE,
             STOP_NOW_PLAYING_UPDATES,
@@ -150,6 +152,7 @@ object Iap2MessageIds {
             MFI_RESPONSE -> "MfiResponse"
             MFI_AUTHENTICATION_FAILED -> "MfiAuthenticationFailed"
             MFI_AUTHENTICATION_SUCCEEDED -> "MfiAuthenticationSucceeded"
+            MFI_AUTH_SERIAL -> "MfiAuthSerial"
             EA_OPEN_SESSION -> "StartEASession"
             EA_CLOSE_SESSION -> "StopEASession"
             EA_SESSION_STATUS -> "EASessionStatus"

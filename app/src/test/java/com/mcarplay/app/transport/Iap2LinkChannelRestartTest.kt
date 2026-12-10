@@ -28,7 +28,7 @@ class Iap2LinkChannelRestartTest {
     }
 
     @Test
-    fun newSynClosesTheChannelAndSurfacesTheRestartReason() {
+    fun newSynKeepsTheChannelAliveAndSurfacesTheRestartEvent() {
         val pair = InMemoryStreamPair()
         val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone-restart")
         val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-restart")
@@ -40,16 +40,19 @@ class Iap2LinkChannelRestartTest {
             assertTrue(phoneChannel.sendControl(byteArrayOf(9, 9, 9)))
             assertNotNull("控制消息应先送达", accessoryChannel.recvControl(2_000))
 
-            // 车机侧用新的 SYN 序号重开协商。链路必须明确终止，而不是让上层请求
-            // 继续排队到未确认超时。
+            // 车机侧用新的 SYN 序号重开协商。RFCOMM 与通道必须保留，并通过事件
+            // 让上层在同一 socket 上重跑识别与 MFi。
             pair.sideB.write(synFrame(peerSequence = 161))
 
-            assertTrue("新 SYN 应关闭旧链路", phoneChannel.awaitTerminated(2_000))
+            val event = phoneChannel.recvLinkEvent(2_000)
             assertTrue(
-                "关闭原因必须可被上层看到：${phoneChannel.terminationReason}",
-                phoneChannel.terminationReason?.contains("restarted iAP2 negotiation") == true,
+                "重启原因必须可被上层看到：$event",
+                event is Iap2LinkChannel.ReceiveEvent.NegotiationRestarted &&
+                    event.reason.contains("restarted iAP2 negotiation"),
             )
-            assertFalse("旧链路不能继续发送", phoneChannel.sendControl(byteArrayOf(1, 2, 3)))
+            assertTrue("同一 RFCOMM 会话必须保持在线", phoneChannel.isAlive)
+            assertFalse("通道不得因新 SYN 终止", phoneChannel.awaitTerminated(200))
+            assertTrue("新代协商期间仍可向通道入队", phoneChannel.sendControl(byteArrayOf(1, 2, 3)))
         } finally {
             phoneChannel.close()
             accessoryChannel.close()

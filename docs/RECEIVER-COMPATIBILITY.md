@@ -163,6 +163,17 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 - **预算与回退：** 竞速预算取 `min(2 s, ensureConnected(timeoutMillis))`；无胜者、预算耗尽、guard 不可用或胜者采用失败时回到原候选列表。只有 mDNS 来源身份全部明确不匹配时，才不进入旧路径，避免连到另一台 AirPlay 设备。
 - **验证边界：** `EndpointCandidate*` JVM/回放、`EndpointCandidateBindingGuardTest`、`ArchitectureRulesTest` 与 `LogContractTest` 只证明本机算法和依赖边界。probe 身份确认到新建控制连接之间仍有 TOCTOU；真实多地址车机、错误身份优先、双栈断开与重连均未实车验收，不构成任何车型兼容声明。
 
+### iAP2 同 socket 协商重启（2026-12-10）
+
+- **G0 公共缺陷：** #247 的 GM/Cinemo 车机在已建立链路中发送新 `SYN`，旧实现立即关闭 RFCOMM。修复在链路层
+  保留同一 socket，清掉上一代未交付/未确认状态，采纳新车机会话表并回显 `SYN|ACK`；会话层随后有界重跑识别、
+  MFi 与 Wi-Fi 请求，并处理认证序列 `0xAA06`。这里没有 `ReceiverCompatibility` 身份谓词或 G3 例外。
+- **回归范围：** 未知接收端和既有 Volkswagen 正常连接不受重启分支影响；引擎负例仍保留“协商期同表换序号只重放、
+  已承载数据后新代才重启”，虚拟链路在未启用重建能力时维持原语义。详见 `CARWITH-ENTRY-FINDINGS.md` 的
+  2026-12-10 Cadillac 条目。
+- **证据边界：** 当前只有 JVM 引擎、通道和端到端内存 RFCOMM 回放；没有修复后 Cadillac 实车报告，不能声明该车机
+  已兼容。真 iPhone 抓包与失败报告来自 issue #247，原始 pklg/support report 未提交仓库。
+
 ### L7 蓝牙默认关闭实验
 
 「车机设置 → 蓝牙连接增强（L7）」中的 8 个开关全部默认关闭。它们不是接收端身份例外，也不改变默认策略矩阵：

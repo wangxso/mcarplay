@@ -37,6 +37,10 @@ enum class WifiCredentialSource {
  */
 enum class CarPlayDeviceIdentifierSource { UNKNOWN, IAP2, MDNS }
 
+private class Iap2NegotiationRestarted(
+    val reason: String,
+) : RuntimeException(reason)
+
 /**
  * iAP2 发送端（iPhone 角色）控制会话：完整走通无线 CarPlay 的 bring-up 序列，
  * 最终从 0x5703 / 0x4301 解析出接收端热点与 AirPlay 端点 —— Phase 1 的 Go/No-Go 交付。
@@ -160,8 +164,10 @@ class Iap2SenderSession(
             }
     }
 
-    private val parser = Iap2ControlStream()
-    private val notifications = Iap2Notifications(notificationIdempotence)
+    private var parser = Iap2ControlStream()
+    private var notifications = Iap2Notifications(notificationIdempotence)
+    private var mfiCertificateRequest: SentRequest? = null
+    private var awaitingMfiCertificate = false
 
     private class SentRequest {
         @Volatile
@@ -318,6 +324,9 @@ class Iap2SenderSession(
 
         /** 挑战档位（长度, 首次试探窗口）：顺序与窗口由 DiPlay/Audi 双端实测决定。 */
         private val MFI_ATTEMPTS = listOf(32 to 3_000L, 20 to 6_000L, 16 to 3_000L)
+
+        /** 同一 RFCOMM 会话内允许的有界识别/认证重跑次数。 */
+        const val MAX_IN_SESSION_RESTARTS = 3
     }
 
     /** 从 0x1D01 提取接收端身份文本（name/model/manufacturer 小写拼接）——MFi 挑战长度选择用。 */
@@ -334,12 +343,64 @@ class Iap2SenderSession(
         runCatching { onMilestone(milestone) }
     }
 
+    /**
+     * 丢弃上一代 CSM 留下的一切解析与发送状态；链路自身的序号和协商由
+     * [Iap2LinkChannel] 保留。MFi 长度记忆是接收端长期能力，继续保留。
+     */
+    private fun resetForPeerRestart() {
+        parser = Iap2ControlStream()
+        notifications = Iap2Notifications(notificationIdempotence)
+        receivedFrames.clear()
+        pendingFrames.clear()
+        pendingOverflowLogged = false
+        mfiCertificateRequest = null
+        awaitingMfiCertificate = false
+        wifi = null
+        knownSessionSsid = null
+        startSessionRawLogged = false
+        lastStartSessionForNotification = null
+        carPlayAvailabilitySent = false
+        lastLateStartSessionSignature = null
+        accessorySendIds = emptySet()
+        accessoryReceiveIds = emptySet()
+        receiveListDeclared = false
+        transportIdentifierDeclared = null
+        receiverSignals = ReceiverProfile.Signals()
+        wifiGen = ReceiverProfile.WifiGen.UNKNOWN
+        linkGeneration = ReceiverProfile.LinkGeneration.EVENT_LINK
+        eaStart = null
+        eaStopped.set(false)
+        greetingsSent = false
+    }
+
     /** [allowIdentificationDowngrade] 只允许本次识别在明确的可选项拒绝后补问一次。 */
     fun run(
         timeoutMillis: Long = 60_000L,
         allowIdentificationDowngrade: Boolean = false,
     ): CarPlayEndpoint {
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+        var restarts = 0
+        while (true) {
+            try {
+                return runGeneration(deadline, allowIdentificationDowngrade)
+            } catch (restart: Iap2NegotiationRestarted) {
+                restarts++
+                if (restarts > MAX_IN_SESSION_RESTARTS) {
+                    throw IOException("iAP2 同一链路连续重启 ${restarts - 1} 次，停止无界重认证")
+                }
+                resetForPeerRestart()
+                log(
+                    "iap2 同一 RFCOMM 链路重启（第 $restarts/${MAX_IN_SESSION_RESTARTS} 次）：" +
+                        "${restart.reason}——重跑识别与 MFi",
+                )
+            }
+        }
+    }
+
+    private fun runGeneration(
+        deadline: Long,
+        allowIdentificationDowngrade: Boolean,
+    ): CarPlayEndpoint {
         if (!channel.awaitReady(remainingMillis(deadline))) {
             throw IOException("iAP2 链路协商超时")
         }
@@ -385,8 +446,20 @@ class Iap2SenderSession(
             log("iap2 识别为真车系（$identityText）——MFi 首选 20B（真 iPhone 实录长度；32B 对真车处置不稳定）")
         }
         val certificateRequest = if (rejected != null) SentRequest() else null
-        send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE, request = certificateRequest)
-        val certificate = expect(Iap2MessageIds.MFI_CERTIFICATE, deadline, accept = certificateRequest?.let { it::matches })
+        val certificate =
+            try {
+                awaitingMfiCertificate = true
+                mfiCertificateRequest = certificateRequest
+                send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE, request = certificateRequest)
+                expect(
+                    Iap2MessageIds.MFI_CERTIFICATE,
+                    deadline,
+                    accept = { received -> mfiCertificateRequest?.matches(received) ?: true },
+                )
+            } finally {
+                awaitingMfiCertificate = false
+                mfiCertificateRequest = null
+            }
         if (rejected != null && !hasMfiPayload(certificate)) throw IOException("iAP2 识别降级后未收到有效的 0xaa01 证书载荷")
         log("iap2 rx=0xaa01 certificate bytes=${certificate.body.size}（跳过校验）")
         // 挑战长度按接收端身份选择（2026-10-11 奥迪字节级实测修正）：
@@ -846,6 +919,28 @@ class Iap2SenderSession(
      * 真实无线 CarPlay 中这条控制通道与 AirPlay 会话并存于整个连接生命周期。
      */
     fun pumpIncomingForever() {
+        var restarts = 0
+        while (true) {
+            try {
+                pumpIncomingGenerationUntilRestart()
+                return
+            } catch (restart: Iap2NegotiationRestarted) {
+                restarts++
+                if (restarts > MAX_IN_SESSION_RESTARTS) {
+                    throw IOException("iAP2 保活期间连续重启 ${restarts - 1} 次，停止无界重认证")
+                }
+                resetForPeerRestart()
+                log(
+                    "iap2 保活期间同一 RFCOMM 链路重启（第 $restarts/${MAX_IN_SESSION_RESTARTS} 次）：" +
+                        "${restart.reason}——重跑识别与 MFi",
+                )
+                val renewed = runGeneration(System.nanoTime() + 60_000L * 1_000_000L, allowIdentificationDowngrade = false)
+                onEndpointUpdate?.invoke(renewed)
+            }
+        }
+    }
+
+    private fun pumpIncomingGenerationUntilRestart() {
         log("SESSION 保活中（链路保持打开，持续记录配件消息）")
         // 同一消息 ID 连续到达时限流：车机进入媒体播放后会周期性发 NowPlaying 更新，
         // 逐条打日志会把文件日志撑爆（文件超 2MB 直接删，等于丢掉真正有用的上下文）。
@@ -1392,6 +1487,9 @@ class Iap2SenderSession(
             pendingFrames.remove(it)
             return it.frame
         }
+        pendingFrames.firstOrNull(::handleAuthSerialWhileAwaitingCertificate)?.let {
+            pendingFrames.remove(it)
+        }
         while (true) {
             val remaining = (deadlineNanos - System.nanoTime()) / 1_000_000L
             if (remaining <= 0) return null
@@ -1406,6 +1504,7 @@ class Iap2SenderSession(
                 log("iap2 rx=0x${frame.messageId.toString(16)} 识别降级轮应答未确认对应请求，丢弃")
                 continue
             }
+            if (handleAuthSerialWhileAwaitingCertificate(control)) continue
             log(
                 "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
                     "(${Iap2MessageIds.nameOf(frame.messageId)})，非预期，暂存待后续消费",
@@ -1419,6 +1518,21 @@ class Iap2SenderSession(
                 }
             }
         }
+    }
+
+    /**
+     * 车机以 0xAA06 要求 MFi auth serial 时重发 0xAA00。
+     *
+     * GM/Cinemo 在同 socket 重启后的时序是先回 0x1D01、再发 0xAA06。只在等待
+     * 0xAA01 证书的窗口处理，避免认证中段重复开启新一轮 MFi。
+     */
+    private fun handleAuthSerialWhileAwaitingCertificate(control: Iap2ControlStream.Message): Boolean {
+        if (!awaitingMfiCertificate || control.frame.messageId != Iap2MessageIds.MFI_AUTH_SERIAL) return false
+        val retry = mfiCertificateRequest?.let { SentRequest() }
+        mfiCertificateRequest = retry
+        log("iap2 rx=0xaa06 auth-serial——重发 0xaa00 证书请求")
+        send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE, request = retry)
+        return true
     }
 
     private fun awaitOptionalHid(deadline: Long) {
@@ -1470,9 +1584,18 @@ class Iap2SenderSession(
             return it
         }
         if (timeoutMillis <= 0) return null
-        val packet = channel.recvControlPacket(timeoutMillis) ?: return null
-        receivedFrames.addAll(parser.offer(packet.bytes, packet.acknowledgement))
-        return receivedFrames.removeFirstOrNull()
+        return when (val event = channel.recvLinkEvent(timeoutMillis)) {
+            is Iap2LinkChannel.ReceiveEvent.Control -> {
+                val packet = event.packet
+                receivedFrames.addAll(parser.offer(packet.bytes, packet.acknowledgement))
+                receivedFrames.removeFirstOrNull()
+            }
+
+            is Iap2LinkChannel.ReceiveEvent.NegotiationRestarted ->
+                throw Iap2NegotiationRestarted(event.reason)
+
+            Iap2LinkChannel.ReceiveEvent.Closed, null -> null
+        }
     }
 
     // ---- 解析 ----

@@ -12,6 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -147,6 +148,53 @@ class Iap2SenderSessionTest {
 
         phoneChannel.close()
         accessoryChannel.close()
+    }
+
+    /**
+     * Issue #247 / GM Cinemo：车机在 0x5702 后发新 SYN，要求同一 RFCOMM socket
+     * 重跑识别与 MFi；第二次流程会先发 0xAA06 要求 auth serial。
+     */
+    @Test
+    fun sameSocketRestartReplaysIdentificationAndMfiThenHandlesAuthSerial() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone-in-session-restart")
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-in-session-restart")
+        val restartStarted = AtomicBoolean(false)
+        val accessory =
+            MockAccessory(
+                accessoryChannel,
+                restartAfterWifiRequest = true,
+                sendAuthSerialAfterRestart = true,
+                onRestart = {
+                    restartStarted.set(true)
+                    accessoryChannel.restartNegotiationForTest()
+                },
+                reportedName = "Cadillac myCadillac",
+                reportedModel = "0x1D01",
+                reportedManufacturer = "General Motors (Cinemo)",
+            )
+        val accessoryThread = Thread({ accessory.run() }, "mock-accessory-same-socket-restart")
+        accessoryThread.isDaemon = true
+        accessoryThread.start()
+
+        try {
+            val endpoint =
+                Iap2SenderSession(
+                    phoneChannel,
+                    log = { line -> println("PHONE-RESTART $line") },
+                ).run(timeoutMillis = 15_000L)
+
+            assertTrue("车机必须触发同 socket 重启", restartStarted.get())
+            assertEquals("两代都必须完成 Wi-Fi 请求", 2, accessory.wifiRequestCount)
+            assertEquals("0xAA06 必须触发一次 0xAA00 重发", 1, accessory.authSerialCount)
+            assertEquals("两代都必须完成 MFi 挑战", 2, accessory.mfiChallengeSizes.size)
+            assertEquals("MockAP", endpoint.ssid)
+            assertTrue(phoneChannel.isAlive)
+        } finally {
+            phoneChannel.close()
+            accessoryChannel.close()
+            accessoryThread.join(2_000)
+        }
     }
 
     /** 合成 CHERY 旧协议会话：高位信道字节与 iAP2 安全枚举原样传递，先通知入网，再交接端点。 */
@@ -1390,6 +1438,11 @@ class Iap2SenderSessionTest {
          */
         private val startSessionDuringHidWait: Boolean = false,
         private val closeAfterMfiChallenge: Boolean = false,
+        /** 第一次收到 0x5702 后由车机在同一 socket 发新 SYN，并从头重跑 mock 流程。 */
+        private val restartAfterWifiRequest: Boolean = false,
+        /** 重启后的识别完成时先发 0xAA06，要求发送端重发 0xAA00。 */
+        private val sendAuthSerialAfterRestart: Boolean = false,
+        private val onRestart: (() -> Unit)? = null,
         private val reportedName: String? = null,
         private val reportedModel: String? = null,
         private val reportedManufacturer: String? = null,
@@ -1404,6 +1457,16 @@ class Iap2SenderSessionTest {
 
         /** 收到的消息 ID 顺序（时序断言用；仅 SAIC 形态记录）。 */
         val receivedOrder = java.util.Collections.synchronizedList(ArrayList<Int>())
+
+        @Volatile
+        var wifiRequestCount: Int = 0
+            private set
+
+        @Volatile
+        var authSerialCount: Int = 0
+            private set
+
+        private var generation = 0
 
         /** 发送端发出的 0x4E0E 次数（幂等断言用）。 */
         @Volatile
@@ -1471,6 +1534,9 @@ class Iap2SenderSessionTest {
 
         fun run() {
             check(channel.awaitReady(10_000)) { "mock link not ready" }
+            val currentGeneration = generation++
+            val restartThisGeneration = restartAfterWifiRequest && currentGeneration == 0
+            val sendAuthSerial = sendAuthSerialAfterRestart && currentGeneration > 0
 
             expect(Iap2MessageIds.START_IDENTIFICATION)
             send(
@@ -1486,7 +1552,15 @@ class Iap2SenderSessionTest {
             )
             expect(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
 
-            expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
+            if (sendAuthSerial) {
+                authSerialCount++
+                send(Iap2MessageIds.MFI_AUTH_SERIAL, Iap2Csm.param(0, byteArrayOf(1)))
+                // 初始请求可能已入队；0xAA06 到达后发送端必须再发一次。
+                expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
+                expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
+            } else {
+                expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
+            }
             send(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
             val challenge = expectFrame(Iap2MessageIds.MFI_REQUEST_CHALLENGE)
             mfiChallengeSizes +=
@@ -1607,6 +1681,12 @@ class Iap2SenderSessionTest {
             if (answersWifiRequest) {
                 expect(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                 sawWifiRequest = true
+                wifiRequestCount++
+                if (restartThisGeneration) {
+                    checkNotNull(onRestart).invoke()
+                    run()
+                    return
+                }
                 if (slowWifi) {
                     // 发送端 1.5s 未等到 0x5703 → 重发问候；再 1.3s → 重发 0x5702
                     // （PR17 分段等待救援剧本，BMW iD8.5 实测）

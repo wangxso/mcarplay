@@ -519,6 +519,10 @@ class VirtualIap2Link(
                 is Iap2LinkEngine.Event.Control ->
                     handleFrameLocked(event.bytes, event.acknowledgement)
 
+                is Iap2LinkEngine.Event.NegotiationRestarted -> {
+                    log("IAPLINK: ${event.reason}（虚拟链路不启用同 socket 重认证）")
+                }
+
                 is Iap2LinkEngine.Event.Dead -> {
                     deferredCsms.clear()
                     val pendingLength = mfiCurrentLength
