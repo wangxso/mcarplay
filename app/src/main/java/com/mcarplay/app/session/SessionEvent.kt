@@ -84,6 +84,7 @@ internal sealed interface SessionEvent {
         val recovered: Boolean,
         val pendingEndpoint: Boolean,
         val identityComplete: Boolean = true,
+        val bluetoothActive: Boolean = false,
     ) : SessionEvent
 
     data class CtrlInvite(
@@ -105,6 +106,22 @@ internal sealed interface SessionEvent {
     data class DisconnectRequested(
         override val identity: SessionIdentity,
         val alreadyStopping: Boolean,
+    ) : SessionEvent
+
+    /** The per-attempt resource slots are about to be retired; Bluetooth ownership remains outside this cleanup. */
+    data class RoundReset(
+        override val identity: SessionIdentity,
+    ) : SessionEvent
+
+    /** The receiver ended the current media round; Bluetooth may remain available for another handoff. */
+    data class ReceiverEnded(
+        override val identity: SessionIdentity,
+        val bluetoothActive: Boolean,
+    ) : SessionEvent
+
+    /** The terminal DisconnectTail completed and the next logical connection may begin. */
+    data class TeardownCompleted(
+        override val identity: SessionIdentity,
     ) : SessionEvent
 
     data class ActivityRecreated(

@@ -159,7 +159,8 @@ import com.mcarplay.app.session.SessionIdentity
 import com.mcarplay.app.session.SessionLog
 import com.mcarplay.app.session.SessionPhase
 import com.mcarplay.app.session.SessionShadowObservation
-import com.mcarplay.app.session.SessionTransitionInput
+import com.mcarplay.app.session.SessionStateCommit
+import com.mcarplay.app.session.SessionStateSnapshot
 import com.mcarplay.app.session.SessionUiPort
 import com.mcarplay.app.session.ShadowTelemetryQueue
 import com.mcarplay.app.session.StreamPipeline
@@ -958,6 +959,11 @@ object SessionController {
                     override fun allowNewHandoffs() {
                         handoffOwnership.allowNewHandoffs()
                     }
+
+                    override fun completeSessionState() {
+                        val identity = sessionShadowIdentity()
+                        commitSessionTransition(SessionEvent.TeardownCompleted(identity), identity)
+                    }
                 },
             tasks = NamedTasks { name, task -> Bg.run(name, task) },
         )
@@ -1007,6 +1013,8 @@ object SessionController {
     private val activeReceiverObservations = ActiveReceiverObservations()
 
     internal fun isDisconnecting(): Boolean = disconnectCompletion != null
+
+    internal fun sessionStateSnapshot(): SessionStateSnapshot = connectionSession.stateSnapshot()
 
     internal fun isFormalCarLifeActive(): Boolean = streamPipeline.isFormalActive()
 
@@ -1083,8 +1091,8 @@ object SessionController {
     private val attemptScreenPlanFactory = AttemptScreenPlanFactory(environmentSampleMs = ENVIRONMENT_SAMPLE_MS)
     private val attemptMediaStartup = AttemptMediaStartup()
 
-    /** Snapshot only: the legacy fields and registry remain the sole session-state authority. */
-    private fun sessionShadowPhase(): SessionPhase =
+    /** Read-only compatibility projection used only to compare the committed authority with the old side effects. */
+    private fun legacySessionPhase(): SessionPhase =
         when {
             disconnectCompletion != null -> SessionPhase.STOPPING
             videoSender?.isRunning == true -> SessionPhase.STREAMING
@@ -1108,35 +1116,51 @@ object SessionController {
             generation = client?.connectionGeneration,
         )
 
-    /**
-     * Build and compare a frozen observation without dispatching its predicted actions.
-     *
-     * [phase] is captured once by the caller together with [currentIdentity]; reading it again here would let a
-     * cross-thread state change move the prediction input after the observation facts were frozen. Telemetry is
-     * change-driven and bounded, and carries only names/phases/action enums (never receiver identifiers or credentials).
-     */
+    private fun commitSessionTransition(
+        event: SessionEvent,
+        currentIdentity: SessionIdentity = sessionShadowIdentity(),
+    ): SessionStateCommit {
+        // Re-read identity sources at the decision point. The holder never replaces scope, registry, generation or lease checks.
+        val liveIdentity = sessionShadowIdentity(observation = currentIdentity.observation)
+        return connectionSession.commitTransition(event, liveIdentity)
+    }
+
+    /** Dispatch diagnostics after the state lock is released; the commit itself already contains the reducer output. */
+    private fun recordSessionShadow(
+        commit: SessionStateCommit,
+        observedPhase: SessionPhase,
+        observedActions: Set<SessionAction>,
+        round: Long,
+    ): SessionShadowObservation {
+        val observation = connectionSession.observeShadow(commit, observedPhase, observedActions, round)
+        publishShadowTelemetry(observation)
+        return observation
+    }
+
+    /** Commit the event and dispatch the comparison after the state lock is released. */
+    private fun commitAndRecordSessionTransition(
+        event: SessionEvent,
+        observedPhase: SessionPhase,
+        observedActions: Set<SessionAction>,
+        currentIdentity: SessionIdentity = sessionShadowIdentity(),
+        round: Long,
+    ): SessionShadowObservation {
+        val liveIdentity = sessionShadowIdentity(observation = currentIdentity.observation)
+        var observation: SessionShadowObservation? = null
+        connectionSession.commitAndDispatch(event, liveIdentity) { commit ->
+            observation = recordSessionShadow(commit, observedPhase, observedActions, round)
+        }
+        return checkNotNull(observation)
+    }
+
+    /** Commit the event, then compare that exact action plan with the existing side-effect path. */
     private fun observeSessionShadow(
         event: SessionEvent,
         observedPhase: SessionPhase,
         observedActions: Set<SessionAction>,
         currentIdentity: SessionIdentity = sessionShadowIdentity(),
-        phase: SessionPhase = sessionShadowPhase(),
         round: Long,
-    ): SessionShadowObservation {
-        val observation =
-            connectionSession.observeShadow(
-                SessionTransitionInput(
-                    phase = phase,
-                    currentIdentity = currentIdentity,
-                    event = event,
-                ),
-                observedPhase,
-                observedActions,
-                round,
-            )
-        publishShadowTelemetry(observation)
-        return observation
-    }
+    ): SessionShadowObservation = commitAndRecordSessionTransition(event, observedPhase, observedActions, currentIdentity, round)
 
     /**
      * Telemetry is best-effort: the seen-key/cap decision is synchronous, then the line goes to the bounded single-thread
@@ -1344,7 +1368,7 @@ object SessionController {
         peerAddress: String? = null,
     ) {
         val linkShadowRound = connectionSession.shadowRound()
-        val phaseBeforeLinkLoss = sessionShadowPhase()
+        val phaseBeforeLinkLoss = legacySessionPhase()
         val linkIdentity = sessionShadowIdentity(observation = observation)
         val lossAction = bluetoothDisconnectAction()
         if (lossAction == ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION) {
@@ -1361,7 +1385,6 @@ object SessionController {
                 observedPhase = phaseBeforeLinkLoss,
                 observedActions = setOf(SessionAction.KEEP_WIFI_SESSION),
                 currentIdentity = linkIdentity,
-                phase = phaseBeforeLinkLoss,
                 round = linkShadowRound,
             )
             // 保留会话期间不能释放交接所有权。车机可能在 SETUP 后立即回连并重发
@@ -1390,7 +1413,6 @@ object SessionController {
                 observedPhase = phaseBeforeLinkLoss,
                 observedActions = setOf(SessionAction.KEEP_WIFI_SESSION),
                 currentIdentity = linkIdentity,
-                phase = phaseBeforeLinkLoss,
                 round = linkShadowRound,
             )
             appendLog("WIFI: 蓝牙控制链路已断开——继续本轮 Wi-Fi 交接")
@@ -1452,7 +1474,6 @@ object SessionController {
                     },
                 ),
             currentIdentity = linkIdentity,
-            phase = phaseBeforeLinkLoss,
             round = linkShadowRound,
         )
         if (ownedHandoffEnded) {
@@ -2070,7 +2091,7 @@ object SessionController {
                 appendLog("AUTO: 用户手动连接——取消待执行的自动启动")
             }
         }
-        val shadowPhaseBeforeStart = sessionShadowPhase()
+        val legacyPhaseBeforeStart = legacySessionPhase()
         val shadowIdentityBeforeStart = sessionShadowIdentity()
         val waitingForTeardown =
             teardownCoordination.deferStartIfStopping(
@@ -2103,10 +2124,9 @@ object SessionController {
                         sessionStarting = sessionStarting.get(),
                         teardownPending = true,
                     ),
-                observedPhase = shadowPhaseBeforeStart,
+                observedPhase = legacyPhaseBeforeStart,
                 observedActions = setOf(SessionAction.DEFER_START_UNTIL_STOP_COMPLETES),
                 currentIdentity = shadowIdentityBeforeStart,
-                phase = shadowPhaseBeforeStart,
                 round = deferredRound,
             )
             return true
@@ -2138,6 +2158,16 @@ object SessionController {
             activePeerAddress = if (automatic) automaticPeerAddress ?: selected else selected
             synchronized(receiverNightModeLock) { receiverNightMode = null }
         }
+        val startCommit =
+            commitSessionTransition(
+                SessionEvent.StartRequested(
+                    identity = shadowIdentityBeforeStart,
+                    alreadyRunning = alreadyRunning,
+                    sessionStarting = sessionStarting.get(),
+                    teardownPending = false,
+                ),
+                shadowIdentityBeforeStart,
+            )
         val diagnosticAttempt =
             ConnectionDiagnostics.timeline.bluetoothStarted(
                 if (automatic) "auto_start" else "user_start",
@@ -2229,18 +2259,10 @@ object SessionController {
             observedStartAction = SessionAction.PRESERVE_RUNNING_SESSION
             appendLog("SESSION: 蓝牙传输已在运行——保留监听与当前邀请计数")
         }
-        observeSessionShadow(
-            event =
-                SessionEvent.StartRequested(
-                    identity = shadowIdentityBeforeStart,
-                    alreadyRunning = alreadyRunning,
-                    sessionStarting = sessionStarting.get(),
-                    teardownPending = false,
-                ),
-            observedPhase = if (alreadyRunning) shadowPhaseBeforeStart else SessionPhase.LISTENING,
+        recordSessionShadow(
+            commit = startCommit,
+            observedPhase = if (alreadyRunning) legacyPhaseBeforeStart else SessionPhase.LISTENING,
             observedActions = setOf(observedStartAction),
-            currentIdentity = shadowIdentityBeforeStart,
-            phase = shadowPhaseBeforeStart,
             round = startRound,
         )
         // 后台发布：start() 首次要向 Shizuku 解析真实蓝牙 MAC（shell），不能在主线程做
@@ -2318,10 +2340,17 @@ object SessionController {
         preserveDetection: Boolean = false,
     ) {
         val identityBeforeDisconnect = sessionShadowIdentity()
-        val phaseBeforeDisconnect = sessionShadowPhase()
         val alreadyStopping = disconnectCompletion != null
         // disconnect 本身开始一个停止轮次；停止事件是该轮首个对照。旧轮迟到回调只带旧 token，不覆盖它。
         val disconnectRound = connectionSession.beginShadowRound()
+        val disconnectCommit =
+            commitSessionTransition(
+                SessionEvent.DisconnectRequested(
+                    identity = identityBeforeDisconnect,
+                    alreadyStopping = alreadyStopping,
+                ),
+                identityBeforeDisconnect,
+            )
         clearStreamingInvite()
         if (reason == DiagnosticCode.USER_STOP) {
             AutoConnectRequests.cancelAll()?.let { cancelled ->
@@ -2343,12 +2372,8 @@ object SessionController {
         synchronized(automaticClaimLeaseLock) { pendingAutomaticClaimLease.getAndSet(null) }
         explicitStartScreenClaim.terminalDisconnect()
         // 关键入口（关闭交接、置取消、终止 claim）完成后再异步观察；观察异常/慢 I/O 不得改变 teardown 顺序。
-        observeSessionShadow(
-            event =
-                SessionEvent.DisconnectRequested(
-                    identity = identityBeforeDisconnect,
-                    alreadyStopping = alreadyStopping,
-                ),
+        recordSessionShadow(
+            commit = disconnectCommit,
             observedPhase = SessionPhase.STOPPING,
             observedActions =
                 setOf(
@@ -2358,8 +2383,6 @@ object SessionController {
                         SessionAction.BEGIN_STOP
                     },
                 ),
-            currentIdentity = identityBeforeDisconnect,
-            phase = phaseBeforeDisconnect,
             round = disconnectRound,
         )
         // 先读本轮 attempt：retireSession 后时间线仍保留结果，但这里尽早固定标识
@@ -2712,6 +2735,10 @@ object SessionController {
                     client.close()
                 }
             },
+            beforeRetire = {
+                val identity = sessionShadowIdentity()
+                commitSessionTransition(SessionEvent.RoundReset(identity), identity)
+            },
         )
 
     private val videoEndedHandling =
@@ -2770,6 +2797,14 @@ object SessionController {
                 }
 
                 override fun videoEndedTimeline(attempt: String) {
+                    val identity = sessionShadowIdentity()
+                    commitSessionTransition(
+                        SessionEvent.ReceiverEnded(
+                            identity = identity,
+                            bluetoothActive = bluetoothServer?.isRunning == true || bluetoothClient?.isRunning == true,
+                        ),
+                        identity,
+                    )
                     ConnectionDiagnostics.timeline.videoEnded(attempt)
                 }
 
@@ -3727,7 +3762,7 @@ object SessionController {
         // 事件出生点捕获 round：即使回调在 disconnect/start 的 beginShadowRound 之后才 observe，
         // 也必须带旧轮 token，不能覆盖新轮 coverage。
         val lateShadowRound = connectionSession.shadowRound()
-        val initialPhase = sessionShadowPhase()
+        val initialPhase = legacySessionPhase()
         val initialIdentity = sessionShadowIdentity()
         val observationCurrent = ReceiverDetectionRuntime.isCurrent(endpoint.observation)
         if (!observationCurrent) {
@@ -3741,7 +3776,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.IGNORE_STALE_ENDPOINT,
-                phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
                 round = lateShadowRound,
@@ -3759,7 +3793,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.IGNORE_CANCELLED_ENDPOINT,
-                phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
                 round = lateShadowRound,
@@ -3784,7 +3817,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.IGNORE_REDUNDANT_ENDPOINT,
-                phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
                 round = lateShadowRound,
@@ -3807,7 +3839,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.IGNORE_STALE_ENDPOINT,
-                phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
                 round = lateShadowRound,
@@ -3853,7 +3884,6 @@ object SessionController {
                     } else {
                         SessionAction.QUEUE_ENDPOINT_FOR_HANDOFF
                     },
-                phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
                 round = lateShadowRound,
@@ -3889,7 +3919,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = false,
                 action = SessionAction.IGNORE_RETIRED_ENDPOINT,
-                phaseBefore = initialPhase,
                 observedPhase = initialPhase,
                 currentIdentity = initialIdentity,
                 round = lateShadowRound,
@@ -3918,7 +3947,6 @@ object SessionController {
         handoffBusyForPeer: Boolean,
         bluetoothActive: Boolean,
         action: SessionAction,
-        phaseBefore: SessionPhase,
         observedPhase: SessionPhase,
         currentIdentity: SessionIdentity,
         round: Long,
@@ -3951,18 +3979,7 @@ object SessionController {
             } else {
                 setOf(action)
             }
-        val observation =
-            connectionSession.observeShadow(
-                SessionTransitionInput(
-                    phase = phaseBefore,
-                    currentIdentity = currentIdentity,
-                    event = event,
-                ),
-                observedPhase,
-                observedActions,
-                round,
-            )
-        publishShadowTelemetry(observation)
+        commitAndRecordSessionTransition(event, observedPhase, observedActions, currentIdentity, round)
     }
 
     /** 把交接期间暂存的晚到端点并入新建的客户端（建 client 与收到 0x4301 的竞态窗口）。 */
@@ -4442,8 +4459,8 @@ object SessionController {
         val client = currentClient
         // 事件构造用的冻结快照；真正启动交接必须在执行分支重新读取 pendingNow。
         val pendingAtEvent = pendingStartSessionEndpoint.get()
-        val identityAtInvite = sessionShadowIdentity()
-        val phaseAtInvite = sessionShadowPhase()
+        val identityAtInvite = sessionShadowIdentity(observation = invite.observation)
+        val phaseAtInvite = legacySessionPhase()
         val cancelledAtInvite = connectCancelled
         val disconnectingAtInvite = isDisconnecting()
         val startingAtInvite = sessionStarting.get()
@@ -4514,8 +4531,6 @@ object SessionController {
             event = inviteEvent,
             observedPhase = phaseAtInvite,
             observedActions = setOf(observedInviteAction),
-            currentIdentity = identityAtInvite,
-            phase = phaseAtInvite,
             round = inviteShadowRound,
         )
     }
@@ -4781,7 +4796,7 @@ object SessionController {
     ): Boolean {
         val explicitStartScreenClaimLease = claimLease
         val endpointShadowRound = shadowRound
-        val phaseAtEndpoint = sessionShadowPhase()
+        val phaseAtEndpoint = legacySessionPhase()
         val identityAtEndpoint = sessionShadowIdentity()
 
         fun releaseHandoff() {
@@ -4806,7 +4821,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.IGNORE_ENDPOINT_WITHOUT_CONTEXT,
-                phaseBefore = phaseAtEndpoint,
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
                 round = endpointShadowRound,
@@ -4839,7 +4853,6 @@ object SessionController {
                     handoffBusyForPeer = false,
                     bluetoothActive = true,
                     action = SessionAction.IGNORE_STALE_ENDPOINT,
-                    phaseBefore = phaseAtEndpoint,
                     observedPhase = phaseAtEndpoint,
                     currentIdentity = identityAtEndpoint,
                     round = endpointShadowRound,
@@ -4863,7 +4876,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.IGNORE_ENDPOINT_WHILE_RECONNECT_BLOCKED,
-                phaseBefore = phaseAtEndpoint,
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
                 round = endpointShadowRound,
@@ -4890,7 +4902,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.IGNORE_REDUNDANT_ENDPOINT,
-                phaseBefore = phaseAtEndpoint,
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
                 round = endpointShadowRound,
@@ -4943,7 +4954,6 @@ object SessionController {
                         handoffBusyForPeer = true,
                         bluetoothActive = true,
                         action = SessionAction.QUEUE_ENDPOINT_FOR_HANDOFF,
-                        phaseBefore = phaseAtEndpoint,
                         observedPhase = phaseAtEndpoint,
                         currentIdentity = identityAtEndpoint,
                         round = endpointShadowRound,
@@ -4968,7 +4978,6 @@ object SessionController {
                         handoffBusyForPeer = false,
                         bluetoothActive = true,
                         action = SessionAction.REJECT_ENDPOINT,
-                        phaseBefore = phaseAtEndpoint,
                         observedPhase = phaseAtEndpoint,
                         currentIdentity = identityAtEndpoint,
                         round = endpointShadowRound,
@@ -4992,7 +5001,6 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.IGNORE_ENDPOINT_AFTER_OWNERSHIP_LOST,
-                phaseBefore = phaseAtEndpoint,
                 observedPhase = phaseAtEndpoint,
                 currentIdentity = identityAtEndpoint,
                 round = endpointShadowRound,
@@ -5081,8 +5089,7 @@ object SessionController {
                 handoffBusyForPeer = false,
                 bluetoothActive = true,
                 action = SessionAction.ACCEPT_ENDPOINT,
-                phaseBefore = phaseAtEndpoint,
-                observedPhase = sessionShadowPhase(),
+                observedPhase = legacySessionPhase(),
                 currentIdentity = identityAtEndpoint,
                 round = endpointShadowRound,
                 late = false,
@@ -5100,8 +5107,7 @@ object SessionController {
             handoffBusyForPeer = false,
             bluetoothActive = true,
             action = SessionAction.ACCEPT_ENDPOINT,
-            phaseBefore = phaseAtEndpoint,
-            observedPhase = sessionShadowPhase(),
+            observedPhase = legacySessionPhase(),
             currentIdentity = identityAtEndpoint,
             round = endpointShadowRound,
             late = false,
@@ -5731,7 +5737,7 @@ object SessionController {
                                                     }
 
                                                     override fun onFirstVideoFrame() {
-                                                        val phaseAtMediaReady = sessionShadowPhase()
+                                                        val phaseAtMediaReady = legacySessionPhase()
                                                         val identityAtMediaReady = sessionShadowIdentity()
                                                         val mediaIdentity =
                                                             SessionIdentity(
@@ -5747,7 +5753,6 @@ object SessionController {
                                                             observedPhase = phaseAtMediaReady,
                                                             observedActions = setOf(SessionAction.MARK_MEDIA_READY),
                                                             currentIdentity = identityAtMediaReady,
-                                                            phase = phaseAtMediaReady,
                                                             round = mediaShadowRound,
                                                         )
                                                         if (usb != null && usbMediaEndpoint === usb) {
@@ -6164,7 +6169,7 @@ object SessionController {
                             generation = attemptEndGeneration,
                         )
                     val currentIdentityAtEnd = sessionShadowIdentity()
-                    val phaseAtEnd = sessionShadowPhase()
+                    val phaseAtEnd = legacySessionPhase()
                     // 实际分支：收尾补投只在“暂存端点且本轮仍活跃”时启动；其余都是归到老轮或正常结束。
                     val replayWillRun = pending != null && attempt.scope.isActive
                     val attemptEndActions =
@@ -6185,11 +6190,11 @@ object SessionController {
                                 recovered = recovered,
                                 pendingEndpoint = pending != null,
                                 identityComplete = attemptClient != null && attemptEndGeneration != null,
+                                bluetoothActive = bluetoothServer?.isRunning == true || bluetoothClient?.isRunning == true,
                             ),
                         observedPhase = if (replayWillRun) SessionPhase.ESTABLISHING else phaseAtEnd,
                         observedActions = attemptEndActions,
                         currentIdentity = currentIdentityAtEnd,
-                        phase = phaseAtEnd,
                         round = attemptShadowRound,
                     )
                     // 收尾竞态：晚到 0x4301 若恰好在「配对已失败、互斥尚未释放」的

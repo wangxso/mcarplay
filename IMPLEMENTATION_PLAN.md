@@ -83,6 +83,7 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 ## 实施记录（倒序）
 
+- **12 月 11 日 W3-A #207 R4b-2 3 场景 L3 通过（77742aa9）：** `SessionStateHolder`/`ConnectionSession` 跨轮状态写入权威切换完成；带音频冷启动、断开后立即重连（`SCOPE_MISMATCH=0`）、Wi-Fi 入网途中取消（`ENDPOINT_CANCELLED`，无 `START_SESSION`）3/3 通过；APK SHA-256 `78f386c0…`。证据见 `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-11；PR #249。下一步 W3-B #209。
 - **12 月 10 日奇瑞艾瑞泽 8 G2-L3（0a88efaa）人工通过：** 7 场景（带音频冷启动、回原车界面再重进、断开后立即重连、Wi-Fi 入网途中取消、同 SSID/凭据/热点重连、配对断蓝牙/晚到端点、宽屏/HID）通过；①/②/③/⑤/⑦ 为实车，④/⑥ 由 WinPlay `201-r4b-03/05/06/07` + `203`/`204` 6/6 `L2_PASS` 与 App JVM 74/74 覆盖。已知项：场景⑤改 Wi-Fi 密码首次重试后成功、场景⑦ ViewArea 切换未暴露、Strict 的 IDR/1 ms receiver artifact、feedback/clock、音频毛刺与 WinPlay bench-only。证据见 `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-10 与 `docs/VEHICLE-COVERAGE.md#KB-2026-12-10`。下一步 `#222 → #243 → #244` 与 `v0.1.9-test.1`。
 - **12 月 8–9 日 Phase S1 投影源契约 rebase（G2-L3 通过，0a88efaa）：** PR #222 的 13 笔提交已 rebase 到
   `dev@ef12e3b2`，保留 #233 宽屏协商回退、#234 让出屏幕 TEARDOWN、#235 媒体导航与 #242 HUD；
