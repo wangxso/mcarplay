@@ -1,5 +1,12 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-11：W3-A #207 R4b-2 3 场景 L3（77742aa9）
+
+- **候选/构建：** `77742aa9`（dev `4de41315` + R4b-2 权威切换）；standard `com.mcarplay.app` `0.1.9-debug`（versionCode 1090000），APK SHA-256 `78f386c097199be5f11071e8285287100ba8690cf968bde51018066db59ec53b`；Chery Arrizo 8。
+- **3 场景：** ①带音频冷启动；②断开后立即重连（`SCOPE_MISMATCH=0`，旧轮 `AttemptEnded` 不结束新轮）；③Wi-Fi 入网途中取消（`ENDPOINT_CANCELLED`，无 `START_SESSION`，晚到 0x4301 不复活）。3/3 通过。
+- **证据：** 脱敏 support report ×3（本地留档）；APK SHA、手机/车机版本；#164 §14.3；PR #249。
+- **边界：** 这是 #207 的 3 场景 L3，不替代 2026-12-10 的 G2-L3 7/7；R4b-2 权威切换；下一步 W3-B #209。
+
 ## 2026-12-10：奇瑞艾瑞泽 8 G2-L3 实车验收（0a88efaa，人工判定通过）
 
 - **候选/构建：** `0a88efaa`；standard `com.mcarplay.app` `0.1.8-debug`（versionCode 1080000），APK SHA-256 `41e70247adc43ecf6973ce53aec719dbab4442c540d869dc6f8337b4ac4d172d`；手机 Xiaomi 17 Pro Max / HyperOS；CarWith `4.0.23-20261016`、Xiaomi CarLife `8.8.5`；接收端 CHERY / Tiggo `320.17.7`，1920×720@30。
