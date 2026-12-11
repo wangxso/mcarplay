@@ -423,7 +423,7 @@ class SessionUiPortSourceContractTest {
 
     @Test
     fun phaseHintIsDeclaredOnTheControllerOnly() {
-        assertTrue("phaseHint 声明必须在 SessionController.kt", controller.contains("@Volatile\n    var phaseHint: String? = null"))
+        assertTrue("phaseHint 声明必须在 SessionController.kt", controller.contains("@Volatile\n    private var phaseHint: String? = null"))
         val otherMainKotlinFiles = SourceTree.mainKotlinFiles.entries.filter { it.key != "SessionController.kt" }
         assertTrue("契约必须扫描到其它主源码文件", otherMainKotlinFiles.isNotEmpty())
         val duplicatedDeclarations = otherMainKotlinFiles.filter { it.value.readText().contains("var phaseHint") }

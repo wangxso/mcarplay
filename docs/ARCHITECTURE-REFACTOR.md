@@ -5,9 +5,9 @@
 状态：**Active**。Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。
 Phase S1（#205）、R4b-1 shadow（#201/#243）与 C2 UDP 2s（#244）已在候选 `0a88efaa` 上完成
 G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPlay 6/6 L2 与 JVM 回放覆盖，
-2026-12-10 人工判定通过；R4b-1 已由 PR #243 合入（`76b74ff6`）。R4b-2（#207）从实际
-`origin/dev` 基线 `4de41315` 开始，2026-12-11 在 `77742aa9` 上完成 3 场景 L3（带音频冷启动、
-立即重连、Wi-Fi 入网取消）；PR #249 待合入。Phase 4c 未开始。
+2026-12-10 人工判定通过；R4b-1 已由 PR #243 合入（`76b74ff6`）。R4b-2（#207）已由 PR #249
+合入，合入提交为 `8ae320a68ba8bb9d201c5c7f08515c9725f6680b`。R4c（#209）从该 `dev` 基准开始；
+本分支正在迁移 UI 与 Remote Bridge 到只读 `SessionSnapshot`。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
@@ -20,7 +20,7 @@ G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPla
 | 项 | 当前值 |
 | --- | --- |
 | R 轨道 | Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。Phase 4b 首阶段为本地 shadow 候选 |
-| Phase 4b/4c | R4b-1 shadow 已合入；R4b-2（#207）切换权威的本地候选待验证；Phase 4c UI 快照未开始 |
+| Phase 4b/4c | R4b-1 shadow 已合入；R4b-2（#207）已由 PR #249 合入；R4c（#209）从 `dev@8ae320a` 开始迁移只读 UI 快照 |
 | C 轨道 | C0 zero-retry 审计与 C1-1 SYN 真值表为 P0；C2–C4 待拆 |
 | 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
 
@@ -591,8 +591,14 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 | 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 身份测试与四个生命周期委托；`Attempt` 只封装一轮输入和原始 `RealAttemptScope` | 已合入 `dev`（`1529eb9`，PR #167） | M | 同 scope A→B client、同 client 旧 generation、空端点 detach；附录 B-6 |
 | 4a-2a | `AttemptRunner` 迁移 join/discover/pair/setup；控制器保留入口接纳、拒绝、暂存和跨轮恢复 | 已合入 `dev`（`1529eb9`，PR #167） | M | 阶段顺序；附录 B-16 |
 | 4a-2b | 媒体启动、事件接线与屏幕计划工厂（`AttemptEventWiring`、`AttemptScreenPlanFactory`、`AttemptMediaStartup`）；仍只保留一条执行路径 | 已合入 `dev`（PR #194） | M | RECORD→SETUP→dataPort→隧道/恢复→视频→音频顺序；初始音频不补第二次 RECORD |
-| 4b | `SessionPhase` + `transition`，先 shadow 对比状态和动作计划；不得同时执行两套副作用或新增状态写权 | 首阶段候选：纯转换与 `SessionController` 观察接线；未切换权威，待独立复审与后续台架证据 | M | 8 类事件矩阵；每个高风险分支断言命中分支与动作；附录 B 中 transition 事故逐条成为具名测试 |
-| 4c | UI 改读 `SessionSnapshot`；删除 `sessionStarting`、`videoSender` 等对外可变字段；调整直接改写单例字段的测试 | 未开始 | M | 快照在门面方法返回前已更新；高频帧计数不逐帧回调 UI |
+| 4b | `SessionPhase` + `transition`，先 shadow 对比状态和动作计划；不得同时执行两套副作用或新增状态写权 | R4b-2（#207）已由 PR #249 合入 `dev`，提交 `8ae320a` | M | 8 类事件矩阵；每个高风险分支断言命中分支与动作；附录 B 中 transition 事故逐条成为具名测试 |
+| 4c | UI 改读 `SessionSnapshot`；收口 `sessionStarting`、`videoSender` 等可写入口；调整直接改写单例字段的测试 | 本分支实现中（#209），基线 `dev@8ae320a` | M | 快照在门面方法返回前已更新；高频帧计数不逐帧回调 UI |
+
+Phase 4c 使用不可变 `SessionSnapshot` 经 `AtomicReference` 发布。界面、服务、设置与 Remote Bridge 每次从同一快照
+取连接状态；主线程读取不获取会话状态锁。帧数由独立后台采样器每秒更新，Activity 仍按原 1 秒节奏渲染，不在帧回调
+中投递 UI 更新。`get_state` 的原有 `wifi=… bt=… ctrl=… 会话=…` 文本和启动/停止命令的同步返回约定保持不变。
+`SessionUiPortInventoryTest`、Phase 4c 源码与快照测试、日志契约及 remote bridge/USB 测试覆盖迁移边界；本阶段不改变
+接收端协议或设备行为，不以本地构建结果声明实车兼容性。
 
 完成标准：`onCarPlayEndpoint` 的最深嵌套从 16 层降到 4 层以内，单个阶段方法不超过约 150 行；附录 B 的事故都有对应测试；
 `SessionController` 只剩门面；T2 回归通过且与基准一致。

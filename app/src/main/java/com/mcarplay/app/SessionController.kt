@@ -159,6 +159,9 @@ import com.mcarplay.app.session.SessionIdentity
 import com.mcarplay.app.session.SessionLog
 import com.mcarplay.app.session.SessionPhase
 import com.mcarplay.app.session.SessionShadowObservation
+import com.mcarplay.app.session.SessionSnapshot
+import com.mcarplay.app.session.SessionSnapshotHolder
+import com.mcarplay.app.session.SessionSnapshotMetrics
 import com.mcarplay.app.session.SessionStateCommit
 import com.mcarplay.app.session.SessionStateSnapshot
 import com.mcarplay.app.session.SessionUiPort
@@ -260,6 +263,12 @@ internal fun endpointWifiRefreshApplicable(ssid: String): Boolean = ssid.isNotBl
  * 销毁/重建对其无影响。会话逻辑线程通过 [appContext] 运行，不依赖任何 Activity。
  */
 object SessionController {
+    private val sessionSnapshotHolder = SessionSnapshotHolder()
+    private val sessionSnapshotMetrics =
+        SessionSnapshotMetrics(publish = { framesSent ->
+            sessionSnapshotHolder.publishMetrics(framesSent, ::createSessionSnapshot)
+        })
+
     // ---- 日志缓冲（Phase 2h 起由 session/SessionLog 持有；门面签名不变）----
 
     private val sessionLog =
@@ -724,25 +733,46 @@ object SessionController {
      */
     private var endpointBrowser: CarPlayServiceBrowser? = null
 
-    /** 当前主屏发送端门面（Phase 2g-2 起由 [streamPipeline] 持有）；外部只读调用点保持不变。 */
-    var videoSender: VideoSender?
+    /** 当前主屏发送端门面（Phase 2g-2 起由 [streamPipeline] 持有）；消费者通过 [sessionSnapshot] 只读状态。 */
+    internal var videoSender: VideoSender?
         get() = streamPipeline.sender
         set(value) {
+            val changed = streamPipeline.sender !== value
             streamPipeline.sender = value
+            if (changed) {
+                sessionSnapshotMetrics.stop()
+                sessionSnapshotHolder.resetFrames(::createSessionSnapshot)
+                if (value != null) {
+                    sessionSnapshotMetrics.start { streamPipeline.sender?.framesSentTotal ?: 0L }
+                }
+            }
+            publishSessionSnapshot()
         }
 
     // ---- 「显示」运行时生效值（会话建立时快照；英雄卡展示运行时值而非偏好值）----
 
     /** 本会话流分辨率缩放百分比（按车机分辨率的百分比生成；100=原尺寸）。 */
     @Volatile
-    var activeScalePercent: Int = 100
+    private var activeScalePercent: Int = 100
+        set(value) {
+            field = value
+            publishSessionSnapshot()
+        }
 
     /** 本会话目标帧率（合成节奏上限；「显示」设置运行中切换可实时生效）。 */
     @Volatile
-    var activeTargetFps: Int = 30
+    private var activeTargetFps: Int = 30
+        set(value) {
+            field = value
+            publishSessionSnapshot()
+        }
 
     @Volatile
-    var audioSender: AudioSender? = null
+    private var audioSender: AudioSender? = null
+        set(value) {
+            field = value
+            publishSessionSnapshot()
+        }
 
     private val audioChannelState = AudioChannelState()
 
@@ -816,6 +846,10 @@ object SessionController {
 
     @Volatile
     var currentClient: AirPlayClient? = null
+        set(value) {
+            field = value
+            publishSessionSnapshot()
+        }
 
     private val currentClientSlot =
         object : CurrentClientSlot {
@@ -920,6 +954,10 @@ object SessionController {
 
     @Volatile
     private var disconnectCompletion: java.util.concurrent.CountDownLatch? = null
+        set(value) {
+            field = value
+            publishSessionSnapshot()
+        }
 
     private val disconnectTail = DisconnectTail(NamedTasks { name, task -> Bg.run(name, task) })
 
@@ -1016,6 +1054,57 @@ object SessionController {
 
     internal fun sessionStateSnapshot(): SessionStateSnapshot = connectionSession.stateSnapshot()
 
+    /** Lock-free read for UI, service and bridge consumers; the returned value is immutable. */
+    internal fun sessionSnapshot(): SessionSnapshot = sessionSnapshotHolder.snapshot()
+
+    /** Refresh the published state before a synchronous facade response; consumers still receive one immutable value. */
+    internal fun refreshSessionSnapshot(): SessionSnapshot {
+        publishSessionSnapshot()
+        return sessionSnapshot()
+    }
+
+    internal fun setAudioEnabledForSession(enabled: Boolean) {
+        audioEnabledForSession = enabled
+    }
+
+    internal fun setActiveTargetFps(fps: Int) {
+        activeTargetFps = fps
+    }
+
+    private fun setSessionStarting(starting: Boolean) {
+        sessionStarting.set(starting)
+        publishSessionSnapshot()
+    }
+
+    private fun publishSessionSnapshot() {
+        sessionSnapshotHolder.publishState(::createSessionSnapshot)
+    }
+
+    private fun createSessionSnapshot(framesSent: Long): SessionSnapshot {
+        val sender = videoSender
+        val videoRunning = sender?.isRunning == true
+        val sessionRunning =
+            videoRunning ||
+                bluetoothServer?.isRunning == true ||
+                bluetoothClient?.isRunning == true
+        return SessionSnapshot(
+            phase = connectionSession.stateSnapshot().phase,
+            phaseHint = phaseHint,
+            sessionRunning = sessionRunning,
+            sessionStarting = sessionStarting.get(),
+            disconnecting = disconnectCompletion != null,
+            videoRunning = videoRunning,
+            framesSent = framesSent,
+            audioActive = audioEnabledForSession && audioSender?.isRunning == true,
+            audioEnabled = audioEnabledForSession,
+            scalePercent = activeScalePercent,
+            targetFps = activeTargetFps,
+            lastCarWifiSsid = lastCarWifiSsid,
+            usbMediaBenchConnected = usbMediaEndpoint != null,
+            bluetoothHandoffStarted = currentClient?.setupHandoffStarted == true,
+        )
+    }
+
     internal fun isFormalCarLifeActive(): Boolean = streamPipeline.isFormalActive()
 
     val runningDiagnosticCarLifeSession: CarLifeSession?
@@ -1037,7 +1126,11 @@ object SessionController {
 
     /** 本次会话是否在车机侧播放声音（由「启动连接」弹窗选择）。 */
     @Volatile
-    var audioEnabledForSession: Boolean = false
+    private var audioEnabledForSession: Boolean = false
+        set(value) {
+            field = value
+            publishSessionSnapshot()
+        }
 
     /** 接收端最近一次明确提供的日夜模式；新连接清空，避免把上一台车机的状态带到下一台。 */
     @Volatile
@@ -1064,7 +1157,7 @@ object SessionController {
     private const val AUDIO_PROFILE_PROBE_MS = 20_000L
 
     /** 会话建立互斥（端点交接 → 配对 → 推流全程只允许一条）。 */
-    val sessionStarting = AtomicBoolean(false)
+    internal val sessionStarting = AtomicBoolean(false)
 
     /** 只允许交付了当前端点的 RFCOMM 链路取消这次交接。 */
     private val handoffOwnership = SessionHandoffOwnership(sessionStarting)
@@ -1122,7 +1215,7 @@ object SessionController {
     ): SessionStateCommit {
         // Re-read identity sources at the decision point. The holder never replaces scope, registry, generation or lease checks.
         val liveIdentity = sessionShadowIdentity(observation = currentIdentity.observation)
-        return connectionSession.commitTransition(event, liveIdentity)
+        return connectionSession.commitTransition(event, liveIdentity).also { publishSessionSnapshot() }
     }
 
     /** Dispatch diagnostics after the state lock is released; the commit itself already contains the reducer output. */
@@ -1132,6 +1225,7 @@ object SessionController {
         observedActions: Set<SessionAction>,
         round: Long,
     ): SessionShadowObservation {
+        publishSessionSnapshot()
         val observation = connectionSession.observeShadow(commit, observedPhase, observedActions, round)
         publishShadowTelemetry(observation)
         return observation
@@ -1337,7 +1431,11 @@ object SessionController {
      * 由各阶段显式设置；null 时 UI 显示默认文案。
      */
     @Volatile
-    var phaseHint: String? = null
+    private var phaseHint: String? = null
+        set(value) {
+            field = value
+            publishSessionSnapshot()
+        }
 
     /** 取消「连接中」：停链路 + 置取消标志，卡在错误网络/等待回连时用户可主动脱身。 */
     @Synchronized
@@ -1826,10 +1924,7 @@ object SessionController {
             "bt=${bluetoothServer?.isRunning == true} ctrl=${(ctrlAdvertiser?.port ?: -1) > 0}"
 
     /** 会话是否活跃（推出流进程或 BT 任一在跑）。 */
-    fun isSessionRunning(): Boolean =
-        videoSender?.isRunning == true ||
-            bluetoothServer?.isRunning == true ||
-            bluetoothClient?.isRunning == true
+    fun isSessionRunning(): Boolean = refreshSessionSnapshot().sessionRunning
 
     /** Root has already prepared the NCM interface and route. This method starts only the shared media session. */
     @Synchronized
@@ -1866,7 +1961,7 @@ object SessionController {
             "USB-BENCH: ${endpoint.interfaceName} scope=${endpoint.scopeId ?: "auto"} " +
                 "addresses=${endpoint.addresses} audio=$audioEnabled；仅为 USB NCM 台架媒体连接",
         )
-        sessionStarting.set(true)
+        setSessionStarting(true)
 
         Bg.run("usb-media-ready") {
             try {
@@ -1878,7 +1973,7 @@ object SessionController {
                                 if (usbMediaEndpoint !== endpoint) {
                                     false
                                 } else {
-                                    sessionStarting.set(false)
+                                    setSessionStarting(false)
                                     onCarPlayEndpoint(
                                         endpoint.receiver,
                                         "USB NCM 实验入口",
@@ -2417,7 +2512,7 @@ object SessionController {
             usbMediaStartedCallback = null
             // An interface waiter may still be polling. Release the shared start gate here so it
             // exits without being able to reopen a session after this disconnect.
-            sessionStarting.set(false)
+            setSessionStarting(false)
             retireSession(closeClient = false, preserveScreenSocket = true)
             BtSessionGate.sessionActive = true
             // BT 控制会话只在这里（用户终态）退役，socket close 让保活读循环立刻退出：

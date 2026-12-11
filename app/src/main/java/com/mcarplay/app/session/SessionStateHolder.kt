@@ -26,9 +26,11 @@ internal class SessionStateHolder(
     initialPhase: SessionPhase = SessionPhase.IDLE,
 ) {
     private val lock = Any()
+
+    @Volatile
     private var current = SessionStateSnapshot(initialPhase, revision = 0L, lastDecision = null)
 
-    fun snapshot(): SessionStateSnapshot = synchronized(lock) { current }
+    fun snapshot(): SessionStateSnapshot = current
 
     fun commit(
         event: SessionEvent,
