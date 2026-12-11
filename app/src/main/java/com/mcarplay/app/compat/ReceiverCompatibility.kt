@@ -75,10 +75,11 @@ object ReceiverCompatibility {
         /**
          * 冷启动先发 20B MFi 挑战，而不是测试台基线 32B。
          *
-         * 真 iPhone 实录与 catplay 使用 20B；Audi/Delphi MIB、Harman、Porsche 和 Volkswagen ID MEB
-         * （`VW3161 / Volkswagen`，2026-12-05 issue #230）对 32B 可能在 ACK 挑战帧后整段静默，
-         * 同链路再换 20B 也救不回，只能重连。这里只登记已有身份证据的旧车系；未知接收端仍从 32B
-         * 开始，并由 [com.mcarplay.app.iap2.MfiLengthMemory] 的全静默轮换兜底。
+         * 真 iPhone 实录与 catplay 使用 20B；Audi/Delphi MIB、Harman、Porsche、Volkswagen ID MEB
+         * （`VW3161 / Volkswagen`，2026-12-05 issue #230）和 Cadillac myCadillac / General Motors
+         * (Cinemo)（issue #247）对 32B 可能在 ACK 挑战帧后整段静默，同链路再换 20B 也救不回，只能重连。
+         * 这里只登记已有身份证据的车系；未知接收端仍从 32B 开始，并由
+         * [com.mcarplay.app.iap2.MfiLengthMemory] 的全静默轮换兜底。
          */
         val preferLegacyMfi20First: Boolean = false,
         /** 等待超过 30 s 时显示 CHERY/Tiggo/320.17.7 的车机重置提示。 */
@@ -613,10 +614,17 @@ object ReceiverCompatibility {
         // 大众车机型号自报 VWxxxx（ID7 VW4131、帕萨特 2025 VW4211），厂商字段并不统一（帕萨特报 Toppower）
         val normalizedModel = normalize(signals.model)
         val vwStreamingInvite = VW_MODEL.matches(normalizedModel)
+        // issue #247：该 GM/Cinemo 固件以 32B 首试会整轮静默，随后同链路 20/16B 也不应答；
+        // 20B 已取得 0xAA03。MfiLengthMemory 只能在下一次连接轮换修复，代价是先丢一整轮；
+        // 型号和厂商同时精确匹配，避免泄漏到同厂商其他车型。
+        val cadillacMyCadillacCinemo =
+            normalizedModel == "mycadillac" &&
+                normalizedManufacturer == "general motors (cinemo)"
         val legacyMfi20First =
             LEGACY_MFI_20_FIRST_MARKERS.any { it in normalizeIdentity(signals) } ||
                 normalizedManufacturer == "volkswagen" ||
-                VW_MODEL.containsMatchIn(normalizedModel)
+                VW_MODEL.containsMatchIn(normalizedModel) ||
+                cadillacMyCadillacCinemo
         val rules =
             buildList {
                 add("protocol.${pairing.name.lowercase()}")
@@ -636,6 +644,7 @@ object ReceiverCompatibility {
                 if (chery) add("chery.apple-client-headers")
                 if (chery) add("chery.iphone-auth-sequence")
                 if (chery) add("chery.mfi-32-only")
+                if (cadillacMyCadillacCinemo) add("gm.cinemo.mycadillac.mfi-20-first")
                 if (vwStreamingInvite) add("vw.streaming-invite-reconnect")
                 if (winPlay) add("winplay.vehicle-resolution")
                 if (bicvGseEv3) add("bicv.gse-ev3.475.8.3.auto-request-ui")

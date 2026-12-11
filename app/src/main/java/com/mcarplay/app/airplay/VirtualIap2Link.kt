@@ -519,6 +519,10 @@ class VirtualIap2Link(
                 is Iap2LinkEngine.Event.Control ->
                     handleFrameLocked(event.bytes, event.acknowledgement)
 
+                is Iap2LinkEngine.Event.NegotiationRestarted -> {
+                    log("IAPLINK: ${event.reason}（虚拟链路不启用同 socket 重认证）")
+                }
+
                 is Iap2LinkEngine.Event.Dead -> {
                     deferredCsms.clear()
                     val pendingLength = mfiCurrentLength
@@ -934,7 +938,7 @@ class VirtualIap2Link(
                 mib3AuthStage = 1
             }
 
-            MFI_AUTH_SERIAL -> {
+            ids.MFI_AUTH_SERIAL -> {
                 if (!mib3 || mib3AuthStage != 1) return
                 sendCsmLocked(ids.MFI_REQUEST_CERTIFICATE)
                 mib3AuthStage = 2
@@ -1494,7 +1498,6 @@ class VirtualIap2Link(
                 ?: params.lastOrNull { it.value.isNotEmpty() && it.value.size <= 8 }?.value
 
         // ---- MIB3 消息号（无正式名/未入 Iap2MessageIds 的小集合） ----
-        const val MFI_AUTH_SERIAL = 0xAA06
 
         // 隧道侧载荷是随机值，与 Iap2MessageIds.DEVICE_UUID_UPDATE（MAC 派生 UUID）语义是否相同未确认。
         const val DEVICE_UUID_OR_SESSION = 0x4E0C

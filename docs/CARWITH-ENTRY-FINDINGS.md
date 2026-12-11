@@ -1,5 +1,43 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-10：Cadillac myCadillac（GM/Cinemo）同 socket 协商重启（#247，修复待实车复测）
+
+- **来源：** [issue #247](https://github.com/wangxso/mcarplay/issues/247)。应用 `0.1.8 (1080000)`，报告
+  `3bdda31d-11e4-4111-8b2a-2f6665f99fd2`，APK SHA-256
+  `8e8b76be3ee65c715042d02feee525f136cc23b5aa7ece17e7d670fd7a08958f`。手机 Xiaomi 17 Pro Max，
+  HyperOS `OS4.0.4.0.XPBCNXM` / Android 17，CarWith `4.0.23-20261016`，Xiaomi CarLife `1.2.7 (321)`。
+  接收端 `Cadillac myCadillac` / `General Motors (Cinemo)`，固件 `W39E-V164.3.1-MIHC21A-227`，
+  `0x1D01 name=Cadillac model=myCadillac`。
+- **失败事实：** 车机删除手机配对、双方重新配对后，MFi `0xAA02(20B) → 0xAA03(132B)` 约 300 ms 完成；
+  手机发送 `0x5702` 后，车机约 700 ms 关闭 RFCOMM，诊断停在 `BLOCKED_AT BLUETOOTH:WIFI_INFO`。
+  重连稳定复现。
+- **真 iPhone 对照：** issue 中记录的 sysdiagnose / PacketLogger 显示，车机在已建立会话中发送链路
+  `ctl=0x80`，要求手机①同 socket 回显 `SYN|ACK`；②重跑 `0x1D00 → 0x1D01`；③重跑
+  `0xAA00 → 0xAA01 → 0xAA02 → 0xAA03 → 0xAA05`；④再发 `0x5702` 后才回 `0x5703`。重启后的捕获还显示
+  `0x1D01` 后、`0xAA00` 前有车机主动下发的 `0xAA06`。
+- **MFi 长度证据：** issue 补充记录明确说明，该车机以 32B 开始挑战时整轮静默，随后在同链路发送 20B/16B
+  也不应答；20B/24B 才返回 `0xAA03`。本报告的失败轮由既有记忆先选 20B，所以 MFi 能通过，不能据此认为
+  32B 首试安全。
+- **根因分类：** **G0 公共协议缺陷**。`Iap2LinkEngine` 在 `NORMAL` 收到新序号/会话表的纯 SYN 时直接
+  `die("peer restarted iAP2 negotiation")`，`Iap2LinkChannel` 随即关闭 socket；上层没有机会在同一链路上
+  重跑识别与 MFi。既有 #247 检索与协议回归中没有相同根因记录；宝马协商期“换序号重发同一表”和奥迪
+  `CLASSIC_MIB3` 分支都是另一形态，不能复用。另有一个独立的 **G3 身份例外**：该接收端无可用 MFi 长度
+  能力声明；现有 G2 `MfiLengthMemory` 只能在整轮全静默后于下一次连接把 20B 轮换到首位，代价是当前连接
+  必然失败。为避开这一已知毒化，仅对 `model=myCadillac` 且
+  `manufacturer=General Motors (Cinemo)` 登记 20B 优先。
+- **对应修改：** 链路引擎丢弃上一代未交付控制事件、发送积压和重传状态，采纳新会话表并回显 `SYN|ACK`，
+  通过显式重启事件交给会话层；通道保留 RFCOMM 并重新等待 `NORMAL`。`Iap2SenderSession` 在总期限内有界
+  重跑识别/MFi；重启代先短暂观察 `0xAA06` 再发首个 `0xAA00`，证书等待期间若收到 `0xAA06` 仍会重发，并清理
+  上一代热点、EA、订阅与解析状态。重启路径保持 G0 无身份分支；MFi 首试额外使用精确的 G3 型号+厂商规则，
+  同厂商其他型号、缺字段和其他品牌仍走 32B 基线。
+- **验证：** `Iap2LinkEngineTest` 覆盖新 SYN 不断链、旧事件清除、采纳新表、回显与最终 ACK；
+  `Iap2LinkChannelRestartTest` 覆盖通道保活、重启事件、旧控制帧清空和未启用重认证通道的 fail-fast；
+  `Iap2SenderSessionTest` 以 Cadillac/Cinemo 身份在同一内存 RFCOMM 上完成两代识别/MFi、重启代单次
+  `0xAA06 → 0xAA00` 顺序、四次重启上限、端点交付后连续两次保活重启，以及干净链路首试只发 20B；
+  `ReceiverCompatibilityTest` 覆盖精确匹配、邻近 Cadillac/GM 身份和未知/BMW 负例。既有
+  unknown/Volkswagen 正常流程继续作为负例。上述均为 JVM/协议回放证据，不等于该固件已实车通过；需要在
+  列出的精确版本上复测画面、声音、触控和重连后才能升级结论。
+
 ## 2026-12-10：奇瑞艾瑞泽 8 G2-L3 实车验收（0a88efaa，人工判定通过）
 
 - **候选/构建：** `0a88efaa`；standard `com.mcarplay.app` `0.1.8-debug`（versionCode 1080000），APK SHA-256 `41e70247adc43ecf6973ce53aec719dbab4442c540d869dc6f8337b4ac4d172d`；手机 Xiaomi 17 Pro Max / HyperOS；CarWith `4.0.23-20261016`、Xiaomi CarLife `8.8.5`；接收端 CHERY / Tiggo `320.17.7`，1920×720@30。

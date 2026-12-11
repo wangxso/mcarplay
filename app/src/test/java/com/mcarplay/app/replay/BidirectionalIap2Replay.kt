@@ -253,6 +253,8 @@ class BidirectionalIap2Replay(
     val rxControls = ArrayList<ByteArray>()
     val transcriptEntries = ArrayList<ProtocolTranscript.Entry>()
     var deadReason: String? = null
+
+    var restartReason: String? = null
         private set
     var deadSeen: Boolean = false
         private set
@@ -416,6 +418,10 @@ class BidirectionalIap2Replay(
                             fields = mapOf("bytes" to event.bytes.size, "csmIds" to csmIds),
                             payloadHex = event.bytes.toHexString(),
                         )
+                }
+
+                is Iap2LinkEngine.Event.NegotiationRestarted -> {
+                    restartReason = event.reason
                 }
 
                 is Iap2LinkEngine.Event.Dead -> {

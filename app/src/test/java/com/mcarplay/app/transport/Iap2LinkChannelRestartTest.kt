@@ -4,9 +4,11 @@ import com.mcarplay.app.iap2.Iap2LinkEngine
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class Iap2LinkChannelRestartTest {
     @Test(timeout = 5_000)
@@ -28,44 +30,64 @@ class Iap2LinkChannelRestartTest {
     }
 
     @Test
-    fun newSynClosesTheChannelAndSurfacesTheRestartReason() {
+    fun newSynKeepsTheChannelAliveAndSurfacesTheRestartEvent() {
         val pair = InMemoryStreamPair()
-        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone-restart")
+        val phoneChannel =
+            Iap2LinkChannel(
+                pair.sideA,
+                name = "phone-restart",
+                allowInSessionRestart = true,
+            )
         val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-restart")
+        val restartProcessed = CountDownLatch(1)
+        phoneChannel.afterNegotiationRestart = { restartProcessed.countDown() }
         try {
             assertTrue(phoneChannel.awaitReady(5_000))
             assertTrue(accessoryChannel.awaitReady(5_000))
-            // 链路先承载一条控制消息：此后的新 SYN 不再可能只是协商期重试
-            // （协商期同表重试应重新回显，见 Iap2LinkEngineTest）。
-            assertTrue(phoneChannel.sendControl(byteArrayOf(9, 9, 9)))
-            assertNotNull("控制消息应先送达", accessoryChannel.recvControl(2_000))
+            // 旧代控制帧先排入接收队列但尚未交付；新 SYN 到达后必须丢弃它。
+            assertTrue(accessoryChannel.sendControl(byteArrayOf(9, 9, 9)))
 
-            // 车机侧用新的 SYN 序号重开协商。链路必须明确终止，而不是让上层请求
-            // 继续排队到未确认超时。
-            pair.sideB.write(synFrame(peerSequence = 161))
+            // 车机侧用新的 SYN 序号重开协商。RFCOMM 与通道必须保留，并通过事件
+            // 让上层在同一 socket 上重跑识别与 MFi。
+            accessoryChannel.restartNegotiationForTest()
+            assertTrue(restartProcessed.await(2_000L, TimeUnit.MILLISECONDS))
 
-            assertTrue("新 SYN 应关闭旧链路", phoneChannel.awaitTerminated(2_000))
+            val event = phoneChannel.recvLinkEvent(2_000)
             assertTrue(
-                "关闭原因必须可被上层看到：${phoneChannel.terminationReason}",
-                phoneChannel.terminationReason?.contains("restarted iAP2 negotiation") == true,
+                "重启原因必须可被上层看到：$event",
+                event is Iap2LinkChannel.ReceiveEvent.NegotiationRestarted &&
+                    event.reason.contains("restarted iAP2 negotiation"),
             )
-            assertFalse("旧链路不能继续发送", phoneChannel.sendControl(byteArrayOf(1, 2, 3)))
+            assertTrue("同一 RFCOMM 会话必须保持在线", phoneChannel.isAlive)
+            assertFalse("通道不得因新 SYN 终止", phoneChannel.awaitTerminated(200))
+            assertNull("旧代控制帧不得跨代交付", phoneChannel.recvLinkEvent(0))
+            assertTrue("新代协商必须先完成", phoneChannel.awaitReady(2_000))
+            assertTrue("新代协商期间仍可向通道入队", phoneChannel.sendControl(byteArrayOf(1, 2, 3)))
         } finally {
             phoneChannel.close()
             accessoryChannel.close()
         }
     }
 
-    /** Construct a marker + SYN frame with a changed sequence and repaired header checksum. */
-    private fun synFrame(peerSequence: Int): ByteArray {
-        val template = Iap2LinkEngine()
-        template.start(0)
-        val raw = template.takeOutput()
-        val synOffset = Iap2LinkEngine.MARKER.size
-        raw[synOffset + 5] = peerSequence.toByte()
-        var sum = 0
-        for (index in synOffset until synOffset + 8) sum += raw[index].toInt() and 0xFF
-        raw[synOffset + 8] = (-sum and 0xFF).toByte()
-        return raw
+    @Test
+    fun defaultChannelStillClosesOnNewSynForConsumersWithoutReauthentication() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "wired-like-phone")
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "wired-like-peer")
+        try {
+            assertTrue(phoneChannel.awaitReady(5_000))
+            assertTrue(accessoryChannel.awaitReady(5_000))
+            assertTrue(accessoryChannel.sendControl(byteArrayOf(7, 7, 7)))
+            accessoryChannel.restartNegotiationForTest()
+
+            assertTrue(phoneChannel.awaitTerminated(2_000))
+            assertTrue(
+                "默认通道必须保留 fail-fast，实际 ${phoneChannel.terminationReason}",
+                phoneChannel.terminationReason?.contains("restarted iAP2 negotiation") == true,
+            )
+        } finally {
+            phoneChannel.close()
+            accessoryChannel.close()
+        }
     }
 }

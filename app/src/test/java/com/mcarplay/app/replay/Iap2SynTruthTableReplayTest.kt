@@ -202,7 +202,7 @@ class Iap2SynTruthTableReplayTest {
         val secondEcho = replay.txFrames.last { it.frame.isSyn && it.frame.isAck }
         assertEquals(191, secondEcho.frame.ack)
 
-        // Send control data + ACK, then new SYN triggers bounded DEAD
+        // Send control data + ACK, then new SYN starts a new in-session generation.
         assertTrue(replay.sendControl(Iap2Csm.encode(Iap2MessageIds.START_IDENTIFICATION)))
         val dataSeq =
             replay.txControlFrames
@@ -212,8 +212,8 @@ class Iap2SynTruthTableReplayTest {
         replay.schedulePeerAction(70L, PeerAction.SendSyn(peerSequence = 40, sync = bmwSync))
         replay.advanceTo(100L)
 
-        assertTrue(replay.deadSeen)
-        assertTrue(replay.deadReason?.contains("restarted iAP2 negotiation") == true)
+        assertFalse(replay.deadSeen)
+        assertTrue(replay.restartReason?.contains("restarted iAP2 negotiation") == true)
     }
 
     @Test

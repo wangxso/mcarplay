@@ -350,32 +350,67 @@ class Iap2LinkEngineTest {
     }
 
     /**
-     * 普通蓝牙链路在 NORMAL 收到不同序号/会话表的新 SYN：当前没有足够证据安全地
-     * 原地复用旧认证与热点状态。选择有界重建——立即结束本轮链路，而不是忽略后
-     * 让上层控制请求等到未确认超时。
+     * 普通蓝牙链路在 NORMAL 收到不同序号/会话表的新 SYN 时，对端要求同一
+     * RFCOMM socket 进入新协议代。旧 CSM 事件和待发送请求必须丢弃，新 SYN
+     * 要被回显，并向上层发出重认证事件。
      */
     @Test
-    fun newSynInNormalEndsTheOldLinkForBoundedRebuild() {
+    fun newSynInNormalRestartsLinkGenerationWithoutClosingTheStream() {
         val handshake = normalHandshake()
         val phone = handshake.phone
         phone.rebuildOnNewSyn = true
         val adopted = phone.peerSynchronization
-        // 链路已承载过控制数据：此后的新 SYN 无法再当作协商重试。
-        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), tick()))
-        handshake.accessory.feed(phone.takeOutput(), tick())
+        // 让旧代控制事件留在队列中，重启时必须被丢弃而不是跨代交给上层。
+        assertTrue(handshake.accessory.sendControl(Iap2Csm.encode(0x5001), tick()))
+        phone.feed(handshake.accessory.takeOutput(), tick())
         phone.takeOutput()
 
-        phone.feed(synFrame(peerSequence = 161), tick())
+        phone.feed(synFrameWithMaxOutgoing(peerSequence = 161, maxOutgoing = 8), tick())
 
-        assertTrue("新协商必须结束旧链路", phone.isDead)
-        assertEquals("旧端点的会话表不能被新 SYN 覆盖", adopted, phone.peerSynchronization)
+        assertFalse("同 socket 重启不能终止链路", phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, phone.state)
+        assertEquals("必须采纳新代会话表", 8, phone.peerSynchronization?.maxOutgoing)
+        assertTrue("新代仍不得复用旧协商结果", adopted != phone.peerSynchronization)
+
+        val restart =
+            phone.pollEvent() as? Iap2LinkEngine.Event.NegotiationRestarted
+        assertTrue("必须通知上层重跑认证，实际 ${restart?.reason}", restart?.reason?.contains("restarted iAP2 negotiation") == true)
+        assertEquals("旧代控制事件不得跨代交付", null, phone.pollEvent())
+        val reply = parseFrames(phone.takeOutput()).single()
+        assertEquals(0xC0, reply.control)
+        assertEquals(161, reply.ack)
+
+        phone.feed(ackFrame(ack = reply.sequence), tick())
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5002), tick()))
+    }
+
+    @Test
+    fun restartedNegotiationRetriesAcknowledgementAndTimesOutWhenPeerStops() {
+        val handshake = normalHandshake()
+        val phone = handshake.phone
+        phone.rebuildOnNewSyn = true
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), tick()))
+        handshake.accessory.feed(phone.takeOutput(), tick())
+        val restartAt = tick()
+
+        phone.feed(synFrame(peerSequence = 161), restartAt)
+        phone.takeOutput()
+        assertTrue(phone.pollEvent() is Iap2LinkEngine.Event.NegotiationRestarted)
+
+        phone.advanceTime(restartAt + 500L)
+        val retry = parseFrames(phone.takeOutput()).single()
+        assertEquals(0x40, retry.control)
+        assertEquals(161, retry.ack)
+        assertFalse(phone.isDead)
+
+        phone.advanceTime(restartAt + 5_001L)
+        assertTrue(phone.isDead)
         val dead =
             generateSequence { phone.pollEvent() }
                 .filterIsInstance<Iap2LinkEngine.Event.Dead>()
-                .firstOrNull()
-        assertTrue("必须记录有界重建原因，实际 ${dead?.reason}", dead?.reason?.contains("restarted iAP2 negotiation") == true)
-        assertFalse("链路死后旧控制请求不能继续排队", phone.sendControl(Iap2Csm.encode(0x5002), tick()))
-        assertTrue("链路死时不得输出半截回复", phone.takeOutput().isEmpty())
+                .single()
+        assertTrue(dead.reason?.contains("restart timed out") == true)
     }
 
     @Test
@@ -1256,6 +1291,7 @@ class Iap2LinkEngineTest {
         while (true) {
             when (val event = engine.pollEvent() ?: return out) {
                 is Iap2LinkEngine.Event.Control -> out += event.bytes
+                is Iap2LinkEngine.Event.NegotiationRestarted -> Unit
                 is Iap2LinkEngine.Event.Dead -> error("engine died: ${event.reason}")
             }
         }

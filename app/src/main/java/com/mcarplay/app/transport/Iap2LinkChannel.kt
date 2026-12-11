@@ -17,8 +17,21 @@ class Iap2LinkChannel(
     private val role: Role = Role.INITIATOR,
     private val initialMaxOutgoing: Int = Iap2LinkEngine.DEFAULT_MAX_OUTGOING,
     private val waitForPeerMarker: Boolean = false,
+    private val allowInSessionRestart: Boolean = false,
     private val log: (String) -> Unit = {},
 ) : Closeable {
+    internal sealed class ReceiveEvent {
+        data class Control(
+            val packet: Iap2LinkEngine.Event.Control,
+        ) : ReceiveEvent()
+
+        data class NegotiationRestarted(
+            val reason: String,
+        ) : ReceiveEvent()
+
+        data object Closed : ReceiveEvent()
+    }
+
     enum class Role {
         INITIATOR,
         RESPONDER,
@@ -26,8 +39,7 @@ class Iap2LinkChannel(
 
     private val engine = Iap2LinkEngine(maxOutgoing = initialMaxOutgoing, waitForPeerMarker = waitForPeerMarker)
     private val lock = Object()
-    private val controls = LinkedBlockingQueue<Iap2LinkEngine.Event.Control>()
-    private val readyLatch = CountDownLatch(1)
+    private val receiveEvents = LinkedBlockingQueue<ReceiveEvent>()
     private val terminatedLatch = CountDownLatch(1)
 
     @Volatile
@@ -66,6 +78,10 @@ class Iap2LinkChannel(
     @Volatile
     internal var beforeOutputHandoff: ((ByteArray) -> Unit)? = null
 
+    /** 测试用读线程栅栏：旧代控制已清除且重启事件已入队。 */
+    @Volatile
+    internal var afterNegotiationRestart: (() -> Unit)? = null
+
     init {
         log("LINK: local initial maxOutgoing=$initialMaxOutgoing waitForPeerMarker=$waitForPeerMarker")
         if (waitForPeerMarker) engine.onPeerMarkerReceived = { log("LINK probe rx: peer marker") }
@@ -98,8 +114,8 @@ class Iap2LinkChannel(
                 )
             }
         }
-        // RFCOMM/蓝牙通道由 BtSession 负责关闭 socket 并在车机重连后重建。
-        engine.rebuildOnNewSyn = true
+        engine.rebuildOnNewSyn = allowInSessionRestart
+        engine.closeOnNewSyn = !allowInSessionRestart
         Thread({ runReader() }, "$name-reader").apply {
             isDaemon = true
             start()
@@ -111,10 +127,21 @@ class Iap2LinkChannel(
     }
 
     /** 等待链路协商完成（会话 10 可写）。 */
-    fun awaitReady(timeoutMillis: Long): Boolean {
-        if (!readyLatch.await(timeoutMillis, TimeUnit.MILLISECONDS)) return false
-        return !terminated
-    }
+    fun awaitReady(timeoutMillis: Long): Boolean =
+        synchronized(lock) {
+            val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(0) * 1_000_000L
+            while (!terminated && engine.state != Iap2LinkEngine.State.NORMAL) {
+                val remainingNanos = deadline - System.nanoTime()
+                if (remainingNanos <= 0) break
+                try {
+                    lock.wait((remainingNanos / 1_000_000L).coerceAtLeast(1))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            !terminated && engine.state == Iap2LinkEngine.State.NORMAL
+        }
 
     /** 对端最后一帧距今的毫秒数；从未收到过对端帧返回 null。只用于诊断日志。 */
     fun millisSinceLastPeerFrame(): Long? = lastPeerFrameAtMillis.takeIf { it >= 0 }?.let { nowMillis() - it }
@@ -144,18 +171,44 @@ class Iap2LinkChannel(
     }
 
     /** 取下一个控制载荷；超时或链路结束返回 null。 */
-    fun recvControl(timeoutMillis: Long): ByteArray? = recvControlPacket(timeoutMillis)?.bytes
+    fun recvControl(timeoutMillis: Long): ByteArray? {
+        val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(0) * 1_000_000L
+        while (true) {
+            val remainingMillis =
+                if (timeoutMillis == Long.MAX_VALUE) {
+                    Long.MAX_VALUE
+                } else {
+                    ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(0)
+                }
+            when (val event = recvLinkEvent(remainingMillis)) {
+                is ReceiveEvent.Control -> return event.packet.bytes
+                is ReceiveEvent.NegotiationRestarted -> continue
+                ReceiveEvent.Closed, null -> return null
+            }
+        }
+    }
 
-    internal fun recvControlPacket(timeoutMillis: Long): Iap2LinkEngine.Event.Control? {
-        if (timeoutMillis == 0L && terminated && controls.isEmpty()) return null
+    internal fun recvLinkEvent(timeoutMillis: Long): ReceiveEvent? {
+        if (timeoutMillis == 0L && terminated && receiveEvents.isEmpty()) return null
         val polled =
             try {
-                controls.poll(timeoutMillis, TimeUnit.MILLISECONDS)
+                receiveEvents.poll(timeoutMillis, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return null
             }
-        return if (polled === null || polled === POISON) null else polled
+        return polled
+    }
+
+    /** 回放车机主动重启协商；只供协议测试构造同 socket 第二代握手。 */
+    internal fun restartNegotiationForTest() {
+        synchronized(lock) {
+            if (terminated) return
+            engine.restartNegotiation(nowMillis())
+            processEventsLocked()
+            drainOutputLocked()
+            signalReadyLocked()
+        }
     }
 
     override fun close() {
@@ -248,10 +301,19 @@ class Iap2LinkChannel(
         while (true) {
             when (val event = engine.pollEvent() ?: return) {
                 is Iap2LinkEngine.Event.Control -> {
-                    if (!controls.offer(event)) {
+                    if (!receiveEvents.offer(ReceiveEvent.Control(event))) {
                         engine.feedEof()
                         return
                     }
+                }
+
+                is Iap2LinkEngine.Event.NegotiationRestarted -> {
+                    // 旧代控制消息不得跨过重启代次交给上层；重启事件之后已经排入的
+                    // 新代消息保持不变。
+                    receiveEvents.removeIf { it is ReceiveEvent.Control }
+                    receiveEvents.offer(ReceiveEvent.NegotiationRestarted(event.reason))
+                    afterNegotiationRestart?.invoke()
+                    log("LINK: ${event.reason}——保留 socket，等待上层重跑认证")
                 }
 
                 is Iap2LinkEngine.Event.Dead -> {
@@ -287,10 +349,8 @@ class Iap2LinkChannel(
     }
 
     private fun signalReadyLocked() {
-        if (!readySignalled && engine.state == Iap2LinkEngine.State.NORMAL) {
-            readySignalled = true
-            readyLatch.countDown()
-        }
+        if (!readySignalled && engine.state == Iap2LinkEngine.State.NORMAL) readySignalled = true
+        lock.notifyAll()
     }
 
     private fun finish(reason: String?) {
@@ -301,8 +361,7 @@ class Iap2LinkChannel(
         if (terminated) return
         terminated = true
         terminationReason = failure?.message
-        controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）
-        readyLatch.countDown()
+        receiveEvents.offer(ReceiveEvent.Closed)
         lock.notifyAll()
         runCatching { stream.close() }
         terminatedLatch.countDown()
@@ -328,8 +387,5 @@ class Iap2LinkChannel(
 
         /** 逐帧摘要日志上限（每方向每连接）。 */
         const val FRAME_LOG_LIMIT = 40
-
-        /** 链路终结哨兵；真实控制载荷至少包含一段 CSM 帧，不会为空。 */
-        val POISON = Iap2LinkEngine.Event.Control(ByteArray(0), null)
     }
 }
