@@ -640,6 +640,36 @@ class ReceiverCompatibilityTest {
         assertFalse(ReceiverCompatibility.resolve(idMeb, preset = VehiclePreset.GENERIC).preferLegacyMfi20First)
     }
 
+    /** issue #247：只有已核验的 Cadillac myCadillac / GM Cinemo 组合优先 20B。 */
+    @Test
+    fun cadillacCinemoMfi20FirstDoesNotLeakToNeighboringReceivers() {
+        val cadillac =
+            ReceiverProfile.Signals(
+                name = "Cadillac myCadillac",
+                model = "myCadillac",
+                manufacturer = "General Motors (Cinemo)",
+                firmwareVersion = "W39E-V164.3.1-MIHC21A-227",
+                srcvers = "560.20",
+            )
+        val policy = ReceiverCompatibility.resolve(cadillac)
+        assertTrue(policy.preferLegacyMfi20First)
+        assertTrue("gm.cinemo.mycadillac.mfi-20-first" in policy.rules)
+
+        listOf(
+            ReceiverProfile.Signals(),
+            ReceiverProfile.Signals(model = "myCadillac", manufacturer = "General Motors"),
+            ReceiverProfile.Signals(model = "Escalade", manufacturer = "General Motors (Cinemo)"),
+            ReceiverProfile.Signals(model = "myCadillac", manufacturer = "Cadillac"),
+            ReceiverProfile.Signals(name = "Cadillac myCadillac"),
+            ReceiverProfile.Signals(model = "MYCADILLACX", manufacturer = "General Motors (Cinemo)"),
+            ReceiverProfile.Signals(model = "iDrive", manufacturer = "BMW"),
+        ).forEach { signals ->
+            val rejected = ReceiverCompatibility.resolve(signals)
+            assertFalse("不应把邻近身份纳入 20B 首试：$signals", rejected.preferLegacyMfi20First)
+            assertFalse("gm.cinemo.mycadillac.mfi-20-first" in rejected.rules)
+        }
+    }
+
     // ---- Phase 2e：回屏策略只由「手动大众 + 保存值 + context 可用」决定 ----
 
     @Test

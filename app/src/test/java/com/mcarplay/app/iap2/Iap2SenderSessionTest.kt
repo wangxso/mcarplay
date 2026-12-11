@@ -109,6 +109,39 @@ class Iap2SenderSessionTest {
         }
     }
 
+    /** issue #247：Cadillac myCadillac / GM Cinemo 冷启动必须先发 20B，避免 32B 毒化整轮。 */
+    @Test
+    fun cadillacCinemoColdStartSends20ByteMfiChallenge() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone-cadillac-mfi")
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory-cadillac-mfi")
+        val accessory =
+            MockAccessory(
+                accessoryChannel,
+                reportedName = "Cadillac myCadillac",
+                reportedModel = "myCadillac",
+                reportedManufacturer = "General Motors (Cinemo)",
+            )
+        val accessoryThread = Thread({ accessory.run() }, "mock-accessory-cadillac-mfi")
+        accessoryThread.isDaemon = true
+        accessoryThread.start()
+        try {
+            val endpoint =
+                Iap2SenderSession(
+                    phoneChannel,
+                    log = { line -> println("PHONE-CADILLAC-MFI $line") },
+                    receiverBinding = "cadillac-mycadillac-mfi-20b-test",
+                ).run(timeoutMillis = 10_000L)
+
+            assertEquals("Cadillac Cinemo 首轮不得发送 32B", listOf(20), accessory.mfiChallengeSizes)
+            assertEquals("MockAP", endpoint.ssid)
+        } finally {
+            phoneChannel.close()
+            accessoryChannel.close()
+            accessoryThread.join(2_000)
+        }
+    }
+
     @Test
     fun fullBringUpAgainstMockAccessory() {
         val pair = InMemoryStreamPair()
@@ -178,7 +211,7 @@ class Iap2SenderSessionTest {
                     accessoryChannel.restartNegotiationForTest()
                 },
                 reportedName = "Cadillac myCadillac",
-                reportedModel = "0x1D01",
+                reportedModel = "myCadillac",
                 reportedManufacturer = "General Motors (Cinemo)",
             )
         val accessoryThread = Thread({ accessory.run() }, "mock-accessory-same-socket-restart")
