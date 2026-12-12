@@ -7,12 +7,16 @@ import com.mcarplay.app.audio.AudioProfile
 import com.mcarplay.app.audio.AudioSender
 import com.mcarplay.app.audio.AudioTuning
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
+import com.mcarplay.app.compat.CompatibilityInputs
 import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.CompatibilityResolver
+import com.mcarplay.app.compat.CompatibilityStage
 import com.mcarplay.app.compat.InfoRequest
 import com.mcarplay.app.compat.ReceiverCapabilities
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.ReceiverProbePlan
+import com.mcarplay.app.compat.ResolvedPolicy
 import com.mcarplay.app.compat.VehiclePreset
 import com.mcarplay.app.compat.VehiclePresetRuntime
 import com.mcarplay.app.diagnostics.ConnectionMilestone
@@ -525,21 +529,13 @@ class AirPlayClient(
         )
     }
 
-    fun receiverCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ReceiverCompatibility.Policy {
+    fun receiverCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ReceiverCompatibility.Policy =
+        resolvedCompatibility(preset).legacyPolicy
+
+    /** Read-only C3-1 comparison at the latest facts currently available to this AirPlay client. */
+    internal fun resolvedCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ResolvedPolicy {
         val current = endpoint
         val info = negotiatedInfo
-        val signals = current.receiverSignals
-        val facts =
-            signals.copy(
-                model = signals.model ?: info?.get("model") as? String,
-                manufacturer = signals.manufacturer ?: info?.get("manufacturer") as? String,
-                firmwareVersion = signals.firmwareVersion ?: info?.get("firmwareRevision") as? String,
-                features =
-                    current.advertisedFeatures ?: signals.features ?: (info?.get("features") as? Number)?.toLong()
-                        ?: com.mcarplay.app.net.AirPlayFeatures
-                            .parse(info?.get("features") as? String),
-                srcvers = current.sourceVersion ?: signals.srcvers ?: info?.get("sourceVersion") as? String,
-            )
         val formats =
             (info?.get("audioFormats") as? List<*>)
                 .orEmpty()
@@ -547,12 +543,39 @@ class AirPlayClient(
                 .map { "${it["type"]}|${it["audioType"]}|${it["audioOutputFormats"]}" }
                 .sorted()
                 .joinToString(";")
-        return ReceiverCompatibility.resolve(
-            facts,
-            formats,
-            current.publicKey ?: current.deviceIdentifier,
-            preset = preset,
-        )
+        val infoFeatures =
+            when (val value = info?.get("features")) {
+                is Number -> value.toLong()
+                is String ->
+                    com.mcarplay.app.net.AirPlayFeatures
+                        .parse(value)
+                else -> null
+            }
+        val infoSignals =
+            info?.let {
+                ReceiverProfile.Signals(
+                    model = it["model"] as? String,
+                    manufacturer = it["manufacturer"] as? String,
+                    firmwareVersion = it["firmwareRevision"] as? String,
+                    features = infoFeatures,
+                    srcvers = it["sourceVersion"] as? String,
+                )
+            }
+        val inputs =
+            CompatibilityInputs.fromSources(
+                bluetooth = current.receiverSignals,
+                endpointFeatures = current.advertisedFeatures,
+                endpointSourceVersion = current.sourceVersion,
+                airPlayInfo = infoSignals,
+                mediaCapabilities = formats,
+                receiverInstance = current.publicKey ?: current.deviceIdentifier,
+                receiverObservation = current.observation,
+                stage = if (info == null) CompatibilityStage.ENDPOINT_DISCOVERY else CompatibilityStage.AIRPLAY_INFO,
+                preset = preset,
+                cheryDisableBluetooth = CompatibilityPrefs.cheryDisableBluetoothRuntime,
+                transcodeOnGeometryMismatch = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+            )
+        return CompatibilityResolver.resolve(inputs)
     }
 
     /**
