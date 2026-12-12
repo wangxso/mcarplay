@@ -1,120 +1,163 @@
-# GitHub updates / GitHub 应用更新
+# App updates / 应用更新
 
 ## Use / 使用
 
-While parked, disconnect CarPlay and stop the CarWith self-test before updating.
-**更新提示** is enabled by default. It checks the selected GitHub release channel at
-startup, then after each successful check waits at least 24 hours before checking again
-while the main screen is foregrounded and the connection is idle. A failed check retries
-after one hour when idle. A newer release opens a dismissible dialog with its notes;
-**更新** opens the existing update screen, while **稍后**, Back, or tapping outside
-dismisses that version for the current app session. If a connection or self-test is
-active, the check and prompt wait until the main screen is idle. Turning **更新提示**
-off suppresses automatic checks and dialogs; the manual **检查更新** entry continues
-to work. **包含预发布版本** defaults to enabled and selects the channel for both
-automatic and manual checks. Read the release notes, tap **下载更新**, then
-**安装更新**. Allow this app as an installation source if Android asks, and confirm in
-the system installer. Nothing is downloaded or installed automatically.
+While parked, disconnect CarPlay and stop the CarWith self-test before updating. Open
+**检查更新** on the main screen for a manual check; the page checks once when opened and
+the button retries. **Update notifications** defaults to enabled. It checks at startup,
+then after a successful check waits at least 24 hours before checking again while the main
+screen is foregrounded and the connection is idle. A failed check retries after one hour
+when idle. A newer release opens a dismissible dialog with its notes; **更新** opens the
+existing update screen, while **稍后**, Back, or tapping outside dismisses that version for
+the current app session. If a connection or self-test is active, the check and prompt wait
+until the main screen is idle. Turning **更新提示** off suppresses automatic checks and
+dialogs; manual checks continue to work. Nothing is downloaded or installed automatically.
 
-更新前请停车、断开 CarPlay 并停止 CarWith 自检。首页 **更新提示** 默认开启：应用启动时查询
-当前 GitHub 发行频道；成功后，首页处于前台且连接空闲时至少间隔 24 小时再查一次。失败后空闲
-一小时再重试。发现较新版本后，
-弹窗显示发行说明；点 **更新** 会打开现有更新页面，点 **稍后**、返回键或弹窗外部会在本次
-应用进程中暂不重复提示该版本。连接或自检进行时，查询和弹窗都会等到首页空闲后再继续。
-关闭 **更新提示** 会停用自动检查和弹窗，但首页手动 **检查更新** 仍可用。**包含预发布版本**
-默认开启并决定自动与手动检查的发行频道。查看说明，依次点击 **下载更新**、**安装更新**；
-按 Android 提示允许此应用作为安装来源，再在系统安装器中确认。不会自动下载或安装。
+**更新频道** defaults to **自动**. Automatic checks try Gitee for up to six seconds, then
+use GitHub if Gitee is unavailable or has no usable release. **GitHub** and **Gitee** select
+one source directly. **包含预发布版本** defaults to enabled and is remembered. Manual
+checks and update prompts share the saved channel and preview setting. Read the release
+notes, tap **下载更新**, then **安装更新**. Android asks you to confirm installation.
 
-## Source and version ordering / 来源与版本排序
+更新前请停车、断开 CarPlay 并停止 CarWith 自检。在首页打开 **检查更新** 可手动查询；页面打开时
+自动查询一次，按钮可重试。**更新提示** 默认开启：应用启动时查询；成功后，首页处于前台且连接空闲时
+至少间隔 24 小时再查一次，失败后空闲一小时重试。发现较新版本后弹窗显示发行说明；点 **更新** 会打开
+现有更新页面，点 **稍后**、返回键或弹窗外部会在本次应用进程中暂不重复提示该版本。连接或自检进行时，
+查询和弹窗都会等到首页空闲后再继续。关闭 **更新提示** 会停用自动检查和弹窗，但手动检查仍可用；不会自动
+下载或安装。
 
-- Fixed source: `wangxso/mcarplay` public GitHub Releases; no credentials, mirrors,
-  arbitrary source URL or Actions artifact download. Fork maintainers must change
-  `UpdateSource.REPOSITORY` to their own trusted repository before distributing.
-- Stable-only uses `/releases/latest`; previews use the most recent 20 releases,
-  ordered numerically by `vX.Y.Z[-test.N]`. A stable version sorts after its previews.
-  Drafts, malformed tags and releases without a unique standard APK and SHA-256 are skipped.
-- Tagged GitHub builds record `GITHUB_REF_NAME` as `BuildConfig.RELEASE_TAG`.
-  Local reproduction: `./gradlew -Pmcarplay.releaseTag=v0.1.2-test.1 :app:assembleStandardDebug`.
-  This property must match `appVersionName`; it does not change signing or Android's versionCode.
-- An older/local build with no known release tag can update to a higher base version;
-  it cannot automatically order previews within its own base. Open the release page
-  for manual installation. Equal Android versionCodes between preview iterations
-  are allowed after tag comparison; lower versionCodes are rejected.
-- Numbered development builds and the `remote` flavor cannot use standard release
-  APKs as interchangeable updates. The release workflow must keep its existing naming,
-  base-version encoding and signing key.
+**更新频道** 默认为 **自动**：先查询 Gitee，最多等待六秒；Gitee 不可用或没有可用版本时回退到 GitHub。
+也可固定选择 **GitHub** 或 **Gitee**。**包含预发布版本** 默认开启并记住选择。手动查询和更新提示共用已保存
+的频道与预览设置。查看说明后依次点击 **下载更新**、**安装更新**；最终仍由 Android 系统请求确认。
 
-固定来源为 `wangxso/mcarplay` 的公开 GitHub Releases，无令牌、镜像、自定义来源或 Actions 产物下载。
-Fork 维护者发布前须修改 `UpdateSource.REPOSITORY`。正式版使用 `/releases/latest`；
-包含预发布时读取最近 20 个 Release，按 `vX.Y.Z[-test.N]` 的数字顺序排序，同基础版本正式版在预发布之后。
-草稿、异常标签、缺少唯一标准 APK 或校验值的发行项会跳过。
+Channel, preview and prompt preferences share the `updates` preferences file. The channel
+defaults to automatic and the prompt defaults to enabled. The notification checker calls
+`UpdatePreferences.fetchForPrompt`; manual checks call `UpdatePreferences.fetchConfigured`.
+Both use the same `ReleaseSourceSelector` and source selection rules.
 
-GitHub 标签构建自动将标签记录到 `BuildConfig.RELEASE_TAG`；本地可用上述 Gradle 参数复现，
-参数必须匹配基础版本，不能改变签名或 Android versionCode。
-缺少发行标签的旧版/本地包只自动判断更高基础版本，同基础版本请打开发行页手动更新。
-标签先后明确时允许预发布迭代使用相同 versionCode，禁止降级。
-带构建序号的开发包及 `remote` 调试版不能与标准发行包互换；发布须沿用当前命名、版本编码和签名密钥。
+频道、预览和提示设置保存在同一个 `updates` 偏好文件中。频道默认自动，提示默认开启。更新提示查询使用
+`UpdatePreferences.fetchForPrompt`，手动查询使用 `UpdatePreferences.fetchConfigured`，两者共用
+`ReleaseSourceSelector` 和来源选择规则。
+
+## Sources and release selection / 来源与发行版本
+
+- GitHub: public releases for `wangxso/mcarplay`, read through GitHub's public Releases API.
+- Gitee: public Gitee API v5 releases for `wangxs12/mcarplay`. The app sends no Gitee token.
+  The release list supplies tag, body, prerelease and release ID; attachment size and
+  `browser_download_url` come from `/releases/{release_id}/attach_files` because the release
+  list does not include size.
+- Automatic selection bounds the Gitee lookup to six seconds. HTTP errors, anonymous API
+  limits, malformed responses, timeouts and an empty usable release list fall back to GitHub.
+  A manually selected Gitee channel reports its error instead of silently changing sources.
+- Both sources must provide exactly one standard APK named `mcarplay-<base-version>.apk`
+  (or the matching full test-tag name) and a SHA-256 digest or `SHA256SUMS.txt`. Releases
+  are ordered by numeric `vX.Y.Z[-test.N]` tags. Drafts, malformed tags, duplicate APKs
+  and releases without a checksum are skipped.
+- Stable-only mode uses GitHub's `/releases/latest` endpoint and filters Gitee releases.
+  Preview mode considers the latest 20 releases. A stable version sorts after test releases
+  with the same base version.
+- `ReleaseSource` implementations keep provider URL validation separate. Forks must update
+  both provider endpoints and allowed download paths before distributing builds.
+
+GitHub：使用 `wangxso/mcarplay` 的公开 Releases API。
+Gitee：使用 `wangxs12/mcarplay` 的 Gitee API v5 公开发行列表；APK 不包含 Gitee 令牌。
+发行列表提供标签、说明、预览状态和 release ID；附件大小及 `browser_download_url` 另从
+`/releases/{release_id}/attach_files` 获取，因为发行列表不包含大小。
+自动模式最多等待六秒查询 Gitee。HTTP 错误、匿名 API 限流、响应异常、超时或没有可用发行项时，
+会回退到 GitHub。手动固定 Gitee 时会显示错误，不会暗中切换来源。
+
+两个来源都必须提供唯一标准 APK `mcarplay-<基础版本>.apk`（或与测试标签匹配的文件名），并提供 SHA-256
+digest 或 `SHA256SUMS.txt`。版本按 `vX.Y.Z[-test.N]` 数字比较；草稿、异常标签、重复 APK 或缺少校验值的发行项
+会跳过。正式版优先级高于相同基础版本的测试版。正式版模式使用 GitHub `/releases/latest` 并在 Gitee 列表中筛选；
+预览模式最多考虑最近 20 项。Fork 发布前须同时修改 `GitHubReleaseSource`、`GiteeReleaseSource` 的仓库端点和下载路径校验。
+
+## Publishing to the mirror / 发布到 Gitee 镜像
+
+The signed release workflow publishes the same `dist/release/` files to GitHub, then
+uploads the APK, `SHA256SUMS.txt`, `signing-certificate.txt` and bilingual release notes
+to the matching Gitee release. The GitHub Actions repository secret `GITEE_TOKEN` is
+required; the workflow fails if it is missing or Gitee publishing fails. The token needs
+the Gitee personal access token's `projects` scope and is used only by the publisher step.
+The publisher skips an existing attachment only after downloading and matching its SHA-256
+and size. A replacement is uploaded and verified before stale attachments are deleted;
+upload and cleanup retry at most three times. Code mirroring is separate and uses GitHub →
+Gitee pull/import. Android build and signing stay in GitHub Actions; there is no Gitee Go
+signing build. Never add a token to source, Gradle properties, APK assets or command-line
+arguments. See [Gitee token setup and manual publishing](GITHUB_SETUP.md#gitee-mirror-and-token).
+
+签名发行工作流先发布 GitHub，再把同一份 APK、`SHA256SUMS.txt`、`signing-certificate.txt` 和双语发行说明上传到
+同标签的 Gitee Release。GitHub Actions 仓库密钥 `GITEE_TOKEN` 为必需项，Gitee 个人访问令牌须有 `projects` scope；
+令牌只用于该发布步骤。缺少密钥或发布失败都会使工作流失败。脚本只有下载并比对 SHA-256 和大小后才跳过已有附件；
+替换时先上传并验证，再删除旧附件。上传和清理最多重试三次。代码镜像单独配置为 GitHub → Gitee 拉取/导入；
+Android 构建和签名仍只在 GitHub Actions，不在 Gitee Go 签名构建。令牌不得加入源码、Gradle 属性、APK 资产或命令行参数。
+手动发布步骤见 [Gitee 令牌与手动发布](GITHUB_SETUP.md#gitee-mirror-and-token)。
+
+If CI publishing cannot be used, download the exact signed files and release notes from
+GitHub and upload them to the matching Gitee tag without rebuilding or resigning. Verify
+the APK checksum and certificate report before publishing.
+
+如果暂时不能使用 CI 发布，可从 GitHub 下载同一批正式签名文件和发行说明，再上传到相同 Gitee 标签；不要重新构建或签名。
+发布前核对 APK 校验值和证书报告。
+
+## Versioning and ordering / 版本与顺序
+
+- Tagged GitHub builds record the tag as `BuildConfig.RELEASE_TAG`. Local reproduction:
+  `./gradlew -Pmcarplay.releaseTag=v0.1.2-test.1 :app:assembleStandardDebug`.
+- An older/local build with no known release tag can update to a higher base version; it
+  cannot order previews within its own base. Open the selected release page for manual review.
+- Equal Android versionCodes between preview iterations are allowed after tag comparison;
+  lower versionCodes are rejected. Numbered development builds and the `remote` flavor cannot
+  use standard release APKs as interchangeable updates.
+
+GitHub 标签构建会把标签记录到 `BuildConfig.RELEASE_TAG`；本地复现命令如上，标签必须匹配应用基础版本。
+缺少发行标签的旧版/本地包只能自动更新到更高基础版本，无法判断同基础版本的预览序号，请打开发行页确认。
+标签顺序明确时允许相同 Android versionCode 的预览迭代，禁止降级。带构建序号的开发包和 `remote` 调试版不能与标准 APK 互换。
 
 ## Verification and privacy / 校验与隐私
 
-The downloader accepts only this repository's asset paths, HTTPS and GitHub/CDN
-redirects. APKs are bounded to 100 MB and the declared size. SHA-256 comes from
-GitHub's asset digest, or `SHA256SUMS.txt` when the digest is unavailable. It detects
-corrupt/mismatched downloads; a checksum from the same source is not an independent signature.
-Partial files are deleted on failure/cancellation. Network waits may delay cancellation.
+Downloads accept only HTTPS asset paths for the configured repository. GitHub redirects are
+limited to GitHub and its asset CDN; Gitee redirects allow only `gitee.com` and its exact
+download host `foruda.gitee.com`. APKs are bounded to 100 MB and the declared asset size.
+SHA-256 comes from GitHub's asset digest when available, or from `SHA256SUMS.txt`; Gitee
+releases require the checksum asset. A colocated checksum detects corruption or asset
+mismatch, but is not an independent signature.
 
-Files stay in private cache. Before enabling installation, and again before opening
-the installer, the app verifies the hash, package, release versionName/versionCode,
-minSdk and equality of the current signing certificates. Certificate rotation is
-not supported. Debug/release certificate mismatches stop the update with an explanation;
-there is no automatic uninstall or data clearing. Android performs the final install checks.
-The FileProvider exposes only the update-cache directory, with a temporary read grant.
+Before enabling installation, and again before opening the installer, the app verifies
+SHA-256, package name, release versionName/versionCode, minSdk and equality of the installed
+and downloaded signing certificates. Any mismatch stops the flow. Certificate rotation is
+not supported. Android performs the final install checks and the user must confirm. The app
+does not upload artifacts or install updates automatically.
 
-GitHub receives normal network request information, including the IP address.
-No diagnostics, pairing data or signing secrets are uploaded. Logs record automatic
-check failure type/code and never include release notes, pairing data or temporary signed
-download URLs. The manual download task belongs to
-UpdateActivity, and closing that screen cancels the task.
-Backgrounding has no persistent-download guarantee, and process death has no automatic
-download/install resume. Automatic release checks run only while the main screen is
-foregrounded; there is no background service, silent installation or installation-success
-claim.
+GitHub and Gitee receive ordinary network request information, including the IP address.
+Gitee checks are anonymous. The app uploads no diagnostics, pairing data or signing secrets.
+Logs record automatic check failure type/code and never include release notes, pairing data
+or temporary signed download URLs. Manual downloads belong to UpdateActivity; closing it
+cancels work. Backgrounding has no persistent-download guarantee, and process death does not
+resume a download or install. Automatic release checks run only while the main screen is
+foregrounded and the connection is idle; there is no background service or silent install.
 
-下载只接受本仓库资产路径、HTTPS 与 GitHub/CDN 跳转，限制为声明大小且不超过 100 MB。
-优先使用 GitHub 资产 digest，缺失时读取 `SHA256SUMS.txt`；同源校验和只能检出损坏或错配，
-不是独立签名。失败/取消清理未完成文件，网络等待可能延迟取消。
-APK 保存在私有缓存；启用安装按钮前及启动安装器前均检查哈希、包名、发行版本、minSdk 和当前签名证书一致性。
-不支持证书轮换。Debug/正式签名不同会明确拒绝，不自动卸载或清除数据；最终安装检查由 Android 执行。
-FileProvider 只开放更新缓存目录，并临时授予读取权限。
+下载只接受所选仓库的 HTTPS 资产地址。GitHub 跳转仅允许 GitHub 及其资产 CDN；Gitee 跳转限定在 `gitee.com` 和
+准确下载主机 `foruda.gitee.com`。APK 不超过 100 MB 或发行项声明大小。GitHub 优先使用资产 digest，否则读取
+`SHA256SUMS.txt`；Gitee 必须有该校验文件。同源校验只能发现损坏或资产错配，不是独立签名。
 
-GitHub 会收到包括 IP 在内的普通网络请求信息，不上传诊断、配对数据或密钥；自动检查失败时只记录失败类型
-和错误码，不记录发行说明、配对数据或临时签名下载 URL。手动下载属于更新页面，退出该页会取消下载；
-切到后台不提供持久下载保证，
-进程结束不自动恢复下载或安装。自动发行查询只在主界面处于前台时运行；没有后台服务、静默安装或
-“安装成功”的推断。
+启用安装按钮前及启动安装器前都会校验 SHA-256、包名、发行版本、minSdk 和签名证书；任何不匹配即停止。
+暂不支持证书轮换。最终由 Android 执行安装检查并要求用户确认。应用不会上传产物或自动安装更新。
+GitHub 与 Gitee 会收到包括 IP 在内的普通网络请求信息；Gitee 请求匿名发送。应用不会上传诊断、配对数据或签名密钥。
+日志只记录自动检查错误类型/代码，不记录发行说明、配对数据或临时下载 URL。退出更新页会取消下载；切到后台不保证持续下载，
+进程结束也不会恢复任务。自动发行查询只在主界面前台且连接空闲时运行；没有后台服务或静默安装。
 
 ## Acceptance / 验收
 
-Offline tests cover notification defaults and persistence, Activity recreation, disabled/connected
-suppression, failure retry, newer-version comparison, popup deferral and dismissal, dialog
-stacking, background-thread checking, cancellation, version/channel selection, trusted URLs,
-bounded downloads, hashes, cleanup and package/version/signer rejection. Android resource,
-lint and build checks do not establish installer behavior. Device acceptance is pending:
+Offline tests cover notification defaults and persistence, legacy preference migration, channel
+coexistence, Activity recreation, connected/disabled suppression, retry timing, release ordering,
+prompt dismissal, background-thread checks, both JSON parsers, automatic Gitee-to-GitHub fallback
+for errors/empty lists/timeouts, trusted URLs, bounded downloads, hashes and package/version/signer
+rejection. Device acceptance is separate: install two same-key increasing releases, try Gitee
+offline/rate-limited fallback, reject wrong hashes/packages/versions/signatures, and confirm checks
+wait during a CarWith connection. Record phone, OS, receiver and observed behavior before claiming
+device compatibility.
 
-1. Use two releases signed by the **same release key**, with known increasing tags.
-   Confirm notes, download progress, source permission and successful in-place installation.
-2. Deny the installation-source permission or cancel the installer; the existing app
-   and settings remain usable. Retry after granting permission.
-3. Interrupt the network, cancel a download, rotate the screen and leave/reopen the
-   page. Retry without duplicate tasks, leftover partial files or unintended installation.
-4. Confirm a debug certificate, wrong package/hash, unsupported SDK and lower
-   versionCode are rejected. Check stable-only mode when no stable release exists.
-5. During a connection/self-test, updates are refused. Verify normal CarWith video,
-   music and touch after updating; record phone/system/receiver and APK SHA-256.
-
-离线测试覆盖更新提示默认值和持久化、Activity 重建、关闭/连接中抑制、失败重试、版本比较、
-弹窗延迟/关闭、弹窗互斥、后台线程查询、取消、版本/频道、可信地址、下载边界、哈希、清理和包名/版本/签名拒绝。
-资源、lint、构建通过不能替代手机安装验收；尚待完成：
-使用同一正式密钥的递增标签完成覆盖安装；拒绝来源权限或取消安装后可重试且数据保留；
-断网、取消、旋转及离开重开无重复任务或误安装；错误签名/包名/哈希、过高 minSdk 和低版本被拒绝；
-无正式版时提示正确；连接/自检期间拒绝更新，更新后视频、音乐、触控回归，记录环境与 APK SHA-256。
+离线测试覆盖更新提示默认值/持久化/旧设置迁移、频道共存、Activity 重建、连接中/关闭时抑制、失败重试、版本顺序、
+提示关闭、后台线程查询、两个 JSON 解析器、Gitee 错误/空列表/超时回退、可信地址、下载边界、哈希及包名/版本/签名拒绝。
+手机验收需单独完成：使用同一密钥安装递增版本，测试 Gitee 断网/限流回退，拒绝错误哈希/包名/版本/签名，并确认 CarWith
+连接期间等待检查。声明设备兼容前须记录手机、系统、接收端及实际表现。

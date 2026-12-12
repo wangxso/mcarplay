@@ -4,14 +4,32 @@ import java.io.Closeable
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class UpdateJob {
     private val cancelled = AtomicBoolean(false)
+    private val cancellationHandlers = ConcurrentHashMap<Int, () -> Unit>()
+    private val nextHandlerId = AtomicInteger()
     val isCancelled: Boolean get() = cancelled.get()
 
     fun cancel() {
-        cancelled.set(true)
+        if (!cancelled.compareAndSet(false, true)) return
+        cancellationHandlers.entries.toList().forEach { (id, handler) ->
+            if (cancellationHandlers.remove(id, handler)) runCatching(handler)
+        }
+    }
+
+    fun onCancel(handler: () -> Unit): Closeable {
+        if (cancelled.get()) {
+            runCatching(handler)
+            return Closeable {}
+        }
+        val id = nextHandlerId.incrementAndGet()
+        cancellationHandlers[id] = handler
+        if (cancelled.get() && cancellationHandlers.remove(id) != null) runCatching(handler)
+        return Closeable { cancellationHandlers.remove(id) }
     }
 
     fun check() {
@@ -57,8 +75,9 @@ object GitHubHttp : UpdateTransport {
         var current = url
         repeat(6) {
             job.check()
-            UpdateSource.requireTransportUrl(current)
+            GitHubReleaseSource().requireTransportUrl(current)
             val connection = URI(current).toURL().openConnection() as HttpURLConnection
+            val cancellation = job.onCancel { connection.disconnect() }
             try {
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 15_000
@@ -73,18 +92,70 @@ object GitHubHttp : UpdateTransport {
                         connection.getHeaderField("Location")
                             ?: throw UpdateException("BAD_REDIRECT", "GitHub 返回了无效的下载跳转")
                     current = URI(current).resolve(location).toString()
+                    cancellation.close()
                     connection.disconnect()
                 } else {
                     if (status == 403 || status == 429) throw UpdateException("RATE_LIMIT", "GitHub 请求受限，请稍后重试或打开发行页")
                     if (status != 200) throw UpdateException("HTTP_$status", "GitHub 请求失败（HTTP $status），请稍后重试")
-                    return UpdateResponse(connection.inputStream) { connection.disconnect() }
+                    return UpdateResponse(connection.inputStream) {
+                        cancellation.close()
+                        connection.disconnect()
+                    }
                 }
             } catch (error: Exception) {
+                cancellation.close()
                 connection.disconnect()
                 throw error
             }
         }
         throw UpdateException("REDIRECT_LIMIT", "GitHub 下载跳转次数过多，已停止")
+    }
+}
+
+object GiteeHttp : UpdateTransport {
+    override fun open(
+        url: String,
+        job: UpdateJob,
+    ): UpdateResponse {
+        var current = url
+        repeat(6) {
+            job.check()
+            GiteeReleaseSource().requireTransportUrl(current)
+            val connection = URI(current).toURL().openConnection() as HttpURLConnection
+            val cancellation = job.onCancel { connection.disconnect() }
+            try {
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = 5_000
+                connection.readTimeout = 5_000
+                connection.setRequestProperty("User-Agent", "mcarplay-updater")
+                connection.setRequestProperty("Accept", "application/json, application/octet-stream")
+                connection.setRequestProperty("Accept-Encoding", "identity")
+                val status = connection.responseCode
+                job.check()
+                if (status in listOf(301, 302, 303, 307, 308)) {
+                    val location =
+                        connection.getHeaderField("Location")
+                            ?: throw UpdateException("BAD_REDIRECT", "Gitee 返回了无效的下载跳转")
+                    current = URI(current).resolve(location).toString()
+                    cancellation.close()
+                    connection.disconnect()
+                } else {
+                    if (status == 401 || status == 403 || status == 429) {
+                        throw UpdateException("GITEE_API_UNAVAILABLE", "Gitee 匿名请求暂不可用，请切换自动频道或稍后重试")
+                    }
+                    if (status != 200) throw UpdateException("GITEE_HTTP_$status", "Gitee 请求失败（HTTP $status），请稍后重试")
+                    return UpdateResponse(connection.inputStream) {
+                        cancellation.close()
+                        connection.disconnect()
+                    }
+                }
+            } catch (error: Exception) {
+                cancellation.close()
+                connection.disconnect()
+                throw error
+            }
+        }
+        throw UpdateException("REDIRECT_LIMIT", "Gitee 下载跳转次数过多，已停止")
     }
 }
 
@@ -100,7 +171,7 @@ fun UpdateTransport.text(
             job.check()
             val count = response.input.read(buffer)
             if (count < 0) break
-            if (output.size() + count > limit) throw UpdateException("RESPONSE_TOO_LARGE", "GitHub 返回内容过大，已停止")
+            if (output.size() + count > limit) throw UpdateException("RESPONSE_TOO_LARGE", "更新服务器返回内容过大，已停止")
             output.write(buffer, 0, count)
         }
         job.check()

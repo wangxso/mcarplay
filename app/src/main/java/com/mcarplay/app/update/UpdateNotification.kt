@@ -1,5 +1,6 @@
 package com.mcarplay.app.update
 
+import android.content.SharedPreferences
 import java.util.concurrent.Executor
 
 /** Pure policy and session state for automatic update prompts. */
@@ -27,7 +28,7 @@ object UpdateNotificationPolicy {
         }
 
     fun isNewer(
-        release: GitHubRelease,
+        release: UpdateRelease,
         installedBase: ReleaseVersion,
         installedTag: String,
     ): Boolean = compareRelease(release.version, installedBase, installedTag) == UpdateRelation.NEWER
@@ -35,11 +36,11 @@ object UpdateNotificationPolicy {
 
 /** Keeps one automatic candidate pending until the main screen is idle and the user responds. */
 class UpdateNotificationSession {
-    private var pendingRelease: GitHubRelease? = null
-    private var activeRelease: GitHubRelease? = null
+    private var pendingRelease: UpdateRelease? = null
+    private var activeRelease: UpdateRelease? = null
     private var dismissedTag: String? = null
 
-    fun setCandidate(release: GitHubRelease?) {
+    fun setCandidate(release: UpdateRelease?) {
         pendingRelease = release?.takeUnless { it.version.tag == dismissedTag }
     }
 
@@ -48,7 +49,7 @@ class UpdateNotificationSession {
         foreground: Boolean,
         connectionBusy: Boolean,
         anotherDialogShowing: Boolean,
-    ): GitHubRelease? {
+    ): UpdateRelease? {
         if (!enabled) {
             clear()
             return null
@@ -117,23 +118,23 @@ object UpdateNotificationProcessState {
 
 /** Runs the existing release query off the caller thread and returns only newer releases. */
 class UpdateNotificationChecker(
-    private val transport: UpdateTransport,
+    private val preferences: SharedPreferences,
+    private val selector: ReleaseSourceSelector,
     private val backgroundExecutor: Executor,
     private val callbackExecutor: Executor,
 ) {
     fun check(
-        includePreviews: Boolean,
         job: UpdateJob,
         installedBase: ReleaseVersion,
         installedTag: String,
-        onComplete: (Result<GitHubRelease?>) -> Unit,
+        onComplete: (Result<UpdateRelease?>) -> Unit,
     ) {
         backgroundExecutor.execute {
             val result =
                 runCatching {
                     job.check()
-                    UpdateSource
-                        .fetch(transport, includePreviews, job)
+                    UpdatePreferences
+                        .fetchForPrompt(preferences, job, selector)
                         ?.takeIf { UpdateNotificationPolicy.isNewer(it, installedBase, installedTag) }
                         .also { job.check() }
                 }

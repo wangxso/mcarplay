@@ -39,7 +39,7 @@ object ApkUpdateVerifier {
     fun verify(
         context: Context,
         downloaded: DownloadedUpdate,
-        release: GitHubRelease,
+        release: UpdateRelease,
         job: UpdateJob,
     ) {
         UpdateDownloader.verifyHash(downloaded.file, downloaded.sha256, job)
