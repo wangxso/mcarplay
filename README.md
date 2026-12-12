@@ -297,8 +297,8 @@ Dark theme: [Connect](docs/screenshots/ui-connect-dark.png), [Settings](docs/scr
 Open **检查更新** in the Settings tab while parked and disconnected. The default
 **Automatic** channel queries the [Gitee mirror](https://gitee.com/wangxs12/mcarplay/releases)
 and [GitHub Releases](https://github.com/wangxso/mcarplay/releases) together: Gitee has six
-seconds to answer, and a reachable GitHub is compared in the same short window; if Gitee is
-unavailable or has no usable release, GitHub gets the full fallback timeout. You can pin
+seconds to answer, and a reachable GitHub is compared for up to six more seconds; if Gitee is
+unavailable or has no usable release, GitHub gets up to 45 seconds. You can pin
 GitHub or Gitee in the update page. **Include previews**
 is enabled by default for this experimental project. **Update notifications** is also
 enabled by default: it checks at startup and, after a successful check, no more than once

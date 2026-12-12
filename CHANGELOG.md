@@ -5,17 +5,26 @@ Test releases are experimental and do not establish real-vehicle compatibility.
 
 ## [v0.1.9-test.2] - 2026-12-12
 
-> Test prerelease making the existing root-only USB wired CarPlay bench available in the standard flavor behind a default-off explicit opt-in. The remote debug bridge remains remote-only. This change adds no real-vehicle USB evidence or vehicle-support claim.
+> Test prerelease for the next integration train. It adds the default-off USB wired CarPlay experiment to the standard
+> flavor, the BMW iDrive 8 compatibility preset, the adaptive custom dashboard, default-on update notifications and a
+> Gitee update channel with mirrored release publishing. Test releases are experimental and do not establish broader
+> real-vehicle compatibility.
 
 ### English
-- **Default-off USB wired CarPlay experiment:** moved the existing wired UI, root gadget, usbmux/lockdown and NCM bench script into shared app sources. The standard home-screen entry remains hidden until the user enables the experiment in settings; both the Activity and connector reject launch while it is disabled. Turning the setting off stops an active wired session, and starting the bench still requires an explicit confirmation.
-- **Flavor boundary:** remote bridge, server and command-whitelist code and components remain remote-only. The normal wireless CarWith path, `CarPlayService`, Shizuku grants and package identity are unchanged.
-- **Validation:** standard JVM 2,838/2,838, filtered remote JVM 115/115 (26 bridge + 89 USB) and Python tools 104/104; `spotlessCheck`, `lintStandardDebug`, `assembleStandardDebug`, `lintStandardRelease` and `assembleStandardRelease` passed. Debug and release APK dex/manifest checks found no bridge classes or `READ_LOGS`/`DUMP` permissions; the wired Activity is present and non-exported.
+- **Default-off USB wired CarPlay experiment (standard):** moved the existing wired UI, root gadget, usbmux/lockdown and NCM bench script into shared app sources. The standard home-screen entry stays hidden until the user enables the experiment in settings; the Activity and connector both reject launch while it is disabled, and turning it off stops an active wired session. The remote debug bridge remains remote-only. No real-vehicle USB evidence is added.
+- **BMW iDrive 8 compatibility (manual preset):** adds the opt-in `BMW iDrive 8` vehicle preset. SDP slot promotion runs only for a manually selected target after an explicit per-connection confirmation and with Shizuku ready; the MGU-44 profile also claims the main screen once video is ready and reuses the Bluetooth-stage Wi-Fi configuration. Saved hotspot credentials are restored only for the selected bonded target and require a fresh Control invite. Other BMW generations, unknown receivers and Chery keep the existing path. The BMW 4 Series evidence comes from the original PR; this rebase adds no new real-vehicle validation.
+- **Adaptive custom dashboard:** the custom dashboard now chooses three-pane, dual-pane (map + music) or compact map-only layout from the screen geometry, with configurable pane order, refreshed dock/app grid and wallpapers, a clock/weather/driving/spectrum center card, and per-surface buffer isolation for map and app projection. The weather card uses an approximate location (about 1 km) for Open-Meteo; no account, device identifier or precise coordinates are sent.
+- **Update notifications:** enabled by default and can be turned off. The app checks the selected release channel at startup and at most once per 24 hours while the main screen is foregrounded and the connection is idle, then shows a dismissible version and release-notes dialog. Nothing is downloaded or installed automatically; manual checks remain available when notifications are off.
+- **Gitee update channel:** automatic mode queries Gitee and GitHub together (Gitee up to six seconds, GitHub compared for up to six more seconds, and up to 45 seconds when Gitee is unavailable). Gitee v5 public releases and attachments are parsed anonymously; downloads are restricted to Gitee hosts and verified by package, version, SHA-256 and signing certificate. The release workflow publishes the same signed APK, `SHA256SUMS.txt`, `signing-certificate.txt` and notes to the matching Gitee release through `GITEE_TOKEN`, idempotently and fail-closed.
+- **Validation:** standard JVM 3,048/3,048, filtered remote JVM 115/115 (26 bridge + 89 USB) and Python tools 121/121; `spotlessCheck`, `lintStandardDebug`, `assembleStandardDebug`, `lintStandardRelease` and `assembleStandardRelease` passed. The Gitee publisher has independent-review coverage for 200/null release lookup, missing ID re-read, mirror wait, redirect validation, digest checks and bounded retries.
 
 ### 简体中文
-- **默认关闭的 USB 有线 CarPlay 实验：** 将既有有线 UI、root gadget、usbmux/lockdown 和 NCM 台架脚本移入共享应用源码。用户在设置中启用前，standard 主界面的入口保持隐藏；关闭时 Activity 和连接器都会拒绝启动，关闭设置会停止正在运行的有线会话。开始台架操作仍需用户单独确认。
-- **Flavor 边界：** remote 调试桥、服务器、命令白名单代码及组件仍只属于 remote。无线 CarWith 正常路径、`CarPlayService`、Shizuku 授权和包名均未改变。
-- **验证：** standard JVM 2,838/2,838，过滤后的 remote JVM 115/115（26 bridge + 89 USB），Python 工具 104/104；`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug`、`lintStandardRelease`、`assembleStandardRelease` 均通过。Debug/release APK dex 与 manifest 检查未发现 bridge 类或 `READ_LOGS`/`DUMP` 权限；有线 Activity 已打包且不可导出。
+- **默认关闭的 USB 有线 CarPlay 实验（standard）：** 将既有有线 UI、root gadget、usbmux/lockdown 和 NCM 台架脚本移入共享应用源码。用户在设置中启用前，standard 主界面入口保持隐藏；关闭时 Activity 和连接器都会拒绝启动，关闭设置会停止正在运行的有线会话。remote 调试桥仍只属于 remote。本次不新增实车 USB 证据。
+- **BMW iDrive 8 兼容（手动预设）：** 新增可选的「宝马 iDrive 8」车型预设。只有在用户手动选择目标车机、逐次确认且 Shizuku 就绪时才调整 SDP 槽位；MGU-44 画像还会在视频就绪后声明主屏，并复用蓝牙阶段的热点配置。保存的热点凭据只对选定且已配对的目标恢复，并要求本轮新鲜的 Control 邀请。其他 BMW 代际、未知接收端和奇瑞保持原路径。宝马 4 系证据来自原 PR，本次 rebase 不新增实车验收。
+- **自适应自绘车机 UI：** 自绘仪表盘根据屏幕几何自动选择三栏、双栏（地图＋音乐）或紧凑单栏，支持三栏顺序配置、更新后的 Dock/应用页/壁纸、时钟/天气/驾驶/频谱中间卡片，以及地图与应用画面的独立缓冲隔离。天气卡片使用约 1 公里精度的大致位置请求 Open-Meteo，不发送账号、设备标识或精确坐标。
+- **更新提示：** 默认开启，可手动关闭。应用在启动时及主界面前台、连接空闲时最多每 24 小时检查一次所选发行频道，发现新版本后显示可关闭的版本与说明弹窗；不自动下载或安装。关闭提示后仍可手动检查。
+- **Gitee 更新渠道：** 自动模式同时查询 Gitee 和 GitHub（Gitee 最多六秒，GitHub 再用最多六秒比较；Gitee 不可用时 GitHub 最多 45 秒）。匿名读取 Gitee v5 公开发行与附件，下载限制在 Gitee 域名并校验包名、版本、SHA-256 与签名证书。发布工作流通过 `GITEE_TOKEN` 把同一份签名 APK、`SHA256SUMS.txt`、`signing-certificate.txt` 和说明幂等、fail-closed 地发布到同标签 Gitee Release。
+- **验证：** standard JVM 3,048/3,048，过滤后的 remote JVM 115/115（26 bridge + 89 USB），Python 工具 121/121；`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug`、`lintStandardRelease`、`assembleStandardRelease` 均通过。Gitee 发布器已由独立复审覆盖 200/null 查找、缺 ID 再读、镜像等待、redirect 校验、digest 校验和有界重试。
 
 完整变更： [v0.1.9-test.1...v0.1.9-test.2](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.1...v0.1.9-test.2)
 
