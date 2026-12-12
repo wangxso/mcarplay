@@ -1291,6 +1291,11 @@ class AudioChannelStarterTest {
 
                             override fun injectNavigationKey(keyCode: Int) = Unit
 
+                            override fun onModesReplied(reason: String) {
+                                events += "enqueue"
+                                if (tasks.isEmpty()) assertTrue(modes.audioClaimAwaitingReturn)
+                            }
+
                             override fun enqueueModesAssert(
                                 reason: String,
                                 requestKeyFrame: Boolean,
@@ -1323,8 +1328,8 @@ class AudioChannelStarterTest {
                 )
             if (firstCommand == "requestUI") modes.onChangeModes(resources(ModeArbiter.TRANSFER_UNTAKE, 100))
             val returning = mapOf("type" to "changeModes", "params" to resources(ModeArbiter.TRANSFER_UNTAKE, 100))
-            router.onCommand(if (firstCommand == "changeModes") returning else mapOf("type" to "requestUI"))
-            router.onCommand(if (firstCommand == "changeModes") mapOf("type" to "requestUI") else returning)
+            router.onCommand(if (firstCommand == "changeModes") returning else mapOf("type" to "requestUI"))?.afterSend?.invoke()
+            router.onCommand(if (firstCommand == "changeModes") mapOf("type" to "requestUI") else returning)?.afterSend?.invoke()
             assertEquals(1, tasks.size)
             assertEquals("enqueue", events.first())
             assertTrue(events[1].startsWith("log:AUDIO:"))

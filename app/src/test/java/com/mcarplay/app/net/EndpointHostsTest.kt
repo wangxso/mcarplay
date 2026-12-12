@@ -61,6 +61,23 @@ class EndpointHostsTest {
     }
 
     @Test
+    fun dhcpServerSuppliesBmwEndpointWithoutGateway() {
+        assertEquals(
+            listOf("172.16.222.97"),
+            EndpointHosts.gatewayCandidates(listOf("0.0.0.0", "::"), "172.16.222.97"),
+        )
+        assertTrue(EndpointHosts.gatewayCandidates(emptyList(), "0.0.0.0").isEmpty())
+    }
+
+    @Test
+    fun validGatewayTakesPrecedenceOverDhcpServer() {
+        assertEquals(
+            listOf("10.174.189.1"),
+            EndpointHosts.gatewayCandidates(listOf("10.174.189.1"), "10.174.189.2"),
+        )
+    }
+
+    @Test
     fun unspecifiedDetection() {
         assertTrue(EndpointHosts.isUnspecified("0.0.0.0"))
         assertTrue(EndpointHosts.isUnspecified("::"))

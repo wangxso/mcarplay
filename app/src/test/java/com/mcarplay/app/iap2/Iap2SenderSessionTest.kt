@@ -499,7 +499,7 @@ class Iap2SenderSessionTest {
             Iap2SenderSession(
                 phoneChannel,
                 log = { line -> println("PHONE $line") },
-                bluetoothMac = "34:86:DA:86:BB:96",
+                bluetoothMac = "02:00:00:00:00:02",
                 deviceName = "test-device",
             ).run(timeoutMillis = 10_000L)
 
@@ -507,6 +507,10 @@ class Iap2SenderSessionTest {
         // AP 信息来自 0x4301 的无线组
         assertEquals("MockAP", endpoint.ssid)
         assertEquals(49152, endpoint.airPlayPort)
+        val uuid = checkNotNull(accessory.deviceUuidFrame)
+        val identity = Iap2Csm.parseParams(uuid.body).single()
+        assertEquals(0, identity.id)
+        assertEquals("00865256-196D-32D9-A63E-AD08C67CE04E\u0000", identity.value.decodeToString())
 
         phoneChannel.close()
         accessoryChannel.close()
@@ -1645,12 +1649,15 @@ class Iap2SenderSessionTest {
         }
 
         /** 设备状态问候五连（0x4E0D/0x4E0A/0x4E09/0x4E0B/0x4E0C）。 */
+        var deviceUuidFrame: Iap2Csm.Frame? = null
+            private set
+
         private fun expectDeviceStateGreetings() {
             expect(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE)
             expect(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE)
             expect(Iap2MessageIds.DEVICE_INFORMATION_UPDATE)
             expect(Iap2MessageIds.DEVICE_TIME_UPDATE)
-            expect(Iap2MessageIds.DEVICE_UUID_UPDATE)
+            deviceUuidFrame = expectFrame(Iap2MessageIds.DEVICE_UUID_UPDATE)
         }
 
         /** 0x1D01 的 name（奥迪/宝马/CT5 形态用真实车机名，MFi 记忆与画像键才一致）。 */

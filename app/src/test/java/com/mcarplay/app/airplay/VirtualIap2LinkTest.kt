@@ -4,6 +4,7 @@ import com.mcarplay.app.iap2.DistanceUnits
 import com.mcarplay.app.iap2.FileTransferSender
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
+import com.mcarplay.app.iap2.Iap2LinkPacket
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.LaneGuidance
@@ -22,9 +23,11 @@ import com.mcarplay.app.iap2.RouteGuidance
 import com.mcarplay.app.iap2.RouteGuidanceCodec
 import com.mcarplay.app.iap2.RouteGuidanceStateCode
 import com.mcarplay.app.iap2.asU16
+import com.mcarplay.app.util.DeviceIdentity
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -74,9 +77,38 @@ private fun resetLinkFrame(): ByteArray {
 }
 
 class VirtualIap2LinkTest {
+    @Test
+    fun controlFrameSplitterRejectsTruncatedHeadersAndLengthsBeforeSending() {
+        val valid =
+            Iap2LinkPacket.encode(
+                Iap2LinkPacket.LinkPacket(
+                    control = Iap2LinkPacket.CTRL_ACK,
+                    seq = 1,
+                    ack = 2,
+                    sessionId = 0,
+                    payload = byteArrayOf(0x01),
+                ),
+            )
+        assertEquals(listOf(valid.toList()), VirtualIap2Link.splitControlFrames(valid)?.map { it.toList() })
+
+        val headerOnly = ByteArray(Iap2LinkPacket.HEADER_BYTES)
+        headerOnly[0] = 0xFF.toByte()
+        headerOnly[1] = 0x5A
+        headerOnly[3] = Iap2LinkPacket.HEADER_BYTES.toByte()
+        headerOnly[4] = Iap2LinkPacket.CTRL_ACK.toByte()
+        headerOnly[8] = Iap2LinkPacket.checksum(headerOnly, 0, 8).toByte()
+        assertEquals(listOf(headerOnly.toList()), VirtualIap2Link.splitControlFrames(headerOnly)?.map { it.toList() })
+
+        val errors = mutableListOf<String>()
+        assertNull(VirtualIap2Link.splitControlFrames(valid.copyOf(valid.size - 1), errors::add))
+        assertNull(VirtualIap2Link.splitControlFrames(byteArrayOf(0xFF.toByte(), 0x5A), errors::add))
+        assertEquals(2, errors.size)
+    }
+
     private class Harness(
         notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
     ) {
+        var deviceUuid: String? = null
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
         val eventSent = ArrayList<ByteArray>()
@@ -97,6 +129,7 @@ class VirtualIap2LinkTest {
                 alive = { false },
                 nowMillis = { clock },
                 notificationIdempotence = notificationIdempotence,
+                deviceUuid = { deviceUuid },
             )
         var clock = 0L
         var now = 1L
@@ -130,7 +163,11 @@ class VirtualIap2LinkTest {
         fun exchangeUntilNormal(rounds: Int = 8) {
             repeat(rounds) {
                 exchange()
-                if (car.state == Iap2LinkEngine.State.NORMAL) return
+                if (car.state == Iap2LinkEngine.State.NORMAL) {
+                    carToLink()
+                    linkToCar()
+                    return
+                }
             }
         }
 
@@ -319,6 +356,7 @@ class VirtualIap2LinkTest {
 
         // 0xAA06（auth serial）→ 再发 0xAA00
         assertEquals(listOf(0xAA00), h.carSends(0xAA06, Iap2Csm.string(0, "serial")))
+        assertEquals(6, checkNotNull(h.lastRawFrameOf(0xAA00)).size)
 
         // 0xAA01（证书）→ 0xAA02 挑战 20B（MIB3 真机长度；DiPlay 形态为 32B）
         val challengeFrames = h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
@@ -331,11 +369,16 @@ class VirtualIap2LinkTest {
         assertEquals(20, challengeBody.value.size)
         assertEquals(0, authenticated)
 
+        h.deviceUuid = DeviceIdentity.iap2DeviceUuid("02:00:00:00:00:02")
         // 0xAA03（签名应答）→ 0xAA05 + 突发（0x4E0C/0x5702/0xA100/0x4E0A/0x4E0B/0x4E09/0xFFFA/0xFFF0）
         assertEquals(
             listOf(0xAA05, 0x4E0C, 0x5702, 0xA100, 0x4E0A, 0x4E0B, 0x4E09, 0xFFFA, 0xFFF0),
             h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96))),
         )
+        val uuid = checkNotNull(h.lastRawFrameOf(0x4E0C))
+        val identity = Iap2Csm.parseParams(uuid.copyOfRange(6, uuid.size)).single()
+        assertEquals(0, identity.id)
+        assertEquals("00865256-196D-32D9-A63E-AD08C67CE04E\u0000", identity.value.decodeToString())
         // 0x5702 是空体。
         assertEquals(6, h.lastRawFrameOf(0x5702)!!.size)
         assertEquals(1, authenticated)
@@ -345,6 +388,23 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(0x4158), h.carSends(0x4157))
         assertEquals(listOf(0x4155), h.carSends(0x4154))
         assertEquals(listOf(0x4171), h.carSends(0x4170))
+    }
+
+    @Test
+    fun serialCapabilityRequestsSerialThenCertificate() {
+        for (declaresSerial in listOf(false, true)) {
+            val h = Harness()
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            val sends = if (declaresSerial) byteArrayOf(0xAA.toByte(), 0x06) else ByteArray(0)
+            assertEquals(listOf(0x1D02, 0xAA00), h.carSends(0x1D01, Iap2Csm.param(6, sends)))
+            assertEquals(if (declaresSerial) 10 else 6, checkNotNull(h.lastRawFrameOf(0xAA00)).size)
+            if (declaresSerial) {
+                assertEquals(listOf(0xAA00), h.carSends(0xAA06, Iap2Csm.string(0, "serial")))
+                assertEquals(6, checkNotNull(h.lastRawFrameOf(0xAA00)).size)
+            }
+        }
     }
 
     @Test
@@ -469,7 +529,7 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(20), h.challengeLengths())
         // 20B 静默：推进时钟越过 6s 窗口，喂一个 marker 触发节拍检查（drainLocked）
         h.clock += 7_000
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.link.onCarBytes(ByteArray(0))
         assertEquals(listOf(20, 32), h.challengeLengths())
         // 32B 得到应答 → 0xAA05 + 突发照常
         val after = h.controlFrames().size
@@ -554,10 +614,10 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(32), h.challengeLengths())
         // 20B 档的 6 s 窗口早已过去也不换档
         h.clock += 7_000
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.link.onCarBytes(ByteArray(0))
         assertEquals(listOf(32), h.challengeLengths())
         h.clock += VirtualIap2Link.PINNED_MFI_WINDOW_MS
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.link.onCarBytes(ByteArray(0))
         assertEquals(listOf(32), h.challengeLengths())
         assertTrue(h.controlFrames().any { it.second == 0xAA05 })
     }
@@ -593,7 +653,7 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(20), h.challengeLengths())
 
         h.clock += 7_000
-        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        h.link.onCarBytes(ByteArray(0))
         assertEquals(listOf(20, 32), h.challengeLengths())
 
         h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))

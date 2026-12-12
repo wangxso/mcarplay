@@ -34,6 +34,8 @@ internal interface AttemptMediaStartupPort {
 
     fun onRecordUnconfirmed()
 
+    fun onRecordConfirmed(client: AirPlayClient) {}
+
     fun failMediaStartup(
         client: AirPlayClient,
         code: DiagnosticCode,
@@ -94,6 +96,8 @@ internal interface AttemptMediaStartupPort {
         sessionVideoSender: VideoSender,
         carLife: CarLifeSession,
     )
+
+    fun onVideoReady(client: AirPlayClient) {}
 
     fun startCarLife(carLife: CarLifeSession): Boolean
 
@@ -166,6 +170,7 @@ internal class AttemptMediaStartup {
             port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
             return false
         }
+        port.onRecordConfirmed(client)
 
         // 像 iPhone 一样请车机关蓝牙（真 iPhone 会话开始约 0.1 s 即发，早于屏幕流）
         if (client.receiverCompatibility().releaseBluetoothAfterSetup) client.releaseReceiverBluetooth()
@@ -199,7 +204,6 @@ internal class AttemptMediaStartup {
             port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
             return false
         }
-
         val host = client.activeHost ?: EndpointHosts.candidates(client.currentEndpoint.ipAddresses).firstOrNull()
         if (host != null && setup.keepAlivePort != null) {
             client.startKeepAlive(host, setup.keepAlivePort!!)
@@ -209,7 +213,6 @@ internal class AttemptMediaStartup {
             port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
             return false
         }
-
         var carLife: CarLifeSession? = null
         val experimentalPanelWidth = setup.experimentalPanelGeometry?.first
         val experimentalPanelHeight = setup.experimentalPanelGeometry?.second
@@ -319,6 +322,7 @@ internal class AttemptMediaStartup {
             if (!port.startDashboardVideo(attempt, client, sessionVideoSender, videoW, videoH)) {
                 return false
             }
+            port.onVideoReady(client)
             installScreenRecovery()
             suspendScreenRelinquishedDuringStartup()
         } else {
@@ -353,6 +357,7 @@ internal class AttemptMediaStartup {
             if (videoStarted) {
                 installScreenRecovery()
                 port.onCarWithVideoStarted(sessionVideoSender, createdCarLife)
+                port.onVideoReady(client)
                 suspendScreenRelinquishedDuringStartup()
             }
             val carLifeStarted = videoStarted && port.startCarLife(createdCarLife)

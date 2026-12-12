@@ -83,6 +83,7 @@ import com.mcarplay.app.diagnostics.StreamEnvironment
 import com.mcarplay.app.i18n.AppLanguage
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.iap2.SavedWifiCredentialStore
 import com.mcarplay.app.iap2.WifiCredentialCache
 import com.mcarplay.app.iap2.WifiCredentialLookup
 import com.mcarplay.app.iap2.WifiCredentialSource
@@ -117,6 +118,7 @@ import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ScreenLockMonitor
 import com.mcarplay.app.service.ScreenPowerController
 import com.mcarplay.app.service.StreamingWifiLock
+import com.mcarplay.app.session.ActiveSessionMarkerStore
 import com.mcarplay.app.session.Attempt
 import com.mcarplay.app.session.AttemptClientPort
 import com.mcarplay.app.session.AttemptEventCarLife
@@ -142,7 +144,10 @@ import com.mcarplay.app.session.CarLifeStreamPorts
 import com.mcarplay.app.session.ConnectionSession
 import com.mcarplay.app.session.CurrentClientSlot
 import com.mcarplay.app.session.DashboardScreenRecovery
+import com.mcarplay.app.session.DirtySessionRecovery
 import com.mcarplay.app.session.EventCommandRouter
+import com.mcarplay.app.session.GracefulTeardownCoordinator
+import com.mcarplay.app.session.GracefulTeardownTarget
 import com.mcarplay.app.session.LegacySessionUiPort
 import com.mcarplay.app.session.MediaNavigationBridge
 import com.mcarplay.app.session.PairingPreferences
@@ -404,6 +409,7 @@ object SessionController {
     fun ensure(context: Context) {
         val app = context.applicationContext
         appContext = app
+        recoverDirtyExitIfNeeded(app)
         ReceiverDetectionRuntime.initialize(app)
         VehiclePresetRuntime.load(app)
         CompatibilityPrefs.loadRuntime(app)
@@ -709,6 +715,7 @@ object SessionController {
 
     /** 仅进程内保存的车机凭据；键为目标实例 + SSID，避免同名热点串用密码。 */
     private val wifiCredentialCache = WifiCredentialCache()
+    private val wifiRecoveries = java.util.concurrent.ConcurrentHashMap<ReceiverObservation, WifiRecovery>()
 
     /** 当前连接是否已识别为艾瑞泽 8 指纹；只影响该车型专属提示。 */
     @Volatile
@@ -1103,6 +1110,143 @@ object SessionController {
             usbMediaBenchConnected = usbMediaEndpoint != null,
             bluetoothHandoffStarted = currentClient?.setupHandoffStarted == true,
         )
+    }
+
+    private val activeSessionMarkerLock = Any()
+    private val activeSessionMarkerRef =
+        java.util.concurrent.atomic
+            .AtomicReference<ActiveSessionMarkerStore?>(null)
+    private val dirtySessionRecoveryRef =
+        java.util.concurrent.atomic
+            .AtomicReference<DirtySessionRecovery?>(null)
+    private var markerClient: java.lang.ref.WeakReference<AirPlayClient>? = null
+
+    private fun markerStore(context: Context? = appContext): ActiveSessionMarkerStore? {
+        activeSessionMarkerRef.get()?.let { return it }
+        val app = context?.applicationContext ?: context ?: return null
+        val store = ActiveSessionMarkerStore.forContext(app)
+        if (app === appContext) {
+            synchronized(activeSessionMarkerLock) {
+                return activeSessionMarkerRef.get() ?: store.also { activeSessionMarkerRef.set(it) }
+            }
+        }
+        return store
+    }
+
+    private fun dirtyRecovery(context: Context): DirtySessionRecovery {
+        dirtySessionRecoveryRef.get()?.let { return it }
+        val app = context.applicationContext ?: context
+        val store = markerStore(app)!!
+        return synchronized(activeSessionMarkerLock) {
+            dirtySessionRecoveryRef.get()
+                ?: DirtySessionRecovery
+                    .create(
+                        context = app,
+                        markerStore = store,
+                        isSessionBusy = { isSessionRunning() || sessionStarting.get() || currentClient != null },
+                        log = ::appendLog,
+                    ).also { dirtySessionRecoveryRef.set(it) }
+        }
+    }
+
+    /** 进程启动时一次性检查上次是否异常退出；若存在脏标记则记录脱敏日志并在后台尽力 TEARDOWN。 */
+    fun recoverDirtyExitIfNeeded(context: Context) {
+        val app = context.applicationContext ?: context
+        if (appContext == null) appContext = app
+        val recovery = dirtyRecovery(app)
+        Bg.run("dirty-session-recovery-inspect") { recovery.inspectAndRecoverOnce() }
+    }
+
+    private fun markActiveAirPlaySession(
+        context: Context,
+        peerAddress: String?,
+        client: AirPlayClient,
+    ) {
+        val info = client.activeSessionInfo()
+        val store = markerStore(context) ?: return
+        synchronized(activeSessionMarkerLock) {
+            store.markActive(
+                peerBtAddress = peerAddress ?: activePeerAddress,
+                receiverHost = info.host,
+                receiverPort = info.port,
+                pairingId = info.pairingId,
+                receiverPairingId = info.receiverPairingId,
+                receiverPublicKeyBase64 =
+                    info.receiverPublicKey?.let {
+                        java.util.Base64
+                            .getEncoder()
+                            .encodeToString(it)
+                    },
+                controlEncrypted = info.controlEncrypted,
+                hkpHeader = info.hkpHeader,
+                sessionUri = info.sessionUri,
+            )
+            markerClient = java.lang.ref.WeakReference(client)
+        }
+    }
+
+    private fun clearActiveSessionMarker(client: AirPlayClient) {
+        synchronized(activeSessionMarkerLock) {
+            if (markerClient?.get() !== client) return
+            markerStore()?.clear()
+            markerClient = null
+        }
+    }
+
+    private val gracefulTeardownCoordinator =
+        GracefulTeardownCoordinator(
+            isDisconnecting = ::isDisconnecting,
+            currentTarget = {
+                currentClient?.let { client ->
+                    object : GracefulTeardownTarget {
+                        override val identity: Any
+                            get() = client
+
+                        override val isSessionActive: Boolean
+                            get() = client.sessionActive
+
+                        override fun quiesceOutput() {
+                            videoSender?.quiesceForOrderlyStop()
+                        }
+
+                        override fun stopOrderly(
+                            stepPauseMs: Long,
+                            requestTimeoutMs: Int,
+                        ): Boolean = client.stopLikeIphone(stepPauseMs, requestTimeoutMs)
+
+                        override fun clearMarker() = clearActiveSessionMarker(client)
+
+                        override fun closeQuietly() {
+                            client.close()
+                        }
+                    }
+                }
+            },
+            onBeforeStop = {
+                connectCancelled = true
+                sessionCancelSignal.cancel()
+            },
+        )
+
+    /** 当前是否仍有活跃且控制通道未关闭的 AirPlay 会话（无锁读取，供崩溃/销毁钩子快速判定）。 */
+    fun hasActiveAirPlaySession(): Boolean = currentClient?.sessionActive == true
+
+    /**
+     * 有界同步优雅断开（默认 750ms 上限，覆盖三个 150ms 网络步骤和两个 80ms 间隔；幂等且不获取控制器锁）：
+     * 供 ShutdownHook 与 `CarPlayService.onDestroy` 调用。
+     */
+    fun boundedGracefulTeardown(timeoutMs: Long = GracefulTeardownCoordinator.DEFAULT_TIMEOUT_MS): Boolean =
+        gracefulTeardownCoordinator.teardown(timeoutMs)
+
+    /** 供 `CarPlayService.ACTION_GRACEFUL_STOP` 等待在途断开完成（有界阻塞，避免阻塞过久）。 */
+    internal fun awaitDisconnect(timeoutMs: Long): Boolean {
+        val pending = disconnectCompletion ?: return true
+        return try {
+            pending.await(timeoutMs.coerceAtLeast(1L), java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
     }
 
     internal fun isFormalCarLifeActive(): Boolean = streamPipeline.isFormalActive()
@@ -1655,15 +1799,31 @@ object SessionController {
         ) {
             return null
         }
-        return ctrlInviteEvidence?.evidence?.verifiedNetwork(
-            nowMillis = SystemClock.uptimeMillis(),
-            freshnessMillis = CTRL_INVITE_FRESH_MS,
-            currentTarget = selected ?: observation?.binding,
-            currentNetwork = connector.currentWifiNetwork(),
-            currentObservation = observation,
-            requireObservation = selected == null,
-            networkForAddress = connector::wifiNetworkWithLocalAddress,
-        )
+        val invite = ctrlInviteEvidence?.evidence ?: return null
+        val now = SystemClock.uptimeMillis()
+        val currentNetwork = connector.currentWifiNetwork()
+        val recovery = observation?.let(wifiRecoveries::get)
+        return if (recovery != null) {
+            recovery.invitedNetwork(
+                invite = invite,
+                nowMillis = now,
+                freshnessMillis = CTRL_INVITE_FRESH_MS,
+                currentTarget = selected,
+                currentSsid = boundCarSsid ?: connector.currentWifiSsid(),
+                currentNetwork = currentNetwork,
+                networkForAddress = connector::wifiNetworkWithLocalAddress,
+            )
+        } else {
+            invite.verifiedNetwork(
+                nowMillis = now,
+                freshnessMillis = CTRL_INVITE_FRESH_MS,
+                currentTarget = selected ?: observation?.binding,
+                currentNetwork = currentNetwork,
+                currentObservation = observation,
+                requireObservation = selected == null,
+                networkForAddress = connector::wifiNetworkWithLocalAddress,
+            )
+        }
     }
 
     private fun hasRecentUnverifiedInvite(): Boolean {
@@ -1677,11 +1837,46 @@ object SessionController {
     ) {
         if (started) {
             activeReceiverObservations.begin(observation)
-            if (ReceiverDetectionRuntime.isCurrent(observation)) beginPreEndpointRetryAttempt()
+            if (ReceiverDetectionRuntime.isCurrent(observation)) {
+                beginPreEndpointRetryAttempt()
+                if (observation != null) restoreSavedWifiForObservation(observation)
+            }
         } else {
             activeReceiverObservations.end(observation)
+            observation?.let(wifiRecoveries::remove)
         }
     }
+
+    /** Only restore credentials for the selected, still-bonded target after an active Bluetooth link begins. */
+    private fun restoreSavedWifiForObservation(observation: ReceiverObservation) {
+        val context = appContext ?: return
+        val target = TargetDevicePrefs.get(context) ?: return
+        if (ReceiverDetectionRuntime.binding(target.address) != observation.binding || !isTargetBonded(context, target)) return
+        val saved = SavedWifiCredentialStore.load(context, observation.binding) ?: return
+        val recovery =
+            WifiRecovery.begin(
+                target = observation.binding,
+                ssid = saved.ssid,
+                pairedVehicle = true,
+                bluetoothConnected = true,
+                nowMillis = SystemClock.uptimeMillis(),
+            ) ?: return
+        val wifi = saved.copy(observation = observation)
+        if (!wifiCredentialCache.remember(observation.binding, wifi)) return
+        wifiRecoveries[observation] = recovery
+        carWifiState.remember(wifi.ssid, wifi.passphrase)
+        appendLog("WIFI: 已恢复所选车机的本地热点凭据——等待当前蓝牙链路和新鲜车机邀请核验")
+        startWifiCredentialJoin(wifi, sourceLabel = "已保存车机热点", accessoryCredential = false)
+    }
+
+    private fun isTargetBonded(
+        context: Context,
+        target: TargetDevicePrefs.Target,
+    ): Boolean =
+        runCatching {
+            val manager = context.getSystemService(android.bluetooth.BluetoothManager::class.java) ?: return false
+            manager.adapter?.bondedDevices?.any { TargetDevicePrefs.matches(target, it.address) } == true
+        }.getOrDefault(false)
 
     private fun currentTargetBinding(): String? =
         appContext?.let { context ->
@@ -1701,6 +1896,7 @@ object SessionController {
         if (!wifiCredentialCache.remember(targetBinding, wifi)) {
             appendLog("WIFI: 完整凭据未进入缓存（目标实例或 SSID 不可用）——仅本轮内存使用")
         }
+        appContext?.let { SavedWifiCredentialStore.save(it, targetBinding, wifi) }
     }
 
     /** 0x4301 端点（含晚到）也要在进入配对前刷新目标+SSID 缓存。返回是否真的刷新了可用凭据。 */
@@ -1711,12 +1907,12 @@ object SessionController {
         val wifi = endpoint.accessoryWifiOrNull()
         carWifiState.remember(endpoint.ssid, wifi?.passphrase)
         if (wifi == null) return true
-        if (!wifiCredentialCache.rememberEndpoint(
-                wifiCacheBinding(endpoint.observation),
-                endpoint,
-            )
-        ) {
+        val binding = wifiCacheBinding(endpoint.observation)
+        val remembered = wifiCredentialCache.rememberEndpoint(binding, endpoint)
+        if (!remembered) {
             appendLog("WIFI: 0x4301 完整凭据未进入缓存（目标实例或 SSID 不可用）——仅本轮内存使用")
+        } else {
+            appContext?.let { SavedWifiCredentialStore.save(it, binding, wifi) }
         }
         return true
     }
@@ -1810,7 +2006,13 @@ object SessionController {
         synchronized(this) {
             if (bluetoothServer != null) return
             wifiConnector =
-                WifiCarPlayConnector(context) { line -> appendLog(line) }.also { connector ->
+                WifiCarPlayConnector(
+                    context,
+                    // Auto-connect preference gates whether automatic sessions start; it must not weaken
+                    // the Wi-Fi recovery windows used by manual connections.
+                    automaticRetries = { true },
+                    log = ::appendLog,
+                ).also { connector ->
                     // 应用专属网络被系统断开（车机熄火/离开范围）：明确告知用户，
                     // 而不是让英雄卡在「已连接」与失败之间静默摇摆
                     connector.onNetworkLost = { ssid ->
@@ -2133,6 +2335,8 @@ object SessionController {
         automaticPeerAddress: String? = null,
         /** 延迟重试最终被取消/超时时通知调用方释放空闲服务；真正启动时不会调用。 */
         onDeferredStartAbandoned: (() -> Unit)? = null,
+        /** 本次手动启动确认调整 SDP 的目标地址。 */
+        confirmedSdpAddress: String? = null,
     ): Boolean {
         if (automatic) {
             if (!AutoConnectPrefs.enabled(context)) {
@@ -2186,6 +2390,7 @@ object SessionController {
                 appendLog("AUTO: 用户手动连接——取消待执行的自动启动")
             }
         }
+        dirtyRecovery(context).cancel()
         val legacyPhaseBeforeStart = legacySessionPhase()
         val shadowIdentityBeforeStart = sessionShadowIdentity()
         val waitingForTeardown =
@@ -2197,6 +2402,7 @@ object SessionController {
                             automatic = automatic,
                             automaticPeerAddress = automaticPeerAddress,
                             onDeferredStartAbandoned = onDeferredStartAbandoned,
+                            confirmedSdpAddress = confirmedSdpAddress,
                         )
                     if (automatic && !started) onDeferredStartAbandoned?.invoke()
                 },
@@ -2289,6 +2495,7 @@ object SessionController {
             // 会拿同一把锁并在锁内校验 epoch，因此不能抢走刚为新轮次准备的候选。
             if (!alreadyRunning) {
                 ReceiverDetectionRuntime.connectionStarted(diagnosticAttempt)
+                wifiRecoveries.clear()
                 attemptRegistry.supersedeAll()
                 genericReceiverIdentityWarningPeer = null
             }
@@ -2365,6 +2572,10 @@ object SessionController {
         // 真车路径：手机主动连车机（SDP …caff 配件服务）
         // 测试台路径：监听手机侧 iPhone UUID，等 DiPlay/xcertplay 回连
         val listenerGeneration = bluetoothServer?.listenerGeneration()
+        val sdpAddress =
+            confirmedSdpAddress?.takeIf {
+                !automatic && !alreadyRunning && ReceiverCompatibility.resolve(ReceiverProfile.Signals()).adjustSdpSlots
+            }
         Bg.run("bt-start") {
             fun cancelled(): Boolean =
                 BluetoothListenerStartPolicy.shouldAbort(
@@ -2373,7 +2584,10 @@ object SessionController {
                 )
 
             if (cancelled()) return@run
-            val listenerStart = bluetoothServer?.start(listenerGeneration)
+            val listenerStart =
+                bluetoothServer?.start(listenerGeneration, sdpAddress) {
+                    connectCancelled || sessionCancelSignal.isCancelled
+                }
             if (cancelled()) {
                 bluetoothServer?.stop()
                 return@run
@@ -3005,7 +3219,14 @@ object SessionController {
      * 主动发 `GET /ctrl-int/1/connect` 邀请，邀请被接受才发 0x4301。
      * 因此这里必须：绑车机 WiFi → 广播 ctrl；晚于 0x4300 则双方互等死锁（Audi 实测）。
      */
-    fun onWifiCredentials(wifi: Iap2SenderSession.WifiConfiguration) {
+    fun onWifiCredentials(wifi: Iap2SenderSession.WifiConfiguration) =
+        startWifiCredentialJoin(wifi, sourceLabel = "0x5703", accessoryCredential = true)
+
+    private fun startWifiCredentialJoin(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        sourceLabel: String,
+        accessoryCredential: Boolean,
+    ) {
         val advertiser = ctrlAdvertiser ?: return
         // 与旧会话的广播注销串行；注册 mDNS 时保持主控锁可用，允许用户随时重置。
         val pending =
@@ -3016,11 +3237,11 @@ object SessionController {
                 // 流程会 release+重绑进程网络（扰动正在推流的 socket）、force 重注册 ctrl
                 // mDNS（DiPlay 视为手机重新上线、再拉一轮 RFCOMM）。只刷新密码缓存。
                 if (videoSender?.isRunning == true) {
-                    if (wifi.ssid.isNotBlank()) {
+                    if (wifi.ssid.isNotBlank() && accessoryCredential) {
                         carWifiState.remember(wifi.ssid, wifi.passphrase)
                         rememberAccessoryWifi(wifi, wifiCacheBinding(wifi.observation))
                     }
-                    appendLog("0x5703 冗余凭据（会话推流中）——保持现有 WiFi 绑定与 ctrl 广播不变")
+                    appendLog("$sourceLabel 冗余凭据（会话推流中）——保持现有 WiFi 绑定与 ctrl 广播不变")
                     return
                 }
                 val observation = wifi.observation
@@ -3034,11 +3255,15 @@ object SessionController {
                 ui.ssidChanged { wifi.ssid }
                 if (wifi.ssid.isNotBlank()) {
                     carWifiState.remember(wifi.ssid, wifi.passphrase)
-                    rememberAccessoryWifi(wifi, wifiCacheBinding(wifi.observation))
+                    if (accessoryCredential) rememberAccessoryWifi(wifi, wifiCacheBinding(wifi.observation))
                 }
-                ConnectionDiagnostics.milestoneCurrent(ConnectionMilestone.WIFI_CREDENTIALS, "source=0x5703")
-                ui.phase(t(R.string.sc_got_credentials))
-                appendLog(">>> 拿到车机热点凭据（0x5703）——立即绑定 WiFi + 广播 _carplay-ctrl")
+                if (accessoryCredential) {
+                    ConnectionDiagnostics.milestoneCurrent(ConnectionMilestone.WIFI_CREDENTIALS, "source=0x5703")
+                    ui.phase(t(R.string.sc_got_credentials))
+                    appendLog(">>> 拿到车机热点凭据（0x5703）——立即绑定 WiFi + 广播 _carplay-ctrl")
+                } else {
+                    appendLog(">>> 使用 $sourceLabel——立即绑定 WiFi + 广播 _carplay-ctrl")
+                }
                 // ctrl 广播已在 startConnection 时发布（catplay：连接前保持发布能力在线）。
                 // 这里登记 SSID 并让注册对齐一次（手机若已手动连在车机热点上、Shizuku 不可用
                 // 时这是唯一一次重注册机会）；加入热点后 bindCarWifiAndRegister 还会 force
@@ -3076,7 +3301,7 @@ object SessionController {
                 )
             onCarPlayEndpoint(
                 endpoint,
-                "0x5703 晚到",
+                "$sourceLabel 恢复端点",
                 claimLease = pending.claimLease,
                 shadowRound = pending.shadowRound,
                 credentialsRefreshed = endpointWifiRefreshApplicable(wifi.ssid),
@@ -3482,10 +3707,14 @@ object SessionController {
     ) : RetiringClient {
         override val sessionActive: Boolean get() = client.sessionActive
 
-        override fun stopLikeIphone(): Boolean = client.stopLikeIphone()
+        override fun stopLikeIphone(): Boolean {
+            val confirmed = client.stopLikeIphone()
+            if (confirmed) clearActiveSessionMarker(client)
+            return confirmed
+        }
 
         override fun teardownSession() {
-            client.teardownSession()
+            client.teardownSession { clearActiveSessionMarker(client) }
         }
 
         override fun close() {
@@ -4512,7 +4741,16 @@ object SessionController {
         retakeScreen: Boolean = false,
         rebuildStream: Boolean = false,
         takeBackRetried: Boolean = false,
-    ) = screenOwnership.enqueueModesAssert(client, reason, requestKeyFrame, retakeScreen, rebuildStream, takeBackRetried)
+        modesAlreadyReported: Boolean = false,
+    ) = screenOwnership.enqueueModesAssert(
+        client,
+        reason,
+        requestKeyFrame,
+        retakeScreen,
+        rebuildStream,
+        takeBackRetried,
+        modesAlreadyReported,
+    )
 
     /** 当前推流会话的诊断轮次（邀请重连时在时间线上收口本轮）。 */
     @Volatile
@@ -5575,7 +5813,9 @@ object SessionController {
                                     videoSender.also { retireSession(closeClient = false, preserveScreenSocket = true) }
                                 }
                             try {
-                                if (!client.controlChannelClosed) client.teardownSession()
+                                if (!client.controlChannelClosed) {
+                                    client.teardownSession { clearActiveSessionMarker(client) }
+                                }
                             } finally {
                                 try {
                                     sender?.stop()
@@ -5721,6 +5961,14 @@ object SessionController {
                                             appendLog = ::appendLog,
                                             routeCarMediaKey = ::routeCarMediaKey,
                                             routeCarNavigationKey = ::routeCarNavigationKey,
+                                            onModesReplied = { reason ->
+                                                this@SessionController.enqueueModesAssert(
+                                                    client,
+                                                    reason,
+                                                    requestKeyFrame = false,
+                                                    modesAlreadyReported = true,
+                                                )
+                                            },
                                             hidCalibration = { frame -> handleHidCalibrationFrame(client, frame) },
                                             enqueueModesAssert = { reason, requestKeyFrame, retakeScreen, rebuildStream ->
                                                 this@SessionController.enqueueModesAssert(
@@ -5755,6 +6003,10 @@ object SessionController {
                                     override fun onRecordUnconfirmed() {
                                         ui.phase(t(R.string.sc_record_unconfirmed))
                                         ui.hint { t(R.string.sc_record_unconfirmed) }
+                                    }
+
+                                    override fun onRecordConfirmed(client: AirPlayClient) {
+                                        markActiveAirPlaySession(context, activePeerAddress, client)
                                     }
 
                                     override fun failMediaStartup(
@@ -6087,6 +6339,10 @@ object SessionController {
                                         // 在 CarWith 启动前布防：CarWith 可能在 start() 内就恢复媒体，
                                         // 启动后再取 nowPlaying 会把自动播放误当成“连接前已在播放”。
                                         projectionControls.currentSource()?.let { armAutoPlayBehavior(it, scope) }
+                                    }
+
+                                    override fun onVideoReady(client: AirPlayClient) {
+                                        client.claimInitialScreenWhenVideoReady()
                                     }
 
                                     override fun startCarLife(carLifeSession: CarLifeSession): Boolean = carLifeSession.start()
@@ -6457,7 +6713,7 @@ object SessionController {
                 pendingEndpoint = pendingEndpointPort(endpoint, source),
                 targetCurrent = { scope.isCurrent },
                 scopeActive = { scope.isActive },
-                cachedRetryCancelled = { !scope.isActive },
+                retryCancelled = { !scope.isActive || appContext?.let(AutoConnectPrefs::enabled) != true },
                 handoffCancelled = { connectionSession.handoffCancelled(attempt) },
                 sleep = { millis -> scope.sleep(millis) },
                 awaitLatch = { latch, millis -> scope.await(latch, millis) },
