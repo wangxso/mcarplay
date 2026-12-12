@@ -158,6 +158,17 @@ jobs:
             gh release create "$GITHUB_REF_NAME" dist/release/* "${release_args[@]}"
           fi
           echo "Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish matching Gitee release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          python tools/publish_gitee_release.py \
+            --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --artifact-dir dist/release
+          echo "Gitee release: https://gitee.com/wangxs12/mcarplay/releases/tag/$GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
       - name: Remove signing material
         if: always()
         run: rm -f "$RUNNER_TEMP/mcarplay-release.jks"

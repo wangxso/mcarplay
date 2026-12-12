@@ -10,25 +10,27 @@ data class DownloadedUpdate(
 )
 
 class UpdateDownloader(
-    private val transport: UpdateTransport = GitHubHttp,
+    private val transportOverride: UpdateTransport? = null,
 ) {
     fun download(
-        release: GitHubRelease,
+        release: UpdateRelease,
         directory: File,
         job: UpdateJob,
         progress: (Long, Long) -> Unit,
     ): DownloadedUpdate {
         job.check()
         check(directory.isDirectory || directory.mkdirs()) { "Cannot create private update cache" }
+        val source = sourceFor(release.provider)
+        val transport = transportOverride ?: transportFor(release.provider)
         val asset = release.apk
-        UpdateSource.requireDownloadUrl(asset.url, release.version.tag, asset.name)
+        source.requireDownloadUrl(asset.url, release.version.tag, asset.name)
         val expected =
             asset.sha256 ?: release.checksums?.let {
-                UpdateSource.requireDownloadUrl(it.url, release.version.tag, it.name)
-                UpdateSource.checksumFor(transport.text(it.url, 65_536, job), asset.name)
+                source.requireDownloadUrl(it.url, release.version.tag, it.name)
+                ReleaseChecksum.checksumFor(transport.text(it.url, 65_536, job), asset.name)
             } ?: throw UpdateException("MISSING_CHECKSUM", "没有可用的 SHA-256，已拒绝下载")
         if (!Regex("[a-fA-F0-9]{64}").matches(expected)) throw UpdateException("MISSING_CHECKSUM", "SHA-256 格式无效")
-        if (asset.size !in 1..UpdateSource.MAX_APK_BYTES) throw UpdateException("APK_SIZE", "发行包大小无效")
+        if (asset.size !in 1..GitHubReleaseSource.MAX_APK_BYTES) throw UpdateException("APK_SIZE", "发行包大小无效")
         val partial = File(directory, "update-${UUID.randomUUID()}.part")
         val target = File(directory, "mcarplay-update-${release.version.tag}.apk")
         var completed = false
@@ -43,7 +45,7 @@ class UpdateDownloader(
                         val count = response.input.read(buffer)
                         if (count < 0) break
                         received += count
-                        if (received > asset.size || received > UpdateSource.MAX_APK_BYTES) {
+                        if (received > asset.size || received > GitHubReleaseSource.MAX_APK_BYTES) {
                             throw UpdateException("APK_SIZE", "下载文件超过声明大小，已拒绝")
                         }
                         digest.update(buffer, 0, count)
@@ -67,6 +69,18 @@ class UpdateDownloader(
     }
 
     companion object {
+        private fun sourceFor(provider: ReleaseProvider): ReleaseSource =
+            when (provider) {
+                ReleaseProvider.GITHUB -> GitHubReleaseSource()
+                ReleaseProvider.GITEE -> GiteeReleaseSource()
+            }
+
+        private fun transportFor(provider: ReleaseProvider): UpdateTransport =
+            when (provider) {
+                ReleaseProvider.GITHUB -> GitHubHttp
+                ReleaseProvider.GITEE -> GiteeHttp
+            }
+
         fun verifyHash(
             file: File,
             expected: String,

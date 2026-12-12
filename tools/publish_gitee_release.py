@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Publish the already signed GitHub release files to the Gitee mirror."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+
+OWNER = "wangxs12"
+REPOSITORY = "mcarplay"
+API_ROOT = f"https://gitee.com/api/v5/repos/{OWNER}/{REPOSITORY}"
+MAX_APK_BYTES = 100_000_000
+MAX_RESPONSE_BYTES = 1_048_576
+MAX_REMOTE_ASSET_BYTES = MAX_APK_BYTES
+UPLOAD_ATTEMPTS = 3
+RELEASE_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-test\.(0|[1-9][0-9]*))?\Z")
+
+
+class GiteePublishError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class GiteeApi:
+    def __init__(self, token: str, opener: Callable[..., Any] = urllib.request.urlopen):
+        if not token:
+            raise GiteePublishError("GITEE_TOKEN is required")
+        self._token = token
+        self._opener = opener
+
+    @property
+    def token(self) -> str:
+        return self._token
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        fields: dict[str, str] | None = None,
+        upload: Path | None = None,
+    ) -> Any:
+        endpoint, separator, existing_query = path.partition("?")
+        query_parts = []
+        if separator:
+            query_parts.append(existing_query)
+        form_fields = dict(fields or {})
+        if upload is None and fields is None and method in {"GET", "DELETE"}:
+            query_parts.append(urllib.parse.urlencode({"access_token": self._token}))
+        else:
+            form_fields["access_token"] = self._token
+        query_text = "&".join(query_parts)
+        url = f"{API_ROOT}{endpoint}" + (f"?{query_text}" if query_text else "")
+        headers = {"Accept": "application/json", "User-Agent": "mcarplay-gitee-release-publisher"}
+        data: bytes | None = None
+        if upload is not None:
+            boundary = f"mcarplay-{uuid.uuid4().hex}"
+            filename = upload.name
+            content = upload.read_bytes()
+            chunks = []
+            for name, value in form_fields.items():
+                chunks.extend(
+                    (
+                        f"--{boundary}\r\n".encode(),
+                        f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode(),
+                        value.encode(),
+                        b"\r\n",
+                    )
+                )
+            chunks.extend(
+                (
+                    f"--{boundary}\r\n".encode(),
+                    f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'.encode(),
+                    b"Content-Type: application/octet-stream\r\n\r\n",
+                    content,
+                    f"\r\n--{boundary}--\r\n".encode(),
+                )
+            )
+            data = b"".join(chunks)
+            headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        elif form_fields:
+            data = urllib.parse.urlencode(form_fields).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self._opener(request, timeout=30) as response:
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            raise GiteePublishError(f"Gitee API {method} failed with HTTP {error.code}", error.code) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise GiteePublishError(f"Gitee API {method} failed due to a network error") from None
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise GiteePublishError("Gitee API returned an oversized response")
+        if not body:
+            return None
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise GiteePublishError("Gitee API returned invalid JSON") from None
+
+    def download_sha256(self, url: str, max_bytes: int = MAX_REMOTE_ASSET_BYTES) -> tuple[str, int]:
+        parsed = urllib.parse.urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in {"gitee.com", "foruda.gitee.com"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in {None, 443}
+            or "access_token" in urllib.parse.parse_qs(parsed.query)
+            or self._token in url
+        ):
+            raise GiteePublishError("Gitee attachment download URL is untrusted")
+        request = urllib.request.Request(url, headers={"Accept": "application/octet-stream", "User-Agent": "mcarplay-gitee-release-publisher"})
+        try:
+            with self._opener(request, timeout=30) as response:
+                digest = hashlib.sha256()
+                size = 0
+                while True:
+                    block = response.read(65_536)
+                    if not block:
+                        break
+                    size += len(block)
+                    if size > min(max_bytes, MAX_REMOTE_ASSET_BYTES):
+                        raise GiteePublishError("Gitee attachment exceeds the verification size limit")
+                    digest.update(block)
+                return digest.hexdigest(), size
+        except GiteePublishError:
+            raise
+        except urllib.error.HTTPError as error:
+            raise GiteePublishError(f"Gitee attachment download failed with HTTP {error.code}", error.code) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise GiteePublishError("Gitee attachment download failed due to a network error") from None
+
+
+def release_files(artifact_dir: Path, tag: str, token: str) -> list[Path]:
+    match = RELEASE_TAG.fullmatch(tag)
+    if not match:
+        raise GiteePublishError("Release tag must be vX.Y.Z or vX.Y.Z-test.N")
+    base = ".".join(match.groups()[:3])
+    apk = artifact_dir / f"mcarplay-{base}.apk"
+    checksums = artifact_dir / "SHA256SUMS.txt"
+    certificate = artifact_dir / "signing-certificate.txt"
+    files = [apk, checksums, certificate]
+    for path in files:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise GiteePublishError(f"Required release asset is missing or invalid: {path.name}")
+        if token.encode() in path.read_bytes():
+            raise GiteePublishError("GITEE_TOKEN appears in a release asset; publishing refused")
+    if apk.stat().st_size > MAX_APK_BYTES:
+        raise GiteePublishError("APK exceeds the 100 MB release limit")
+    manifest = checksums.read_text(encoding="utf-8")
+    entries = [
+        match.group(1).lower()
+        for line in manifest.splitlines()
+        if (match := re.fullmatch(r"([a-fA-F0-9]{64})\s+\*?(?:\./)?([^/\s]+)\s*", line))
+        and match.group(2) == apk.name
+    ]
+    actual_hash = hashlib.sha256(apk.read_bytes()).hexdigest()
+    if len(entries) != 1 or entries[0] != actual_hash:
+        raise GiteePublishError("SHA256SUMS.txt does not contain the APK's matching SHA-256")
+    if "Signer #1 certificate SHA-256 digest:" not in certificate.read_text(encoding="utf-8", errors="replace"):
+        raise GiteePublishError("signing-certificate.txt does not contain the apksigner certificate report")
+    return files
+
+
+class GiteeReleasePublisher:
+    def __init__(self, api: GiteeApi, sleeper: Callable[[float], None] = time.sleep):
+        self.api = api
+        self._sleep = sleeper
+
+    def publish(self, tag: str, commit: str, notes: str, artifact_dir: Path) -> None:
+        token = self.api.token
+        if token.encode() in notes.encode():
+            raise GiteePublishError("GITEE_TOKEN appears in release notes; publishing refused")
+        notes_heading = notes.splitlines()[0].strip() if notes.splitlines() else ""
+        if notes_heading != f"# mcarplay {tag}":
+            raise GiteePublishError("Release notes heading does not match the requested tag")
+        files = release_files(artifact_dir, tag, token)
+        match = RELEASE_TAG.fullmatch(tag)
+        assert match is not None
+        prerelease = "true" if match.group(4) is not None else "false"
+        release_fields = {
+            "tag_name": tag,
+            "name": notes_heading.removeprefix("# ") + (" (test)" if prerelease == "true" else ""),
+            "body": notes,
+            "prerelease": prerelease,
+        }
+        tag_path = f"/releases/tags/{urllib.parse.quote(tag, safe='')}"
+        try:
+            release = self.api.request("GET", tag_path)
+        except GiteePublishError as error:
+            if error.status != 404:
+                raise
+            release = self.api.request(
+                "POST",
+                "/releases",
+                {**release_fields, "target_commitish": commit},
+            )
+        else:
+            release_id = release.get("id") if isinstance(release, dict) else None
+            if not isinstance(release_id, int):
+                raise GiteePublishError("Gitee release response has no valid ID")
+            self.api.request("PATCH", f"/releases/{release_id}", release_fields)
+
+        release_id = release.get("id") if isinstance(release, dict) else None
+        if not isinstance(release_id, int):
+            raise GiteePublishError("Gitee release response has no valid ID")
+        attachment_path = f"/releases/{release_id}/attach_files"
+        for path in files:
+            self._sync_asset(attachment_path, path, tag)
+
+    def _sync_asset(self, attachment_path: str, path: Path, tag: str) -> None:
+        local_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        local_size = path.stat().st_size
+        attachments = self._list_attachments(attachment_path)
+        existing = [item for item in attachments if item.get("name") == path.name]
+        for item in existing:
+            if not isinstance(item.get("id"), int):
+                raise GiteePublishError(f"Gitee attachment {path.name} has no valid ID")
+        exact = [item for item in existing if self._matches_file(item, local_digest, local_size)]
+        if exact:
+            keep = exact[0]
+            self._remove_duplicates(attachment_path, path.name, existing, keep)
+            print(f"Skipped identical {path.name} on Gitee release {tag}")
+            return
+
+        self._retry(
+            f"upload {path.name}",
+            lambda: self.api.request("POST", attachment_path, upload=path),
+        )
+        after_upload = [item for item in self._list_attachments(attachment_path) if item.get("name") == path.name]
+        for item in after_upload:
+            if not isinstance(item.get("id"), int):
+                raise GiteePublishError(f"Gitee attachment {path.name} has no valid ID after upload")
+        verified = [item for item in after_upload if self._matches_file(item, local_digest, local_size)]
+        if not verified:
+            raise GiteePublishError(f"Uploaded Gitee attachment {path.name} failed SHA-256 verification")
+        self._remove_duplicates(attachment_path, path.name, after_upload, verified[0])
+        print(f"Uploaded and verified {path.name} to Gitee release {tag}")
+
+    def _list_attachments(self, attachment_path: str) -> list[dict[str, Any]]:
+        attachments = self.api.request("GET", attachment_path + "?page=1&per_page=100")
+        if not isinstance(attachments, list) or any(not isinstance(item, dict) for item in attachments):
+            raise GiteePublishError("Gitee attachment list response is invalid")
+        return attachments
+
+    def _matches_file(self, attachment: dict[str, Any], expected_digest: str, expected_size: int) -> bool:
+        url = attachment.get("browser_download_url")
+        if not isinstance(url, str) or not url:
+            return False
+        try:
+            digest, size = self.api.download_sha256(url)
+        except GiteePublishError:
+            return False
+        return size == expected_size and digest == expected_digest
+
+    def _remove_duplicates(
+        self,
+        attachment_path: str,
+        name: str,
+        attachments: list[dict[str, Any]],
+        keep: dict[str, Any],
+    ) -> None:
+        keep_id = keep["id"]
+        for attachment in attachments:
+            if attachment.get("id") == keep_id:
+                continue
+            attachment_id = attachment.get("id")
+            if not isinstance(attachment_id, int):
+                raise GiteePublishError(f"Gitee attachment {name} has no valid ID")
+            self._retry(
+                f"remove stale {name}",
+                lambda attachment_id=attachment_id: self.api.request("DELETE", f"{attachment_path}/{attachment_id}"),
+            )
+
+    def _retry(self, operation_name: str, operation: Callable[[], Any]) -> Any:
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            try:
+                return operation()
+            except GiteePublishError:
+                if attempt == UPLOAD_ATTEMPTS:
+                    raise GiteePublishError(f"Gitee could not {operation_name} after {UPLOAD_ATTEMPTS} attempts") from None
+                self._sleep(float(attempt))
+        raise AssertionError("unreachable")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--notes-file", required=True, type=Path)
+    parser.add_argument("--artifact-dir", required=True, type=Path)
+    args = parser.parse_args(argv)
+    token = os.environ.get("GITEE_TOKEN", "")
+    try:
+        notes = args.notes_file.read_text(encoding="utf-8")
+        GiteeReleasePublisher(GiteeApi(token)).publish(args.tag, args.commit, notes, args.artifact_dir)
+    except (OSError, GiteePublishError) as error:
+        print(f"Gitee release publish failed: {error}", file=sys.stderr)
+        return 1
+    print(f"Published Gitee release {args.tag}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

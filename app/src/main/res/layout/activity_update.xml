@@ -91,6 +91,12 @@
                 android:textSize="14.5sp"
                 android:textStyle="bold" />
 
+            <Button
+                android:id="@+id/updateChannel"
+                style="@style/Widget.Mcarplay.UpdateButton"
+                android:layout_marginTop="12dp"
+                android:text="@string/update_channel_title" />
+
             <ProgressBar
                 android:id="@+id/updateProgress"
                 style="?android:attr/progressBarStyleHorizontal"

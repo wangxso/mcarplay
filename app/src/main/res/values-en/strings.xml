@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="update_title">Check for updates</string>
-    <string name="update_safety">Park and disconnect from the head unit first. Updates are downloaded only from this repository\'s GitHub Releases; the hash, package name, version and signature are checked before installing, and the system still asks you to confirm. Nothing is uninstalled or cleared automatically.</string>
+    <string name="update_safety">Park and disconnect from the head unit first. Automatic checks try Gitee, then fall back to GitHub; both must serve the same release-signed APK. SHA-256, package, version and signature are checked before Android asks you to confirm installation.</string>
     <string name="update_preview">Include prereleases (experimental, may be unstable)</string>
     <string name="update_check">Check for updates</string>
     <string name="update_download">Download and verify APK</string>
@@ -9,15 +9,15 @@
     <string name="update_cancel">Cancel</string>
     <string name="update_releases">Open Releases page</string>
     <string name="update_back">Back to connection screen</string>
-    <string name="update_current">Current: %1$s (%2$d)\nRelease tag: %3$s\nSource: %4$s</string>
+    <string name="update_current">Current: %1$s (%2$d)\nRelease tag: %3$s\nUpdate channel: %4$s</string>
     <string name="update_unknown_tag">local build, unknown</string>
     <string name="update_source_denied">Installing from this source is not allowed. The download is kept; nothing was uninstalled or changed.</string>
     <string name="update_source_failed">Could not open the install-source setting. Allow it in system settings and try again.</string>
     <string name="update_cancelling">Cancelling… the partial file is deleted once the network wait ends.</string>
     <string name="update_browser_failed">Could not open a browser. Visit %1$s manually.</string>
     <string name="update_connection_active">Disconnect CarPlay and stop the CarWith self-test before updating, so the head unit is not interrupted.</string>
-    <string name="update_checking">Checking GitHub for updates…</string>
-    <string name="update_no_release">No installable release with an APK and checksum was found on this channel. You can open the Releases page.</string>
+    <string name="update_checking">Checking for updates through %1$s…</string>
+    <string name="update_no_release">No installable release with an APK and checksum was found on this channel. Open Releases or choose another channel.</string>
     <string name="update_new_preview">New version %1$s available (prerelease)</string>
     <string name="update_new_stable">New version %1$s available</string>
     <string name="update_latest">You already have the latest version on this channel: %1$s</string>

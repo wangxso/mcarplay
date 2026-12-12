@@ -28,11 +28,16 @@ object UpdateErrorText {
                 "UNTRUSTED_REDIRECT" -> R.string.update_err_untrusted_redirect
                 "BAD_REDIRECT" -> R.string.update_err_bad_redirect
                 "RATE_LIMIT" -> R.string.update_err_rate_limit
+                "GITEE_API_UNAVAILABLE" -> R.string.update_err_gitee_api_unavailable
                 "REDIRECT_LIMIT" -> R.string.update_err_redirect_limit
                 "RESPONSE_TOO_LARGE" -> R.string.update_err_response_too_large
+                "INVALID_RESPONSE" -> R.string.update_err_invalid_response
                 else -> null
             }
         if (id != null) return context.getString(id)
+        if (error.code.startsWith("GITEE_HTTP_")) {
+            return context.getString(R.string.update_err_gitee_http, error.code.removePrefix("GITEE_HTTP_"))
+        }
         if (error.code.startsWith("HTTP_")) return context.getString(R.string.update_err_http, error.code.removePrefix("HTTP_"))
         return error.message.orEmpty()
     }

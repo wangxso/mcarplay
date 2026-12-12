@@ -294,20 +294,23 @@ Dark theme: [Connect](docs/screenshots/ui-connect-dark.png), [Settings](docs/scr
 
 ## Check for updates
 
-Open **检查更新** in the Settings tab while parked and disconnected. The app checks
-[GitHub Releases](https://github.com/wangxso/mcarplay/releases), shows release notes,
-and lets you download an APK and open the Android installer. **Include previews**
-is enabled by default for this experimental project; disable it for stable releases only.
-**Update notifications** is also enabled by default. It checks at app startup and, after
-a successful check, no more than once every 24 hours while the main screen is foregrounded
-and the connection is idle. A newer release opens a dismissible dialog. It follows the
-current **Include previews** channel; turning notifications off stops automatic checks
+Open **检查更新** in the Settings tab while parked and disconnected. The default
+**Automatic** channel tries the [Gitee mirror](https://gitee.com/wangxs12/mcarplay/releases)
+first for up to six seconds, then falls back to
+[GitHub Releases](https://github.com/wangxso/mcarplay/releases) when Gitee is unavailable
+or has no usable release. You can pin GitHub or Gitee in the update page. **Include previews**
+is enabled by default for this experimental project. **Update notifications** is also
+enabled by default: it checks at startup and, after a successful check, no more than once
+every 24 hours while the main screen is foregrounded and the connection is idle. A failed
+check retries after one hour. Notifications follow the selected release channel and open a
+dismissible dialog for a newer release. Turning notifications off stops automatic checks
 and dialogs while keeping manual checks available. Nothing is downloaded or installed
-automatically.
+automatically. See
+[update behavior](docs/UPDATES.md) and [Gitee publishing setup](docs/GITHUB_SETUP.md#gitee-mirror-and-token).
 
 Downloads are checked against SHA-256, package/version, Android compatibility and
-the installed signing certificate. A debug APK generally cannot receive a release-signed
-update. Older builds without a recorded release tag cannot order previews of the
+the installed signing certificate. Both mirrors must host the same release-signed APK.
+A debug APK generally cannot receive a release-signed update. Older builds without a recorded release tag cannot order previews of the
 same base version; use the release page for those. The `remote` flavor is excluded
 from standard APK updates. The signed `v0.1.3` APK has been installed over the prior
 signed build on the test phone; the in-app download and system-installer flow still
