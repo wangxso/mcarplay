@@ -112,7 +112,10 @@ object GitHubHttp : UpdateTransport {
     }
 }
 
-object GiteeHttp : UpdateTransport {
+private class GiteeHttpTransport(
+    private val connectTimeoutMs: Int,
+    private val readTimeoutMs: Int,
+) : UpdateTransport {
     override fun open(
         url: String,
         job: UpdateJob,
@@ -125,8 +128,8 @@ object GiteeHttp : UpdateTransport {
             val cancellation = job.onCancel { connection.disconnect() }
             try {
                 connection.instanceFollowRedirects = false
-                connection.connectTimeout = 5_000
-                connection.readTimeout = 5_000
+                connection.connectTimeout = connectTimeoutMs
+                connection.readTimeout = readTimeoutMs
                 connection.setRequestProperty("User-Agent", "mcarplay-updater")
                 connection.setRequestProperty("Accept", "application/json, application/octet-stream")
                 connection.setRequestProperty("Accept-Encoding", "identity")
@@ -157,6 +160,28 @@ object GiteeHttp : UpdateTransport {
         }
         throw UpdateException("REDIRECT_LIMIT", "Gitee 下载跳转次数过多，已停止")
     }
+}
+
+object GiteeHttp : UpdateTransport {
+    const val CONNECT_TIMEOUT_MS = 5_000
+    const val READ_TIMEOUT_MS = 5_000
+    private val transport = GiteeHttpTransport(CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+
+    override fun open(
+        url: String,
+        job: UpdateJob,
+    ): UpdateResponse = transport.open(url, job)
+}
+
+object GiteeDownloadHttp : UpdateTransport {
+    const val CONNECT_TIMEOUT_MS = 10_000
+    const val READ_TIMEOUT_MS = 30_000
+    private val transport = GiteeHttpTransport(CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+
+    override fun open(
+        url: String,
+        job: UpdateJob,
+    ): UpdateResponse = transport.open(url, job)
 }
 
 fun UpdateTransport.text(

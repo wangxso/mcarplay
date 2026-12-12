@@ -24,7 +24,13 @@ API_ROOT = f"https://gitee.com/api/v5/repos/{OWNER}/{REPOSITORY}"
 MAX_APK_BYTES = 100_000_000
 MAX_RESPONSE_BYTES = 1_048_576
 MAX_REMOTE_ASSET_BYTES = MAX_APK_BYTES
-UPLOAD_ATTEMPTS = 3
+RETRY_ATTEMPTS = 3
+RETRY_BASE_DELAY_SECONDS = 1
+MIRROR_WAIT_ATTEMPTS = 12
+MIRROR_WAIT_INTERVAL_SECONDS = 5
+MAX_DOWNLOAD_REDIRECTS = 5
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 RELEASE_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-test\.(0|[1-9][0-9]*))?\Z")
 
 
@@ -34,12 +40,24 @@ class GiteePublishError(RuntimeError):
         self.status = status
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request: Any, fp: Any, code: int, message: str, headers: Any, new_url: str) -> None:
+        return None
+
+
 class GiteeApi:
-    def __init__(self, token: str, opener: Callable[..., Any] = urllib.request.urlopen):
+    def __init__(
+        self,
+        token: str,
+        opener: Callable[..., Any] | None = None,
+        download_opener: Callable[..., Any] | None = None,
+    ):
         if not token:
             raise GiteePublishError("GITEE_TOKEN is required")
         self._token = token
-        self._opener = opener
+        safe_opener = urllib.request.build_opener(_NoRedirectHandler()).open
+        self._opener = opener or safe_opener
+        self._download_opener = download_opener or opener or safe_opener
 
     @property
     def token(self) -> str:
@@ -112,37 +130,66 @@ class GiteeApi:
             raise GiteePublishError("Gitee API returned invalid JSON") from None
 
     def download_sha256(self, url: str, max_bytes: int = MAX_REMOTE_ASSET_BYTES) -> tuple[str, int]:
+        current = url
+        for _ in range(MAX_DOWNLOAD_REDIRECTS + 1):
+            self._validate_attachment_url(current)
+            request = urllib.request.Request(
+                current,
+                headers={"Accept": "application/octet-stream", "User-Agent": "mcarplay-gitee-release-publisher"},
+            )
+            try:
+                with self._download_opener(request, timeout=30) as response:
+                    status = getattr(response, "status", 200)
+                    if status in REDIRECT_STATUSES:
+                        current = self._redirect_url(current, response.headers.get("Location"))
+                        continue
+                    return self._hash_response(response, max_bytes)
+            except urllib.error.HTTPError as error:
+                if error.code in REDIRECT_STATUSES:
+                    current = self._redirect_url(current, error.headers.get("Location"))
+                    continue
+                raise GiteePublishError(f"Gitee attachment download failed with HTTP {error.code}", error.code) from None
+            except GiteePublishError:
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError):
+                raise GiteePublishError("Gitee attachment download failed due to a network error") from None
+        raise GiteePublishError("Gitee attachment download exceeded the redirect limit")
+
+    def _validate_attachment_url(self, url: str) -> None:
         parsed = urllib.parse.urlsplit(url)
+        query_names = {key.lower() for key, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)}
         if (
             parsed.scheme != "https"
-            or parsed.hostname not in {"gitee.com", "foruda.gitee.com"}
+            or (parsed.hostname or "").lower() not in {"gitee.com", "foruda.gitee.com"}
             or parsed.username is not None
             or parsed.password is not None
             or parsed.port not in {None, 443}
-            or "access_token" in urllib.parse.parse_qs(parsed.query)
+            or "access_token" in query_names
             or self._token in url
+            or parsed.fragment
         ):
             raise GiteePublishError("Gitee attachment download URL is untrusted")
-        request = urllib.request.Request(url, headers={"Accept": "application/octet-stream", "User-Agent": "mcarplay-gitee-release-publisher"})
-        try:
-            with self._opener(request, timeout=30) as response:
-                digest = hashlib.sha256()
-                size = 0
-                while True:
-                    block = response.read(65_536)
-                    if not block:
-                        break
-                    size += len(block)
-                    if size > min(max_bytes, MAX_REMOTE_ASSET_BYTES):
-                        raise GiteePublishError("Gitee attachment exceeds the verification size limit")
-                    digest.update(block)
-                return digest.hexdigest(), size
-        except GiteePublishError:
-            raise
-        except urllib.error.HTTPError as error:
-            raise GiteePublishError(f"Gitee attachment download failed with HTTP {error.code}", error.code) from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise GiteePublishError("Gitee attachment download failed due to a network error") from None
+
+    def _redirect_url(self, current: str, location: str | None) -> str:
+        if not location:
+            raise GiteePublishError("Gitee attachment redirect is missing Location")
+        redirected = urllib.parse.urljoin(current, location)
+        self._validate_attachment_url(redirected)
+        return redirected
+
+    @staticmethod
+    def _hash_response(response: Any, max_bytes: int) -> tuple[str, int]:
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            block = response.read(65_536)
+            if not block:
+                break
+            size += len(block)
+            if size > min(max_bytes, MAX_REMOTE_ASSET_BYTES):
+                raise GiteePublishError("Gitee attachment exceeds the verification size limit")
+            digest.update(block)
+        return digest.hexdigest(), size
 
 
 def release_files(artifact_dir: Path, tag: str, token: str) -> list[Path]:
@@ -199,28 +246,78 @@ class GiteeReleasePublisher:
             "prerelease": prerelease,
         }
         tag_path = f"/releases/tags/{urllib.parse.quote(tag, safe='')}"
-        try:
-            release = self.api.request("GET", tag_path)
-        except GiteePublishError as error:
-            if error.status != 404:
-                raise
-            release = self.api.request(
-                "POST",
-                "/releases",
-                {**release_fields, "target_commitish": commit},
-            )
+        release = self._get_release(tag_path)
+        if release is None:
+            self._wait_for_mirror(commit)
+            release = self._create_release(tag_path, {**release_fields, "target_commitish": commit})
         else:
-            release_id = release.get("id") if isinstance(release, dict) else None
-            if not isinstance(release_id, int):
-                raise GiteePublishError("Gitee release response has no valid ID")
-            self.api.request("PATCH", f"/releases/{release_id}", release_fields)
+            release_id = release["id"]
+            self._retry("update release", lambda: self.api.request("PATCH", f"/releases/{release_id}", release_fields))
 
-        release_id = release.get("id") if isinstance(release, dict) else None
-        if not isinstance(release_id, int):
-            raise GiteePublishError("Gitee release response has no valid ID")
+        release_id = release["id"]
         attachment_path = f"/releases/{release_id}/attach_files"
         for path in files:
             self._sync_asset(attachment_path, path, tag)
+
+    def _get_release(self, tag_path: str) -> dict[str, Any] | None:
+        try:
+            response = self._retry("read release", lambda: self.api.request("GET", tag_path))
+        except GiteePublishError as error:
+            if error.status == 404:
+                return None
+            raise
+        return response if self._valid_release(response) else None
+
+    def _create_release(self, tag_path: str, fields: dict[str, str]) -> dict[str, Any]:
+        last_error: GiteePublishError | None = None
+        for attempt in range(1, RETRY_ATTEMPTS + 1):
+            try:
+                response = self.api.request("POST", "/releases", fields)
+            except GiteePublishError as error:
+                response = None
+                last_error = error
+            if self._valid_release(response):
+                return response
+
+            # Gitee can return HTTP 200 with an empty body while the release is
+            # becoming visible. Re-read by tag before another POST so retries stay idempotent.
+            existing = self._get_release(tag_path)
+            if existing is not None:
+                return existing
+            if last_error is not None and not self._is_retryable(last_error) and last_error.status not in {409, 422}:
+                raise last_error
+            if attempt < RETRY_ATTEMPTS:
+                print(f"Retrying Gitee release creation, round {attempt + 1}/{RETRY_ATTEMPTS}")
+                self._sleep(float(RETRY_BASE_DELAY_SECONDS * attempt))
+        status = last_error.status if last_error is not None else None
+        raise GiteePublishError(f"Gitee could not create the release after {RETRY_ATTEMPTS} attempts", status)
+
+    def _wait_for_mirror(self, commit: str) -> None:
+        commit_path = f"/commits/{urllib.parse.quote(commit, safe='')}"
+        for attempt in range(1, MIRROR_WAIT_ATTEMPTS + 1):
+            try:
+                response = self._retry("check mirrored commit", lambda: self.api.request("GET", commit_path))
+            except GiteePublishError as error:
+                if error.status != 404:
+                    raise
+                response = None
+            if isinstance(response, dict) and response.get("sha") == commit:
+                print(f"Gitee mirror commit is available after wait round {attempt}/{MIRROR_WAIT_ATTEMPTS}")
+                return
+            print(
+                f"Gitee mirror commit not visible; waiting round {attempt}/{MIRROR_WAIT_ATTEMPTS} "
+                f"({MIRROR_WAIT_INTERVAL_SECONDS}s interval)"
+            )
+            self._sleep(float(MIRROR_WAIT_INTERVAL_SECONDS))
+        raise GiteePublishError(
+            f"Gitee mirror commit was unavailable after {MIRROR_WAIT_ATTEMPTS} rounds "
+            f"at {MIRROR_WAIT_INTERVAL_SECONDS}s intervals"
+        )
+
+    @staticmethod
+    def _valid_release(release: Any) -> bool:
+        release_id = release.get("id") if isinstance(release, dict) else None
+        return isinstance(release_id, int) and not isinstance(release_id, bool) and release_id > 0
 
     def _sync_asset(self, attachment_path: str, path: Path, tag: str) -> None:
         local_digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -237,34 +334,45 @@ class GiteeReleasePublisher:
             print(f"Skipped identical {path.name} on Gitee release {tag}")
             return
 
-        self._retry(
-            f"upload {path.name}",
-            lambda: self.api.request("POST", attachment_path, upload=path),
+        self._retry(f"upload {path.name}", lambda: self.api.request("POST", attachment_path, upload=path))
+        after_upload, verified = self._retry(
+            f"verify uploaded {path.name}",
+            lambda: self._find_verified_attachment(attachment_path, path.name, local_digest, local_size),
         )
-        after_upload = [item for item in self._list_attachments(attachment_path) if item.get("name") == path.name]
-        for item in after_upload:
-            if not isinstance(item.get("id"), int):
-                raise GiteePublishError(f"Gitee attachment {path.name} has no valid ID after upload")
-        verified = [item for item in after_upload if self._matches_file(item, local_digest, local_size)]
-        if not verified:
-            raise GiteePublishError(f"Uploaded Gitee attachment {path.name} failed SHA-256 verification")
         self._remove_duplicates(attachment_path, path.name, after_upload, verified[0])
         print(f"Uploaded and verified {path.name} to Gitee release {tag}")
 
+    def _find_verified_attachment(
+        self,
+        attachment_path: str,
+        name: str,
+        expected_digest: str,
+        expected_size: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        attachments = [item for item in self._list_attachments(attachment_path) if item.get("name") == name]
+        for item in attachments:
+            if not isinstance(item.get("id"), int) or isinstance(item.get("id"), bool):
+                raise GiteePublishError(f"Gitee attachment {name} has no valid ID after upload")
+        verified = [item for item in attachments if self._matches_file(item, expected_digest, expected_size)]
+        if not verified:
+            raise GiteePublishError(f"Uploaded Gitee attachment {name} is not yet visible or failed SHA-256 verification")
+        return attachments, verified
+
     def _list_attachments(self, attachment_path: str) -> list[dict[str, Any]]:
-        attachments = self.api.request("GET", attachment_path + "?page=1&per_page=100")
-        if not isinstance(attachments, list) or any(not isinstance(item, dict) for item in attachments):
-            raise GiteePublishError("Gitee attachment list response is invalid")
-        return attachments
+        def request_list() -> list[dict[str, Any]]:
+            attachments = self.api.request("GET", attachment_path + "?page=1&per_page=100")
+            if not isinstance(attachments, list) or any(not isinstance(item, dict) for item in attachments):
+                raise GiteePublishError("Gitee attachment list response is invalid")
+            return attachments
+
+        return self._retry("list release attachments", request_list)
 
     def _matches_file(self, attachment: dict[str, Any], expected_digest: str, expected_size: int) -> bool:
         url = attachment.get("browser_download_url")
         if not isinstance(url, str) or not url:
             return False
-        try:
-            digest, size = self.api.download_sha256(url)
-        except GiteePublishError:
-            return False
+        # download_sha256 re-validates the URL and every redirect hop before fetching.
+        digest, size = self._retry("verify remote attachment", lambda: self.api.download_sha256(url))
         return size == expected_size and digest == expected_digest
 
     def _remove_duplicates(
@@ -287,14 +395,21 @@ class GiteeReleasePublisher:
             )
 
     def _retry(self, operation_name: str, operation: Callable[[], Any]) -> Any:
-        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        for attempt in range(1, RETRY_ATTEMPTS + 1):
             try:
                 return operation()
-            except GiteePublishError:
-                if attempt == UPLOAD_ATTEMPTS:
-                    raise GiteePublishError(f"Gitee could not {operation_name} after {UPLOAD_ATTEMPTS} attempts") from None
-                self._sleep(float(attempt))
+            except GiteePublishError as error:
+                if not self._is_retryable(error):
+                    raise
+                if attempt == RETRY_ATTEMPTS:
+                    raise GiteePublishError(f"Gitee could not {operation_name} after {RETRY_ATTEMPTS} attempts", error.status) from None
+                print(f"Retrying Gitee {operation_name}, round {attempt + 1}/{RETRY_ATTEMPTS}")
+                self._sleep(float(RETRY_BASE_DELAY_SECONDS * attempt))
         raise AssertionError("unreachable")
+
+    @staticmethod
+    def _is_retryable(error: GiteePublishError) -> bool:
+        return error.status is None or error.status in RETRYABLE_HTTP_STATUSES
 
 
 def main(argv: list[str] | None = None) -> int:

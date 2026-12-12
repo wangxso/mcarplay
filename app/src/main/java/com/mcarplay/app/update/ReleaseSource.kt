@@ -128,13 +128,21 @@ class GiteeReleaseSource(
         includePreviews: Boolean,
         job: UpdateJob,
     ): UpdateRelease? {
-        val json = transport.text(API_URL, 1_048_576, job)
-        val releases = ReleaseJsonParser.releaseArray(json, "Gitee 发行列表返回了无法识别的响应")
-        val candidates =
-            (0 until releases.length())
-                .mapNotNull { releases.optJSONObject(it) }
-                .mapNotNull { release -> ReleaseJsonParser.eligibleVersion(release, includePreviews)?.let { release to it } }
-                .sortedByDescending { it.second }
+        val candidates = mutableListOf<Pair<JSONObject, ReleaseVersion>>()
+        for (page in 1..MAX_RELEASE_PAGES) {
+            job.check()
+            val json = transport.text(releasePageUrl(page), 1_048_576, job)
+            val releases = ReleaseJsonParser.releaseArray(json, "Gitee 发行列表返回了无法识别的响应")
+            for (index in 0 until releases.length()) {
+                val release = releases.optJSONObject(index) ?: continue
+                val version = ReleaseJsonParser.eligibleVersion(release, includePreviews) ?: continue
+                candidates.add(release to version)
+            }
+            // The API is ordered newest first. Stable-only searches keep paging
+            // until a stable release is found or a short page proves the list ended.
+            if (candidates.isNotEmpty() || releases.length() < RELEASE_PAGE_SIZE) break
+        }
+        candidates.sortByDescending { it.second }
         val (release, _) = candidates.firstOrNull() ?: return null
         job.check()
         val releaseId = release.optLong("id", -1).takeIf { it > 0 } ?: return null
@@ -185,9 +193,13 @@ class GiteeReleaseSource(
     }
 
     companion object {
-        const val API_URL = "https://gitee.com/api/v5/repos/wangxs12/mcarplay/releases?page=1&per_page=20&direction=desc"
+        const val API_URL = "https://gitee.com/api/v5/repos/wangxs12/mcarplay/releases?page=1&per_page=100&direction=desc"
         const val ATTACHMENTS_API_URL = "https://gitee.com/api/v5/repos/wangxs12/mcarplay/releases"
+        const val RELEASE_PAGE_SIZE = 100
+        const val MAX_RELEASE_PAGES = 100
         private val TRUSTED_TRANSPORT_HOSTS = setOf("gitee.com", "foruda.gitee.com")
+
+        private fun releasePageUrl(page: Int): String = API_URL.replace("page=1&", "page=$page&")
     }
 }
 
@@ -316,9 +328,22 @@ class ReleaseSourceSelector(
         includePreviews: Boolean,
         job: UpdateJob,
     ): UpdateRelease? {
-        fetchGiteeBounded(includePreviews, job)?.let { return it }
+        val giteeRelease = fetchGiteeBounded(includePreviews, job)
         job.check()
-        return github.fetch(includePreviews, job)
+        val githubRelease =
+            try {
+                github.fetch(includePreviews, job)
+            } catch (error: Exception) {
+                job.check()
+                if (giteeRelease == null) throw error
+                null
+            }
+        return when {
+            giteeRelease == null -> githubRelease
+            githubRelease == null -> giteeRelease
+            githubRelease.version > giteeRelease.version -> githubRelease
+            else -> giteeRelease
+        }
     }
 
     private fun fetchGiteeBounded(

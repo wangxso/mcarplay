@@ -85,6 +85,14 @@ class UpdateHttpTest {
     }
 
     @Test
+    fun giteeApiAndApkDownloadsUseSeparateTimeoutBudgets() {
+        assertEquals(5_000, GiteeHttp.CONNECT_TIMEOUT_MS)
+        assertEquals(5_000, GiteeHttp.READ_TIMEOUT_MS)
+        assertEquals(10_000, GiteeDownloadHttp.CONNECT_TIMEOUT_MS)
+        assertTrue(GiteeDownloadHttp.READ_TIMEOUT_MS >= 20_000)
+    }
+
+    @Test
     fun cancelledJobFailsBeforeAnyNetworkRequest() {
         val job = UpdateJob().apply { cancel() }
         assertTrue(job.isCancelled)

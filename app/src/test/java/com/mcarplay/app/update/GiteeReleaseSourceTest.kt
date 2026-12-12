@@ -77,6 +77,31 @@ class GiteeReleaseSourceTest {
     }
 
     @Test
+    fun stableOnlySearchPaginatesPastOneHundredPreviews() {
+        val newestPage = JSONArray()
+        repeat(GiteeReleaseSource.RELEASE_PAGE_SIZE) { index ->
+            newestPage.put(giteeReleaseJson("v0.1.3-test.${index + 1}"))
+        }
+        val stable = giteeReleaseJson("v0.1.2")
+        val secondPageUrl = GiteeReleaseSource.API_URL.replace("page=1&", "page=2&")
+        val attachmentUrl =
+            "${GiteeReleaseSource.ATTACHMENTS_API_URL}/${giteeReleaseId("v0.1.2")}/attach_files?page=1&per_page=100"
+        val transport =
+            MemoryTransport(
+                mapOf(
+                    GiteeReleaseSource.API_URL to newestPage.toString().toByteArray(),
+                    secondPageUrl to JSONArray().put(stable).toString().toByteArray(),
+                    attachmentUrl to stable.getJSONArray("assets").toString().toByteArray(),
+                ),
+            )
+
+        val release = requireNotNull(GiteeReleaseSource(transport).fetch(false, UpdateJob()))
+
+        assertEquals("v0.1.2", release.version.tag)
+        assertTrue(transport.opened.contains(secondPageUrl))
+    }
+
+    @Test
     fun automaticFallsBackWhenNewestGiteeReleaseHasNoUsableApkInsteadOfReturningOlderRelease() {
         val newestWithoutAssets = giteeReleaseJson("v0.1.3").put("assets", JSONArray())
         val olderWithAssets = giteeReleaseJson("v0.1.2")
@@ -101,11 +126,11 @@ class GiteeReleaseSourceTest {
         val giteeRelease = testGiteeRelease()
         val githubRelease = testRelease()
         val successGitee = StubSource(ReleaseProvider.GITEE, result = giteeRelease)
-        val unusedGithub = StubSource(ReleaseProvider.GITHUB, result = githubRelease)
-        selector(successGitee, unusedGithub).use { selector ->
+        val githubTie = StubSource(ReleaseProvider.GITHUB, result = githubRelease)
+        selector(successGitee, githubTie).use { selector ->
             assertEquals(giteeRelease, selector.fetch(UpdateChannel.AUTOMATIC, true, UpdateJob()))
             assertEquals(1, successGitee.calls)
-            assertEquals(0, unusedGithub.calls)
+            assertEquals(1, githubTie.calls)
         }
 
         val forbiddenGitee = StubSource(ReleaseProvider.GITEE, failure = UpdateException("GITEE_API_UNAVAILABLE", "Forbidden"))
@@ -128,6 +153,20 @@ class GiteeReleaseSourceTest {
             assertEquals(githubRelease, selector.fetch(UpdateChannel.AUTOMATIC, true, UpdateJob()))
             assertEquals(1, timeoutFallback.calls)
             assertTrue(slowGitee.calls >= 1)
+        }
+    }
+
+    @Test
+    fun automaticChoosesNewerGithubReleaseWhenGiteeMirrorLags() {
+        val olderGitee = requireNotNull(sourceFor(JSONArray().put(giteeReleaseJson("v0.1.1")).toString()).fetch(true, UpdateJob()))
+        val newerGithub = testRelease()
+        val gitee = StubSource(ReleaseProvider.GITEE, result = olderGitee)
+        val github = StubSource(ReleaseProvider.GITHUB, result = newerGithub)
+
+        selector(gitee, github).use { selector ->
+            assertEquals(newerGithub, selector.fetch(UpdateChannel.AUTOMATIC, true, UpdateJob()))
+            assertEquals(1, gitee.calls)
+            assertEquals(1, github.calls)
         }
     }
 

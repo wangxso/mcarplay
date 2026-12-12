@@ -162,6 +162,8 @@ class UpdateActivity : AppCompatActivity() {
     private fun requestDownload() {
         val release = candidate ?: return
         if (!connectionIdle() || relation(release) != UpdateRelation.NEWER) return
+        val selectedChannel = channel
+        val includePreviews = preview.isChecked
         status.text = getString(R.string.update_downloading, release.version.tag)
         verified = null
         task({ job ->
@@ -174,30 +176,38 @@ class UpdateActivity : AppCompatActivity() {
                 ?.drop(2)
                 ?.forEach { it.delete() }
             var lastProgress = 0L
-            val artifact =
-                UpdateDownloader().download(release, directory, job) { received, total ->
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastProgress >= 250 || received == total) {
-                        lastProgress = now
-                        ui {
-                            progress.isIndeterminate = false
-                            progress.progress = (received * 100 / total).toInt()
-                            status.text = getString(R.string.update_download_progress, received / 1024, total / 1024)
+            UpdateDownloadFallback()
+                .downloadAndVerify(
+                    release = release,
+                    channel = selectedChannel,
+                    includePreviews = includePreviews,
+                    directory = directory,
+                    job = job,
+                    verify = { artifact, candidateRelease, verificationJob ->
+                        if (relation(candidateRelease) != UpdateRelation.NEWER) {
+                            throw UpdateException("NO_NEWER_RELEASE", "GitHub 回退来源没有可安装的新版本")
                         }
-                    }
+                        ApkUpdateVerifier.verify(applicationContext, artifact, candidateRelease, verificationJob)
+                    },
+                    progress = { received, total ->
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastProgress >= 250 || received == total) {
+                            lastProgress = now
+                            ui {
+                                progress.isIndeterminate = false
+                                progress.progress = (received * 100 / total).toInt()
+                                status.text = getString(R.string.update_download_progress, received / 1024, total / 1024)
+                            }
+                        }
+                    },
+                ).also { result ->
+                    check(result.artifact.file.setReadOnly()) { "Cannot protect verified update file" }
                 }
-            try {
-                ApkUpdateVerifier.verify(applicationContext, artifact, release, job)
-                check(artifact.file.setReadOnly()) { "Cannot protect verified update file" }
-                artifact
-            } catch (error: Exception) {
-                artifact.file.delete()
-                throw error
-            }
-        }) { artifact ->
-            verified = artifact
+        }) { result ->
+            candidate = result.release
+            verified = result.artifact
             status.setText(R.string.update_verified)
-            notes.append(getString(R.string.update_hash, artifact.sha256))
+            notes.append(getString(R.string.update_hash, result.artifact.sha256))
         }
     }
 

@@ -78,7 +78,7 @@ class UpdateDownloader(
         private fun transportFor(provider: ReleaseProvider): UpdateTransport =
             when (provider) {
                 ReleaseProvider.GITHUB -> GitHubHttp
-                ReleaseProvider.GITEE -> GiteeHttp
+                ReleaseProvider.GITEE -> GiteeDownloadHttp
             }
 
         fun verifyHash(

@@ -25,6 +25,8 @@ class FakeApi:
 
     def request(self, method, path, fields=None, upload=None):
         self.calls.append((method, path, fields, upload.name if upload else None))
+        if method == "GET" and path.startswith("/commits/"):
+            return {"sha": path.rsplit("/", 1)[1]}
         if method == "GET" and path.startswith("/releases/tags/"):
             if not self.existing:
                 raise GiteePublishError("missing", 404)
@@ -89,14 +91,13 @@ class PublishGiteeReleaseTest(unittest.TestCase):
     def test_creates_release_and_uploads_apk_checksums_and_certificate(self):
         api = FakeApi()
         notes = "# mcarplay v0.1.9-test.2\n\nEnglish\n\n中文\n"
-        GiteeReleasePublisher(api).publish("v0.1.9-test.2", "deadbeef", notes, self.artifact_dir)
+        GiteeReleasePublisher(api, sleeper=lambda _: None).publish("v0.1.9-test.2", "deadbeef", notes, self.artifact_dir)
 
-        self.assertEqual("POST", api.calls[1][0])
-        self.assertEqual("/releases", api.calls[1][1])
-        self.assertEqual("true", api.calls[1][2]["prerelease"])
-        self.assertEqual("deadbeef", api.calls[1][2]["target_commitish"])
-        self.assertEqual("mcarplay v0.1.9-test.2 (test)", api.calls[1][2]["name"])
-        self.assertEqual(notes, api.calls[1][2]["body"])
+        create = next(call for call in api.calls if call[0] == "POST" and call[1] == "/releases")
+        self.assertEqual("true", create[2]["prerelease"])
+        self.assertEqual("deadbeef", create[2]["target_commitish"])
+        self.assertEqual("mcarplay v0.1.9-test.2 (test)", create[2]["name"])
+        self.assertEqual(notes, create[2]["body"])
         uploads = [call[3] for call in api.calls if call[0] == "POST" and call[3]]
         self.assertEqual([self.apk.name, self.checksums.name, self.certificate.name], uploads)
         self.assertEqual(6, len([call for call in api.calls if call[0] == "GET" and "attach_files?" in call[1]]))
