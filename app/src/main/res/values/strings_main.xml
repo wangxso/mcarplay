@@ -66,6 +66,8 @@
     <string name="cd_export_log">导出日志文件</string>
     <string name="cd_scroll_bottom">跳到底部</string>
     <string name="main_update_desc">从 GitHub 发布页检查新版本</string>
+    <string name="main_update_notifications_title">更新提示</string>
+    <string name="main_update_notifications_desc">启动时及空闲时检查 GitHub，有新版本时弹窗提醒</string>
     <string name="main_disclaimer_title">免责声明</string>
     <string name="main_disclaimer_desc">测试范围 · 驾驶风险 · 系统权限</string>
     <string name="main_bridge_title">远程调试</string>

@@ -10,6 +10,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import com.mcarplay.app.R
+import java.lang.ref.WeakReference
+import java.util.WeakHashMap
 
 /**
  * 深色消息弹窗：标题 + 正文（超长可滚动）+ 操作按钮。
@@ -22,6 +24,9 @@ import com.mcarplay.app.R
  * 布局规则：1~2 个操作横排靠右；3 个及以上竖排整宽（窄屏横排会挤爆）。
  */
 object DarkMessageDialog {
+    private val dialogLock = Any()
+    private val visibleDialogs = WeakHashMap<Activity, MutableSet<WeakReference<AlertDialog>>>()
+
     enum class Emphasis {
         /** 实心强调按钮（bg_cta_fill）。 */
         PRIMARY,
@@ -48,6 +53,7 @@ object DarkMessageDialog {
      * @param actions 按显示顺序排列；横排时靠右，竖排时自上而下
      * @param cancelable 返回键/点外部是否可关闭
      * @param onCancel 通过取消方式关闭时回调（null = 不关心）
+     * @param onDismiss Dialog 关闭后回调；对话框会登记在 Activity 上以便避免弹窗堆叠
      */
     fun show(
         activity: Activity,
@@ -56,6 +62,7 @@ object DarkMessageDialog {
         actions: List<Action>,
         cancelable: Boolean = true,
         onCancel: (() -> Unit)? = null,
+        onDismiss: ((AlertDialog) -> Unit)? = null,
     ): AlertDialog {
         val view = LayoutInflater.from(activity).inflate(R.layout.dialog_message, null)
         val titleView = view.findViewById<TextView>(R.id.msgTitle)
@@ -90,6 +97,10 @@ object DarkMessageDialog {
         if (cancelable) {
             dialog.setOnCancelListener { onCancel?.invoke() }
         }
+        dialog.setOnDismissListener {
+            unregister(activity, dialog)
+            onDismiss?.invoke(dialog)
+        }
         dialog.setOnShowListener {
             // 正文超长时夹到屏高 46% 并内部滚动；短文案贴合内容（固定高度会留大片空白）。
             // clampBody 同时作为旋转回调：横屏屏高变小后要重新夹紧，否则会撑出屏幕。
@@ -113,7 +124,35 @@ object DarkMessageDialog {
             clampBody(activity)
         }
         dialog.show()
+        register(activity, dialog)
         return dialog
+    }
+
+    fun hasShowingDialog(activity: Activity): Boolean =
+        synchronized(dialogLock) {
+            val references = visibleDialogs[activity] ?: return@synchronized false
+            references.removeAll { reference -> reference.get()?.isShowing != true }
+            references.isNotEmpty()
+        }
+
+    private fun register(
+        activity: Activity,
+        dialog: AlertDialog,
+    ) {
+        synchronized(dialogLock) {
+            visibleDialogs.getOrPut(activity) { mutableSetOf() }.add(WeakReference(dialog))
+        }
+    }
+
+    private fun unregister(
+        activity: Activity,
+        dialog: AlertDialog,
+    ) {
+        synchronized(dialogLock) {
+            val references = visibleDialogs[activity] ?: return
+            references.removeAll { reference -> reference.get() == null || reference.get() === dialog }
+            if (references.isEmpty()) visibleDialogs.remove(activity)
+        }
     }
 
     private fun buildButton(

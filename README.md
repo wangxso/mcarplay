@@ -298,7 +298,12 @@ Open **检查更新** in the Settings tab while parked and disconnected. The app
 [GitHub Releases](https://github.com/wangxso/mcarplay/releases), shows release notes,
 and lets you download an APK and open the Android installer. **Include previews**
 is enabled by default for this experimental project; disable it for stable releases only.
-Nothing is installed silently.
+**Update notifications** is also enabled by default. It checks at app startup and, after
+a successful check, no more than once every 24 hours while the main screen is foregrounded
+and the connection is idle. A newer release opens a dismissible dialog. It follows the
+current **Include previews** channel; turning notifications off stops automatic checks
+and dialogs while keeping manual checks available. Nothing is downloaded or installed
+automatically.
 
 Downloads are checked against SHA-256, package/version, Android compatibility and
 the installed signing certificate. A debug APK generally cannot receive a release-signed

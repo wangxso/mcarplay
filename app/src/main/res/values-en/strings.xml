@@ -23,6 +23,9 @@
     <string name="update_latest">You already have the latest version on this channel: %1$s</string>
     <string name="update_older">This build is newer than the remote version %1$s; it will not be downgraded.</string>
     <string name="update_same_base">The remote version is %1$s with the same base version. This local build has no release tag, so the prerelease number cannot be compared; open the Releases page to update manually.</string>
+    <string name="update_notification_title">New version %1$s</string>
+    <string name="update_notification_update">Update</string>
+    <string name="update_notification_later">Later</string>
     <string name="update_release_notes">%1$s\n%2$d KB\n\n</string>
     <string name="update_no_notes">No release notes for this version</string>
     <string name="update_debug_warning">\n\nNote: this is a debug build. Release packages may be signed differently, and installation is refused if the signature does not match.</string>

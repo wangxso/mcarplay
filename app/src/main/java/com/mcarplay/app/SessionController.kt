@@ -1,6 +1,8 @@
 package com.mcarplay.app
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Network
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -1881,11 +1883,13 @@ object SessionController {
     private fun isTargetBonded(
         context: Context,
         target: TargetDevicePrefs.Target,
-    ): Boolean =
-        runCatching {
+    ): Boolean {
+        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return false
+        return runCatching {
             val manager = context.getSystemService(android.bluetooth.BluetoothManager::class.java) ?: return false
             manager.adapter?.bondedDevices?.any { TargetDevicePrefs.matches(target, it.address) } == true
         }.getOrDefault(false)
+    }
 
     private fun currentTargetBinding(): String? =
         appContext?.let { context ->
