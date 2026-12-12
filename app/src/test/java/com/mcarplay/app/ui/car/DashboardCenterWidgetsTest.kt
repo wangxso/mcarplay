@@ -45,8 +45,8 @@ class DashboardCenterWidgetsTest {
         assertEquals(DashboardWeatherKind.THUNDERSTORM, weatherKindForWmoCode(95))
 
         val url = buildOpenMeteoUrl(22.5431, 114.0579)
-        assertTrue(url.contains("latitude=22.5431"))
-        assertTrue(url.contains("longitude=114.0579"))
+        assertTrue(url.contains("latitude=22.54"))
+        assertTrue(url.contains("longitude=114.06"))
 
         val json =
             """

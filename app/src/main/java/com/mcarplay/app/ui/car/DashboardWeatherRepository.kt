@@ -118,7 +118,7 @@ internal fun buildOpenMeteoUrl(
 ): String =
     String.format(
         Locale.US,
-        "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f" +
+        "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f" +
             "&current=temperature_2m,apparent_temperature,weather_code,relative_humidity_2m" +
             "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
             "&timezone=auto&forecast_days=1",
@@ -230,8 +230,11 @@ internal class DashboardWeatherRepository(
                     onResult(DashboardWeatherLoadResult.Error(cached()))
                     return@run
                 }
-                val json = fetchJson(buildOpenMeteoUrl(location.latitude, location.longitude))
-                val city = resolveCityName(location.latitude, location.longitude) ?: cached()?.city
+                // Weather only needs a rough position; keep it near 1 km for both the API and Geocoder.
+                val latitude = (location.latitude * 100).roundToInt() / 100.0
+                val longitude = (location.longitude * 100).roundToInt() / 100.0
+                val json = fetchJson(buildOpenMeteoUrl(latitude, longitude))
+                val city = resolveCityName(latitude, longitude) ?: cached()?.city
                 val parsed = json?.let { parseOpenMeteoWeather(it, city, System.currentTimeMillis()) }
                 if (parsed != null) {
                     save(parsed)
