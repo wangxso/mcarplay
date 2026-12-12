@@ -478,8 +478,12 @@ class SessionUiPortInventoryTest {
 
     @Test
     fun channelWritesDoNotBypassThePort() {
-        val phaseAssignments = Regex("""\bphaseHint\s*=""").findAll(normalizeWhitespace(strippedController)).count()
-        assertEquals("phaseHint 只允许由 LegacySessionUiPort 的 setPhase 写入", 1, phaseAssignments)
+        // Ignore the snapshot constructor's named argument; the remaining assignment must be the legacy UI port write.
+        val phaseWrites =
+            normalizeWhitespace(strippedController)
+                .replace(Regex("""\bphaseHint\s*=\s*(?:this\.)?phaseHint\b"""), "")
+                .let { Regex("""\bphaseHint\s*=""").findAll(it).count() }
+        assertEquals("phaseHint 只允许由 LegacySessionUiPort 经 setPhase 写入", 1, phaseWrites)
         requireExactOccurrences(strippedController, "setPhase = { phaseHint = it }", 1, "SessionController")
         assertEquals(
             "CarWifiJoiner 不得直接触碰 phaseHint",

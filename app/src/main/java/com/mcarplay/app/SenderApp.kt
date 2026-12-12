@@ -11,6 +11,7 @@ import com.mcarplay.app.i18n.AppLanguage
 import com.mcarplay.app.service.WifiLowLatencyForce
 import com.mcarplay.app.settings.VideoSourcePrefs
 import com.mcarplay.app.util.DebugFileLog
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 进程级安全网：任一线程的未捕获异常只记录并让该线程结束，
@@ -26,6 +27,7 @@ open class SenderApp : Application() {
         // 都会让它被算进「历史」。
         DebugFileLog.markSessionStart(this)
         ConnectionDiagnostics.initialize(this)
+        SessionController.recoverDirtyExitIfNeeded(this)
         SupportReport.selectedVideoSource = { VideoSourcePrefs.get(it).id }
         // 上次进程被系统杀死时可能没走到 StreamingWifiLock.release()；Shizuku 就绪后恢复。
         WifiLowLatencyForce.restoreAfterCrash(this)
@@ -39,9 +41,29 @@ open class SenderApp : Application() {
             Log.e(TAG, "未捕获异常（线程 ${thread.name}，已吞掉保进程）", throwable)
             // 不调用 previous：默认处理器会 killProcess 杀死整个 app
         }
+        installShutdownHook()
+    }
+
+    private fun installShutdownHook() {
+        if (!shutdownHookInstalled.compareAndSet(false, true)) return
+        runCatching {
+            Runtime.getRuntime().addShutdownHook(
+                Thread(
+                    {
+                        runCatching {
+                            if (SessionController.hasActiveAirPlaySession()) {
+                                SessionController.boundedGracefulTeardown()
+                            }
+                        }
+                    },
+                    "carplay-shutdown-teardown",
+                ),
+            )
+        }
     }
 
     companion object {
         private const val TAG = "CarPlaySender"
+        private val shutdownHookInstalled = AtomicBoolean(false)
     }
 }

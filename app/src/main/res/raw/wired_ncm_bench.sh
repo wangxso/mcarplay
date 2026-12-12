@@ -342,8 +342,8 @@ up) ;;
 esac
 
 [ "$(id -u)" = 0 ]
-[ "$#" -ge 8 ] && [ "$#" -le 9 ]
-identity_mode=${9:-generic}
+[ "$#" -eq 8 ]
+identity_mode=${8:-generic}
 case "$identity_mode" in
     iphone-ui|generic) ;;
     *) echo "NCM: invalid identity mode"; exit 1 ;;
@@ -465,9 +465,7 @@ if [ -n "${6:-}" ]; then
     sh /data/local/tmp/mcarplay-ncm-bench.sh peer "$6" || echo "NCM: peer route deferred for $6"
 fi
 app_pid=${7:-}
-launch_bench=${8:-}
 began=$(cut -d. -f1 /proc/uptime)
-launched=0
 while [ "$(cut -d. -f1 /proc/uptime)" -lt "$((began + $2))" ]; do
     if [ -n "$app_pid" ] && [ ! -d "/proc/$app_pid" ]; then
         echo 'NCM: app process exited'
@@ -479,13 +477,6 @@ while [ "$(cut -d. -f1 /proc/uptime)" -lt "$((began + $2))" ]; do
         done < "$S/peers"
     fi
     thaw_app
-    if [ "$launch_bench" = 1 ] && [ -n "${6:-}" ] && [ "$launched" = 0 ] &&
-        [ "$(cut -d. -f1 /proc/uptime)" -ge "$((began + 6))" ]; then
-        am start --user 0 -n "$APP"/com.mcarplay.app.bridge.UsbMediaBenchActivity \
-            --es interface "$iface" --es host "$6" --ei port 17000 \
-            --ei scope "$(cat /sys/class/net/$iface/ifindex)" &
-        launched=1
-    fi
     sleep 1 &
     timerpid=$!
     wait "$timerpid" || true

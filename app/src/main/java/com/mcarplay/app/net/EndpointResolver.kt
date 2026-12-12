@@ -174,7 +174,7 @@ internal class EndpointResolver(
                 val gateway = gateways.firstOrNull()
                 if (gateway != null) {
                     val others = if (gateways.size > 1) "；其余默认路由网关 ${gateways.drop(1).joinToString("、")}" else ""
-                    log(">>> [$source] mDNS 未发现，兜底使用网关地址 $gateway:7000（车机热点网关=车机$others）")
+                    log(">>> [$source] mDNS 未发现，兜底使用车机网络地址 $gateway:7000（默认网关或 DHCP 服务器$others）")
                     return effective.copy(
                         ipAddresses = listOf(gateway) + effective.ipAddresses,
                         airPlayPort = if (needPort) 7000 else effective.airPlayPort,

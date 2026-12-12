@@ -1,5 +1,12 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-11：W3-A #207 R4b-2 3 场景 L3（77742aa9）
+
+- **候选/构建：** `77742aa9`（dev `4de41315` + R4b-2 权威切换）；standard `com.mcarplay.app` `0.1.9-debug`（versionCode 1090000），APK SHA-256 `78f386c097199be5f11071e8285287100ba8690cf968bde51018066db59ec53b`；Chery Arrizo 8。
+- **3 场景：** ①带音频冷启动；②断开后立即重连（`SCOPE_MISMATCH=0`，旧轮 `AttemptEnded` 不结束新轮）；③Wi-Fi 入网途中取消（`ENDPOINT_CANCELLED`，无 `START_SESSION`，晚到 0x4301 不复活）。3/3 通过。
+- **证据：** 脱敏 support report ×3（本地留档）；APK SHA、手机/车机版本；#164 §14.3；PR #249。
+- **边界：** 这是 #207 的 3 场景 L3，不替代 2026-12-10 的 G2-L3 7/7；R4b-2 权威切换；下一步 W3-B #209。
+
 ## 2026-12-10：奇瑞艾瑞泽 8 G2-L3 实车验收（0a88efaa，人工判定通过）
 
 - **候选/构建：** `0a88efaa`；standard `com.mcarplay.app` `0.1.8-debug`（versionCode 1080000），APK SHA-256 `41e70247adc43ecf6973ce53aec719dbab4442c540d869dc6f8337b4ac4d172d`；手机 Xiaomi 17 Pro Max / HyperOS；CarWith `4.0.23-20261016`、Xiaomi CarLife `8.8.5`；接收端 CHERY / Tiggo `320.17.7`，1920×720@30。
@@ -3138,3 +3145,11 @@ Android `connect()` 在 socket 关闭后仍未返回的超时路径由并发单�
   - **验证边界：** 本次确认的是该 Xiaomi 18 Pro Max、HyperOS/Android、CarWith 4.0.23 与
     MRKOO `mrkoo_v1.0.0.0518 / CarLetter 475.8.2` 画像的视频、触控、日夜模式和无重启行为；
     不扩展到其它 CarLetter 固件、车型、音频或替代视频源。
+## 2026-12-08 BMW iDrive 8 SDP 回连
+
+[PR #241](https://github.com/wangxso/mcarplay/pull/241) 记录的 2023 款宝马 4 系搭载 iDrive 8.0，车机协议自报
+`MGU-44`。该字符串是这台车的观察值，尚无证据表明它是标准型号名。前 20 个去重 UUID 的缓存上限来自
+iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复车机重启后的回连；其他 iDrive 8 版本与车型仍待验证。
+
+回归模型按公告顺序填满 20 个 UUID 槽位，模拟后台服务重注册后 iAP2 与 CarPlay UUID 进入缓存窗口。
+当前手动预设及单次确认流程尚未实车复测。

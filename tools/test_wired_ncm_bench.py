@@ -6,7 +6,7 @@ import wired_ncm_bench as bench
 
 
 class WiredNcmBenchTest(unittest.TestCase):
-    def test_launch_arguments_keep_the_empty_app_pid_before_launch_flag(self):
+    def test_launch_arguments_keep_the_empty_app_pid_before_identity(self):
         arguments = bench.launch_arguments(
             300,
             "token",
@@ -27,13 +27,12 @@ class WiredNcmBenchTest(unittest.TestCase):
                 "02:aa:bb:cc:dd:ee",
                 "",
                 "",
-                "",
                 "iphone-ui",
             ],
             arguments,
         )
 
-    def test_launch_arguments_enable_the_media_bench_only_for_an_explicit_peer(self):
+    def test_launch_arguments_keep_peer_app_pid_and_identity_positions(self):
         arguments = bench.launch_arguments(
             600,
             "token",
@@ -44,8 +43,7 @@ class WiredNcmBenchTest(unittest.TestCase):
         )
         self.assertEqual("fe80::1", arguments[8])
         self.assertEqual("", arguments[9])
-        self.assertEqual("1", arguments[10])
-        self.assertEqual("generic", arguments[11])
+        self.assertEqual("generic", arguments[10])
 
     def test_identifies_usb_peer_by_exact_mac_with_its_own_ipv6_scope(self):
         sample = """en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500

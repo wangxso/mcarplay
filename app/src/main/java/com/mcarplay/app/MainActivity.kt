@@ -33,6 +33,7 @@ import com.mcarplay.app.carlife.CarLifeDiagnostics
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.ExternalHuController
 import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverDetection
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.VehiclePreset
@@ -44,6 +45,7 @@ import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.DiagnosticRedactor
 import com.mcarplay.app.diagnostics.DiagnosticText
 import com.mcarplay.app.i18n.AppLanguage
+import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.legal.DisclaimerDialog
 import com.mcarplay.app.legal.DisclaimerPrefs
 import com.mcarplay.app.legal.needsDisclaimerAtLaunch
@@ -53,6 +55,7 @@ import com.mcarplay.app.media.NotificationAccess
 import com.mcarplay.app.service.BatteryExemption
 import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ExternalHuService
+import com.mcarplay.app.session.SessionSnapshot
 import com.mcarplay.app.settings.InternetNetwork
 import com.mcarplay.app.settings.InternetNetworkPrefs
 import com.mcarplay.app.settings.MediaPrefs
@@ -316,7 +319,7 @@ class MainActivity : AppCompatActivity() {
                 snack(getString(R.string.car_dashboard_audio_denied))
                 return@registerForActivityResult
             }
-            SessionController.audioEnabledForSession = true
+            SessionController.setAudioEnabledForSession(true)
             // Android 14+ 顺序：先把结果交给服务，由服务升级 FGS 类型后调 getMediaProjection
             CarPlayService.pendingProjectionResult =
                 result.resultCode to data
@@ -338,7 +341,7 @@ class MainActivity : AppCompatActivity() {
                 SessionController.maybeStartAudioNow(applicationContext)
                 // 「启动连接」时选了开启声音、投屏授权在此刻才拿到：接着启动连接
                 if (pendingStartAfterProjection.compareAndSet(true, false)) {
-                    startConnectionNow()
+                    continueConnectionChecks()
                 }
             }
         }
@@ -642,18 +645,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun beginWithAudio(enabled: Boolean) {
-        SessionController.audioEnabledForSession = enabled
+        SessionController.setAudioEnabledForSession(enabled)
         // 声音只剩一个模式：通路协商（AAC-LC 优先，不行自动退 PCM）在会话内自动完成，
         // 不再有「兼容档」这种人工分支。
         SessionController.audioPreferCompat = false
         if (!enabled) {
             log("MODE: 本次连接仅推视频（未开启车机侧声音）")
-            startConnectionNow()
+            continueConnectionChecks()
             return
         }
         if (usesCarWith() || CarPlayService.mediaProjection != null) {
             log("MODE: 已选择开启声音（音频来源已就绪）")
-            startConnectionNow()
+            continueConnectionChecks()
             return
         }
         // 开启声音需要投屏权限（播放捕获的授权来源）：先申请，授权完成后再启动连接
@@ -686,11 +689,7 @@ class MainActivity : AppCompatActivity() {
         projectionLauncher.launch(intent)
     }
 
-    /**
-     * CarWith 入口在 RECORD 之后、应用多半已在后台时才打开：小米未允许「后台弹出界面」时
-     * 会被静默拒绝（7240 一直 ECONNREFUSED），故连接前先提示授权，用户仍可选择继续。
-     */
-    private fun startConnectionNow() {
+    private fun continueConnectionChecks() {
         runOnUiThread {
             if (needsBtAddressPrompt()) {
                 log("IDENTITY: 未获取本机真实蓝牙地址（Shizuku 未就绪且未手动填写）——提示手动填写")
@@ -810,8 +809,7 @@ class MainActivity : AppCompatActivity() {
             pendingDetectionTarget = null
             if (detectionTarget != null &&
                 (
-                    SessionController.isSessionRunning() ||
-                        SessionController.sessionStarting.get() ||
+                    SessionController.refreshSessionSnapshot().active ||
                         TargetDevicePrefs.get(this)?.address != detectionTarget.address ||
                         !ReceiverDetectionRuntime.begin(detectionTarget.address)
                 )
@@ -819,9 +817,42 @@ class MainActivity : AppCompatActivity() {
                 snack(getString(R.string.ma_detection_not_started))
                 return@runOnUiThread
             }
-            SessionController.startConnection(this)
-            if (detectionTarget != null) showReceiverDetection()
+            if (detectionTarget != null) {
+                SessionController.startConnection(this)
+                showReceiverDetection()
+            } else {
+                startManualConnection()
+            }
         }
+    }
+
+    private fun startManualConnection() {
+        val target = TargetDevicePrefs.get(this)
+        val policy = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        if (target == null ||
+            !policy.adjustSdpSlots ||
+            ShizukuGate.state(this) != ShizukuGate.State.READY ||
+            SessionController.isSessionRunning()
+        ) {
+            SessionController.startConnection(this)
+            return
+        }
+
+        DarkMessageDialog.show(
+            this,
+            title = getString(R.string.ma_sdp_confirm_title),
+            message = getString(R.string.ma_sdp_confirm_body, target.name),
+            actions =
+                listOf(
+                    DarkMessageDialog.Action(getString(R.string.ma_sdp_skip)) {
+                        SessionController.startConnection(this)
+                    },
+                    DarkMessageDialog.Action(getString(R.string.ma_sdp_accept)) {
+                        SessionController.startConnection(this, confirmedSdpAddress = target.address)
+                    },
+                ),
+            cancelable = false,
+        )
     }
 
     private fun resumeConnectionChecks() {
@@ -861,6 +892,7 @@ class MainActivity : AppCompatActivity() {
                 VehiclePreset.CLASSIC_MIB3 -> R.string.vehicle_preset_classic_mib3
                 VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW -> R.string.vehicle_preset_trumpchi_gs3_iap2_window
                 VehiclePreset.MERCEDES_MB_E -> R.string.vehicle_preset_mercedes_mb_e
+                VehiclePreset.BMW_IDRIVE_8 -> R.string.vehicle_preset_bmw_idrive_8
             },
         )
 
@@ -912,7 +944,7 @@ class MainActivity : AppCompatActivity() {
                 if (chosen != VehiclePresetRuntime.current) {
                     VehiclePresetRuntime.set(this, chosen)
                     SessionController.appendLog("COMPAT: 手动车型适配 → ${chosen.name}")
-                    if (SessionController.isSessionRunning() || SessionController.sessionStarting.get()) {
+                    if (SessionController.refreshSessionSnapshot().active) {
                         android.widget.Toast
                             .makeText(this, R.string.main_vehicle_busy, android.widget.Toast.LENGTH_SHORT)
                             .show()
@@ -928,13 +960,12 @@ class MainActivity : AppCompatActivity() {
         receiverDetectionDialog =
             ReceiverDetectionDialog.show(
                 this,
-                connecting = { SessionController.isSessionRunning() || SessionController.sessionStarting.get() },
+                connecting = { SessionController.refreshSessionSnapshot().active },
                 onStart = {
                     val target = TargetDevicePrefs.get(this)
                     if (target == null) {
                         targetPickerController.show()
-                    } else if (SessionController.isSessionRunning() ||
-                        SessionController.sessionStarting.get() ||
+                    } else if (SessionController.refreshSessionSnapshot().active ||
                         SessionController.runningDiagnosticCarLifeSession != null
                     ) {
                         snack(getString(R.string.ma_stop_first))
@@ -1194,7 +1225,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showVideoSourcePicker() {
-        if (SessionController.isSessionRunning() || SessionController.sessionStarting.get() || SessionController.isDisconnecting()) {
+        val sessionSnapshot = SessionController.refreshSessionSnapshot()
+        if (sessionSnapshot.active || sessionSnapshot.disconnecting) {
             snack(getString(R.string.car_source_disconnect_first))
             return
         }
@@ -1388,14 +1420,14 @@ class MainActivity : AppCompatActivity() {
         // 车机侧声音授权（原「申请投屏权限」）：RECORD_AUDIO + MediaProjection 一起请求
         btnAudio.setOnClickListener {
             if (usesCarWith() && CarLifeLauncher.isAvailable(this)) {
-                SessionController.audioEnabledForSession = true
+                SessionController.setAudioEnabledForSession(true)
                 // 音频 SETUP 是控制通道上的网络请求，不能在主线程发
                 Bg.run("audio-native-start") { SessionController.maybeStartAudioNow(applicationContext) }
                 snack(getString(R.string.ma_native_audio_requested))
                 return@setOnClickListener
             }
             if (CarPlayService.mediaProjection != null) {
-                SessionController.audioEnabledForSession = true
+                SessionController.setAudioEnabledForSession(true)
                 Bg.run("audio-dashboard-start") { SessionController.maybeStartAudioNow(applicationContext) }
             } else {
                 requestAudioProjection()
@@ -1566,6 +1598,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== 英雄卡状态机 ====================
 
     private fun tickHero() {
+        val sessionSnapshot = SessionController.refreshSessionSnapshot()
         val diagnosis = ConnectionDiagnostics.timeline.snapshot()
         val latest = ConnectionDiagnostics.latestSnapshot()
         val selected = TargetDevicePrefs.get(this)
@@ -1578,9 +1611,8 @@ class MainActivity : AppCompatActivity() {
         updateConnectionSteps(latest)
         val s =
             when {
-                SessionController.videoSender?.let { it.isRunning && it.framesSentTotal > 0 } == true -> HeroState.CONNECTED
-                SessionController.isSessionRunning() || SessionController.sessionStarting.get() ->
-                    HeroState.CONNECTING
+                sessionSnapshot.connected -> HeroState.CONNECTED
+                sessionSnapshot.active -> HeroState.CONNECTING
                 else -> HeroState.IDLE
             }
         val showReceiverIdentityWarning = s != HeroState.IDLE && SessionController.hasGenericReceiverIdentityWarning(selected?.address)
@@ -1592,11 +1624,11 @@ class MainActivity : AppCompatActivity() {
             }
             heroState = s
             receiverIdentityWarningShown = showReceiverIdentityWarning
-            applyHeroState(s)
+            applyHeroState(s, sessionSnapshot)
         }
         // 连接中：副标题跟随阶段提示（英雄卡内即可见，不必划到底部看日志）
         if (s == HeroState.CONNECTING) {
-            heroSubline.text = SessionController.phaseHint ?: getString(R.string.ma_connecting_hint)
+            heroSubline.text = sessionSnapshot.phaseHint ?: getString(R.string.ma_connecting_hint)
         }
         if (s != HeroState.CONNECTED && diagnosis?.status == "failed") {
             heroStateText.text =
@@ -1642,11 +1674,11 @@ class MainActivity : AppCompatActivity() {
             heroStateText.setText(R.string.ma_hero_ora03_identity_warning)
             heroSubline.setText(R.string.ma_hero_ora03_identity_hint)
         } else {
-            updateConnectedSubline()
+            updateConnectedSubline(sessionSnapshot)
         }
-        updateHeroStats()
-        updateAudioTag()
-        updateReadyRow()
+        updateHeroStats(sessionSnapshot)
+        updateAudioTag(sessionSnapshot)
+        updateReadyRow(sessionSnapshot)
         updateShizukuChip()
         updateCarLifeSelfTestRow()
         updateExternalHuRow()
@@ -1784,17 +1816,20 @@ class MainActivity : AppCompatActivity() {
      * 英雄卡统计行（仅连接时显示）：运行时分辨率 + 实际/目标帧率。
      * 实际帧率 = 1s 轮询对已发帧计数取差值；新会话计数归零时先对齐基线。
      */
-    private fun updateHeroStats() {
+    private fun updateHeroStats(snapshot: SessionSnapshot) {
         if (heroState != HeroState.CONNECTED) return
-        val sent = SessionController.videoSender?.framesSentTotal ?: 0
+        val sent = snapshot.framesSent
         if (sent < lastSentFrames) lastSentFrames = sent
         val fps = sent - lastSentFrames
         lastSentFrames = sent
         heroStats.text =
-            getString(R.string.ma_hero_stats, SessionController.activeScalePercent, fps.toInt(), SessionController.activeTargetFps)
+            getString(R.string.ma_hero_stats, snapshot.scalePercent, fps.toInt(), snapshot.targetFps)
     }
 
-    private fun applyHeroState(s: HeroState) {
+    private fun applyHeroState(
+        s: HeroState,
+        snapshot: SessionSnapshot = SessionController.refreshSessionSnapshot(),
+    ) {
         heroDot.backgroundTintList =
             android.content.res.ColorStateList.valueOf(
                 when {
@@ -1829,7 +1864,7 @@ class MainActivity : AppCompatActivity() {
                 audioTag.visibility = View.GONE
             }
             HeroState.CONNECTING -> {
-                heroSubline.text = SessionController.phaseHint ?: getString(R.string.ma_connecting_hint)
+                heroSubline.text = snapshot.phaseHint ?: getString(R.string.ma_connecting_hint)
                 styleCta(R.drawable.bg_cta_fill, R.color.m3_on_primary, R.drawable.ic_close, getString(R.string.ma_cancel_connect))
                 audioTag.visibility = View.GONE
             }
@@ -1859,12 +1894,12 @@ class MainActivity : AppCompatActivity() {
         ctaButton.isEnabled = true
     }
 
-    private fun updateConnectedSubline() {
+    private fun updateConnectedSubline(snapshot: SessionSnapshot) {
         if (heroState != HeroState.CONNECTED) return
         val elapsed = SystemClock.elapsedRealtime() - connectedAt
         val mm = elapsed / 60_000
         val ss = elapsed % 60_000 / 1_000
-        if (SessionController.isUsbMediaBenchConnected()) {
+        if (snapshot.usbMediaBenchConnected) {
             heroSubline.text = getString(R.string.ma_connected_usb_subline, mm, ss)
             return
         }
@@ -1885,14 +1920,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateWiredConnectEntry() {
         findViewById<LinearLayout>(R.id.btnWiredConnect).visibility =
-            if (BuildConfig.FLAVOR == "remote" && CompatibilityPrefs.experimentalWiredUsb(this)) View.VISIBLE else View.GONE
+            if (CompatibilityPrefs.experimentalWiredUsb(this)) View.VISIBLE else View.GONE
     }
 
-    private fun updateAudioTag() {
+    private fun updateAudioTag(snapshot: SessionSnapshot) {
         if (heroState != HeroState.CONNECTED) return
-        val on =
-            SessionController.audioEnabledForSession &&
-                SessionController.audioSender?.isRunning == true
+        val on = snapshot.audioActive
         val icon =
             ContextCompat.getDrawable(
                 this,
@@ -1904,7 +1937,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 连接准备计数：CarWith/CarLife 组件 / 热点 SSID / 蓝牙配对 / 音频来源。 */
-    private fun updateReadyRow() {
+    private fun updateReadyRow(snapshot: SessionSnapshot = SessionController.refreshSessionSnapshot()) {
         var ready = 0
         val shizukuState = ShizukuGate.state(this)
         val nativeAudio = usesCarWith() && CarLifeLauncher.isAvailable(this)
@@ -1980,7 +2013,7 @@ class MainActivity : AppCompatActivity() {
         val projectionReady =
             CarPlayService.mediaProjection != null
         if (nativeAudio) {
-            val enabled = SessionController.audioEnabledForSession
+            val enabled = snapshot.audioEnabled
             btnAudio.text = getString(if (enabled) R.string.ma_audio_enabled else R.string.ma_audio_on)
             btnAudio.setTextColor(getColor(if (enabled) R.color.m3_ok else R.color.m3_primary))
             audioDesc.text = getString(R.string.ma_audio_carwith_desc)
@@ -2131,7 +2164,7 @@ class MainActivity : AppCompatActivity() {
     private fun diagnosticNames(): List<String> =
         listOfNotNull(
             ssidInput.text?.toString()?.takeIf { it.isNotBlank() },
-            SessionController.lastCarWifiSsid,
+            SessionController.refreshSessionSnapshot().lastCarWifiSsid,
             TargetDevicePrefs.get(this)?.name,
         )
 

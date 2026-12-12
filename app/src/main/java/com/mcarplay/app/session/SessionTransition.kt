@@ -31,6 +31,7 @@ internal enum class SessionTransitionBranch {
     ATTEMPT_END_FINISH,
     ATTEMPT_END_CANCELLED,
     INVITE_STOP_GUARD,
+    INVITE_STALE,
     INVITE_DEFER_TO_ATTEMPT,
     INVITE_START_WIFI_HANDOFF,
     INVITE_RECONNECT_ENDED,
@@ -41,6 +42,10 @@ internal enum class SessionTransitionBranch {
     MEDIA_READY_STALE,
     DISCONNECT_BEGIN_STOP,
     DISCONNECT_ALREADY_STOPPING,
+    ROUND_RESET,
+    RECEIVER_ENDED,
+    RECEIVER_END_OLD_SCOPE,
+    TEARDOWN_COMPLETED,
     ACTIVITY_RECREATE_ACTIVE,
     ACTIVITY_RECREATE_IDLE,
 }
@@ -52,7 +57,7 @@ internal data class SessionTransition(
 )
 
 /**
- * Pure shadow reducer for cross-round decisions. It receives a snapshot of existing authority and never writes it.
+ * Pure reducer for cross-round decisions. It receives a snapshot of existing identity and phase and never performs effects.
  */
 internal fun transition(input: SessionTransitionInput): SessionTransition {
     val phase = input.phase
@@ -235,6 +240,9 @@ internal fun transition(input: SessionTransitionInput): SessionTransition {
                 event.disconnecting || phase == SessionPhase.STOPPING || event.cancelled ->
                     result(phase, SessionAction.CHECK_EXISTING_STOP_GUARDS, SessionTransitionBranch.INVITE_STOP_GUARD)
 
+                !event.identity.matchesKnownParts(input.currentIdentity) ->
+                    result(phase, SessionAction.IGNORE_UNOWNED_INVITE, SessionTransitionBranch.INVITE_STALE)
+
                 event.sessionStarting ->
                     result(
                         phase,
@@ -298,6 +306,29 @@ internal fun transition(input: SessionTransitionInput): SessionTransition {
             } else {
                 result(SessionPhase.STOPPING, SessionAction.BEGIN_STOP, SessionTransitionBranch.DISCONNECT_BEGIN_STOP)
             }
+
+        is SessionEvent.RoundReset ->
+            result(phase, SessionAction.RESET_ROUND_RESOURCES, SessionTransitionBranch.ROUND_RESET)
+
+        is SessionEvent.ReceiverEnded ->
+            if (!event.identity.sameScope(input.currentIdentity) || !event.identity.matchesKnownParts(input.currentIdentity)) {
+                result(phase, SessionAction.IGNORE_STALE_RECEIVER_END, SessionTransitionBranch.RECEIVER_END_OLD_SCOPE)
+            } else {
+                result(
+                    if (phase == SessionPhase.STOPPING) {
+                        SessionPhase.STOPPING
+                    } else if (event.bluetoothActive) {
+                        SessionPhase.LISTENING
+                    } else {
+                        SessionPhase.IDLE
+                    },
+                    SessionAction.RETIRE_RECEIVER_SESSION,
+                    SessionTransitionBranch.RECEIVER_ENDED,
+                )
+            }
+
+        is SessionEvent.TeardownCompleted ->
+            result(SessionPhase.IDLE, SessionAction.COMPLETE_TERMINAL_DISCONNECT, SessionTransitionBranch.TEARDOWN_COMPLETED)
 
         is SessionEvent.ActivityRecreated ->
             if (phase == SessionPhase.IDLE) {

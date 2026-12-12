@@ -9,9 +9,9 @@ internal interface CurrentClientSlot {
 }
 
 /**
- * 控制器的同寿命兼容协调器：只代理现有 registry、handoff、client 槽与具名 BT 请求。
+ * 控制器的同寿命连接协调器：持有跨轮 phase/action 的唯一提交点，并代理现有 registry、handoff、client 槽与具名 BT 请求。
  *
- * 本类不建立 active attempt、资源槽、阶段或关闭闩锁；同一对象跨同一用户连接的端点重试复用。
+ * 不复制 active attempt、资源槽、关闭闩锁或身份；同一对象跨同一用户连接的端点重试复用。
  */
 internal class ConnectionSession(
     private val registry: AttemptRegistry,
@@ -20,6 +20,20 @@ internal class ConnectionSession(
     private val bluetooth: BluetoothDetachRequests,
 ) {
     private val shadow = SessionShadow()
+    private val stateHolder = SessionStateHolder()
+
+    fun stateSnapshot(): SessionStateSnapshot = stateHolder.snapshot()
+
+    fun commitTransition(
+        event: SessionEvent,
+        currentIdentity: SessionIdentity,
+    ): SessionStateCommit = stateHolder.commit(event, currentIdentity)
+
+    fun commitAndDispatch(
+        event: SessionEvent,
+        currentIdentity: SessionIdentity,
+        dispatch: (SessionStateCommit) -> Unit,
+    ): SessionStateCommit = stateHolder.commitAndDispatch(event, currentIdentity, dispatch)
 
     val latestShadowObservation: SessionShadowObservation?
         get() = shadow.latestObservation
@@ -33,7 +47,15 @@ internal class ConnectionSession(
     /** New round / explicit scenario boundary: coverage restarts at UNOBSERVED, telemetry bounds stay process-wide. */
     fun beginShadowRound(): Long = shadow.beginRound()
 
-    /** Shadow comparison is returned as data; callers keep the live side-effect path authoritative. */
+    /** Shadow compares the committed decision with the existing side-effect path; it never performs that path. */
+    fun observeShadow(
+        commit: SessionStateCommit,
+        observedPhase: SessionPhase,
+        observedActions: Set<SessionAction>,
+        round: Long,
+    ): SessionShadowObservation = shadow.observe(commit, observedPhase, observedActions, round)
+
+    /** Compatibility observer retained for rollback and focused reducer tests. */
     fun observeShadow(
         input: SessionTransitionInput,
         observedPhase: SessionPhase,

@@ -1,6 +1,6 @@
 # CarPlay 接收端兼容策略
 
-更新：2026-12-07。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
+更新：2026-12-12。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
 
 逐接收端实例、固件、候选 SHA、手机系统和场景的画面/声音/触控/重连结果、证据层级、反例与复核期限，
 统一见 [`VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」](VEHICLE-COVERAGE.md#接收端兼容证据知识库)。
@@ -54,6 +54,24 @@
 
 每项兼容修复必须由独立 Reviewer 审查适用范围：是否存在不必要的车型/厂商/型号/固件限制，是否把未验证的单端
 结论过度泛化，跨身份和负向测试是否足够，以及已有例外是否可以复用或收敛。评审意见应记录在对应 Issue / PR。
+
+### 宝马 iDrive 8 蓝牙回连（G3，手动实验）
+
+已分析的 iDrive 8 MGU21 固件只缓存手机蓝牙 SDP 服务列表中的前 20 个去重 UUID。手机公告的服务较多时，
+iAP2 与 CarPlay UUID 可能落在缓存之外，导致车机重启后不发起蓝牙回连。该缓存上限未通过连接能力声明，
+而且故障发生时没有可用于识别车机的入站链路。项目中此前的 SDP 记录关注手机端监听注册、恢复或回连时序，
+这些现象与车机截断已缓存列表的证据不同。
+
+用户在主页手动选择「宝马 iDrive 8」和具体目标车机后，只有本次手动连接确认且 Shizuku 就绪时，才在新注册的
+SDP 监听上调整槽位。执行期间核对目标蓝牙地址和监听实例。跳过、自动连接、设备探测和监听自动恢复沿用正常路径。
+SDP 策略以用户手动选择的车型为依据。视频就绪后接管主屏、复用蓝牙热点配置、固定 32 字节 MFi 挑战仍匹配
+实车观察到的 `BMW Group / MGU-44` 上报组合。视频管线就绪后只主动声明一次主屏，且由独立的 MGU-44
+画像门控；其他 BMW 世代和未知接收端沿用既有资源仲裁。证据与实车范围见
+[车型记录](CARWITH-ENTRY-FINDINGS.md#2026-12-08-bmw-idrive-8-sdp-回连)与 [PR #241](https://github.com/wangxso/mcarplay/pull/241)。
+
+车机 `0x5703` 热点凭据保存在应用私有偏好中，并按当前选定车机的蓝牙绑定隔离。条目在新凭据覆盖、显式清除或
+应用数据移除前保留；日志与支持报告不包含密码。进程重启后，只会在所选且已配对车机的蓝牙连接期间恢复凭据，
+并仍要求本轮新鲜的 Control 邀请才能启动车载 AirPlay。保存的凭据本身不代表本轮 iAP2 已认证。
 
 ## 数据与决策分层
 
@@ -388,3 +406,24 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 4. 下列内容应由协调者按单行为切片决定后续工作，台账不把组合实验直接变成实现任务：A31 mainBuffered 提议、A32 HEVC 提议、A17 VW streaming invite、A19 Bicv auto requestUI、A20 Roewe 首帧转码、A21 Roewe 不重建、A10 CHERY 蓝牙释放、A11–A15 CHERY SETUP/MFi 行为、A06/A07 WinPlay 交接与身份、A09 DiPlay retry、A22 geometry mismatch、A23 软件接收端宽高比排除、M43–M45 GS3 的 0x7F/marker/setup 窗口、M47–M56 Mercedes 十项独立手动策略、P03 MFi 首试 marker、P04/P05 记忆作用域、P10/P11 蓝牙候选发现和分类、P22 ctrl 邀请阈值、P23 MIB3 布防/订阅看门狗。每个 G0/G1/G2 切片仍需未知身份、其他品牌和正常负例；每个 G3 切片需身份/固件近似但不匹配负例及未知身份隔离。
 5. 当前证据不足项包括：Mercedes MB_E-P-4 mcarplay 修复后视频/声音/触控全链路复测；MICA3A01 auto requestUI 的实车复测；GS3 marker-first 与初始 SETUP 蓝牙交接复测；DiPlay/WinPlay 未核验后续固件；奇瑞 A10–A17 在其他车型/固件上的正反例；A17 型号正则的非 VW、未知和固件边界；P03 中各子串的冷启动长度覆盖；P22 的 20 s/3 s/2 s 阈值和其他车机迟到邀请；P23 的订阅缺失与其他 MIB3 固件；A30 的 Generic 标签与字段一致性测试；A31/A32 的跨品牌能力交集验证；未知 `0x4E0E` 服务声明反例。以上记录均不可写成设备已适配。
 6. 本轮没有改代码、测试、协议顺序、日志契约、架构 allowlist 或 lint baseline。文档候选的回滚方式为仅反向还原本节及日期行；候选下游改动须按表中具体字段/谓词单独回滚，不能用合并式“车型修复”一次撤销多个无关行为。
+
+## 2026-12-12：C3-1 统一解析器只读对照（#210）
+
+### 基准与实现边界
+
+- 拆分任务基准为 `dev @ f956ee62c6b6b902d1ffeef9b1ac19a63d662021`。依赖 #200 已由 PR #221 合入，merge commit 为 `a3ac726f6f1837061c27b0f1eb8602fd77ce96d1`；依赖 #209 已由 PR #253 合入，merge commit 为 `6b37e89904bc71336ebe6417a8563508cf350147`。本轮开始时工作树正位于后者。
+- 根因是 `AirPlayClient.receiverCompatibility()` 以前在调用 `ReceiverCompatibility.resolve()` 前合并 Bluetooth、端点发现和 `/info` 字段，然后只返回 `Policy`。因此策略消费者拿不到本轮阶段、接收端 observation、字段候选值的来源或实际胜出的来源。`Policy.rules` 是诊断标签；C3G-A30 已记录 Generic 覆写后部分标签仍保留，不能把它当成每个字段的启用真值。
+- 已查关联历史：#81 处理的是多处接收端记忆键算法不一致；本轮只读取现有 `memoryKey`，不重算或改写键。#173 是减少车型预设依赖的架构方向，不代表同一运行故障。#150 的主屏归还后重建循环与 #196 的显式启动初始接管发生在不同阶段，分别继续由 A21 与 A24 记录。#230 的 32B MFi 静默和学习锁死与 C3G-P03–P05 的记忆优先级相关，但不改 MFi 顺序或记忆行为。协议回归核对 `ReceiverProfileTest`、`ReceiverCompatibilityTest`、`ExplicitStartScreenClaimTest` 与 MFi 长度记忆测试。
+- 新增的 `CompatibilityInputs` 按旧顺序合并 `ReceiverProfile.Signals`、mDNS feature 位、端点 source version、`/info` 身份与音频格式，并给候选值记录来源、阶段和选中状态。mDNS 与 `0x4301` 在现有端点对象合并后无法对 `sourceVersion` 分辨来源，故只记录为端点发现阶段，不猜更窄的来源。输入保留本轮 `ReceiverObservation` 与实例指纹，不向对照结果暴露原始端点身份。
+- `CompatibilityResolver` 仍调用 `ReceiverCompatibility.resolve()` 产出唯一策略值，再记录每个 `Policy` 字段相对 Generic 基线、AUTO 结果、手动预设、明确规则和已启用用户选项的来源。此入口不应用第二份策略。只有当前输入为真的偏好开关才标为 `USER_OPTION`；偏好运行时值不包含“显式关闭”与默认关闭的区分，因此 false 按协议基线归因。学习值与本端硬约束是策略消费者后续使用的候选事实，作为 `selectedAsDecisionSource=false` 记录，不改写现有 `Policy`。`selectedAsDecisionSource` 表示来源归因，不表示对照入口应用了覆盖。
+
+### 优先级和 C3-G 对照
+
+- 解析器把优先级表示为逐字段候选链，而不是假设所有字段都共享一个全局次序。当前实现先由能力事实与自动规则建立策略，再由该字段对应的手动预设覆盖；`applyPreset` 之后的 MFi feature gate 仍可覆盖手动 `iphoneAuthSequence`。手动来源只归因于相对 AUTO 实际改变的字段，避免复制 `applyPreset` 的字段清单；相同值无法从只读结果确认是否执行过赋值，故保留较低层来源。Generic 预设清除其显式列出的字段，但不清除 A30 指出的 `family`、`linkGeneration` 和 `arrizo8ConnectWindowHint`；CARLETTER 的 Generic 决策会注明诊断标签已过滤、family 画像仍保留。学习和本端硬约束保留为当前 Policy 之外的决策来源，待消费者边界处理。
+- 对照 C3G-A01–A32 的自动能力、G0–G3 例外与待确认条目，以及 M01–M56 手动预设和 P01–P23 包级规则。没有改变 G0–G3 分类、谓词、实验默认值或发布范围；手动预设仍可作用于未知接收端，唯一冲突守卫仍是现有 Mercedes 预设逻辑。
+- #196 已于 2026-12-03 通过 PR #196 合入，merge commit 为 `f8fc1b0cc68d642638a21d3ad298d4dbc71b9c92`；任务文本中的“尚在评审”已过时。对照把它按 G2 运行行为处理：AUTO 下未知接收端和另一品牌共用显式开始主屏接管策略，手动 Generic 明确退出；ModeArbiter 的 userInitiated 约束仍是本端执行边界。该代码测试不替代 Audi 修复后实车复测。
+- `CompatibilityResolverParityMatrixTest` 对每个 `ReceiverCompatibility.Policy` 字段逐项比对旧解析结果，并对关键画像固定策略值，覆盖未知/缺失、另一品牌、WinPlay 已核验与相邻固件、蓝牙/mDNS/`/info` 冲突、仅 `/info` 身份补全、Chery 用户选项开关、非 Chery 手动预设和 MFi feature gate；另断言学习与本端硬约束只作为下游候选，并覆盖 #196 的 Generic opt-out。
+
+独立 Claude 对照审查结论为 APPROVE，无 P0/P1，也未发现新增泛化或限制。已处理的 P2 包括：明确候选来源标记含义、仅对启用的偏好标注用户来源、说明 CARLETTER Generic 标签过滤、从值差异推断手动来源以消除重复清单、标明缺失事实阶段由快照提供，并补充非循环策略期望与来源边界测试。
+
+本阶段没有设备行为改动或新实车验收。若删除对照入口，`ReceiverCompatibility.resolve()` 仍可独立读取并继续供旧消费者使用。

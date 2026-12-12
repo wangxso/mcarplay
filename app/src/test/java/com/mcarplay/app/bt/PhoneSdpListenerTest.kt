@@ -44,6 +44,41 @@ class PhoneSdpListenerTest {
     }
 
     @Test
+    fun manualStartActionRunsOnlyForNewRecordsAndIsNotRetainedForRecovery() {
+        val started = mutableListOf<PhoneSdpRecords<Record>>()
+
+        assertTrue(listener.start(started::add))
+        assertTrue(listener.start(started::add))
+        val first = opened.single()
+        assertEquals(listOf(first), started)
+
+        val token = listener.failed(first)!!
+        assertTrue(listener.recover(token))
+        assertEquals(2, opened.size)
+        assertEquals(listOf(first), started)
+    }
+
+    @Test
+    fun failedInitialRegistrationDoesNotPassManualStartActionToRecovery() {
+        var fail = true
+        var callbacks = 0
+        val listener =
+            PhoneSdpListener(
+                open = {
+                    if (fail) throw IOException("Bluetooth unavailable")
+                    Record()
+                },
+                onOpened = {},
+                onClosed = {},
+            )
+
+        assertTrue(runCatching { listener.start { callbacks++ } }.isFailure)
+        fail = false
+        assertTrue(listener.recover(listener.recoveryToken()!!))
+        assertEquals(0, callbacks)
+    }
+
+    @Test
     fun failedListenerReleasesBothRecordsAndCanRecover() {
         listener.start()
         val old = opened.single()
@@ -143,7 +178,7 @@ class PhoneSdpListenerTest {
         assertEquals(1, handles.single().closes)
         failCapability = false
         assertTrue(registration.recover(registration.recoveryToken()!!))
-        assertEquals(3, handles.size)
+        assertEquals(4, handles.size)
         assertEquals(0, handles.last().closes)
         registration.stop()
         assertEquals(1, handles.last().closes)

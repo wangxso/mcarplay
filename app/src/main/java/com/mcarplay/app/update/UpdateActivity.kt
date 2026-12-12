@@ -100,7 +100,7 @@ class UpdateActivity : AppCompatActivity() {
     }
 
     private fun connectionIdle(): Boolean {
-        if (SessionController.isSessionRunning() || SessionController.sessionStarting.get() || CarLifeDiagnostics.isRunning()) {
+        if (SessionController.refreshSessionSnapshot().active || CarLifeDiagnostics.isRunning()) {
             status.setText(R.string.update_connection_active)
             return false
         }

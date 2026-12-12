@@ -4,11 +4,16 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.MacAddress
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.ScanResult
 import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
+import android.net.wifi.WifiNetworkSuggestion
+import android.os.Build
 import android.os.SystemClock
 import androidx.annotation.WorkerThread
 import com.mcarplay.app.net.CarWifiLink.JoinResult
@@ -50,11 +55,13 @@ internal interface CarWifiLiveIdentityProbe {
  */
 internal class WifiCarPlayConnector(
     private val context: Context,
+    private val automaticRetries: () -> Boolean = { true },
     private val log: (String) -> Unit,
 ) : CarWifiLink<Network>,
     CarWifiLiveIdentityProbe {
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val wifiManager = context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
     private val binding =
         NetworkBinding<Network, ConnectivityManager.NetworkCallback>(
@@ -76,9 +83,66 @@ internal class WifiCarPlayConnector(
             connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         }.getOrDefault(false)
 
-    /** 已核验 SSID 对应的 Network 句柄；只接受绑定网络或系统 active Wi-Fi。 */
+    private fun isTrustedWifiNetwork(network: Network): Boolean =
+        wifiCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) == true
+
+    override fun matchesReceiverBand(
+        network: Network,
+        channel: Int,
+    ): Boolean {
+        val band = WifiIdentity.bandForChannel(channel) ?: return true
+        val info = connectivityManager.getNetworkCapabilities(network)?.transportInfo as? WifiInfo ?: return false
+        return WifiIdentity.frequencyMatchesBand(info.frequency, band)
+    }
+
+    // 建议网络的需求独立于进程绑定；绑定已核验句柄时不能撤回这个需求。
+    private val suggestionRequest = AtomicReference<SuggestionRequest?>(null)
+    private val suggestionBssids = SuggestionBssidCache<MacAddress>()
+    private val suggestionLocalOnly = ConcurrentHashMap<String, Boolean>()
+
+    private inner class SuggestionRequest(
+        val ssid: String,
+        val bssid: MacAddress?,
+    ) : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+        @Volatile
+        var network: Network? = null
+
+        override fun onCapabilitiesChanged(
+            network: Network,
+            capabilities: NetworkCapabilities,
+        ) {
+            if (suggestionRequest.get() !== this) return
+            val info = capabilities.transportInfo as? WifiInfo
+            val matches =
+                !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) &&
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    WifiIdentity.matches(ssid, info?.ssid) &&
+                    (bssid == null || bssid.toString().equals(info?.bssid, ignoreCase = true))
+            if (matches) {
+                this.network = network
+            } else if (this.network == network) {
+                this.network = null
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (this.network == network) this.network = null
+        }
+    }
+
+    /** 只选择已绑定、建议请求核验过的网络或系统 active Wi-Fi。 */
     override fun currentWifiNetwork(): Network? =
-        chooseWifiNetworkTarget(binding.current(), connectivityManager.activeNetwork, ::isWifiNetwork)
+        chooseWifiNetworkTarget(
+            binding.current() ?: suggestionRequest.get()?.network,
+            connectivityManager.activeNetwork,
+            ::isWifiNetwork,
+        )
+
+    private fun networkCapabilities(network: Network): NetworkCapabilities? =
+        runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
+
+    private fun wifiCapabilities(network: Network): NetworkCapabilities? =
+        networkCapabilities(network)?.takeIf { it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) }
 
     /**
      * Reads system Wi-Fi state independently from any process-private binding.
@@ -92,7 +156,7 @@ internal class WifiCarPlayConnector(
                     bound = binding.current(),
                     active = connectivityManager.activeNetwork,
                     all = connectivityManager.allNetworks.toList(),
-                    isWifi = ::isWifiNetwork,
+                    isWifi = ::isTrustedWifiNetwork,
                 )
             }.getOrElse { return SystemWifiState.UNKNOWN }
         if (targets.isEmpty()) return SystemWifiState.NONE
@@ -116,12 +180,7 @@ internal class WifiCarPlayConnector(
                     }
                 }
             }
-        val request =
-            NetworkRequest
-                .Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
+        val request = wifiRequest(requireTrusted = true)
         return try {
             connectivityManager.registerNetworkCallback(request, observer)
             latch.await(1_000, TimeUnit.MILLISECONDS)
@@ -147,38 +206,31 @@ internal class WifiCarPlayConnector(
      */
     override fun verifiedWifiNetwork(ssid: String): Network? {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null
-        val target = currentWifiNetwork() ?: return null
-        val result = AtomicReference<String?>(null)
-        val latch = CountDownLatch(1)
-        val observer =
-            object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
-                override fun onCapabilitiesChanged(
-                    network: Network,
-                    capabilities: NetworkCapabilities,
-                ) {
-                    if (network != target) return
-                    val actual = WifiIdentity.normalizeSsid((capabilities.transportInfo as? WifiInfo)?.ssid) ?: return
-                    if (result.compareAndSet(null, actual)) latch.countDown()
-                }
-            }
-        val request =
-            NetworkRequest
-                .Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-        return try {
-            connectivityManager.registerNetworkCallback(request, observer)
-            latch.await(1_000, TimeUnit.MILLISECONDS)
-            if (WifiIdentity.matches(ssid, result.get())) target else null
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            null
-        } catch (_: Exception) {
-            null
-        } finally {
-            runCatching { connectivityManager.unregisterNetworkCallback(observer) }
+        val suggested = suggestionRequest.get()
+        if (suggested != null) {
+            if (!WifiIdentity.matches(ssid, suggested.ssid)) return null
+            return suggested.network?.takeIf { wifiCapabilities(it) != null }
         }
+        val target = currentWifiNetwork() ?: return null
+        val capabilities = wifiCapabilities(target) ?: return null
+        return target.takeIf { WifiIdentity.matches(ssid, readWifiSsid(target, capabilities)) }
+    }
+
+    /** The user's already-connected saved network may outrank a local-only suggestion with the same SSID. */
+    override fun trustedWifiNetwork(ssid: String): Network? {
+        if (ssid.isBlank() ||
+            context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+        return runCatching {
+            connectivityManager.allNetworks
+                .filter { network ->
+                    val capabilities = wifiCapabilities(network) ?: return@filter false
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) &&
+                        WifiIdentity.matches(ssid, readWifiSsid(network, capabilities))
+                }.singleOrNull()
+        }.getOrNull()
     }
 
     /** 从 ctrl 入站连接的本机地址反查实际承载它的 Wi-Fi Network。 */
@@ -206,19 +258,17 @@ internal class WifiCarPlayConnector(
 
     /**
      * 当前绑定网络的默认路由网关（车机热点场景 = 车机 IP），按 IPv4 → 全局 IPv6 →
-     * 链路本地排序（[EndpointHosts.gatewayCandidates]）。mDNS 发现失败时的兜底路径。
+     * 链路本地排序（[EndpointHosts.gatewayCandidates]）。没有有效网关时使用 DHCP 服务器地址。
      */
     fun gatewayCandidates(): List<String> {
         val network = currentNetwork ?: return emptyList()
         return try {
+            val properties = connectivityManager.getLinkProperties(network) ?: return emptyList()
             val gateways =
-                connectivityManager
-                    .getLinkProperties(network)
-                    ?.routes
-                    .orEmpty()
+                properties.routes
                     .filter { it.isDefaultRoute }
                     .mapNotNull { it.gateway?.hostAddress }
-            EndpointHosts.gatewayCandidates(gateways)
+            EndpointHosts.gatewayCandidates(gateways, properties.dhcpServerAddress?.hostAddress)
         } catch (_: Exception) {
             emptyList()
         }
@@ -255,13 +305,20 @@ internal class WifiCarPlayConnector(
     override fun currentWifiSsid(): String? {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null
 
-        // 明确选择：优先本进程绑定的车机网络；未绑定（或绑定的网络已不在）时只接受系统 active Wi-Fi。
+        // 优先本进程绑定或建议请求核验过的车机网络；否则只接受系统 active Wi-Fi。
         // 不能取“任一 Wi-Fi 回调的第一个结果”——手机热点、P2P 与车机热点并存时会选错。
         // 已失效的绑定网络不会再有回调，选它只会白等满 1 s 的 latch。
         // minSdk 31：同步 getNetworkCapabilities 的 SSID 恒被脱敏，只能走下方带定位信息的回调。
-        val target =
-            chooseWifiNetworkTarget(binding.current(), connectivityManager.activeNetwork, ::isWifiNetwork)
-                ?: return null
+        val target = currentWifiNetwork() ?: return null
+        val capabilities = wifiCapabilities(target) ?: return null
+        return readWifiSsid(target, capabilities)
+    }
+
+    private fun readWifiSsid(
+        target: Network,
+        capabilities: NetworkCapabilities,
+    ): String? {
+        val request = wifiRequest(requireTrusted = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
         val result = AtomicReference<String?>(null)
         val latch = CountDownLatch(1)
         val observer =
@@ -275,12 +332,6 @@ internal class WifiCarPlayConnector(
                     if (result.compareAndSet(null, ssid)) latch.countDown()
                 }
             }
-        val request =
-            NetworkRequest
-                .Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
         return try {
             connectivityManager.registerNetworkCallback(request, observer)
             latch.await(1_000, TimeUnit.MILLISECONDS)
@@ -309,13 +360,8 @@ internal class WifiCarPlayConnector(
             return null
         }
 
-        fun isWifi(network: Network): Boolean =
-            runCatching {
-                connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            }.getOrDefault(false)
-        val target =
-            chooseWifiNetworkTarget(binding.current(), connectivityManager.activeNetwork, ::isWifi)
-                ?: return null
+        val target = currentWifiNetwork() ?: return null
+        val targetCapabilities = wifiCapabilities(target) ?: return null
         val result = AtomicReference<LiveWifiIdentity?>(null)
         val latch = CountDownLatch(1)
         val observer =
@@ -335,12 +381,7 @@ internal class WifiCarPlayConnector(
                     if (result.compareAndSet(null, identity)) latch.countDown()
                 }
             }
-        val request =
-            NetworkRequest
-                .Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
+        val request = wifiRequest(requireTrusted = targetCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
         return try {
             connectivityManager.registerNetworkCallback(request, observer)
             latch.await(1_000, TimeUnit.MILLISECONDS)
@@ -355,8 +396,36 @@ internal class WifiCarPlayConnector(
         }
     }
 
+    private fun wifiRequest(requireTrusted: Boolean): NetworkRequest =
+        NetworkRequest
+            .Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .apply {
+                if (!requireTrusted) removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            }.build()
+
     /** Match a live system Wi-Fi without opening the specifier confirmation dialog. */
     fun isConnectedTo(ssid: String): Boolean = WifiIdentity.matches(ssid, currentWifiSsid())
+
+    /** 检查目标热点是否已连接或出现在近期扫描结果中（不主动触发扫描、无权限时返回 false）。 */
+    fun isSsidNearby(ssid: String): Boolean {
+        if (ssid.isBlank()) return false
+        if (isConnectedTo(ssid)) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val wifi = context.applicationContext.getSystemService(WifiManager::class.java) ?: return false
+        val nowMicros = SystemClock.elapsedRealtimeNanos() / 1_000
+        return runCatching {
+            wifi.scanResults.any {
+                nowMicros - it.timestamp in 0..NEARBY_SCAN_AGE_MICROS &&
+                    it.wifiSsid?.toString()?.removeSurrounding("\"") == ssid
+            }
+        }.getOrDefault(false)
+    }
 
     /** Availability only; does not infer the identity of a Wi-Fi whose SSID is redacted. */
     override fun hasExistingWifi(): Boolean =
@@ -402,6 +471,109 @@ internal class WifiCarPlayConnector(
         }
     }
 
+    /** 提交持久 MAC 建议；本地模式通过非信任网络请求保留系统默认互联网路由。 */
+    override fun suggestCarPlayNetwork(
+        ssid: String,
+        passphrase: String,
+        securityType: Int,
+        channel: Int,
+        localOnly: Boolean,
+    ): Boolean {
+        if (ssid.isBlank()) return false
+        val wifi = context.applicationContext.getSystemService(WifiManager::class.java) ?: return false
+        val builder =
+            WifiNetworkSuggestion
+                .Builder()
+                .setSsid(ssid)
+                .setPriority(100)
+                .setIsAppInteractionRequired(false)
+                .setMacRandomizationSetting(WifiNetworkSuggestion.RANDOMIZATION_PERSISTENT)
+                .setUntrusted(localOnly)
+        if (localOnly) builder.setCredentialSharedWithUser(false)
+        when (securityType) {
+            0 -> Unit
+            1 -> return false
+            2, 3 -> {
+                if (passphrase.isEmpty()) return false
+                builder.setWpa2Passphrase(passphrase)
+            }
+            4 -> {
+                if (passphrase.isEmpty()) return false
+                builder.setWpa3Passphrase(passphrase)
+            }
+            else -> return false
+        }
+        val frequency = WifiIdentity.frequencyForChannel(channel)
+        val security = WifiIdentity.scanSecurityFor(securityType)
+        val bssid =
+            if (frequency != null && security != null) {
+                suggestionBssids.select(ssid, frequency, scanBssid(wifi, ssid, frequency, security))
+            } else {
+                null
+            }
+        if (bssid != null) {
+            builder.setBssid(bssid)
+            log("WiFi: 持久 MAC 建议按车机信道 $channel（$frequency MHz）锁定接入点")
+        } else if (frequency != null) {
+            log("WiFi: 车机信道 $channel（$frequency MHz）暂未扫到唯一接入点，按 SSID 提交持久 MAC 建议")
+        }
+        val suggestion = builder.build()
+        val request = if (localOnly) wifiRequest(requireTrusted = false) else null
+        val submitted =
+            submitSuggestionWithRequest(
+                localOnly = localOnly,
+                createCallback = { SuggestionRequest(ssid, bssid) },
+                slot = suggestionRequest,
+                canReuseExisting = { current -> WifiIdentity.matches(ssid, current.ssid) && bssid == current.bssid },
+                releaseExisting = ::releaseSuggestion,
+                registerRequest = { callback -> connectivityManager.requestNetwork(request!!, callback) },
+                unregisterRequest = { callback -> connectivityManager.unregisterNetworkCallback(callback) },
+                addSuggestion = {
+                    var status = WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS
+                    val outcome =
+                        syncNetworkSuggestion(
+                            desired = suggestion,
+                            existingForSsid = { wifi.networkSuggestions.filter { it.ssid == ssid } },
+                            removeExisting = { wifi.removeNetworkSuggestions(it) },
+                            addDesired = { target ->
+                                status = runCatching { wifi.addNetworkSuggestions(listOf(target)) }.getOrDefault(-1)
+                                status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS
+                            },
+                            matchesDesired = { existing, target ->
+                                existing == target && suggestionLocalOnly[ssid] == localOnly
+                            },
+                        )
+                    if (outcome == SuggestionSyncOutcome.FAILED) {
+                        suggestionLocalOnly.remove(ssid)
+                    } else {
+                        suggestionLocalOnly[ssid] = localOnly
+                    }
+                    when (outcome) {
+                        SuggestionSyncOutcome.REUSED -> {
+                            log("WiFi: 复用已提交的持久 MAC 网络建议 \"$ssid\"")
+                            true
+                        }
+                        SuggestionSyncOutcome.ADDED -> {
+                            log("WiFi: 提交持久 MAC 网络建议 \"$ssid\"（无需 Shizuku）status=$status ok=true")
+                            true
+                        }
+                        SuggestionSyncOutcome.FAILED -> {
+                            log("WiFi: 提交持久 MAC 网络建议 \"$ssid\"（无需 Shizuku）status=$status ok=false")
+                            false
+                        }
+                    }
+                },
+                onRequestFailed = { e -> log("WiFi: 本地网络建议请求失败（${e.message}）") },
+            )
+        if (submitted && localOnly) {
+            log("WiFi: 持久 MAC 车机网络仅用于本地连接，保留手机默认互联网路由")
+        }
+        return submitted
+    }
+
+    @Suppress("DEPRECATION")
+    override fun triggerWifiScan(): Boolean = runCatching { wifiManager?.startScan() == true }.getOrDefault(false)
+
     /**
      * 用应用专属网络（`WifiNetworkSpecifier`）加入车机热点——**静默路径不可用时的兜底**。
      * 首次加入会弹一次系统确认框；网络不保存、不成为默认网络。
@@ -417,7 +589,9 @@ internal class WifiCarPlayConnector(
         ssid: String,
         passphrase: String,
         securityType: Int,
+        channel: Int,
         timeoutMillis: Long,
+        requireReceiverBand: Boolean,
         isCancelled: () -> Boolean,
         /** 首窗无回调时的快速探测（毫秒级 shell 往返 + ≤3s 绑定，必须不阻塞重发）。 */
         quickFallback: (() -> Network?)?,
@@ -428,15 +602,15 @@ internal class WifiCarPlayConnector(
         /** 中性等待端口：生产侧绑定可取消的 `scope.await`/`SessionCancelSignal.await`。 */
         awaitLatch: (CountDownLatch, Long) -> Boolean,
     ): JoinResult<Network> {
-        val specifier =
-            buildSpecifier(ssid, passphrase, securityType)
-                ?: return JoinResult.Unsupported
+        val built =
+            buildSpecifier(ssid, passphrase, securityType, channel)
+                ?: return if (requireReceiverBand) JoinResult.Unavailable else JoinResult.Unsupported
         release()
-        val request =
+        var request =
             NetworkRequest
                 .Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .setNetworkSpecifier(specifier)
+                .setNetworkSpecifier(built.specifier)
                 .build()
         // 等待节奏按「车机窗口」设计（2026-10-23 奥迪 3315 真机日志定谳）：0x4301 后
         // 车机 ~15s 拆 BT、~21s 后 AirPlay 服务窗关闭（晚到即 ECONNREFUSED，BT 再健康
@@ -454,23 +628,60 @@ internal class WifiCarPlayConnector(
         // 系统选择框正在等用户时不按首窗撤回：挂起形态没有选择框，重发才有意义；框在屏
         // 时重发只会撤掉用户正在看的框（提示「该应用已取消选择设备的请求」）再弹一次，
         // 2026-10-27 小米实测。此时首窗延长到用户选择或关闭框，最长 timeoutMillis。
+        val retry = automaticRetries()
+        var activeRequest = request
         return runSpecifierJoin(
             ssid = ssid,
             timeoutMillis = timeoutMillis,
+            automaticRetries = retry,
             nowMs = SystemClock::uptimeMillis,
             isCancelled = isCancelled,
             requestWindow = { windowLabel, windowMs, holdLimitMs, unavailable ->
-                requestAndAwait(
-                    ssid = ssid,
-                    request = request,
-                    timeoutMillis = windowMs,
-                    isCancelled = isCancelled,
-                    unavailable = unavailable,
-                    windowLabel = windowLabel,
-                    userChoicePending = userChoicePending,
-                    holdLimitMillis = holdLimitMs,
-                    awaitLatch = awaitLatch,
-                )
+                var network =
+                    requestAndAwait(
+                        ssid = ssid,
+                        request = activeRequest,
+                        timeoutMillis = windowMs,
+                        isCancelled = isCancelled,
+                        unavailable = unavailable,
+                        windowLabel = windowLabel,
+                        userChoicePending = userChoicePending,
+                        holdLimitMillis = holdLimitMs,
+                        awaitLatch = awaitLatch,
+                    )
+                if (network == null &&
+                    retry &&
+                    !requireReceiverBand &&
+                    built.bandApplied &&
+                    !isCancelled() &&
+                    unavailable.get()
+                ) {
+                    val unbanded = buildSpecifier(ssid, passphrase, securityType, channel, constrainBand = false)
+                    if (unbanded != null) {
+                        log("WiFi: 系统未允许频段约束请求——去掉频段约束重试一次")
+                        release()
+                        unavailable.set(false)
+                        activeRequest =
+                            NetworkRequest
+                                .Builder()
+                                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                                .setNetworkSpecifier(unbanded.specifier)
+                                .build()
+                        network =
+                            requestAndAwait(
+                                ssid = ssid,
+                                request = activeRequest,
+                                timeoutMillis = minOf(windowMs, 3_000L),
+                                isCancelled = isCancelled,
+                                unavailable = unavailable,
+                                windowLabel = "$windowLabel（无频段约束）",
+                                userChoicePending = userChoicePending,
+                                holdLimitMillis = holdLimitMs,
+                                awaitLatch = awaitLatch,
+                            )
+                    }
+                }
+                network
             },
             release = ::release,
             quickFallback = quickFallback,
@@ -576,12 +787,20 @@ internal class WifiCarPlayConnector(
         return result.get()?.takeIf { it == currentNetwork }
     }
 
+    /** specifier 与其选点方式；[bandApplied] 为 true 时请求可能因设备不支持 band 被拒。 */
+    private data class BuiltSpecifier(
+        val specifier: WifiNetworkSpecifier,
+        val bandApplied: Boolean,
+    )
+
     /** 构造 specifier；WEP 或参数不合法返回 null（走旧路径）。 */
     private fun buildSpecifier(
         ssid: String,
         passphrase: String,
         securityType: Int,
-    ): WifiNetworkSpecifier? {
+        channel: Int,
+        constrainBand: Boolean = true,
+    ): BuiltSpecifier? {
         return try {
             val builder = WifiNetworkSpecifier.Builder().setSsid(ssid)
             when (securityType) {
@@ -605,11 +824,75 @@ internal class WifiCarPlayConnector(
                     builder.setWpa2Passphrase(passphrase)
                 }
             }
-            builder.build()
+            val bandApplied = selectAccessPoint(builder, ssid, securityType, channel, constrainBand)
+            BuiltSpecifier(builder.build(), bandApplied)
         } catch (error: Exception) {
             log("WiFi: 构造应用专属网络参数失败（${error.message}）")
             null
         }
+    }
+
+    /**
+     * 选点：能唯一识别车机 BSSID 时精确锁定，否则按频段硬约束。
+     *
+     * 两者互斥：BSSID 已隐含频段，叠加 band 只增加设备不支持组合的风险。返回是否施加了
+     * band 约束——调用方在 `onUnavailable` 时据此去掉 band 重试一次。
+     */
+    private fun selectAccessPoint(
+        builder: WifiNetworkSpecifier.Builder,
+        ssid: String,
+        securityType: Int,
+        channel: Int,
+        constrainBand: Boolean,
+    ): Boolean {
+        val frequency = WifiIdentity.frequencyForChannel(channel) ?: return false
+        val security = WifiIdentity.scanSecurityFor(securityType)
+        val wifi = wifiManager
+        if (wifi != null && security != null) {
+            val bssid = scanBssid(wifi, ssid, frequency, security)
+            if (bssid != null) {
+                builder.setBssid(bssid)
+                log("WiFi: 按车机信道 $channel（$frequency MHz）选择唯一匹配的接入点")
+                return false
+            }
+        }
+        if (!constrainBand) return false
+        val band = WifiIdentity.bandForChannel(channel) ?: return false
+        builder.setBand(band)
+        val bandLabel = if (band == ScanResult.WIFI_BAND_5_GHZ) "5GHz" else "2.4GHz"
+        log("WiFi: 按车机信道 $channel（$frequency MHz）约束$bandLabel 频段（扫描无唯一接入点）")
+        return true
+    }
+
+    private fun scanBssid(
+        wifi: WifiManager,
+        ssid: String,
+        frequency: Int,
+        security: Int,
+    ): MacAddress? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+
+        // 复用最近的扫描；新发起扫描可能错过车机的交接窗口。
+        val nowMicros = SystemClock.elapsedRealtimeNanos() / 1_000
+        return runCatching {
+            wifi.scanResults
+                .asSequence()
+                .filter {
+                    nowMicros - it.timestamp in 0..MAX_SCAN_AGE_MICROS &&
+                        it.frequency == frequency &&
+                        it.wifiSsid?.toString()?.removeSurrounding("\"") == ssid &&
+                        security in it.securityTypes
+                }.mapNotNull { it.BSSID }
+                .distinct()
+                .take(2)
+                .toList()
+                .singleOrNull()
+                ?.let(MacAddress::fromString)
+        }.getOrNull()
     }
 
     /**
@@ -723,14 +1006,14 @@ internal class WifiCarPlayConnector(
         network: Network,
         ssidHint: String?,
     ): Boolean {
-        if (!runCatching {
-                connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            }.getOrDefault(false)
-        ) {
+        val capabilities = wifiCapabilities(network)
+        if (capabilities == null) {
             log("WiFi: 已核验的网络 $network 不再是 Wi-Fi——丢弃")
             return false
         }
-        release()
+        val request = wifiRequest(requireTrusted = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
+
+        releaseBinding()
         val callback =
             object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onLost(lost: Network) {
@@ -750,12 +1033,6 @@ internal class WifiCarPlayConnector(
         if (!binding.isCurrent(callback)) {
             return false
         }
-        val request =
-            NetworkRequest
-                .Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
         val registered =
             runCatching {
                 connectivityManager.registerNetworkCallback(request, callback)
@@ -772,10 +1049,27 @@ internal class WifiCarPlayConnector(
         return true
     }
 
-    override fun release() {
+    private fun releaseBinding() {
         binding.replaceRequest(null)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
+    }
+
+    private fun releaseSuggestion() {
+        suggestionRequest.getAndSet(null)?.let {
+            runCatching { connectivityManager.unregisterNetworkCallback(it) }
+        }
+    }
+
+    override fun release() {
+        releaseBinding()
+        releaseSuggestion()
+    }
+
+    internal enum class SuggestionSyncOutcome {
+        REUSED,
+        ADDED,
+        FAILED,
     }
 
     internal data class SpecifierWindows(
@@ -785,6 +1079,8 @@ internal class WifiCarPlayConnector(
     )
 
     companion object {
+        private const val MAX_SCAN_AGE_MICROS = 30_000_000L
+        private const val NEARBY_SCAN_AGE_MICROS = 120_000_000L
         internal const val SPECIFIER_FIRST_WINDOW_MS = 5_000L
         internal const val SPECIFIER_SECOND_WINDOW_MS = 20_000L
         internal const val SPECIFIER_RESEND_SETTLE_MS = 400L
@@ -816,6 +1112,7 @@ internal class WifiCarPlayConnector(
         internal fun <T : Any> runSpecifierJoin(
             ssid: String,
             timeoutMillis: Long,
+            automaticRetries: Boolean = true,
             nowMs: () -> Long,
             isCancelled: () -> Boolean,
             requestWindow: (
@@ -831,7 +1128,7 @@ internal class WifiCarPlayConnector(
             log: (String) -> Unit,
         ): JoinResult<T> {
             val joinStartedAt = nowMs()
-            val windows = computeSpecifierWindows(timeoutMillis)
+            val windows = computeSpecifierWindows(timeoutMillis, automaticRetries)
             val unavailable = AtomicBoolean(false)
             var network = requestWindow("首窗", windows.firstWindowMs, timeoutMillis, unavailable)
             // 系统明确拒绝（onUnavailable：用户拒了授权框/热点不在范围）后重发无意义，
@@ -870,10 +1167,14 @@ internal class WifiCarPlayConnector(
                 }
             }
             if (network == null) {
-                log(
-                    "WiFi: 等待加入 \"$ssid\" 失败（首窗 ${windows.firstWindowMs / 1000}s + " +
-                        "重发窗 ${windows.secondWindowMs / 1000}s + 两级兜底）",
-                )
+                if (automaticRetries) {
+                    log(
+                        "WiFi: 等待加入 \"$ssid\" 失败（首窗 ${windows.firstWindowMs / 1000}s + " +
+                            "重发窗 ${windows.secondWindowMs / 1000}s + 两级兜底）",
+                    )
+                } else {
+                    log("WiFi: 等待加入 \"$ssid\" 失败（单次请求，最多 ${windows.firstWindowMs / 1000}s）")
+                }
                 release()
                 return JoinResult.Unavailable
             }
@@ -881,7 +1182,11 @@ internal class WifiCarPlayConnector(
         }
 
         /** 计算 specifier 首窗、撤回间隔与重发窗预算。 */
-        internal fun computeSpecifierWindows(timeoutMillis: Long): SpecifierWindows {
+        internal fun computeSpecifierWindows(
+            timeoutMillis: Long,
+            automaticRetries: Boolean = true,
+        ): SpecifierWindows {
+            if (!automaticRetries) return SpecifierWindows(timeoutMillis.coerceAtLeast(0L), 0L, 0L)
             val first = minOf(timeoutMillis, SPECIFIER_FIRST_WINDOW_MS).coerceAtLeast(0L)
             val remainingAfterFirst = (timeoutMillis - first).coerceAtLeast(0L)
             val settle = if (remainingAfterFirst > SPECIFIER_RESEND_SETTLE_MS) SPECIFIER_RESEND_SETTLE_MS else 0L
@@ -915,6 +1220,85 @@ internal class WifiCarPlayConnector(
                 mhz in 5955..7115 -> (mhz - 5950) / 5
                 else -> null
             }
+
+        /**
+         * 与目标配置完全一致的已提交建议直接复用，避免无谓 remove/re-add 导致已连上的非信任建议网络断开；
+         * 仅在不存在或配置变更（密码/BSSID/安全类型/untrusted 变化）时才先移除旧建议再重新提交。
+         */
+        internal fun <S : Any> syncNetworkSuggestion(
+            desired: S,
+            existingForSsid: () -> List<S>,
+            removeExisting: (List<S>) -> Unit,
+            addDesired: (S) -> Boolean,
+            matchesDesired: (existing: S, desired: S) -> Boolean = { existing, target -> existing == target },
+        ): SuggestionSyncOutcome {
+            val existing = runCatching { existingForSsid() }.getOrNull()
+            if (existing != null && existing.size == 1 && matchesDesired(existing.first(), desired)) {
+                return SuggestionSyncOutcome.REUSED
+            }
+            if (!existing.isNullOrEmpty()) {
+                runCatching { removeExisting(existing) }
+            }
+            return if (runCatching { addDesired(desired) }.getOrDefault(false)) {
+                SuggestionSyncOutcome.ADDED
+            } else {
+                SuggestionSyncOutcome.FAILED
+            }
+        }
+
+        /**
+         * 本地模式（`localOnly == true`）必须先注册非信任 `NetworkRequest` 再提交 `addNetworkSuggestions`，
+         * 否则 Android `WifiNetworkSelector` 会跳过建议；若同 SSID 的本地请求已在位则直接复用，
+         * 避免拆掉已核验的 `Network` 句柄；若建议提交失败或抛异常，回滚并注销已注册请求。
+         */
+        internal fun <C : Any> submitSuggestionWithRequest(
+            localOnly: Boolean,
+            createCallback: () -> C,
+            slot: AtomicReference<C?>,
+            releaseExisting: () -> Unit,
+            registerRequest: (C) -> Unit,
+            unregisterRequest: (C) -> Unit,
+            addSuggestion: () -> Boolean,
+            onRequestFailed: (Exception) -> Unit,
+            canReuseExisting: (C) -> Boolean = { false },
+        ): Boolean {
+            val existingCallback = slot.get()
+            val reused = localOnly && existingCallback != null && canReuseExisting(existingCallback)
+            val callback =
+                if (reused) {
+                    existingCallback
+                } else {
+                    releaseExisting()
+                    if (localOnly) createCallback() else null
+                }
+            if (callback != null && !reused) {
+                slot.set(callback)
+                try {
+                    registerRequest(callback)
+                } catch (e: Exception) {
+                    if (slot.compareAndSet(callback, null)) {
+                        runCatching { unregisterRequest(callback) }
+                    }
+                    onRequestFailed(e)
+                    return false
+                }
+                if (slot.get() !== callback) {
+                    runCatching { unregisterRequest(callback) }
+                    return false
+                }
+            }
+            val ok = runCatching { addSuggestion() }.getOrDefault(false)
+            if (!ok) {
+                if (callback != null && slot.compareAndSet(callback, null)) {
+                    runCatching { unregisterRequest(callback) }
+                }
+                return false
+            }
+            if (callback != null && slot.get() !== callback) {
+                return false
+            }
+            return true
+        }
 
         /** 仍在的绑定 Wi-Fi 优先；否则使用 active Wi-Fi，绝不从多个 Wi-Fi 回调里任取第一个。 */
         internal fun <T> chooseWifiNetworkTarget(
@@ -979,6 +1363,54 @@ internal class WifiCarPlayConnector(
 
 /** Stable SSID comparisons for live Same-LAN and hotspot networks. */
 internal object WifiIdentity {
+    /** iAP2 热点配置的 2.4 GHz / 5 GHz 信道号。0 表示车机未提供信道。 */
+    fun frequencyForChannel(channel: Int): Int? =
+        when (channel) {
+            in 1..13 -> 2407 + 5 * channel
+            14 -> 2484
+            in 32..177 -> 5000 + 5 * channel
+            else -> null
+        }
+
+    /**
+     * 车机信道所属频段，用于 `WifiNetworkSpecifier.Builder.setBand` 的硬约束。
+     *
+     * 同名双频热点下 SSID 无法区分频段，而 `setPreferredChannelsFrequenciesMhz` 只是扫描
+     * 优化提示（2026-12-04 16:21 实测 `channels=[5785]` 仍选中 2462 MHz）——只有 band
+     * 过滤能真正阻止系统连到另一个频段的同名 AP。
+     */
+    fun bandForChannel(channel: Int): Int? =
+        when (channel) {
+            in 1..14 -> ScanResult.WIFI_BAND_24_GHZ
+            in 32..177 -> ScanResult.WIFI_BAND_5_GHZ
+            else -> null
+        }
+
+    fun frequencyMatchesBand(
+        frequency: Int,
+        band: Int,
+    ): Boolean =
+        when (band) {
+            ScanResult.WIFI_BAND_24_GHZ -> frequency in 2400..2500
+            ScanResult.WIFI_BAND_5_GHZ -> frequency in 4900..5900
+            else -> false
+        }
+
+    /**
+     * iAP2 `securityType` → `WifiInfo.SECURITY_TYPE_*`，用于按安全类型筛选扫描结果。
+     *
+     * 之前两处各写一遍的映射把开放热点(0)/WEP(1) 都当成 PSK，导致这两类热点永远匹配不到
+     * BSSID；收敛到本函数后 specifier 与网络建议两条路径行为一致。
+     */
+    fun scanSecurityFor(securityType: Int): Int? =
+        when (securityType) {
+            0 -> WifiInfo.SECURITY_TYPE_OPEN
+            1 -> WifiInfo.SECURITY_TYPE_WEP
+            2, 3 -> WifiInfo.SECURITY_TYPE_PSK
+            4 -> WifiInfo.SECURITY_TYPE_SAE
+            else -> null
+        }
+
     fun normalizeSsid(raw: String?): String? {
         val value = raw?.removeSurrounding("\"")
         return value?.takeUnless {
