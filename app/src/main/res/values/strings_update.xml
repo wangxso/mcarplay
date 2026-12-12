@@ -28,4 +28,7 @@
     <string name="update_err_redirect_limit">GitHub 下载跳转次数过多，已停止</string>
     <string name="update_err_response_too_large">GitHub 返回内容过大，已停止</string>
     <string name="update_err_http">GitHub 请求失败（HTTP %1$s），请稍后重试</string>
+    <string name="update_err_timeout">更新检查超时，请稍后重试</string>
+    <string name="update_err_check_failed">更新检查失败，请稍后重试</string>
+    <string name="update_err_no_newer">回退来源没有可安装的新版本</string>
 </resources>

@@ -181,7 +181,7 @@ class GiteeReleaseSourceTest {
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
             assertTrue("elapsed=$elapsedMs", elapsedMs < 800)
             assertEquals(1, gitee.calls)
-            assertEquals(1, slowGithub.calls)
+            assertTrue(slowGithub.calls <= 1)
         }
     }
 

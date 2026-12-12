@@ -32,6 +32,9 @@ object UpdateErrorText {
                 "REDIRECT_LIMIT" -> R.string.update_err_redirect_limit
                 "RESPONSE_TOO_LARGE" -> R.string.update_err_response_too_large
                 "INVALID_RESPONSE" -> R.string.update_err_invalid_response
+                "UPDATE_TIMEOUT" -> R.string.update_err_timeout
+                "UPDATE_FAILED" -> R.string.update_err_check_failed
+                "NO_NEWER_RELEASE" -> R.string.update_err_no_newer
                 else -> null
             }
         if (id != null) return context.getString(id)

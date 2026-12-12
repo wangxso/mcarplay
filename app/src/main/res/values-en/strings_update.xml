@@ -28,4 +28,7 @@
     <string name="update_err_redirect_limit">Too many GitHub download redirects; stopped</string>
     <string name="update_err_response_too_large">The GitHub response was too large; stopped</string>
     <string name="update_err_http">GitHub request failed (HTTP %1$s); try again later</string>
+    <string name="update_err_timeout">The update check timed out; try again later</string>
+    <string name="update_err_check_failed">The update check failed; try again later</string>
+    <string name="update_err_no_newer">The fallback source has no newer installable version</string>
 </resources>
