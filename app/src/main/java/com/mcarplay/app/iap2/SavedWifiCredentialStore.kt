@@ -10,7 +10,8 @@ import java.util.Locale
  * 蓝牙连接已配对车辆时，可按目标地址恢复其热点；入网后仍需本轮车机 Control 邀请才能启动 AirPlay。
  * 凭据不代表本轮 iAP2 已认证。进程重启后使用这里保存的目标与热点关联恢复 [WifiCredentialCache]。
  *
- * 键为规范化的目标车机蓝牙地址（不同车机严格隔离）；密码只保存在应用私有目录，绝不写入日志或诊断报告。
+ * 键为规范化的目标车机绑定（不同车机严格隔离）；条目保留到新凭据覆盖、[clear] 清除或应用数据被移除。
+ * 密码只保存在应用私有目录，绝不写入日志或诊断报告。
  */
 internal object SavedWifiCredentialStore {
     private const val PREFS = "car_wifi_credentials"

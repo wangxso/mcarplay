@@ -544,18 +544,10 @@ class VirtualIap2Link(
 
     /** 引擎输出只包含完整 Detect 或 FF5A 帧；每帧单独封装为 iAPSendMessage。 */
     private fun sendControlFrames(bytes: ByteArray) {
-        val frames = ArrayList<ByteArray>()
-        var offset = 0
-        while (offset < bytes.size) {
-            val length =
-                if (bytes[offset + 1] == 0x55.toByte()) {
-                    Iap2LinkEngine.MARKER.size
-                } else {
-                    ((bytes[offset + 2].toInt() and 0xFF) shl 8) or (bytes[offset + 3].toInt() and 0xFF)
-                }
-            frames += bytes.copyOfRange(offset, offset + length)
-            offset += length
-        }
+        val frames =
+            splitControlFrames(bytes) { reason ->
+                log("IAPLINK: 丢弃截断或无效的出站链路帧（$reason）")
+            } ?: return
         if (frames.size > 1) {
             log("IAPLINK: 出站链路帧拆分 bytes=${bytes.size} sizes=${frames.joinToString(",") { it.size.toString() }}")
         }
@@ -1560,6 +1552,50 @@ class VirtualIap2Link(
          */
         const val CONTROL_SYN_ROUND_MILLIS = 4_000L
         const val MAX_CONTROL_SYN_ROUNDS = 5
+
+        /** Safely split engine output before any part is sent to the receiver. */
+        internal fun splitControlFrames(
+            bytes: ByteArray,
+            onMalformed: (String) -> Unit = {},
+        ): List<ByteArray>? {
+            val frames = ArrayList<ByteArray>()
+            var offset = 0
+            while (offset < bytes.size) {
+                val remaining = bytes.size - offset
+                if (remaining < 2) {
+                    onMalformed("offset=$offset header<$remaining>")
+                    return null
+                }
+                val isMarker = bytes[offset] == 0xFF.toByte() && bytes[offset + 1] == 0x55.toByte()
+                val length =
+                    if (isMarker) {
+                        Iap2LinkEngine.MARKER.size
+                    } else {
+                        if (remaining < Iap2LinkPacket.HEADER_BYTES) {
+                            onMalformed("offset=$offset header<$remaining>")
+                            return null
+                        }
+                        if (bytes[offset] != 0xFF.toByte() || bytes[offset + 1] != 0x5A.toByte()) {
+                            onMalformed("offset=$offset invalid magic")
+                            return null
+                        }
+                        ((bytes[offset + 2].toInt() and 0xFF) shl 8) or (bytes[offset + 3].toInt() and 0xFF)
+                    }
+                val minimum =
+                    if (isMarker) {
+                        Iap2LinkEngine.MARKER.size
+                    } else {
+                        Iap2LinkPacket.HEADER_BYTES
+                    }
+                if (length < minimum || length > remaining) {
+                    onMalformed("offset=$offset length=$length remaining=$remaining")
+                    return null
+                }
+                frames += bytes.copyOfRange(offset, offset + length)
+                offset += length
+            }
+            return frames
+        }
 
         /**
          * 0x6800 StartHID / 0x6802 AccessoryHIDReport 的组件标识参数号（uint16 HIDComponentIdentifier）。

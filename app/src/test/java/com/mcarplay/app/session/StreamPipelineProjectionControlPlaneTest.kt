@@ -177,7 +177,7 @@ class StreamPipelineProjectionControlPlaneTest {
     fun siriRequestReachesSourceBackedCarLifeAdapter() {
         val client = StreamPipelineTestSupport.client()
         val source = RecordingProjectionSource()
-        var dispatch: ((Map<*, *>) -> Unit)? = null
+        var dispatch: ((Map<*, *>) -> AirPlayClient.EventReply?)? = null
         try {
             AttemptEventWiring { _, _, _, onCommand -> dispatch = onCommand }.wire(
                 scope = RealAttemptScope("siri-source", observation),

@@ -4,8 +4,38 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 
+@RunWith(RobolectricTestRunner::class)
 class SavedWifiCredentialStoreTest {
+    @Test
+    fun persistedCredentialsLoadAndClearByTargetWithoutCrossingTargets() {
+        val context = RuntimeEnvironment.getApplication()
+        val firstTarget = "02:00:00:00:00:41"
+        val secondTarget = "02:00:00:00:00:42"
+        val firstWifi = Iap2SenderSession.WifiConfiguration("DIRECT-CAR-A", "pass-a", 157, 3)
+        val secondWifi = Iap2SenderSession.WifiConfiguration("DIRECT-CAR-B", "pass-b", 44, 3)
+        SavedWifiCredentialStore.clear(context)
+
+        try {
+            assertEquals(true, SavedWifiCredentialStore.save(context, firstTarget, firstWifi))
+            assertEquals(true, SavedWifiCredentialStore.save(context, secondTarget, secondWifi))
+            assertEquals(firstWifi, SavedWifiCredentialStore.load(context, firstTarget.lowercase()))
+            assertEquals(secondWifi, SavedWifiCredentialStore.load(context, secondTarget))
+
+            SavedWifiCredentialStore.clear(context, firstTarget)
+
+            assertNull(SavedWifiCredentialStore.load(context, firstTarget))
+            assertEquals(secondWifi, SavedWifiCredentialStore.load(context, secondTarget))
+            SavedWifiCredentialStore.clear(context)
+            assertNull(SavedWifiCredentialStore.load(context, secondTarget))
+        } finally {
+            SavedWifiCredentialStore.clear(context)
+        }
+    }
+
     @Test
     fun encodeAndDecodeRoundTripPreservesSsidPassphraseSecurityAndChannel() {
         val original =

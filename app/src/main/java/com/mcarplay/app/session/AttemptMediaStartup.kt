@@ -97,6 +97,8 @@ internal interface AttemptMediaStartupPort {
         carLife: CarLifeSession,
     )
 
+    fun onVideoReady(client: AirPlayClient) {}
+
     fun startCarLife(carLife: CarLifeSession): Boolean
 
     fun onCarWithStartFailed(
@@ -320,6 +322,7 @@ internal class AttemptMediaStartup {
             if (!port.startDashboardVideo(attempt, client, sessionVideoSender, videoW, videoH)) {
                 return false
             }
+            port.onVideoReady(client)
             installScreenRecovery()
             suspendScreenRelinquishedDuringStartup()
         } else {
@@ -354,6 +357,7 @@ internal class AttemptMediaStartup {
             if (videoStarted) {
                 installScreenRecovery()
                 port.onCarWithVideoStarted(sessionVideoSender, createdCarLife)
+                port.onVideoReady(client)
                 suspendScreenRelinquishedDuringStartup()
             }
             val carLifeStarted = videoStarted && port.startCarLife(createdCarLife)

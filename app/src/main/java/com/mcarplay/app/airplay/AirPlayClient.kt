@@ -1291,6 +1291,16 @@ class AirPlayClient(
         initialScreenClaimAwaitingAck.set(true)
     }
 
+    /** BMW MGU-44 only: claim the initial screen once the video pipeline is ready to produce frames. */
+    internal fun claimInitialScreenWhenVideoReady(): Boolean {
+        if (!receiverCompatibility().claimScreenWhenVideoReady || cancelled || !isConnectionCurrent(connectionGeneration)) return false
+        if (!modes.claimScreenForInitialConnection()) return false
+        armInitialScreenClaimAck()
+        val announced = assertModes(expectedEpoch = connectionGeneration, acknowledgeInitialScreenClaim = true)
+        log("MODE: BMW 视频通道就绪后主动声明主屏归属（modesChanged=${if (announced) "已确认" else "未确认"}）")
+        return announced
+    }
+
     private fun changeModesReplyBody(): ByteArray =
         BinaryPlist.encode(
             linkedMapOf(

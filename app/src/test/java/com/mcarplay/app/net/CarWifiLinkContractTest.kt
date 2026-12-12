@@ -169,7 +169,7 @@ class CarWifiLinkContractTest {
 
         assertTrue(
             "WifiCarPlayConnector 必须实现 CarWifiLink<Network>",
-            Regex("""class\s+WifiCarPlayConnector\b[^{]*:\s*CarWifiLink<Network>""").containsMatchIn(connectorCode),
+            Regex("""(?s)class\s+WifiCarPlayConnector\b.*?\)\s*:\s*CarWifiLink<Network>""").containsMatchIn(connectorCode),
         )
         assertFalse(
             "WifiCarPlayConnector 不得重复定义内嵌 JoinResult",

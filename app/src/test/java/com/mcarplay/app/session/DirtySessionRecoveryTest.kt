@@ -33,6 +33,106 @@ class DirtySessionRecoveryTest {
     }
 
     @Test
+    fun cancellationBeforeInspectionLeavesDirtyMarkerUntouched() {
+        val backing = InMemoryBacking()
+        val store = ActiveSessionMarkerStore(backing)
+        store.markActive(
+            peerBtAddress = "AA:BB:CC:DD:EE:FF",
+            receiverHost = "192.0.2.20",
+            receiverPort = 7000,
+            pairingId = "pid",
+        )
+        val logs = mutableListOf<String>()
+        val backgroundTasks = AtomicInteger(0)
+        val recovery =
+            DirtySessionRecovery(
+                markerStore = store,
+                ports =
+                    object : DirtySessionRecoveryPorts {
+                        override fun isSessionBusy(): Boolean = false
+
+                        override fun findReachableSocketFactory(host: String): (() -> Socket)? =
+                            error("Recovery must not inspect the network")
+
+                        override fun runRecoveryTeardown(
+                            record: ActiveSessionRecord,
+                            socketFactory: () -> Socket,
+                            isCancelled: () -> Boolean,
+                            onSocketOpen: (Socket) -> Unit,
+                            onSocketClose: (Socket) -> Unit,
+                        ): Boolean = error("Recovery must not start teardown")
+
+                        override fun runBackground(
+                            name: String,
+                            task: () -> Unit,
+                        ) {
+                            backgroundTasks.incrementAndGet()
+                        }
+
+                        override fun log(message: String) {
+                            logs += message
+                        }
+                    },
+            )
+
+        recovery.cancel()
+
+        assertFalse(recovery.inspectAndRecoverOnce())
+        assertTrue(store.consumeIfDirty() != null)
+        assertEquals(0, backgroundTasks.get())
+        assertTrue(logs.isEmpty())
+    }
+
+    @Test
+    fun dirtyRecoveryOnlySelectsTheScopedWifiInterfaceForLinkLocalReceivers() {
+        assertTrue(
+            DirtySessionRecovery.matchesWifiNetworkHost(
+                host = "fe80::1234%wlan0",
+                interfaceName = "wlan0",
+                interfaceIndex = 12,
+                localIpv4 = null,
+                localIpv6 = listOf("fe80::abcd%wlan0"),
+            ),
+        )
+        assertTrue(
+            DirtySessionRecovery.matchesWifiNetworkHost(
+                host = "fe80::1234%12",
+                interfaceName = "wlan0",
+                interfaceIndex = 12,
+                localIpv4 = null,
+                localIpv6 = listOf("fe80::abcd%wlan0"),
+            ),
+        )
+        assertFalse(
+            DirtySessionRecovery.matchesWifiNetworkHost(
+                host = "fe80::1234%wlan0",
+                interfaceName = "ap0",
+                interfaceIndex = 15,
+                localIpv4 = null,
+                localIpv6 = listOf("fe80::abcd%ap0"),
+            ),
+        )
+        assertFalse(
+            DirtySessionRecovery.matchesWifiNetworkHost(
+                host = "fe80::1234",
+                interfaceName = "wlan0",
+                interfaceIndex = 12,
+                localIpv4 = null,
+                localIpv6 = listOf("fe80::abcd%wlan0"),
+            ),
+        )
+        assertFalse(
+            DirtySessionRecovery.matchesWifiNetworkHost(
+                host = "192.0.2.20",
+                interfaceName = "wlan0",
+                interfaceIndex = 12,
+                localIpv4 = null,
+                localIpv6 = listOf("fe80::abcd%wlan0"),
+            ),
+        )
+    }
+
+    @Test
     fun recoversEncryptedSessionWithPairVerifyAndTeardownOnce() {
         val controllerKeys = AirPlayCrypto.ed25519Generate()
         val controllerIdentity = ControllerIdentity("ctrl-id", controllerKeys.privateKey, controllerKeys.publicKey)

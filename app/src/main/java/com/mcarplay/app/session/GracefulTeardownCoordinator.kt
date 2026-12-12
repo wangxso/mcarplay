@@ -129,7 +129,7 @@ internal class GracefulTeardownCoordinator(
         }
 
     companion object {
-        const val DEFAULT_TIMEOUT_MS = 500L
+        const val DEFAULT_TIMEOUT_MS = 750L
         const val DEFAULT_STEP_PAUSE_MS = 80L
         const val DEFAULT_REQUEST_TIMEOUT_MS = 150
     }

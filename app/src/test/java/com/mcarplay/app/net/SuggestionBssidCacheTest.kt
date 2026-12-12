@@ -32,4 +32,16 @@ class SuggestionBssidCacheTest {
         assertEquals(channel157, cache.select("DIRECT-BMW", 5785, observed = null))
         assertEquals(channel149, cache.select("DIRECT-BMW", 5745, observed = null))
     }
+
+    @Test
+    fun cachedBssidExpiresAfterTwoMinutesWithoutANewObservation() {
+        var now = 1_000L
+        val expiring = SuggestionBssidCache<String> { now }
+        val bssid = "02:00:00:00:00:03"
+        assertEquals(bssid, expiring.select("DIRECT-BMW", 5785, observed = bssid))
+        now += 119_999L
+        assertEquals(bssid, expiring.select("DIRECT-BMW", 5785, observed = null))
+        now += 2L
+        assertNull(expiring.select("DIRECT-BMW", 5785, observed = null))
+    }
 }

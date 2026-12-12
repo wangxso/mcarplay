@@ -61,7 +61,7 @@ internal class WifiCarPlayConnector(
     CarWifiLiveIdentityProbe {
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    private val wifiManager = context.getSystemService(WifiManager::class.java)
+    private val wifiManager = context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
     private val binding =
         NetworkBinding<Network, ConnectivityManager.NetworkCallback>(
@@ -98,6 +98,7 @@ internal class WifiCarPlayConnector(
     // 建议网络的需求独立于进程绑定；绑定已核验句柄时不能撤回这个需求。
     private val suggestionRequest = AtomicReference<SuggestionRequest?>(null)
     private val suggestionBssids = SuggestionBssidCache<MacAddress>()
+    private val suggestionLocalOnly = ConcurrentHashMap<String, Boolean>()
 
     private inner class SuggestionRequest(
         val ssid: String,
@@ -142,7 +143,6 @@ internal class WifiCarPlayConnector(
 
     private fun wifiCapabilities(network: Network): NetworkCapabilities? =
         networkCapabilities(network)?.takeIf { it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) }
-
 
     /**
      * Reads system Wi-Fi state independently from any process-private binding.
@@ -214,6 +214,23 @@ internal class WifiCarPlayConnector(
         val target = currentWifiNetwork() ?: return null
         val capabilities = wifiCapabilities(target) ?: return null
         return target.takeIf { WifiIdentity.matches(ssid, readWifiSsid(target, capabilities)) }
+    }
+
+    /** The user's already-connected saved network may outrank a local-only suggestion with the same SSID. */
+    override fun trustedWifiNetwork(ssid: String): Network? {
+        if (ssid.isBlank() ||
+            context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+        return runCatching {
+            connectivityManager.allNetworks
+                .filter { network ->
+                    val capabilities = wifiCapabilities(network) ?: return@filter false
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) &&
+                        WifiIdentity.matches(ssid, readWifiSsid(network, capabilities))
+                }.singleOrNull()
+        }.getOrNull()
     }
 
     /** 从 ctrl 入站连接的本机地址反查实际承载它的 Wi-Fi Network。 */
@@ -520,10 +537,17 @@ internal class WifiCarPlayConnector(
                             removeExisting = { wifi.removeNetworkSuggestions(it) },
                             addDesired = { target ->
                                 status = runCatching { wifi.addNetworkSuggestions(listOf(target)) }.getOrDefault(-1)
-                                status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS ||
-                                    status == WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE
+                                status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS
+                            },
+                            matchesDesired = { existing, target ->
+                                existing == target && suggestionLocalOnly[ssid] == localOnly
                             },
                         )
+                    if (outcome == SuggestionSyncOutcome.FAILED) {
+                        suggestionLocalOnly.remove(ssid)
+                    } else {
+                        suggestionLocalOnly[ssid] = localOnly
+                    }
                     when (outcome) {
                         SuggestionSyncOutcome.REUSED -> {
                             log("WiFi: 复用已提交的持久 MAC 网络建议 \"$ssid\"")
@@ -548,7 +572,7 @@ internal class WifiCarPlayConnector(
     }
 
     @Suppress("DEPRECATION")
-    override fun triggerWifiScan(): Boolean = runCatching { wifiManager.startScan() }.getOrDefault(false)
+    override fun triggerWifiScan(): Boolean = runCatching { wifiManager?.startScan() == true }.getOrDefault(false)
 
     /**
      * 用应用专属网络（`WifiNetworkSpecifier`）加入车机热点——**静默路径不可用时的兜底**。
@@ -1206,9 +1230,10 @@ internal class WifiCarPlayConnector(
             existingForSsid: () -> List<S>,
             removeExisting: (List<S>) -> Unit,
             addDesired: (S) -> Boolean,
+            matchesDesired: (existing: S, desired: S) -> Boolean = { existing, target -> existing == target },
         ): SuggestionSyncOutcome {
             val existing = runCatching { existingForSsid() }.getOrNull()
-            if (existing != null && existing.size == 1 && existing.first() == desired) {
+            if (existing != null && existing.size == 1 && matchesDesired(existing.first(), desired)) {
                 return SuggestionSyncOutcome.REUSED
             }
             if (!existing.isNullOrEmpty()) {

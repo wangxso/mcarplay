@@ -57,6 +57,9 @@ internal interface CarWifiLink<N : Any> {
     /** 在同一次网络回调中同时取得目标网络句柄与其 SSID。 */
     fun verifiedWifiNetwork(ssid: String): N?
 
+    /** 已连接且系统标记为 trusted 的同名 Wi-Fi；用于保留用户已有网络的显式回退。 */
+    fun trustedWifiNetwork(ssid: String): N? = null
+
     /**
      * 通过系统网络建议（`WifiNetworkSuggestion`，无需 Shizuku）注册车机热点，
      * 使系统以按 SSID 持久固定的 MAC 加入热点（区别于 `WifiNetworkSpecifier` 的每次随机 MAC）。

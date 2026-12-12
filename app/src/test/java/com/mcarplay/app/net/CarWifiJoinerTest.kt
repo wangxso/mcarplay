@@ -166,6 +166,7 @@ class CarWifiJoinerTest {
         var uniqueWifiNetwork: WifiId? = null
         var systemStateBySsid: MutableMap<String, CarWifiLink.SystemWifiState> = mutableMapOf()
         var verifiedBySsid: MutableMap<String, WifiId?> = mutableMapOf()
+        var trustedBySsid: MutableMap<String, WifiId?> = mutableMapOf()
         var bindVerifiedResult: Boolean = true
         var onBindCurrentWifi: ((String?, String?, (Boolean) -> Unit) -> Unit)? = null
         var liveIdentity: LiveWifiIdentity? = null
@@ -215,6 +216,8 @@ class CarWifiJoinerTest {
             systemStateBySsid[ssid] ?: CarWifiLink.SystemWifiState.NONE
 
         override fun verifiedWifiNetwork(ssid: String): WifiId? = verifiedBySsid[ssid]
+
+        override fun trustedWifiNetwork(ssid: String): WifiId? = trustedBySsid[ssid]
 
         override fun suggestCarPlayNetwork(
             ssid: String,
@@ -955,7 +958,7 @@ class CarWifiJoinerTest {
                 .filterIsInstance<Trace.ShellExec>()
                 .first { it.command.startsWith("cmd wifi connect-network") }
         assertEquals(
-            "cmd wifi connect-network 'CarHotspot-O'\\''Reilly' wpa2 '${syntheticWifiFixture("quoted")}'\\''suffix'",
+            "cmd wifi connect-network 'CarHotspot-O'\\''Reilly' wpa2 '${syntheticWifiFixture("quoted")}'\\''suffix' -r none",
             connectCmd.command,
         )
         assertEquals(10_000L, connectCmd.timeoutMs)
@@ -1097,7 +1100,7 @@ class CarWifiJoinerTest {
     }
 
     @Test
-    fun phoneModeForgetsConflictingSavedNetworkWithoutBlockingPrivateJoinEntry() {
+    fun phoneModeDoesNotForgetConflictingSavedNetworksBeforePrivateJoinEntry() {
         val wifi = wifiConfig()
         for (system in CarWifiLink.SystemWifiState.entries) {
             for (early in listOf(true, false)) {
@@ -1117,8 +1120,7 @@ class CarWifiJoinerTest {
                 assertFalse(call.hasQuickFallback || call.hasDeepFallback)
                 assertTrue(h.trace.filterIsInstance<Trace.Ask>().isEmpty())
                 val shellCommands = h.trace.filterIsInstance<Trace.ShellExec>().map { it.command }
-                assertTrue(shellCommands.contains("cmd wifi list-networks"))
-                assertTrue(shellCommands.contains("cmd wifi forget-network 318"))
+                assertTrue(shellCommands.none { it == "cmd wifi list-networks" || it.startsWith("cmd wifi forget-network") })
                 assertTrue(shellCommands.none { it.startsWith("cmd wifi connect-network") })
             }
         }
@@ -3923,7 +3925,7 @@ class CarWifiJoinerTest {
     }
 
     @Test
-    fun phoneModeWithShellReadyForgetsConflictingSavedNetworksBeforeSuggestion() {
+    fun phoneModeWithShellReadyPreservesUserSavedNetworksBeforeSuggestion() {
         val h = Harness()
         h.preference = CarWifiInternetPreference.PHONE
         h.shellReady = true
@@ -3958,22 +3960,33 @@ class CarWifiJoinerTest {
         assertEquals(true, joined)
         assertEquals(
             listOf(
-                "shell:cmd wifi list-networks",
-                "shell:cmd wifi forget-network 12",
-                "shell:cmd wifi forget-network 19",
                 "suggest:DIRECT-BMW",
                 "shell:cmd wifi start-scan",
             ),
             events,
         )
-        assertTrue(
-            h.logs.any {
-                it.contains("手机流量优先——已清除冲突的系统保存网络 \"DIRECT-BMW\"（id=12,19），改走非受信持久 MAC 建议")
-            },
-        )
+        assertTrue(h.logs.none { it.contains("已清除冲突的系统保存网络") })
         assertTrue(
             h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi connect-network") },
         )
+    }
+
+    @Test
+    fun phoneModeBindsAlreadyConnectedTrustedSavedNetworkWithoutForgettingIt() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.link.suggestResult = true
+        val savedNetwork = WifiId("saved-trusted")
+        h.link.trustedBySsid["CarHotspot-5G"] = savedNetwork
+        h.link.frequencies[savedNetwork] = 5180
+
+        val result = h.joiner.joinCarWifi(wifiConfig(), shellReady = false)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(savedNetwork), result)
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertEquals(savedNetwork, h.link.currentNetwork)
+        assertTrue(h.logs.any { it.contains("已绑定当前连接的同名用户保存网络") })
+        assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") })
     }
 
     @Test
@@ -4027,7 +4040,7 @@ class CarWifiJoinerTest {
     }
 
     @Test
-    fun phoneModeContinuesSuggestionWhenForgetShellThrows() {
+    fun phoneModeSuggestionDoesNotQuerySavedNetworks() {
         val h = Harness()
         h.preference = CarWifiInternetPreference.PHONE
         h.shellReady = true
@@ -4045,10 +4058,11 @@ class CarWifiJoinerTest {
 
         assertEquals(true, joined)
         assertEquals(listOf("DIRECT-BMW"), h.link.suggestedSsids)
+        assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi list-networks" })
     }
 
     @Test
-    fun phoneModeSuggestionJoinForgetsSavedDuplicateOnSessionCleanup() {
+    fun phoneModeSuggestionJoinPreservesUserSavedDuplicate() {
         val h = Harness()
         h.preference = CarWifiInternetPreference.PHONE
         h.shellReady = true
@@ -4073,16 +4087,8 @@ class CarWifiJoinerTest {
         var joined: Boolean? = null
         h.joiner.autoJoinCarWifi(wifi) { joined = it }
         assertEquals(true, joined)
-        assertEquals("DIRECT-BMW", h.state.localOnlySuggestionCleanupSsid)
-
-        val ssidToCleanup = h.state.localOnlySuggestionCleanupSsid
-        if (ssidToCleanup != null && h.shellReady) {
-            h.state.localOnlySuggestionCleanupSsid = null
-            h.joiner.forgetConflictingSavedNetworksForLocalOnly(ssidToCleanup)
-        }
-
-        assertTrue(events.contains("shell:cmd wifi forget-network 33"))
-        assertNull(h.state.localOnlySuggestionCleanupSsid)
+        assertFalse(events.any { it.startsWith("shell:cmd wifi forget-network") })
+        assertFalse(events.any { it == "shell:cmd wifi list-networks" })
     }
 
     @Test
@@ -4106,7 +4112,6 @@ class CarWifiJoinerTest {
         var joined: Boolean? = null
         h.joiner.autoJoinCarWifi(wifi) { joined = it }
         assertEquals(true, joined)
-        assertNull(h.state.localOnlySuggestionCleanupSsid)
         assertFalse(events.any { it.startsWith("shell:cmd wifi forget-network") })
     }
 
@@ -4132,15 +4137,7 @@ class CarWifiJoinerTest {
         var joined: Boolean? = null
         h.joiner.autoJoinCarWifi(wifi) { joined = it }
         assertEquals(true, joined)
-        assertEquals("DIRECT-BMW", h.state.localOnlySuggestionCleanupSsid)
-
-        val ssidToCleanup = h.state.localOnlySuggestionCleanupSsid
-        if (ssidToCleanup != null && h.shellReady) {
-            h.state.localOnlySuggestionCleanupSsid = null
-            h.joiner.forgetConflictingSavedNetworksForLocalOnly(ssidToCleanup)
-        }
-
         assertFalse(events.any { it.startsWith("shell:cmd wifi forget-network") })
-        assertNull(h.state.localOnlySuggestionCleanupSsid)
+        assertFalse(events.any { it == "shell:cmd wifi list-networks" })
     }
 }

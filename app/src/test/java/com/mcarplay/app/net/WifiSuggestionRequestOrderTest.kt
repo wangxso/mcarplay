@@ -221,6 +221,36 @@ class WifiSuggestionRequestOrderTest {
     }
 
     @Test
+    fun sameSsidAndBssidSuggestionIsReplacedWhenInternetPreferenceChangesTrustMode() {
+        val events = mutableListOf<String>()
+        val existing = FakeSuggestion("DIRECT-BMW", "secret", "aa:bb:cc:dd:ee:ff", untrusted = true)
+        val desired = existing.copy(untrusted = false)
+        val existingLocalOnly = true
+        val desiredLocalOnly = false
+
+        val outcome =
+            WifiCarPlayConnector.syncNetworkSuggestion(
+                desired = desired,
+                existingForSsid = { listOf(existing) },
+                removeExisting = { events += "remove:${it.size}" },
+                addDesired = {
+                    events += "add:${it.ssid}:${it.bssid}:${it.untrusted}"
+                    true
+                },
+                matchesDesired = { current, target ->
+                    // Android's equals ignores setUntrusted; the connector's remembered mode is also required.
+                    current.ssid == target.ssid &&
+                        current.passphrase == target.passphrase &&
+                        current.bssid == target.bssid &&
+                        existingLocalOnly == desiredLocalOnly
+                },
+            )
+
+        assertEquals(WifiCarPlayConnector.SuggestionSyncOutcome.ADDED, outcome)
+        assertEquals(listOf("remove:1", "add:DIRECT-BMW:aa:bb:cc:dd:ee:ff:false"), events)
+    }
+
+    @Test
     fun differentSsidRequestIsReleasedAndReplaced() {
         val events = mutableListOf<String>()
         val slot = AtomicReference<String?>("req:OTHER-CAR")

@@ -99,10 +99,10 @@ internal class EventCommandRouter(
                             consumerKeyMap = keyMap,
                         )
                     when (val cal = hidCalibration(rawFrame)) {
-                        HidCalibrationResult.Intercepted -> return
+                        HidCalibrationResult.Intercepted -> return null
                         is HidCalibrationResult.Handled -> {
                             dispatchCalibratedActions(cal.actions, uuid)
-                            effectiveReport = cal.residualReport ?: return
+                            effectiveReport = cal.residualReport ?: return null
                         }
 
                         HidCalibrationResult.PassThrough -> Unit

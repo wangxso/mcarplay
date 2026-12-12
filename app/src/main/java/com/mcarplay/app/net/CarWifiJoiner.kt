@@ -212,12 +212,6 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             state.shellFallbackCleanupSsid = value
         }
 
-    private var localOnlySuggestionCleanupSsid: String?
-        get() = state.localOnlySuggestionCleanupSsid
-        set(value) {
-            state.localOnlySuggestionCleanupSsid = value
-        }
-
     private fun appendLog(message: String) = log(message)
 
     private fun t(
@@ -1266,20 +1260,33 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             } else {
                 boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint)
             }
+        val beforeBound = if (forceRejoin) connector.currentNetwork else null
+        val beforeVerified = if (forceRejoin) verifiedNetworkFor(wifi.ssid) else null
+        val suggestionAccepted = connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)
         if (existing != null) {
             return CarWifiLink.JoinResult.Joined(existing)
         }
-        val beforeBound = if (forceRejoin) connector.currentNetwork else null
-        val beforeVerified = if (forceRejoin) verifiedNetworkFor(wifi.ssid) else null
-        if (localOnly) {
-            if (shellReady) {
-                promptForgetSavedNetworkIfAny(wifi.ssid, targetBinding)
-            }
-        }
-        if (!connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)) {
+        if (!suggestionAccepted) {
             return null
         }
-        if (localOnly) localOnlySuggestionCleanupSsid = wifi.ssid
+        if (localOnly && !forceRejoin) {
+            val trustedSaved =
+                connector
+                    .trustedWifiNetwork(wifi.ssid)
+                    ?.takeIf { connector.matchesReceiverBand(it, wifi.channel) }
+            if (trustedSaved != null) {
+                if (!bindVerifiedAndRegister(wifi.ssid, trustedSaved, isCancelled, null)) {
+                    appendLog("WIFI: 已连接同名的用户保存网络，但未能绑定核验过的 Network——本轮入网失败")
+                    return CarWifiLink.JoinResult.Unavailable
+                }
+                val bound = connector.currentNetwork ?: trustedSaved
+                boundCarSsid = wifi.ssid
+                rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
+                reannounce(wifi.ssid, true, bound)
+                appendLog("WIFI: 已绑定当前连接的同名用户保存网络（不修改或删除系统保存项）")
+                return CarWifiLink.JoinResult.Joined(bound)
+            }
+        }
         triggerFullChannelScanForSuggestion(shellReady, connector)
         if (isCancelled()) {
             connector.release()
@@ -1346,7 +1353,6 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (boundNetworkFor(wifi, requireReceiverBand = localOnly, targetBinding = targetBinding) != null) return
         val shellReady = shellWifiReady()
         if (connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)) {
-            if (localOnly) localOnlySuggestionCleanupSsid = wifi.ssid
             appendLog("WIFI: 蓝牙预热持久 MAC 建议并触发全信道扫描 \"${wifi.ssid}\" ch=${wifi.channel}")
             triggerFullChannelScanForSuggestion(shellReady, connector)
         } else if (localOnly && WifiIdentity.bandForChannel(wifi.channel) != null) {
@@ -1516,18 +1522,6 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         return WifiSavedNetworks.networks(listing.output)
     }
 
-    /**
-     * 手机流量优先（`localOnly == true`）且 Shizuku 就绪时，清除与目标 SSID 同名的系统保存网络，
-     * 避免系统优先自动连上受信任的保存网络而抢占/阻断非信任持久 MAC 建议。尽力而为，命令异常不阻断入网。
-     */
-    internal fun forgetConflictingSavedNetworksForLocalOnly(
-        ssid: String,
-        targetBinding: String? = null,
-    ) {
-        if (!shellWifiReady() || connectCancelled) return
-        // Preserve #229 ownership and confirmation rules: never forget every same-SSID row blindly.
-        promptForgetSavedNetworkIfAny(ssid, targetBinding)
-    }
     /** 查系统已保存的、SSID 与目标完全一致的网络 id（`cmd wifi list-networks`）。 */
     fun savedNetworkIds(ssid: String): List<Int>? {
         val listing = shell.exec("cmd wifi list-networks", 5_000L)

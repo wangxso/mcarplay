@@ -4,6 +4,7 @@ import com.mcarplay.app.iap2.DistanceUnits
 import com.mcarplay.app.iap2.FileTransferSender
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2LinkEngine
+import com.mcarplay.app.iap2.Iap2LinkPacket
 import com.mcarplay.app.iap2.Iap2MessageIds
 import com.mcarplay.app.iap2.Iap2Notifications
 import com.mcarplay.app.iap2.LaneGuidance
@@ -26,6 +27,7 @@ import com.mcarplay.app.util.DeviceIdentity
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -75,6 +77,34 @@ private fun resetLinkFrame(): ByteArray {
 }
 
 class VirtualIap2LinkTest {
+    @Test
+    fun controlFrameSplitterRejectsTruncatedHeadersAndLengthsBeforeSending() {
+        val valid =
+            Iap2LinkPacket.encode(
+                Iap2LinkPacket.LinkPacket(
+                    control = Iap2LinkPacket.CTRL_ACK,
+                    seq = 1,
+                    ack = 2,
+                    sessionId = 0,
+                    payload = byteArrayOf(0x01),
+                ),
+            )
+        assertEquals(listOf(valid.toList()), VirtualIap2Link.splitControlFrames(valid)?.map { it.toList() })
+
+        val headerOnly = ByteArray(Iap2LinkPacket.HEADER_BYTES)
+        headerOnly[0] = 0xFF.toByte()
+        headerOnly[1] = 0x5A
+        headerOnly[3] = Iap2LinkPacket.HEADER_BYTES.toByte()
+        headerOnly[4] = Iap2LinkPacket.CTRL_ACK.toByte()
+        headerOnly[8] = Iap2LinkPacket.checksum(headerOnly, 0, 8).toByte()
+        assertEquals(listOf(headerOnly.toList()), VirtualIap2Link.splitControlFrames(headerOnly)?.map { it.toList() })
+
+        val errors = mutableListOf<String>()
+        assertNull(VirtualIap2Link.splitControlFrames(valid.copyOf(valid.size - 1), errors::add))
+        assertNull(VirtualIap2Link.splitControlFrames(byteArrayOf(0xFF.toByte(), 0x5A), errors::add))
+        assertEquals(2, errors.size)
+    }
+
     private class Harness(
         notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
     ) {

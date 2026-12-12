@@ -2,6 +2,8 @@ package com.mcarplay.app.bt
 
 import com.mcarplay.app.shizuku.Shell
 import com.mcarplay.app.util.Bg
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 经用户确认后调整 iDrive 8 的 SDP 服务顺序。
@@ -18,6 +20,9 @@ internal class BmwSdpSlotPromoter(
     private val runAsync: (String, () -> Unit) -> Unit = { name, task -> Bg.run(name, task) },
     private val execShell: (String) -> Shell.Result = { cmd -> Shell.exec(cmd, timeoutMs = 4000L) },
 ) {
+    private val adjustedPackagesByTarget = ConcurrentHashMap<String, MutableSet<String>>()
+    private val inFlightTargets = ConcurrentHashMap.newKeySet<String>()
+
     fun promoteIfConfirmed(
         confirmedAddress: String?,
         currentTarget: () -> TargetDevicePrefs.Target?,
@@ -25,23 +30,43 @@ internal class BmwSdpSlotPromoter(
     ) {
         if (confirmedAddress == null) return
 
+        val target = currentTarget()?.takeIf { TargetDevicePrefs.matches(it, confirmedAddress) } ?: return
+
         fun stillSelected(): Boolean = currentTarget()?.let { TargetDevicePrefs.matches(it, confirmedAddress) } == true
-        if (!stillSelected()) return
         if (!isShizukuReady()) {
             log("BT: iDrive 8 SDP 槽位调整跳过（Shizuku 未就绪）")
             return
         }
 
-        runAsync("bt-bmw-sdp-promote") {
-            var stopped = 0
-            for (pkg in SLOT_CONTENDER_PACKAGES) {
-                if (!isCurrent() || !stillSelected()) return@runAsync
-                val res = execShell("am force-stop $pkg")
-                if (res.ok) {
-                    stopped++
+        val targetKey = target.address.uppercase(Locale.ROOT)
+        val adjustedPackages = adjustedPackagesByTarget.computeIfAbsent(targetKey) { ConcurrentHashMap.newKeySet() }
+        if (adjustedPackages.containsAll(SLOT_CONTENDER_PACKAGES)) {
+            log("BT: iDrive 8 SDP 槽位调整已在本进程处理过当前目标")
+            return
+        }
+        if (!inFlightTargets.add(targetKey)) return
+
+        try {
+            runAsync("bt-bmw-sdp-promote") {
+                try {
+                    var stopped = 0
+                    for (pkg in SLOT_CONTENDER_PACKAGES) {
+                        if (!isCurrent() || !stillSelected()) return@runAsync
+                        if (pkg in adjustedPackages) continue
+                        val res = execShell("am force-stop $pkg")
+                        if (res.ok) {
+                            adjustedPackages += pkg
+                            stopped++
+                        }
+                    }
+                    log("BT: iDrive 8 SDP 槽位调整结束（本轮停止 $stopped 个服务；进程内已处理 ${adjustedPackages.size} 个）")
+                } finally {
+                    inFlightTargets.remove(targetKey)
                 }
             }
-            log("BT: iDrive 8 SDP 槽位调整结束（已停止 $stopped/${SLOT_CONTENDER_PACKAGES.size} 个后台服务）")
+        } catch (error: Throwable) {
+            inFlightTargets.remove(targetKey)
+            throw error
         }
     }
 

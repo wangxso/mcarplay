@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-08。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-12。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -82,6 +82,10 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 阶段状态变化时先更新 #164，再同步本文件与架构文档；不得各自维护一套矛盾的 Phase 状态。
 
 ## 实施记录（倒序）
+
+- **12 月 12 日 BMW iDrive 8 PR #241 rebase（基于 `origin/dev@6b37e899`，离线门禁通过）：** 将原提交 `7a791929` 移植到含 #249/#253 的当前基线。冲突处理中，`SessionController` 生命周期接线沿用 #249 的 `SessionStateHolder` 权威与 #253 的只读 `SessionSnapshot`；保留 #222 `ProjectionSource`、#229 目标绑定 Wi-Fi 凭据、#243 shadow 状态与 #244 UDP 2 秒预算。BMW SDP 槽位调整仍只由用户手动选择 iDrive 8 并在连接时确认触发；MGU-44 的画面接管由画像门控，其他 BMW 代际、未知接收端及 CHERY 负例保持正常路径。补齐脏会话恢复取消/接口 scope、保存热点凭据恢复与新邀请核验、同 SSID 已保存网络绑定、Suggestion 信任模式切换、750 ms 有界断开和逐帧有效性检查。未进行新实车验收，不扩大支持声明。
+  独立 Claude 复审报告为 `CHANGES_REQUESTED`（1 个 P0、5 个 P1）：修复 `EventCommandRouter` 与测试的 `EventReply?` 返回类型；接入启动新连接时取消恢复、视频就绪时主屏一次性声明、已连接受信同名网络回退、按 untrusted 模式替换建议，以及选定已配对目标的保存凭据恢复并要求本轮新鲜邀请。另补 2 分钟 BSSID 缓存过期、断开 750 ms 总预算、非取消确认对话框、避免同目标重复停止系统服务、记录 Wireless iAP SDP 诊断、链路本地 IPv6 scope 限定及持久凭据保留说明。
+  完整门禁命令 `./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'` 通过；standard JVM 2,840 项、过滤 remote bridge/USB 115 项，均 0 失败 / 0 错误 / 0 跳过，Spotless、lint 与 standard debug APK 构建通过。另运行 BMW/Wi-Fi/teardown、screen ownership 与 event reply 聚焦测试并通过。
 
 - **12 月 11 日 W3-A #207 R4b-2 3 场景 L3 通过（77742aa9）：** `SessionStateHolder`/`ConnectionSession` 跨轮状态写入权威切换完成；带音频冷启动、断开后立即重连（`SCOPE_MISMATCH=0`）、Wi-Fi 入网途中取消（`ENDPOINT_CANCELLED`，无 `START_SESSION`）3/3 通过；APK SHA-256 `78f386c0…`。证据见 `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-11；PR #249。下一步 W3-B #209。
 - **12 月 10 日奇瑞艾瑞泽 8 G2-L3（0a88efaa）人工通过：** 7 场景（带音频冷启动、回原车界面再重进、断开后立即重连、Wi-Fi 入网途中取消、同 SSID/凭据/热点重连、配对断蓝牙/晚到端点、宽屏/HID）通过；①/②/③/⑤/⑦ 为实车，④/⑥ 由 WinPlay `201-r4b-03/05/06/07` + `203`/`204` 6/6 `L2_PASS` 与 App JVM 74/74 覆盖。已知项：场景⑤改 Wi-Fi 密码首次重试后成功、场景⑦ ViewArea 切换未暴露、Strict 的 IDR/1 ms receiver artifact、feedback/clock、音频毛刺与 WinPlay bench-only。证据见 `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-10 与 `docs/VEHICLE-COVERAGE.md#KB-2026-12-10`。下一步 `#222 → #243 → #244` 与 `v0.1.9-test.1`。

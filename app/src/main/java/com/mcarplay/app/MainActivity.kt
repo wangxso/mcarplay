@@ -851,6 +851,7 @@ class MainActivity : AppCompatActivity() {
                         SessionController.startConnection(this, confirmedSdpAddress = target.address)
                     },
                 ),
+            cancelable = false,
         )
     }
 

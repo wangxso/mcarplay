@@ -39,8 +39,10 @@ class BluetoothDiagnostics(
         var client = false
         var iap2Registered = false
         var carPlayRegistered = false
+        var wirelessIapRegistered = false
         var iap2Listening = false
         var carPlayListening = false
+        var wirelessIapListening = false
         var outboundAttempts = 0
         var outboundSuccess = 0
         var outboundFailures = 0
@@ -90,7 +92,8 @@ class BluetoothDiagnostics(
         with(state) {
             "schema=1 run=$epoch attempt=$attempt active=$active elapsedMs=${duration(startedAtMs, endedAtMs ?: nowMs())} " +
                 "client=$client iap2Registered=$iap2Registered carPlayRegistered=$carPlayRegistered " +
-                "iap2Listening=$iap2Listening carPlayListening=$carPlayListening " +
+                "wirelessIapRegistered=$wirelessIapRegistered iap2Listening=$iap2Listening " +
+                "carPlayListening=$carPlayListening wirelessIapListening=$wirelessIapListening " +
                 "outboundAttempts=$outboundAttempts outboundSuccess=$outboundSuccess outboundFailures=$outboundFailures " +
                 "outboundCancelled=$outboundCancelled inFlight=${inFlight?.number ?: 0} " +
                 "inFlightMs=${inFlight?.let { duration(it.startedAtMs, endedAtMs ?: nowMs()) } ?: 0} " +
@@ -129,7 +132,7 @@ class BluetoothDiagnostics(
         when (service) {
             Service.IAP2 -> iap2Registered = error == null
             Service.CARPLAY -> carPlayRegistered = error == null
-            Service.WIRELESS_IAP -> Unit
+            Service.WIRELESS_IAP -> wirelessIapRegistered = error == null
         }
         emit(
             "SDP_REGISTER",
@@ -149,7 +152,7 @@ class BluetoothDiagnostics(
         when (service) {
             Service.IAP2 -> iap2Listening = listening
             Service.CARPLAY -> carPlayListening = listening
-            Service.WIRELESS_IAP -> Unit
+            Service.WIRELESS_IAP -> wirelessIapListening = listening
         }
         emit("LISTENER", "service=$service listening=$listening" + (error?.let { " ${BluetoothFailure.describe(it)}" } ?: ""))
         error?.let { DiagnosticExportPolicy.exception("BT_LISTENER_$service", it) }
@@ -160,8 +163,10 @@ class BluetoothDiagnostics(
         update(epoch) {
             iap2Registered = false
             carPlayRegistered = false
+            wirelessIapRegistered = false
             iap2Listening = false
             carPlayListening = false
+            wirelessIapListening = false
             emit("SERVER_STOPPED", "recordsReleased=true")
         }
 

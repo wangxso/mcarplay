@@ -11,6 +11,15 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class GracefulTeardownCoordinatorTest {
+    @Test
+    fun defaultBudgetCoversTheThreeNetworkStepsAndTwoPauses() {
+        val minimum =
+            3L * GracefulTeardownCoordinator.DEFAULT_REQUEST_TIMEOUT_MS +
+                2L * GracefulTeardownCoordinator.DEFAULT_STEP_PAUSE_MS
+
+        assertTrue(GracefulTeardownCoordinator.DEFAULT_TIMEOUT_MS >= minimum)
+    }
+
     private class FakeTarget(
         override var isSessionActive: Boolean = true,
         private val stopDelayMs: Long = 0L,

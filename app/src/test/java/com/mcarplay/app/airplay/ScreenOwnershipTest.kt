@@ -320,7 +320,7 @@ class ScreenOwnershipTest {
     @Test
     fun inlineReplyKeepsResourceReturnRecoveryAndDoesNotReplaceRequestUi() {
         val rig = Rig()
-        rig.runtime.receiverPolicyValue = rig.runtime.receiverPolicyValue.copy(rebuildScreenOnResourceReturn = true)
+        rig.runtime.screenReturnPolicyValue = rig.runtime.screenReturnPolicyValue.copy(rebuildScreenOnResourceReturn = true)
         rig.client.needsScreenRebuild = true
         rig.runtime.recoveryValue = {
             rig.client.needsScreenRebuild = false

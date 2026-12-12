@@ -29,6 +29,76 @@ import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverCompatibilityIntegrationTest {
     @Test
+    fun bmwMgu44ClaimsTheInitialScreenOnlyWhenTheVideoPipelineIsReady() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val signals = ReceiverProfile.Signals(model = "MGU-44", manufacturer = "BMW Group")
+            val client = AirPlayClient(endpoint().copy(airPlayPort = peer.port, receiverSignals = signals), log = {})
+            peer.reply = { request ->
+                when (request.path) {
+                    "/setup" -> request.respond(200, BinaryPlist.encode(mapOf("eventPort" to 0L, "timingPort" to 0L)))
+                    "/info" ->
+                        request.respond(
+                            200,
+                            BinaryPlist.encode(
+                                mapOf(
+                                    "displays" to listOf(mapOf("uuid" to "display-test")),
+                                    "modes" to
+                                        mapOf(
+                                            "resources" to
+                                                listOf(
+                                                    modeResource(
+                                                        ModeArbiter.SCREEN,
+                                                        ModeArbiter.TRANSFER_TAKE,
+                                                        ModeArbiter.PRIORITY_USER_INITIATED,
+                                                        ModeArbiter.CONSTRAINT_USER_INITIATED,
+                                                    ),
+                                                ),
+                                        ),
+                                ),
+                            ),
+                        )
+
+                    else -> request.respond(200)
+                }
+            }
+            try {
+                assertTrue(client.reconnect())
+                assertNotNull(client.runSetup())
+                assertFalse(client.modes.phoneOwnsScreen)
+                assertTrue(client.receiverCompatibility().claimScreenWhenVideoReady)
+                assertTrue(client.claimInitialScreenWhenVideoReady())
+                assertTrue(client.modes.phoneOwnsScreen)
+
+                assertEquals("SETUP", peer.next()!!.method)
+                assertEquals("/info", peer.next()!!.path)
+                val claim = peer.next()!!
+                assertEquals("/command", claim.path)
+                val body = BinaryPlist.parse(claim.body) as Map<*, *>
+                assertEquals("modesChanged", body["type"])
+                val resources = ((body["params"] as Map<*, *>)["resources"] as List<*>).map { it as Map<*, *> }
+                assertEquals(
+                    ModeArbiter.Entity.CONTROLLER.code,
+                    resources.first { it["resourceID"] == ModeArbiter.SCREEN }["entity"],
+                )
+            } finally {
+                client.close()
+            }
+        }
+
+        val other =
+            AirPlayClient(
+                endpoint().copy(receiverSignals = ReceiverProfile.Signals(model = "iDrive 7", manufacturer = "BMW Group")),
+                log = {},
+            )
+        try {
+            assertFalse(other.receiverCompatibility().claimScreenWhenVideoReady)
+            assertFalse(other.claimInitialScreenWhenVideoReady())
+        } finally {
+            other.close()
+        }
+    }
+
+    @Test
     fun setupReadsInitialNightModeFromInfo() {
         AirPlayRecordLifecycleTest.Peer().use { peer ->
             peer.reply = { request ->

@@ -1,13 +1,15 @@
 # 会话编排与通用兼容架构
 
-架构分析基线：`origin/dev` @ `ef12e3b2`（2026-12-08），当前正式版 `v0.1.7`。
+架构分析基线：`origin/dev` @ `6b37e899`（2026-12-12），应用版本 `v0.1.9`。
 
 状态：**Active**。Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。
 Phase S1（#205）、R4b-1 shadow（#201/#243）与 C2 UDP 2s（#244）已在候选 `0a88efaa` 上完成
 G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPlay 6/6 L2 与 JVM 回放覆盖，
 2026-12-10 人工判定通过；R4b-1 已由 PR #243 合入（`76b74ff6`）。R4b-2（#207）已由 PR #249
-合入，合入提交为 `8ae320a68ba8bb9d201c5c7f08515c9725f6680b`。R4c（#209）从该 `dev` 基准开始；
-本分支正在迁移 UI 与 Remote Bridge 到只读 `SessionSnapshot`。
+合入，合入提交为 `8ae320a68ba8bb9d201c5c7f08515c9725f6680b`。R4c（#209）已由 PR #253 合入，
+UI 与 Remote Bridge 统一读取只读 `SessionSnapshot`。本功能分支基于该 `dev` 重放 BMW 兼容路径，
+不改变 `SessionStateHolder` 权威或快照行为；脏会话标记、一次性恢复与有界优雅断开属于生命周期安全网，
+不推进 R 轨状态迁移阶段。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
@@ -20,7 +22,8 @@ G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPla
 | 项 | 当前值 |
 | --- | --- |
 | R 轨道 | Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。Phase 4b 首阶段为本地 shadow 候选 |
-| Phase 4b/4c | R4b-1 shadow 已合入；R4b-2（#207）已由 PR #249 合入；R4c（#209）从 `dev@8ae320a` 开始迁移只读 UI 快照 |
+| Phase 4b/4c | R4b-1 shadow、R4b-2（#207）与 R4c（#209）均已合入（PR #243 / #249 / #253）；`SessionStateHolder` 与 `SessionSnapshot` 是当前权威 |
+| 生命周期安全网 | `ActiveSessionMarkerStore`、`DirtySessionRecovery` 与 `GracefulTeardownCoordinator` 在 #241 候选中实现；不读写 `SessionStateHolder` 或改变快照契约 |
 | C 轨道 | C0 zero-retry 审计与 C1-1 SYN 真值表为 P0；C2–C4 待拆 |
 | 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
 
@@ -592,7 +595,7 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 | 4a-2a | `AttemptRunner` 迁移 join/discover/pair/setup；控制器保留入口接纳、拒绝、暂存和跨轮恢复 | 已合入 `dev`（`1529eb9`，PR #167） | M | 阶段顺序；附录 B-16 |
 | 4a-2b | 媒体启动、事件接线与屏幕计划工厂（`AttemptEventWiring`、`AttemptScreenPlanFactory`、`AttemptMediaStartup`）；仍只保留一条执行路径 | 已合入 `dev`（PR #194） | M | RECORD→SETUP→dataPort→隧道/恢复→视频→音频顺序；初始音频不补第二次 RECORD |
 | 4b | `SessionPhase` + `transition`，先 shadow 对比状态和动作计划；不得同时执行两套副作用或新增状态写权 | R4b-2（#207）已由 PR #249 合入 `dev`，提交 `8ae320a` | M | 8 类事件矩阵；每个高风险分支断言命中分支与动作；附录 B 中 transition 事故逐条成为具名测试 |
-| 4c | UI 改读 `SessionSnapshot`；收口 `sessionStarting`、`videoSender` 等可写入口；调整直接改写单例字段的测试 | 本分支实现中（#209），基线 `dev@8ae320a` | M | 快照在门面方法返回前已更新；高频帧计数不逐帧回调 UI |
+| 4c | UI 改读 `SessionSnapshot`；收口 `sessionStarting`、`videoSender` 等可写入口；调整直接改写单例字段的测试 | PR #253 已合入 `dev`（基线 `origin/dev@6b37e899`） | M | 快照在门面方法返回前已更新；高频帧计数不逐帧回调 UI |
 
 Phase 4c 使用不可变 `SessionSnapshot` 经 `AtomicReference` 发布。界面、服务、设置与 Remote Bridge 每次从同一快照
 取连接状态；主线程读取不获取会话状态锁。帧数由独立后台采样器每秒更新，Activity 仍按原 1 秒节奏渲染，不在帧回调

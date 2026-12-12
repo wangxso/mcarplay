@@ -651,6 +651,7 @@ class ReceiverCompatibilityTest {
                 ReceiverProfile.Signals(model = "MGU21", manufacturer = "BMW Group"),
                 ReceiverProfile.Signals(model = "iDrive 7", manufacturer = "BMW Group"),
                 ReceiverProfile.Signals(model = "VW4131", manufacturer = "Volkswagen"),
+                ReceiverProfile.Signals(model = "Tiggo", manufacturer = "CHERY"),
                 unknown,
             )
         val otherPresets = VehiclePreset.entries - VehiclePreset.BMW_IDRIVE_8

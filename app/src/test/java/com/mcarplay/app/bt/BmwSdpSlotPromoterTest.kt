@@ -34,6 +34,33 @@ class BmwSdpSlotPromoterTest {
     }
 
     @Test
+    fun repeatedConfirmationDoesNotForceStopTheSameTargetServicesAgainInOneProcess() {
+        val commands = mutableListOf<String>()
+        val promoter =
+            BmwSdpSlotPromoter(
+                isShizukuReady = { true },
+                log = {},
+                runAsync = { _, task -> task() },
+                execShell = { command ->
+                    commands += command
+                    Shell.Result(0, "")
+                },
+            )
+
+        promoter.promoteIfConfirmed(target.address, { target }) { true }
+        promoter.promoteIfConfirmed(target.address.lowercase(), { target }) { true }
+
+        assertEquals(
+            listOf(
+                "am force-stop com.xiaomi.mi_connect_service",
+                "am force-stop com.milink.service",
+                "am force-stop com.google.android.gms",
+            ),
+            commands,
+        )
+    }
+
+    @Test
     fun targetSwitchOrListenerRetirementCancelsQueuedAdjustment() {
         val commands = mutableListOf<String>()
         val tasks = mutableListOf<() -> Unit>()
