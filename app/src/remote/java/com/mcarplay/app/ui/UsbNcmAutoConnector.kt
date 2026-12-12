@@ -110,7 +110,7 @@ object UsbNcmAutoConnector {
         ) {
             return
         }
-        if (snapshot.phase == Phase.CONNECTED || SessionController.isSessionRunning() || SessionController.sessionStarting.get()) {
+        if (snapshot.phase == Phase.CONNECTED || SessionController.refreshSessionSnapshot().active) {
             publish(Snapshot(Phase.FAILED, "已有连接或自检正在运行，请先断开"))
             return
         }

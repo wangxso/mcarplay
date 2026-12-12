@@ -76,7 +76,8 @@ class CarPlayService : Service() {
             // 只处理本轮车机的 ACL 断开；另一台已配对车机的蓝牙动作不能收掉当前会话，
             // 也不能把 BT_LINK_CLOSED 记到当前接收端的熔断计数上。
             val stopPeer = intent?.getStringExtra(EXTRA_PEER_ADDRESS)?.takeIf { it.isNotBlank() }
-            val sessionRunning = SessionController.isSessionRunning()
+            val sessionSnapshot = SessionController.refreshSessionSnapshot()
+            val sessionRunning = sessionSnapshot.sessionRunning
             if (sessionRunning && !SessionController.matchesKnownActivePeer(stopPeer)) {
                 fileLog("AUTO: 蓝牙断开的是非本轮车机（$stopPeer）——保留当前会话")
                 return START_STICKY
@@ -86,10 +87,10 @@ class CarPlayService : Service() {
                 return START_STICKY
             }
             if (SessionController.bluetoothDisconnectAction() == ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION) {
-                val frames = SessionController.videoSender?.framesSentTotal ?: 0
+                val frames = sessionSnapshot.framesSent
                 Bg.run("bt-handoff-log") {
                     SessionController.appendLog(
-                        if (SessionController.currentClient?.setupHandoffStarted == true) {
+                        if (sessionSnapshot.bluetoothHandoffStarted) {
                             ">>> AUTO: GS3 蓝牙已交接给 AirPlay TCP——保留网络会话，继续等待 RECORD"
                         } else {
                             "AUTO: 蓝牙已断开，兼容策略保留已接入的网络会话（已发送 $frames 帧）"
@@ -119,7 +120,7 @@ class CarPlayService : Service() {
         if (action == ACTION_STOP_DIAGNOSTIC) {
             fileLog("SVC: 收到「停止 CarWith 自检」")
             CarLifeDiagnostics.stop()
-            if (!SessionController.isSessionRunning()) {
+            if (!SessionController.refreshSessionSnapshot().sessionRunning) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -198,7 +199,10 @@ class CarPlayService : Service() {
                         detail = reason,
                     )
                     fileLog("AUTO: 自动启动已取消（$reason）")
-                    if ((SessionController.isDisconnecting() || !SessionController.isSessionRunning()) && !CarLifeDiagnostics.isRunning()) {
+                    val sessionSnapshot = SessionController.refreshSessionSnapshot()
+                    if ((sessionSnapshot.disconnecting || !sessionSnapshot.sessionRunning) &&
+                        !CarLifeDiagnostics.isRunning()
+                    ) {
                         stopIdleForeground(startId)
                     }
                 }
@@ -228,14 +232,15 @@ class CarPlayService : Service() {
                 // 但会话已在运行时不得改写本次会话的选择：车主选「仅视频」后，车机蓝牙回连
                 // 触发的自动连接曾把 audioEnabledForSession 重新置 true，下一次车机发起的
                 // AirPlay 会话又带音频（issue #55）。
-                automaticAudioDefault(SessionController.isSessionRunning()) {
+                val sessionRunning = SessionController.refreshSessionSnapshot().sessionRunning
+                automaticAudioDefault(sessionRunning) {
                     stillAllowed() &&
                         if (VideoSourcePrefs.get(app) == VideoSource.DASHBOARD) {
                             mediaProjection != null
                         } else {
                             CarLifeLauncher.isAvailable(app) || acquireProjectionSilently()
                         }
-                }?.let { SessionController.audioEnabledForSession = it }
+                }?.let { enabled -> SessionController.setAudioEnabledForSession(enabled) }
                 if (!stillAllowed()) {
                     cancelBeforeSession("after_audio_setup")
                     return@run
@@ -268,7 +273,9 @@ class CarPlayService : Service() {
             }
         } else if (action == ACTION_START_DIAGNOSTIC) {
             fileLog("SVC: 收到「启动 CarWith 自检」")
-            if (!CarLifeDiagnostics.start(applicationContext, carLifeDiagnosticsHost) && !SessionController.isSessionRunning()) {
+            if (!CarLifeDiagnostics.start(applicationContext, carLifeDiagnosticsHost) &&
+                !SessionController.refreshSessionSnapshot().sessionRunning
+            ) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -323,7 +330,10 @@ class CarPlayService : Service() {
             detail = reason,
         )
         fileLog("AUTO: 忽略服务队列中的自动启动（$reason）")
-        if ((SessionController.isDisconnecting() || !SessionController.isSessionRunning()) && !CarLifeDiagnostics.isRunning()) {
+        val sessionSnapshot = SessionController.refreshSessionSnapshot()
+        if ((sessionSnapshot.disconnecting || !sessionSnapshot.sessionRunning) &&
+            !CarLifeDiagnostics.isRunning()
+        ) {
             stopIdleForeground(startId)
         }
         return START_NOT_STICKY

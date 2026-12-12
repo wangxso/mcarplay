@@ -109,9 +109,9 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         fun applyFps(fps: Int) {
             DisplayPrefs.setFps(ctx, fps)
             refreshFps(fps < 60)
-            val live = SessionController.videoSender?.isRunning == true
+            val live = SessionController.refreshSessionSnapshot().videoRunning
             hostToast(getString(if (live) R.string.sf_fps_live else R.string.sf_fps_set, fps))
-            if (live) SessionController.activeTargetFps = fps
+            if (live) SessionController.setActiveTargetFps(fps)
             refreshSummaryAndBadges()
         }
         fps30.setOnClickListener {
@@ -135,10 +135,11 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         fun percentOf(progress: Int) = DisplayPrefs.SCALE_MIN + progress * DisplayPrefs.SCALE_STEP
 
         fun refreshScaleNote() {
-            val runningNow = SessionController.videoSender?.isRunning == true
+            val snapshot = SessionController.refreshSessionSnapshot()
+            val runningNow = snapshot.videoRunning
             scaleNote.text =
                 if (runningNow) {
-                    getString(R.string.sf_scale_running, SessionController.activeScalePercent)
+                    getString(R.string.sf_scale_running, snapshot.scalePercent)
                 } else {
                     getString(R.string.lay_next_connection)
                 }
