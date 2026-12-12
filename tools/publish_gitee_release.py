@@ -26,6 +26,8 @@ MAX_RESPONSE_BYTES = 1_048_576
 MAX_REMOTE_ASSET_BYTES = MAX_APK_BYTES
 RETRY_ATTEMPTS = 3
 RETRY_BASE_DELAY_SECONDS = 1
+API_TIMEOUT_SECONDS = 30
+UPLOAD_TIMEOUT_SECONDS = 180
 MIRROR_WAIT_ATTEMPTS = 30
 MIRROR_WAIT_INTERVAL_SECONDS = 20
 MAX_DOWNLOAD_REDIRECTS = 5
@@ -75,7 +77,10 @@ class GiteeApi:
         if separator:
             query_parts.append(existing_query)
         form_fields = dict(fields or {})
-        if upload is None and fields is None and method in {"GET", "DELETE"}:
+        if upload is not None:
+            # Gitee documents access_token as a query parameter; keep it out of the multipart body.
+            query_parts.append(urllib.parse.urlencode({"access_token": self._token}))
+        elif upload is None and fields is None and method in {"GET", "DELETE"}:
             query_parts.append(urllib.parse.urlencode({"access_token": self._token}))
         else:
             form_fields["access_token"] = self._token
@@ -113,11 +118,21 @@ class GiteeApi:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
 
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        timeout = UPLOAD_TIMEOUT_SECONDS if upload is not None else API_TIMEOUT_SECONDS
         try:
-            with self._opener(request, timeout=30) as response:
+            with self._opener(request, timeout=timeout) as response:
                 body = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
-            raise GiteePublishError(f"Gitee API {method} failed with HTTP {error.code}", error.code) from None
+            detail = ""
+            try:
+                raw = error.read(4096).decode("utf-8", "replace").strip()
+            except Exception:
+                raw = ""
+            if raw:
+                raw = raw.replace(self._token, "***")
+                raw = re.sub(r"access_token=[^&\s\"']+", "access_token=***", raw)
+                detail = f": {raw[:500]}"
+            raise GiteePublishError(f"Gitee API {method} failed with HTTP {error.code}{detail}", error.code) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise GiteePublishError(f"Gitee API {method} failed due to a network error") from None
         if len(body) > MAX_RESPONSE_BYTES:
@@ -407,7 +422,10 @@ class GiteeReleasePublisher:
                 if not self._is_retryable(error):
                     raise
                 if attempt == RETRY_ATTEMPTS:
-                    raise GiteePublishError(f"Gitee could not {operation_name} after {RETRY_ATTEMPTS} attempts", error.status) from None
+                    raise GiteePublishError(
+                        f"Gitee could not {operation_name} after {RETRY_ATTEMPTS} attempts: {error}",
+                        error.status,
+                    ) from None
                 print(f"Retrying Gitee {operation_name}, round {attempt + 1}/{RETRY_ATTEMPTS}")
                 self._sleep(float(RETRY_BASE_DELAY_SECONDS * attempt))
         raise AssertionError("unreachable")

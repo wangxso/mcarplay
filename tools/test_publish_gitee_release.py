@@ -339,6 +339,49 @@ class PublishGiteeReleaseTest(unittest.TestCase):
                 "v0.1.9-test.2", "deadbeef", "# mcarplay v0.1.9-test.2\n\nnotes", self.artifact_dir
             )
 
+    def test_upload_uses_query_token_and_long_timeout(self):
+        requests = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, limit):
+                return b'{"id": 1}'
+
+        def accept(request, timeout):
+            requests.append((request, timeout))
+            return Response()
+
+        upload = self.artifact_dir / "upload.bin"
+        upload.write_bytes(b"payload")
+        api = GiteeApi("test-secret", opener=accept)
+        api.request("POST", "/releases/42/attach_files", upload=upload)
+
+        request, timeout = requests[0]
+        self.assertIn("access_token=test-secret", request.full_url)
+        self.assertNotIn(b"test-secret", request.data)
+        self.assertEqual(180, timeout)
+
+    def test_http_error_body_is_reported_without_token(self):
+        def too_large(request, timeout):
+            raise urllib.error.HTTPError(
+                request.full_url,
+                413,
+                "Too Large",
+                {},
+                io.BytesIO(b"payload rejected access_token=test-secret"),
+            )
+
+        api = GiteeApi("test-secret", opener=too_large)
+        with self.assertRaises(GiteePublishError) as raised:
+            api.request("GET", "/releases")
+        self.assertIn("413", str(raised.exception))
+        self.assertNotIn("test-secret", str(raised.exception))
+
     def test_missing_token_fails_closed(self):
         with self.assertRaisesRegex(GiteePublishError, "GITEE_TOKEN is required"):
             GiteeApi("")
