@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-08。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-12。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -19,11 +19,11 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 | --- | --- | --- |
 | Phase 0–3c | 组件拆分、架构护栏、可取消等待、统一轮次归属 | 已完成并合入 |
 | Phase 4a-1a | 两个具名非终态蓝牙 detach 请求 | PR #162 已合入 `dev`（`e4e3e11`），[DiPlay 0.2.22 T1 台架验收通过](https://github.com/wangxso/mcarplay/pull/162#issuecomment-7352119099) |
-| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | PR #167 已实现，待 T1 台架验收和合入 `dev` |
-| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | PR #167 已实现，待 T1 台架验收和合入 `dev` |
-| Phase 4a-2b | 媒体启动、事件接线与屏幕计划工厂 | 未开始 |
-| Phase 4b | shadow `SessionPhase` 与事件矩阵，确认后切换权威 | 未开始 |
-| Phase 4c | `SessionSnapshot` 与 UI 只读状态 | 未开始 |
+| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | 已合入 `dev` |
+| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | 已合入 `dev` |
+| Phase 4a-2b | 媒体启动、事件接线与屏幕计划工厂 | 已合入 `dev` |
+| Phase 4b | shadow `SessionPhase` 与事件矩阵，确认后切换权威 | R4b-1/#243 与 R4b-2/#249 已合入 `dev` |
+| Phase 4c | `SessionSnapshot` 与 UI 只读状态 | R4c/#209 随 PR #253 合入 `dev@6b37e899` |
 | Phase 5/6 | `AirPlayClient`、`MainActivity` 后续治理 | 可选/低优先级 |
 
 | C 阶段 | 核心交付 | 状态/门槛 |
@@ -40,7 +40,7 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 | --- | --- | --- |
 | 蓝牙 iAP2 | 已实现 | 身份、窗口、链路协商、MFi、EA 和媒体键路径存在；仅在已记录接收端上验证 |
 | 无线 Wi-Fi 交接 | 已实现 | 台架和奇瑞手动路径已到达音画触控；自动热点/冷启动未广泛验收 |
-| USB 有线实验入口 | 仅 `remoteDebug`，默认关闭 | MacPlay/DiPlay USB 台架记录见 `docs/WIRED-CARPLAY.md`；真实车机 USB 角色切换仍未验证 |
+| USB 有线实验入口 | `standard` 默认关闭、显式 opt-in；root 台架实验 | UI/USB gadget 代码编入共享 `main`，入口仅在启用设置后出现；关闭设置会停止正在运行的 wired session；remote bridge 仍只在 `remote`。MacPlay/DiPlay 台架记录见 `docs/WIRED-CARPLAY.md`；没有真实车机 USB 角色切换证据，不构成车辆支持声明 |
 | mDNS 与端点发现 | 已实现 | 与蓝牙身份、晚到 `0x4301` 和 ctrl 邀请共同工作；未知接收端仍有差异 |
 | MFi 认证流程 | 已实现，发送端侧 | 挑战长度、auth-setup 和隧道认证；mcarplay 不是 MFi 认证产品 |
 | AirPlay 配对与加密 | 已实现 | pair-setup、pair-verify、流加密与信任恢复均有协议测试与设备证据 |
@@ -83,6 +83,11 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 ## 实施记录（倒序）
 
+- **12 月 12 日 standard 默认关闭的 root 有线 CarPlay 实验入口（本地验证，不新增车辆证据）：** 将既有 wired UI、FunctionFS gadget、usbmux/lockdown、host-side iAP2 与 NCM root 脚本从 `remote` 移入共享 `main`，使 standard 可包含该功能；设置开关沿用默认 `false`，关闭时主页不显示入口，Activity 与连接器再次校验开关后才可请求 root，开始操作仍需用户确认，关闭设置会停止正在运行的 wired session。remote 调试桥、服务器、命令白名单和 bridge 组件继续仅属于 `remote`；未改无线/CarWith 正常启动、CarPlayService、Shizuku grants 或 standard 包名。该功能仍标记为 root 台架实验；本次没有实车 USB 角色切换或车辆兼容性证据。验证通过：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:lintStandardRelease :app:assembleStandardRelease`（standard JVM 2,838/2,838）及 `./gradlew :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`（115/115：26 bridge + 89 USB）；两 flavor APK dex/manifest 检查确认 standard 无 bridge 类与 remote-only 权限。
+
+- **12 月 12 日 W3-B #209 R4c UI 快照迁移合入：** UI、服务和 Remote Bridge 统一读取只读 `SessionSnapshot`；PR #253 已合入 `dev`，当前架构基线为 `6b37e899`。
+
+- **12 月 12 日 wired experiment review follow-up：** 修正 Python 台架工具与等待测试对共享 `main` 脚本路径的引用，`--peer` 只保留 USB peer route 语义并与 root 脚本参数对齐；root 资源启动前关闭设置会取消启动而跳过无效回滚，回滚失败时保留重试状态。Python 工具测试 104/104 通过。
 - **12 月 11 日 W3-A #207 R4b-2 3 场景 L3 通过（77742aa9）：** `SessionStateHolder`/`ConnectionSession` 跨轮状态写入权威切换完成；带音频冷启动、断开后立即重连（`SCOPE_MISMATCH=0`）、Wi-Fi 入网途中取消（`ENDPOINT_CANCELLED`，无 `START_SESSION`）3/3 通过；APK SHA-256 `78f386c0…`。证据见 `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-11；PR #249。下一步 W3-B #209。
 - **12 月 10 日奇瑞艾瑞泽 8 G2-L3（0a88efaa）人工通过：** 7 场景（带音频冷启动、回原车界面再重进、断开后立即重连、Wi-Fi 入网途中取消、同 SSID/凭据/热点重连、配对断蓝牙/晚到端点、宽屏/HID）通过；①/②/③/⑤/⑦ 为实车，④/⑥ 由 WinPlay `201-r4b-03/05/06/07` + `203`/`204` 6/6 `L2_PASS` 与 App JVM 74/74 覆盖。已知项：场景⑤改 Wi-Fi 密码首次重试后成功、场景⑦ ViewArea 切换未暴露、Strict 的 IDR/1 ms receiver artifact、feedback/clock、音频毛刺与 WinPlay bench-only。证据见 `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-10 与 `docs/VEHICLE-COVERAGE.md#KB-2026-12-10`。下一步 `#222 → #243 → #244` 与 `v0.1.9-test.1`。
 - **12 月 8–9 日 Phase S1 投影源契约 rebase（G2-L3 通过，0a88efaa）：** PR #222 的 13 笔提交已 rebase 到

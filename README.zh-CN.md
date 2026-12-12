@@ -80,7 +80,7 @@ flowchart TB
 
 | 轨道 | 目的 | 当前状态 |
 | --- | --- | --- |
-| **R：架构现代化** | 把已经可工作的编排代码收敛为显式、可测试的生命周期归属，不改变接收端可见行为。 | Phase 0–3c 已合入。Phase 4a-1a 是 PR [#162](https://github.com/wangxso/mcarplay/pull/162)，仍为 OPEN，待 T1 台架证据。 |
+| **R：架构现代化** | 把已经可工作的编排代码收敛为显式、可测试的生命周期归属，不改变接收端可见行为。 | Phase 0–3c、4a-1a/1b、4a-2a/2b 与 R4b-1 已合入。R4b-2 的 3/3 L3 场景通过，R4c UI/Remote Bridge `SessionSnapshot` 迁移已分别随 PR [#249](https://github.com/wangxso/mcarplay/pull/249) 和 [#253](https://github.com/wangxso/mcarplay/pull/253) 合入。 |
 | **C：通用兼容性** | 从车型补丁转向能力协商、有界探测、回退和基于证据的记忆。 | C0/C1 是下一批兼容性门槛；C2–C4 尚未开始。 |
 
 唯一总路线图与验收条件见 [Master Issue #164](https://github.com/wangxso/mcarplay/issues/164)。
@@ -89,10 +89,10 @@ flowchart TB
 
 ## 当前进度
 
-项目处于实验阶段。最新正式版为 **`v0.1.7`**（2026-11-30）。当前架构基线是 `dev` @
-`d7fc19d`（2026-12-01）：Phase 3c 已合入，PR #162 尚未完成 T1 验收。当前首要工作是
-完成 #162 的 T1 验证与合并；下一实施切片是 Phase 4a-1b（`ConnectionSession`、`Attempt`），
-随后是 4a-2a/2b（`AttemptRunner`）。
+项目处于实验阶段。最新正式版为 **`v0.1.8`**（2026-12-05）。当前架构基线是 `dev` @
+`6b37e899`（2026-12-12）：R4b-2 的 3/3 L3 场景已通过，R4c UI/Remote Bridge
+`SessionSnapshot` 迁移已分别随 PR #249 和 #253 合入。root 有线 USB CarPlay 台架实验也编入
+`standard`，但默认关闭；目前没有真实车机 USB 角色切换或车型兼容证据。remote 调试桥仍只在 `remote`。
 
 截至 2026 年 11 月 4 日，CarWith 源端出流已有 HyperOS OS1–OS4 的 AVD 证据；截至 2026 年
 10 月 31 日，DiPlay、WinPlay 1.2.5 和一条奇瑞艾瑞泽 8 手动无线路径已有台架或实车证据。
@@ -108,6 +108,7 @@ flowchart TB
 | --- | --- | --- |
 | 蓝牙 iAP2 | 已实现 | 链路建立、身份识别、MFi 挑战、EA 与媒体键路径均存在；只在已记录接收端上验证，不代表全部手机或车机 |
 | 无线 Wi-Fi 交接 | 已实现 | 台架与奇瑞手动路径已到达音画触控；自动热点和冷启动尚无广泛验收 |
+| USB 有线 CarPlay 实验 | 默认关闭，显式 opt-in | 需 Root 的 NCM/FunctionFS 台架路径；设置启用后才显示入口。没有真实车机 USB 角色切换证据，不构成车型支持声明 |
 | mDNS 与端点发现 | 已实现 | 与蓝牙身份和晚到端点处理配合；未知接收端仍可能有不同网络行为 |
 | MFi 挑战与认证流程 | 已实现，发送端侧 | 支持挑战长度、隧道认证与 auth-setup；mcarplay **不是** MFi 认证产品 |
 | AirPlay 配对、加密与 RTSP | 已实现 | 配对、pair-verify、SETUP、RECORD 和 TEARDOWN 均有协议测试与接收端证据 |
@@ -318,6 +319,13 @@ Debug 包通常无法覆盖更新为正式签名包；未记录发行标签的�
 触摸坐标以 HID 描述符的逻辑范围为准，可能比 `displays[0]` 更宽。首次触摸时会记录
 `EVENT: 触摸坐标范围 ...`，可用于核对实际使用的范围。
 
+## 实验性 USB 有线 CarPlay
+
+standard APK 包含既有的 root-only USB NCM/FunctionFS 台架实验，但默认关闭。在「设置 → 车机设置 → 显示」
+开启「实验：USB 有线连接（需 Root）」后，主界面才显示入口。打开页面不会申请 Root；开始台架操作仍需再次确认。
+关闭设置、停止或失败时都会走现有 USB 回滚路径。该功能仅为台架实验：没有真实车机 USB 角色切换证据，也不构成车型支持声明。
+remote 调试桥、服务器连接和命令白名单仍只属于 `remote`。
+
 ## 工作原理
 
 ```text
@@ -356,13 +364,14 @@ mcarplay 读取其媒体，并负责接收端发现、iAP2、AirPlay、媒体传
 ```bash
 ./gradlew spotlessCheck :app:testStandardDebugUnitTest \
   :app:lintStandardDebug :app:assembleStandardDebug \
-  :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*'
+  :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' \
+  --tests 'com.mcarplay.app.usb.*'
 ```
 
 APK 路径：`app/build/outputs/apk/standard/debug/app-standard-debug.apk`。
 使用 `./gradlew spotlessApply` 格式化 Kotlin 代码。执行一次 `git config core.hooksPath .githooks`，
 即可在提交前本地检查。
-`standard` 为常规版本，`remote` 另带开发调试工具。
+`standard` 为常规版本，其中的有线 USB 实验默认关闭、启用后才显示入口；`remote` 另带远程调试桥等开发工具。
 
 可选的诊断工具测试：
 

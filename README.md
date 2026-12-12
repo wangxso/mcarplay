@@ -85,7 +85,7 @@ Work is split into two tracks:
 
 | Track | Purpose | Current status |
 | --- | --- | --- |
-| **R: architecture modernization** | Turn working orchestration code into explicit, testable lifecycle ownership without changing receiver-visible behavior. | Phase 0-3c merged. Phase 4a-1a is PR [#162](https://github.com/wangxso/mcarplay/pull/162), open and awaiting T1 bench evidence. |
+| **R: architecture modernization** | Turn working orchestration code into explicit, testable lifecycle ownership without changing receiver-visible behavior. | Phase 0-3c, 4a-1a/1b, 4a-2a/2b and R4b-1 are merged. R4b-2 passed 3/3 L3 scenarios and R4c UI/Remote Bridge `SessionSnapshot` migration merged in PRs [#249](https://github.com/wangxso/mcarplay/pull/249) and [#253](https://github.com/wangxso/mcarplay/pull/253). |
 | **C: universal compatibility** | Move from receiver-specific patches toward capability negotiation, bounded probing, fallback and evidence-backed memory. | C0/C1 iAP2 audits are the next compatibility gates; C2-C4 remain planned. |
 
 The canonical roadmap and acceptance criteria live in the
@@ -95,11 +95,12 @@ implemented evidence is recorded in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN
 
 ## Status
 
-Experimental. The latest formal release is **`v0.1.7`** (2026-11-30). The current
-architecture baseline is `dev` at `d7fc19d` (2026-12-01); Phase 3c is merged and
-PR #162 has not yet completed T1 acceptance. The immediate gate is T1 evidence and
-merge for #162; the next implementation slice is Phase 4a-1b (`ConnectionSession`
-and `Attempt`), followed by 4a-2a/2b (`AttemptRunner`).
+Experimental. The latest formal release is **`v0.1.8`** (2026-12-05). The current
+architecture baseline is `dev` at `6b37e899` (2026-12-12); R4b-2's 3/3 L3 scenarios
+and the R4c UI/Remote Bridge `SessionSnapshot` migration are merged in PRs #249 and
+#253. The root-only wired USB CarPlay bench is compiled in `standard` behind a
+default-off opt-in; it has no real-vehicle USB or vehicle compatibility evidence.
+The remote debug bridge remains remote-only.
 
 Source-side CarWith streaming has AVD evidence across HyperOS OS1-OS4 as of November 4,
 2026. DiPlay, WinPlay 1.2.5 and one manual Chery Arrizo 8 wireless path have bench or
@@ -116,6 +117,7 @@ supports a compatibility claim. No row is a blanket model or vehicle support sta
 | --- | --- | --- |
 | Bluetooth iAP2 | Implemented | Link bring-up, identification, MFi challenge exchange, EA and media-key paths exist; tested on the documented receivers, not all phones or head units |
 | Wireless Wi-Fi handoff | Implemented | Bench and manual Chery paths reached picture, sound and touch; automatic hotspot and cold-start flows still lack broad acceptance |
+| USB wired CarPlay experiment | Default-off opt-in | Root-only NCM/FunctionFS bench path; shown only after enabling it in settings. No real-vehicle USB-role evidence or vehicle-support claim |
 | mDNS and endpoint discovery | Implemented | Combined with Bluetooth identity and late endpoint handling; unknown receivers can still expose different network behavior |
 | MFi challenge/auth flow | Implemented, sender side | Challenge length, tunnel auth and auth-setup paths exist; mcarplay is **not** an MFi-certified product |
 | AirPlay pairing, crypto and RTSP | Implemented | Pairing, pair-verify, session SETUP, RECORD and teardown paths have protocol tests and receiver evidence |
@@ -357,6 +359,16 @@ automatic path, and software receivers (WinPlay/DiPlay) are excluded because the
 themselves. Touch coordinates follow the HID descriptor's logical range, which can be wider than
 `displays[0]`. The first touch log line `EVENT: 触摸坐标范围 ...` records the range actually used.
 
+## Experimental USB wired CarPlay
+
+The standard APK includes the existing root-only USB NCM/FunctionFS bench experiment, but it is
+off by default. Enable **Experimental: USB wired connection (Root)** under **Settings → Car settings
+→ Display** to reveal its home-screen entry. Opening the page does not request root; starting the
+bench requires a separate confirmation. Stop or failure runs the existing USB rollback path. This
+is a bench experiment only: turning the setting off stops an active wired session. There is no
+real-vehicle USB-role evidence and no vehicle support claim.
+The remote debug bridge, its server connection and command whitelist remain remote-only.
+
 ## Architecture
 
 ```text
@@ -399,13 +411,14 @@ or set `sdk.dir=/path/to/Android/sdk` in an untracked `local.properties` file.
 ```bash
 ./gradlew spotlessCheck :app:testStandardDebugUnitTest \
   :app:lintStandardDebug :app:assembleStandardDebug \
-  :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*'
+  :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' \
+  --tests 'com.mcarplay.app.usb.*'
 ```
 
 Output: `app/build/outputs/apk/standard/debug/app-standard-debug.apk`.
 Use `./gradlew spotlessApply` to format Kotlin. Run `git config core.hooksPath .githooks` once to
-check commits locally. `standard` is the normal flavor;
-`remote` contains additional development tools.
+check commits locally. `standard` is the normal flavor and contains the wired USB experiment only
+behind its default-off opt-in; `remote` adds the remote debug bridge and other development tools.
 
 Optional diagnostic-tool tests:
 

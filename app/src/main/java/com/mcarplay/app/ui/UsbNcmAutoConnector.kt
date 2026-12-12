@@ -5,6 +5,7 @@ import android.os.Process
 import android.os.SystemClock
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.usb.UsbMediaEndpoint
 import com.mcarplay.app.usb.UsbNcmDiscovery
 import com.mcarplay.app.usb.UsbNcmIdentityMode
@@ -80,6 +81,9 @@ object UsbNcmAutoConnector {
     @Volatile
     private var snapshot = Snapshot(Phase.IDLE, "尚未连接")
 
+    @Volatile
+    private var rootResourcesStarted = false
+
     private val observer = AtomicReference<((Snapshot) -> Unit)?>()
 
     /** The disposer only removes this subscription, never a newer activity's listener. */
@@ -105,12 +109,17 @@ object UsbNcmAutoConnector {
                 Phase.PREPARING_USB,
                 Phase.FINDING_PEER,
                 Phase.STARTING_AIRPLAY,
+                Phase.CONNECTED,
                 Phase.STOPPING,
             )
         ) {
             return
         }
-        if (snapshot.phase == Phase.CONNECTED || SessionController.refreshSessionSnapshot().active) {
+        if (!CompatibilityPrefs.experimentalWiredUsb(context)) {
+            publish(Snapshot(Phase.FAILED, "请先在设置中启用实验性 USB 有线入口"))
+            return
+        }
+        if (SessionController.refreshSessionSnapshot().active) {
             publish(Snapshot(Phase.FAILED, "已有连接或自检正在运行，请先断开"))
             return
         }
@@ -131,8 +140,9 @@ object UsbNcmAutoConnector {
             var rootStarted = false
             try {
                 update(runId, Phase.REQUESTING_ROOT, "等待 root 管理器授权…")
+                check(CompatibilityPrefs.experimentalWiredUsb(appContext)) { "请先在设置中启用实验性 USB 有线入口" }
                 val identity =
-                    runRoot("id -u", 120_000L).also {
+                    runRoot("id -u", 120_000L) { generation.get() == runId }.also {
                         check(it.exitCode == 0 && it.output.lineSequence().any { line -> line.trim() == "0" }) {
                             "root 授权失败：${it.output.takeLast(180).ifBlank { "su 返回 ${it.exitCode}" }}"
                         }
@@ -141,7 +151,13 @@ object UsbNcmAutoConnector {
                 SessionController.appendLog("USB-BENCH: root 已授权 ${identity.output.takeLast(80)}")
 
                 installScript(appContext, runId)
-                runRoot("sh ${UsbNcmDiscovery.shellQuote(REMOTE_SCRIPT)} down", 20_000L)
+                checkActive(runId)
+                try {
+                    stopRootResources()
+                } catch (error: Throwable) {
+                    if (generation.get() == runId) rootResourcesStarted = true
+                    throw error
+                }
                 checkActive(runId)
 
                 val identityAttempts = UsbNcmIdentityMode.attempts(preferIphoneIdentity)
@@ -164,8 +180,12 @@ object UsbNcmAutoConnector {
                     // 先置位再启动：launchRootDaemon 拉起的 su/setsid 可能在 2 秒日志检查
                     // 超时抛出后仍在后台运行，此时必须让失败路径执行 root 回滚，否则
                     // gadget 会一直占着 USB，直到用户手动点“停止”或 App 进程退出。
-                    rootStarted = true
-                    launchRootDaemon(token, deviceMac, hostMac, mode)
+                    synchronized(this@UsbNcmAutoConnector) {
+                        checkActive(runId)
+                        rootStarted = true
+                        rootResourcesStarted = true
+                        launchRootDaemon(token, deviceMac, hostMac, mode)
+                    }
                     val bound =
                         runCatching { awaitInterface(runId) }
                             .getOrElse { error ->
@@ -279,14 +299,40 @@ object UsbNcmAutoConnector {
         }
     }
 
+    @Synchronized
+    fun stopIfActive(context: Context): Boolean {
+        if (snapshot.phase == Phase.STOPPING) return false
+        if (
+            snapshot.phase !in
+            setOf(
+                Phase.REQUESTING_ROOT,
+                Phase.PREPARING_USB,
+                Phase.FINDING_PEER,
+                Phase.STARTING_AIRPLAY,
+                Phase.CONNECTED,
+            ) &&
+            !rootResourcesStarted &&
+            !SessionController.hasUsbMediaCleanup()
+        ) {
+            return false
+        }
+        stop(context)
+        return true
+    }
+
+    @Synchronized
     fun stop(context: Context) {
+        val hasUsbMediaCleanup = SessionController.hasUsbMediaCleanup()
+        val shouldRollbackRoot = rootResourcesStarted
         appPackageName = context.applicationContext.packageName
         generation.incrementAndGet()
         publish(Snapshot(Phase.STOPPING, "正在断开媒体并恢复 Android USB…"))
         // 只结束本入口建立的 USB 会话：其 cleanup 回调负责回滚并发布结果。其它情况（仍在建立、
         // 会话已结束，或当前是无线会话）不打断现有连接，直接回滚 root 资源，否则 STOPPING 无人收尾。
-        if (SessionController.hasUsbMediaCleanup()) {
+        if (hasUsbMediaCleanup) {
             SessionController.disconnect(context)
+        } else if (!shouldRollbackRoot) {
+            publish(Snapshot(Phase.IDLE, "USB 有线实验已取消"))
         } else {
             Bg.run("usb-ncm-stop") {
                 runCatching(::stopRootResources).fold(
@@ -316,6 +362,7 @@ object UsbNcmAutoConnector {
                 "cat ${UsbNcmDiscovery.shellQuote(local.absolutePath)} > ${UsbNcmDiscovery.shellQuote(REMOTE_SCRIPT)} && " +
                     "chmod 700 ${UsbNcmDiscovery.shellQuote(REMOTE_SCRIPT)}",
                 20_000L,
+                isActive = { generation.get() == runId },
             )
         check(result.exitCode == 0) { "安装 root 台架脚本失败：${result.output.takeLast(180)}" }
         checkActive(runId)
@@ -345,7 +392,6 @@ object UsbNcmAutoConnector {
                 hostMac,
                 "",
                 Process.myPid().toString(),
-                "",
                 identityMode.wireValue,
             ).joinToString(" ") { UsbNcmDiscovery.shellQuote(it) }
         val command =
@@ -513,7 +559,7 @@ object UsbNcmAutoConnector {
         val listener =
             object : ServiceListener {
                 override fun serviceAdded(event: ServiceEvent) {
-                    SessionController.appendLog("USB-BENCH: mDNS 发现 ${event.name}，正在解析")
+                    SessionController.appendLog("USB-BENCH: mDNS 发现服务，正在解析")
                     runCatching { event.dns.requestServiceInfo(event.type, event.name) }
                 }
 
@@ -530,7 +576,7 @@ object UsbNcmAutoConnector {
                             .take(8)
                             .toList()
                     SessionController.appendLog(
-                        "USB-BENCH: mDNS ${event.name} → ${candidates.joinToString()} port=${info.port} " +
+                        "USB-BENCH: mDNS 已解析 candidates=${candidates.joinToString()} port=${info.port} " +
                             "advertised=${advertised.joinToString()}" +
                             when {
                                 !preferred -> "（非 MacPlay，忽略）"
@@ -594,6 +640,7 @@ object UsbNcmAutoConnector {
         check(result.exitCode == 0) {
             "停止脚本失败：${result.output.takeLast(240).ifBlank { "exit=${result.exitCode}" }}"
         }
+        rootResourcesStarted = false
     }
 
     private fun randomLocalMac(): String = UsbNcmDiscovery.formatLocalMac(ByteArray(6).also(random::nextBytes))

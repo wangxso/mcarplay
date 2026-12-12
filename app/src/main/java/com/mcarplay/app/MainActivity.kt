@@ -1888,7 +1888,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateWiredConnectEntry() {
         findViewById<LinearLayout>(R.id.btnWiredConnect).visibility =
-            if (BuildConfig.FLAVOR == "remote" && CompatibilityPrefs.experimentalWiredUsb(this)) View.VISIBLE else View.GONE
+            if (CompatibilityPrefs.experimentalWiredUsb(this)) View.VISIBLE else View.GONE
     }
 
     private fun updateAudioTag(snapshot: SessionSnapshot) {

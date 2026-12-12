@@ -1100,7 +1100,7 @@
 
             </LinearLayout>
 
-            <!-- 实验：USB 有线连接（仅 remote 风味显示，不随兼容开关折叠） -->
+            <!-- 实验：USB 有线连接（默认关闭，不随兼容开关折叠） -->
             <LinearLayout
                 android:id="@+id/experimentalWiredUsbSection"
                 android:layout_width="match_parent"

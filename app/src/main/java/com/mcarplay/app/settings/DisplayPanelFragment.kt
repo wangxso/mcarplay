@@ -10,7 +10,6 @@ import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.widget.SwitchCompat
-import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.audio.AudioDuckingPrefs
@@ -20,6 +19,7 @@ import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.input.HidCalibrationMemory
 import com.mcarplay.app.ui.HidCalibrationDialog
+import com.mcarplay.app.ui.UsbNcmAutoConnector
 
 /**
  * 「车机设置」主面板：按车载交互频率分层（连接与蓝牙 → 画面与显示 → 音频平衡 →
@@ -345,19 +345,15 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
 
-        val wiredUsbSection = view.findViewById<View>(R.id.experimentalWiredUsbSection)
-        if (BuildConfig.FLAVOR == "remote") {
-            bindSwitchRow(
-                view.findViewById(R.id.rowWiredUsb),
-                view.findViewById(R.id.switchWiredUsb),
-                CompatibilityPrefs.experimentalWiredUsb(ctx),
-            ) { enabled ->
-                CompatibilityPrefs.setExperimentalWiredUsb(ctx, enabled)
-                hostToast(getString(if (enabled) R.string.sf_wired_usb_on else R.string.sf_wired_usb_off))
-                refreshSummaryAndBadges()
-            }
-        } else {
-            wiredUsbSection.visibility = View.GONE
+        bindSwitchRow(
+            view.findViewById(R.id.rowWiredUsb),
+            view.findViewById(R.id.switchWiredUsb),
+            CompatibilityPrefs.experimentalWiredUsb(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setExperimentalWiredUsb(ctx, enabled)
+            if (!enabled) UsbNcmAutoConnector.stopIfActive(ctx)
+            hostToast(getString(if (enabled) R.string.sf_wired_usb_on else R.string.sf_wired_usb_off))
+            refreshSummaryAndBadges()
         }
 
         // 帕萨特「回主界面再进」实验策略：四选一
@@ -472,7 +468,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             CompatibilityPrefs.transcodeOnGeometryMismatch(ctx),
             CompatibilityPrefs.screenReturnStrategy(ctx) != ScreenReturnStrategy.OFF,
             DisplayPrefs.hidRawLog(ctx),
-            BuildConfig.FLAVOR == "remote" && CompatibilityPrefs.experimentalWiredUsb(ctx),
+            CompatibilityPrefs.experimentalWiredUsb(ctx),
         ).count { it }
 
     private fun bindSwitchRow(

@@ -20,7 +20,7 @@ REMOTE_LOG = "/data/local/tmp/mcarplay-ncm-bench.log"
 
 # The snapshot contains device strings and stays on the phone with mode 0700.
 # Never remove an Android-owned gadget or write Type-C role nodes.
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "app/src/remote/res/raw/wired_ncm_bench.sh"
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "app/src/main/res/raw/wired_ncm_bench.sh"
 SCRIPT = SCRIPT_PATH.read_text(encoding="utf-8")
 
 
@@ -69,7 +69,6 @@ def launch_arguments(
         host_mac,
         peer or "",
         "",
-        "" if peer is None else "1",
         identity,
     ]
 
@@ -80,7 +79,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     up = commands.add_parser("up")
     up.add_argument("--seconds", type=int, default=300)
-    up.add_argument("--peer", help="Previously observed Mac USB IPv6 address; also launches the remote debug media bench")
+    up.add_argument("--peer", help="Known Mac USB link-local IPv6 address; add its USB-only route after NCM starts")
     up.add_argument(
         "--identity",
         choices=("iphone-ui", "generic"),

@@ -3,6 +3,22 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.9-test.2] - 2026-12-12
+
+> Test prerelease making the existing root-only USB wired CarPlay bench available in the standard flavor behind a default-off explicit opt-in. The remote debug bridge remains remote-only. This change adds no real-vehicle USB evidence or vehicle-support claim.
+
+### English
+- **Default-off USB wired CarPlay experiment:** moved the existing wired UI, root gadget, usbmux/lockdown and NCM bench script into shared app sources. The standard home-screen entry remains hidden until the user enables the experiment in settings; both the Activity and connector reject launch while it is disabled. Turning the setting off stops an active wired session, and starting the bench still requires an explicit confirmation.
+- **Flavor boundary:** remote bridge, server and command-whitelist code and components remain remote-only. The normal wireless CarWith path, `CarPlayService`, Shizuku grants and package identity are unchanged.
+- **Validation:** standard JVM 2,838/2,838, filtered remote JVM 115/115 (26 bridge + 89 USB) and Python tools 104/104; `spotlessCheck`, `lintStandardDebug`, `assembleStandardDebug`, `lintStandardRelease` and `assembleStandardRelease` passed. Debug and release APK dex/manifest checks found no bridge classes or `READ_LOGS`/`DUMP` permissions; the wired Activity is present and non-exported.
+
+### 简体中文
+- **默认关闭的 USB 有线 CarPlay 实验：** 将既有有线 UI、root gadget、usbmux/lockdown 和 NCM 台架脚本移入共享应用源码。用户在设置中启用前，standard 主界面的入口保持隐藏；关闭时 Activity 和连接器都会拒绝启动，关闭设置会停止正在运行的有线会话。开始台架操作仍需用户单独确认。
+- **Flavor 边界：** remote 调试桥、服务器、命令白名单代码及组件仍只属于 remote。无线 CarWith 正常路径、`CarPlayService`、Shizuku 授权和包名均未改变。
+- **验证：** standard JVM 2,838/2,838，过滤后的 remote JVM 115/115（26 bridge + 89 USB），Python 工具 104/104；`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug`、`lintStandardRelease`、`assembleStandardRelease` 均通过。Debug/release APK dex 与 manifest 检查未发现 bridge 类或 `READ_LOGS`/`DUMP` 权限；有线 Activity 已打包且不可导出。
+
+完整变更： [v0.1.9-test.1...v0.1.9-test.2](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.1...v0.1.9-test.2)
+
 ## [v0.1.9-test.1] - 2026-12-10
 
 > Test prerelease for the G2-L3 Integration Train on candidate `0a88efaa`. It ships the S1
