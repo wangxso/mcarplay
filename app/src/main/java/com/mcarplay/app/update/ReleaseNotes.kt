@@ -88,6 +88,33 @@ object ReleaseNotes {
         return out.toString() to bold
     }
 
+    /** Plain-text fallback for older or hand-written release notes without language sections. */
+    fun plainText(body: String): String {
+        var fencedBlock: String? = null
+        return body
+            .lineSequence()
+            .mapNotNull { line ->
+                var text = line.trim()
+                if (text.startsWith("```") || text.startsWith("~~~")) {
+                    val marker = text.takeWhile { it == '`' || it == '~' }
+                    val openFence = fencedBlock
+                    if (openFence == null) {
+                        fencedBlock = marker
+                    } else if (marker.startsWith(openFence)) {
+                        fencedBlock = null
+                    }
+                    return@mapNotNull null
+                }
+                if (fencedBlock != null || text.isEmpty()) return@mapNotNull null
+                text = text.replace(Regex("^#{1,6}\\s+"), "")
+                text = text.replace(Regex("^>\\s?"), "")
+                text = text.replace(Regex("^[-*+]\\s+"), "• ")
+                text = text.replace(Regex("^\\d+\\.\\s+"), "• ")
+                text = Regex("\\[([^]]+)]\\([^)]+\\)").replace(text, "\$1")
+                inline(text).first
+            }.joinToString("\n")
+    }
+
     private const val EN_HEADING = "### English"
     private const val ZH_HEADING = "### 简体中文"
     private val VALIDATION_PREFIXES = listOf("Validation:", "验证：", "验证:")

@@ -133,7 +133,7 @@ class UpdateActivity : AppCompatActivity() {
                 // 发行说明是中英双语的 CHANGELOG 条目：只显示当前界面语言那一半
                 val body =
                     ReleaseNotes.localize(release.notes, AppLanguage.current(this))?.let(WhatsNewDialog::render)
-                        ?: release.notes.ifBlank { getString(R.string.update_no_notes) }
+                        ?: ReleaseNotes.plainText(release.notes.ifBlank { getString(R.string.update_no_notes) })
                 notes.text =
                     SpannableStringBuilder(getString(R.string.update_release_notes, release.title, release.apk.size / 1024))
                         .append(body)

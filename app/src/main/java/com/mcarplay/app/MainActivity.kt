@@ -76,8 +76,18 @@ import com.mcarplay.app.ui.TargetPickerController
 import com.mcarplay.app.ui.WhatsNewDialog
 import com.mcarplay.app.ui.kit.StepperView
 import com.mcarplay.app.ui.reconnectGuidanceBlock
+import com.mcarplay.app.update.GitHubHttp
+import com.mcarplay.app.update.ReleaseNotes
+import com.mcarplay.app.update.ReleaseVersion
+import com.mcarplay.app.update.UpdateException
+import com.mcarplay.app.update.UpdateJob
+import com.mcarplay.app.update.UpdateNotificationChecker
+import com.mcarplay.app.update.UpdateNotificationPolicy
+import com.mcarplay.app.update.UpdateNotificationPrefs
+import com.mcarplay.app.update.UpdateNotificationProcessState
 import com.mcarplay.app.update.WhatsNew
 import com.mcarplay.app.util.Bg
+import com.mcarplay.app.util.DebugFileLog
 import com.mcarplay.app.util.DeviceIdentity
 import com.mcarplay.app.util.LogExporter
 
@@ -133,6 +143,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var switchAlwaysOn: androidx.appcompat.widget.SwitchCompat
     private lateinit var switchAutoPlayMusic: androidx.appcompat.widget.SwitchCompat
     private lateinit var switchCarNetwork: androidx.appcompat.widget.SwitchCompat
+    private lateinit var switchUpdateNotifications: androidx.appcompat.widget.SwitchCompat
     private lateinit var networkPrefDesc: TextView
     private lateinit var advBody: View
     private lateinit var advChevron: ImageView
@@ -168,6 +179,23 @@ class MainActivity : AppCompatActivity() {
 
     private var activeDisclaimer: androidx.appcompat.app.AlertDialog? = null
     private var activeWhatsNew: androidx.appcompat.app.AlertDialog? = null
+    private var activeUpdateNotification: androidx.appcompat.app.AlertDialog? = null
+    private val updateNotificationSession = UpdateNotificationProcessState.session
+    private var updateNotificationJob: UpdateJob? = null
+    private var mainUiResumed = false
+    private var activeVehiclePresetDialog: androidx.appcompat.app.AlertDialog? = null
+    private var activeBtIdentityDialog: androidx.appcompat.app.AlertDialog? = null
+
+    private val updateNotificationChecker by lazy {
+        UpdateNotificationChecker(
+            transport = GitHubHttp,
+            backgroundExecutor =
+                java.util.concurrent.Executor { task ->
+                    Bg.run("update-notification") { task.run() }
+                },
+            callbackExecutor = java.util.concurrent.Executor { task -> runOnUiThread(task) },
+        )
+    }
 
     /** Shizuku 授权结果监听（onDestroy 必须注销，否则跨 Activity 泄漏）。 */
     private var shizukuPermissionListener:
@@ -270,13 +298,13 @@ class MainActivity : AppCompatActivity() {
                             },
                         ),
                     onCancel = { if (!answered) onChoice(null) },
+                    onDismiss = { dismissedDialog ->
+                        dialogRequestIds.remove(spec.requestId)
+                        if (wifiJoinDialog === dismissedDialog) wifiJoinDialog = null
+                    },
                 )
             wifiJoinDialog = dialog
             dialogRequestIds[spec.requestId] = dialog
-            dialog.setOnDismissListener {
-                dialogRequestIds.remove(spec.requestId)
-                if (wifiJoinDialog === dialog) wifiJoinDialog = null
-            }
         }
     }
 
@@ -934,25 +962,31 @@ class MainActivity : AppCompatActivity() {
         val presets = VehiclePreset.entries
         val labels = presets.map(::vehiclePresetLabel).toTypedArray()
         var checked = presets.indexOf(VehiclePresetRuntime.current)
-        androidx.appcompat.app.AlertDialog
-            .Builder(this)
-            // 有 setMessage 时 AlertDialog 不显示单选列表，说明文字放进自定义标题
-            .setCustomTitle(vehiclePresetDialogTitle())
-            .setSingleChoiceItems(labels, checked) { _, which -> checked = which }
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val chosen = presets[checked]
-                if (chosen != VehiclePresetRuntime.current) {
-                    VehiclePresetRuntime.set(this, chosen)
-                    SessionController.appendLog("COMPAT: 手动车型适配 → ${chosen.name}")
-                    if (SessionController.refreshSessionSnapshot().active) {
-                        android.widget.Toast
-                            .makeText(this, R.string.main_vehicle_busy, android.widget.Toast.LENGTH_SHORT)
-                            .show()
+        activeVehiclePresetDialog =
+            androidx.appcompat.app.AlertDialog
+                .Builder(this)
+                // 有 setMessage 时 AlertDialog 不显示单选列表，说明文字放进自定义标题
+                .setCustomTitle(vehiclePresetDialogTitle())
+                .setSingleChoiceItems(labels, checked) { _, which -> checked = which }
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    val chosen = presets[checked]
+                    if (chosen != VehiclePresetRuntime.current) {
+                        VehiclePresetRuntime.set(this, chosen)
+                        SessionController.appendLog("COMPAT: 手动车型适配 → ${chosen.name}")
+                        if (SessionController.refreshSessionSnapshot().active) {
+                            android.widget.Toast
+                                .makeText(this, R.string.main_vehicle_busy, android.widget.Toast.LENGTH_SHORT)
+                                .show()
+                        }
+                    }
+                    updateVehiclePresetRow()
+                }.setNegativeButton(android.R.string.cancel, null)
+                .show()
+                .also { dialog ->
+                    dialog.setOnDismissListener {
+                        if (activeVehiclePresetDialog === dialog) activeVehiclePresetDialog = null
                     }
                 }
-                updateVehiclePresetRow()
-            }.setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 
     private fun showReceiverDetection() {
@@ -1042,6 +1076,7 @@ class MainActivity : AppCompatActivity() {
         switchAlwaysOn = findViewById(R.id.switchAlwaysOn)
         switchAutoPlayMusic = findViewById(R.id.switchAutoPlayMusic)
         switchCarNetwork = findViewById(R.id.switchCarNetwork)
+        switchUpdateNotifications = findViewById(R.id.switchUpdateNotifications)
         networkPrefDesc = findViewById(R.id.networkPrefDesc)
         advBody = findViewById(R.id.advBody)
         advChevron = findViewById(R.id.advChevron)
@@ -1155,7 +1190,139 @@ class MainActivity : AppCompatActivity() {
         if (activeWhatsNew?.isShowing == true || activeDisclaimer?.isShowing == true) return
         val pending = WhatsNew.pending(this) ?: return
         WhatsNew.markShown(this, pending.updateTime)
-        activeWhatsNew = WhatsNewDialog.show(this, pending).also { dialog -> dialog.setOnDismissListener { activeWhatsNew = null } }
+        activeWhatsNew =
+            WhatsNewDialog.show(this, pending) {
+                activeWhatsNew = null
+                maybeStartAutomaticUpdateCheck()
+            }
+    }
+
+    private fun automaticUpdateConnectionBusy(snapshot: SessionSnapshot): Boolean =
+        snapshot.active || snapshot.disconnecting || CarLifeDiagnostics.isRunning()
+
+    private fun hasOtherMainDialogShowing(): Boolean =
+        activeDisclaimer?.isShowing == true ||
+            activeWhatsNew?.isShowing == true ||
+            activeUpdateNotification?.isShowing == true ||
+            wifiJoinDialog?.isShowing == true ||
+            dialogRequestIds.values.any { it.isShowing } ||
+            receiverDetectionDialog?.isShowing == true ||
+            targetPickerController.dialog?.isShowing == true ||
+            activeVehiclePresetDialog?.isShowing == true ||
+            activeBtIdentityDialog?.isShowing == true ||
+            DarkMessageDialog.hasShowingDialog(this)
+
+    private fun cancelAutomaticUpdateCheck() {
+        updateNotificationJob?.let { job ->
+            job.cancel()
+            updateNotificationJob = null
+        }
+    }
+
+    private fun maybeStartAutomaticUpdateCheck(snapshot: SessionSnapshot = SessionController.refreshSessionSnapshot()) {
+        if (BuildConfig.FLAVOR != "standard" || isFinishing || isDestroyed) return
+        if (!mainUiResumed || activeDisclaimer?.isShowing == true || activeWhatsNew?.isShowing == true) return
+        val enabled = UpdateNotificationPrefs.enabled(this)
+        val now = SystemClock.elapsedRealtime()
+        if (
+            !UpdateNotificationPolicy.shouldCheck(
+                enabled = enabled,
+                foreground = mainUiResumed,
+                connectionBusy = automaticUpdateConnectionBusy(snapshot),
+                checkInProgress = updateNotificationJob != null,
+                lastAttemptAtMillis = UpdateNotificationProcessState.lastAttemptAtMillis,
+                lastSuccessAtMillis = UpdateNotificationProcessState.lastSuccessAtMillis,
+                nowMillis = now,
+            )
+        ) {
+            return
+        }
+        val installedBase = ReleaseVersion.parse(BuildConfig.BASE_VERSION) ?: return
+        val job = UpdateJob()
+        UpdateNotificationProcessState.recordAttempt(now)
+        updateNotificationJob = job
+        val includePreviews = getSharedPreferences("updates", Context.MODE_PRIVATE).getBoolean("includePreviews", true)
+        updateNotificationChecker.check(
+            includePreviews = includePreviews,
+            job = job,
+            installedBase = installedBase,
+            installedTag = BuildConfig.RELEASE_TAG,
+        ) { result ->
+            if (updateNotificationJob !== job) return@check
+            updateNotificationJob = null
+            if (isFinishing || isDestroyed) return@check
+            if (!UpdateNotificationPrefs.enabled(this) || job.isCancelled) {
+                updateNotificationSession.clear()
+                activeUpdateNotification?.dismiss()
+                return@check
+            }
+            if (result.isSuccess) {
+                UpdateNotificationProcessState.recordSuccess(SystemClock.elapsedRealtime())
+                updateNotificationSession.setCandidate(result.getOrNull())
+            } else {
+                result.exceptionOrNull()?.let { error ->
+                    Bg.run("update-notification-failure-log") {
+                        DebugFileLog.append(
+                            applicationContext,
+                            "UPDATE: failed type=${error.javaClass.simpleName} code=${(error as? UpdateException)?.code} auto=1",
+                        )
+                    }
+                }
+            }
+            maybeShowAutomaticUpdateNotification()
+        }
+    }
+
+    private fun maybeShowAutomaticUpdateNotification(snapshot: SessionSnapshot = SessionController.refreshSessionSnapshot()) {
+        if (BuildConfig.FLAVOR != "standard" || isFinishing || isDestroyed) return
+        if (!UpdateNotificationPrefs.enabled(this)) {
+            updateNotificationSession.clear()
+            activeUpdateNotification?.dismiss()
+            return
+        }
+        val connectionBusy = automaticUpdateConnectionBusy(snapshot)
+        if (connectionBusy && activeUpdateNotification?.isShowing == true) {
+            updateNotificationSession.deferActive()
+            activeUpdateNotification?.dismiss()
+            return
+        }
+        val release =
+            updateNotificationSession.takeForDisplay(
+                enabled = true,
+                foreground = mainUiResumed,
+                connectionBusy = connectionBusy,
+                anotherDialogShowing = hasOtherMainDialogShowing(),
+            ) ?: return
+        val notes =
+            ReleaseNotes.localize(release.notes, AppLanguage.current(this))?.let(WhatsNewDialog::render)
+                ?: ReleaseNotes.plainText(release.notes.ifBlank { getString(R.string.update_no_notes) })
+        val message = SpannableStringBuilder(release.title).append("\n\n").append(notes)
+        val dialog =
+            DarkMessageDialog.show(
+                activity = this,
+                title = getString(R.string.update_notification_title, release.version.tag),
+                message = message,
+                actions =
+                    listOf(
+                        DarkMessageDialog.Action(
+                            getString(R.string.update_notification_update),
+                            DarkMessageDialog.Emphasis.PRIMARY,
+                        ) {
+                            if (automaticUpdateConnectionBusy(SessionController.refreshSessionSnapshot())) {
+                                updateNotificationSession.deferActive()
+                            } else {
+                                updateNotificationSession.dismissActive()
+                                startActivity(Intent(this, com.mcarplay.app.update.UpdateActivity::class.java))
+                            }
+                        },
+                        DarkMessageDialog.Action(getString(R.string.update_notification_later)) {},
+                    ),
+                onDismiss = { dismissedDialog ->
+                    if (activeUpdateNotification === dismissedDialog) activeUpdateNotification = null
+                    updateNotificationSession.dismissActive()
+                },
+            )
+        activeUpdateNotification = dialog
     }
 
     /** 界面语言选择：中文 / English，选中后 Activity 由系统按新语言重建。 */
@@ -1212,7 +1379,10 @@ class MainActivity : AppCompatActivity() {
                     },
                     onDismiss = {
                         activeDisclaimer = null
-                        if (DisclaimerPrefs.hasAcceptedCurrent(this)) maybeShowWhatsNew()
+                        if (DisclaimerPrefs.hasAcceptedCurrent(this)) {
+                            maybeShowWhatsNew()
+                            maybeStartAutomaticUpdateCheck()
+                        }
                     },
                 )
     }
@@ -1252,8 +1422,23 @@ class MainActivity : AppCompatActivity() {
     private fun setUpUiControls() {
         val preferences = getSharedPreferences("settings", Context.MODE_PRIVATE)
         updateVideoSource()
+        findViewById<View>(R.id.updateNotificationRow).visibility =
+            if (BuildConfig.FLAVOR == "standard") View.VISIBLE else View.GONE
+        switchUpdateNotifications.isChecked = UpdateNotificationPrefs.enabled(this)
+        switchUpdateNotifications.setOnCheckedChangeListener { _, enabled ->
+            UpdateNotificationPrefs.setEnabled(this, enabled)
+            if (enabled) {
+                UpdateNotificationProcessState.requestCheckNow()
+                maybeStartAutomaticUpdateCheck()
+            } else {
+                cancelAutomaticUpdateCheck()
+                updateNotificationSession.clear()
+                activeUpdateNotification?.dismiss()
+            }
+        }
         findViewById<View>(R.id.btnVideoSource).setOnClickListener { showVideoSourcePicker() }
         findViewById<View>(R.id.btnCheckUpdates).setOnClickListener {
+            cancelAutomaticUpdateCheck()
             startActivity(Intent(this, com.mcarplay.app.update.UpdateActivity::class.java))
         }
         findViewById<View>(R.id.btnBtSnoop).setOnClickListener {
@@ -1288,7 +1473,13 @@ class MainActivity : AppCompatActivity() {
         updateWiredConnectEntry()
 
         findViewById<LinearLayout>(R.id.rowBtIdentity).setOnClickListener {
-            BtIdentityDialog.show(this) { updateReadyRow() }
+            activeBtIdentityDialog?.dismiss()
+            activeBtIdentityDialog =
+                BtIdentityDialog.show(this) { updateReadyRow() }.also { dialog ->
+                    dialog.setOnDismissListener {
+                        if (activeBtIdentityDialog === dialog) activeBtIdentityDialog = null
+                    }
+                }
         }
 
         // ---- Shizuku 状态行：辅助能力，不阻止 CarWith 连接 ----
@@ -1702,6 +1893,8 @@ class MainActivity : AppCompatActivity() {
                         }
                 },
             )
+        maybeShowAutomaticUpdateNotification(sessionSnapshot)
+        maybeStartAutomaticUpdateCheck(sessionSnapshot)
     }
 
     private fun toggleCarLifeSelfTest() {
@@ -2451,6 +2644,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        mainUiResumed = true
         updateWiredConnectEntry()
         SessionController.onMainUiVisibilityChanged(true)
         mainHandler.post(heroTick)
@@ -2464,6 +2658,9 @@ class MainActivity : AppCompatActivity() {
         ) {
             showDisclaimer(requireAcceptance = true)
         }
+        val sessionSnapshot = SessionController.refreshSessionSnapshot()
+        maybeShowAutomaticUpdateNotification(sessionSnapshot)
+        maybeStartAutomaticUpdateCheck(sessionSnapshot)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -2567,6 +2764,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        mainUiResumed = false
         super.onPause()
         SessionController.onMainUiVisibilityChanged(false)
         mainHandler.removeCallbacks(heroTick)
@@ -2579,6 +2777,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelAutomaticUpdateCheck()
+        if (isFinishing) {
+            updateNotificationSession.dismissActive()
+        } else {
+            updateNotificationSession.deferActive()
+            UpdateNotificationProcessState.requestCheckNow()
+        }
+        activeUpdateNotification?.dismiss()
         super.onDestroy()
         receiverDetectionDialog?.dismiss()
         // 强制声明不得随 Activity 销毁残留窗口（旋转时 Activity 重建，onResume 会续弹）

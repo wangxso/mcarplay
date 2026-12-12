@@ -66,6 +66,8 @@
     <string name="cd_export_log">Export log file</string>
     <string name="cd_scroll_bottom">Jump to bottom</string>
     <string name="main_update_desc">Check GitHub Releases for a new version</string>
+    <string name="main_update_notifications_title">Update notifications</string>
+    <string name="main_update_notifications_desc">Check GitHub on startup and while idle; show a popup for newer versions</string>
     <string name="main_disclaimer_title">Disclaimer</string>
     <string name="main_disclaimer_desc">Test scope · driving risks · system permissions</string>
     <string name="main_bridge_title">Remote debugging</string>

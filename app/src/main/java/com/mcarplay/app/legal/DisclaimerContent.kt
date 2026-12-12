@@ -77,6 +77,9 @@ internal object DisclaimerContent {
                         "该诊断只记录是否观察到 CarWith 通知及前台服务标志，" +
                         "不读取通知标题、正文或其它应用内容；\n" +
                         "· 蓝牙：用于与接收端配对及无线控制链路；\n" +
+                        "· 更新提示（默认开启）：启动时及主界面空闲时查询 GitHub 公开发行版本；" +
+                        "成功后至少间隔 24 小时再查，失败后空闲一小时重试。GitHub 会收到 IP 等普通网络连接信息；" +
+                        "可在设置关闭，不会随请求发送配对信息或诊断报告；\n" +
                         "· 屏幕录制（投屏）授权：用于非原生音频路径的播放捕获。CarWith 原生音频" +
                         "不需要 mcarplay 额外申请录屏授权。\n\n" +
                         "配对信息、目标设备名称、壁纸与设置项仅保存在本机，不会上传到任何服务器；" +
@@ -161,6 +164,11 @@ internal object DisclaimerContent {
                         "enough to post a notification. That diagnostic records only whether a CarWith notification " +
                         "and foreground-service flag exist; it does not read notification titles, text or other apps' content;\n" +
                         "· Bluetooth: for pairing with the receiver and the wireless control link;\n" +
+                        "· Update notifications (on by default): checks public GitHub Releases at startup and while the " +
+                        "main screen is idle. After a successful check, it waits at least 24 hours before checking again; " +
+                        "a failed check retries after one hour while idle. GitHub receives ordinary connection details " +
+                        "such as the IP address. Turn this off in Settings; pairing details and diagnostic reports are " +
+                        "not sent with these requests;\n" +
                         "· Screen recording (screen capture) permission: for playback capture on the non-native audio path. " +
                         "Native CarWith audio does not need mcarplay to request it.\n\n" +
                         "Pairing information, target device names, wallpaper and settings are stored only on this phone and " +
