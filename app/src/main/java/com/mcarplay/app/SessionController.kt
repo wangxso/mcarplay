@@ -617,9 +617,18 @@ object SessionController {
             appendLog("EVENT: 车机媒体键（$source）→ CarWith 硬按键 $hardKey")
             return
         }
+        val compactMediaKeys = dashboardProjection.get()?.compactMediaKeys
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE || keyCode == KeyEvent.KEYCODE_MEDIA_STOP) {
+            compactMediaKeys?.cancelPendingResume()
+        }
         val ctx = appContext
         if (ctx != null && MediaSessionsState.controlCurrentPlayer(ctx, keyCode)) {
+            if (isPlayKey) compactMediaKeys?.cancelPendingResume()
             appendLog("EVENT: 车机媒体键（$source）→ MediaSession 直接控制 keyCode=$keyCode")
+            return
+        }
+        if (isPlayKey && MediaSessionsState.accessGranted && compactMediaKeys?.resumeAfterUnhandledPlay() == true) {
+            appendLog("EVENT: 车机媒体键（$source）→ 紧凑布局恢复上次选择的播放器")
             return
         }
         dispatchMediaKey(keyCode)
