@@ -266,9 +266,10 @@ WinPlay 1.2.4、1.2.5 等接收端还会校验手机的真实蓝牙身份，而 
 
 ## 检查更新
 
-停车并断开连接后，在「设置」标签打开 **检查更新**。默认 **自动** 频道最多查询 Gitee 六秒，
-Gitee 不可用或没有可用发行项时回退到 [GitHub Releases](https://github.com/wangxso/mcarplay/releases)。
-也可在更新页固定选择 GitHub 或 Gitee。本项目处于实验阶段，默认开启 **包含预发布版本**。
+停车并断开连接后，在「设置」标签打开 **检查更新**。默认 **自动** 频道同时查询
+[Gitee 镜像](https://gitee.com/wangxs12/mcarplay/releases) 和
+[GitHub Releases](https://github.com/wangxso/mcarplay/releases)：Gitee 最多等六秒，GitHub 在同一个短窗口内
+参与版本比较；Gitee 不可用或没有可用发行项时，GitHub 获得完整的回退等待。也可在更新页固定选择 GitHub 或 Gitee。本项目处于实验阶段，默认开启 **包含预发布版本**。
 **更新提示** 也默认开启：应用启动时检查；成功后，主界面处于前台且连接空闲时至少间隔 24 小时再查，
 失败后空闲一小时重试。提示遵循当前所选发行频道，发现新版本会显示可关闭的弹窗。关闭更新提示会停用
 自动检查和弹窗，但手动检查仍可用。不会自动下载或安装。详见[更新机制](docs/UPDATES.md)和

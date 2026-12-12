@@ -77,7 +77,7 @@ class GiteeReleaseSourceTest {
     }
 
     @Test
-    fun stableOnlySearchPaginatesPastOneHundredPreviews() {
+    fun stableOnlySearchPaginatesPastFirstPage() {
         val newestPage = JSONArray()
         repeat(GiteeReleaseSource.RELEASE_PAGE_SIZE) { index ->
             newestPage.put(giteeReleaseJson("v0.1.3-test.${index + 1}"))
@@ -171,6 +171,33 @@ class GiteeReleaseSourceTest {
     }
 
     @Test
+    fun automaticUsesGiteeWhenGithubComparisonExceedsTheShortWindow() {
+        val giteeRelease = testGiteeRelease()
+        val gitee = StubSource(ReleaseProvider.GITEE, result = giteeRelease)
+        val slowGithub = StubSource(ReleaseProvider.GITHUB, result = testRelease(), delayMs = 1_000)
+        selector(gitee, slowGithub, compareTimeoutMs = 25).use { selector ->
+            val started = System.nanoTime()
+            assertEquals(giteeRelease, selector.fetch(UpdateChannel.AUTOMATIC, true, UpdateJob()))
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            assertTrue("elapsed=$elapsedMs", elapsedMs < 800)
+            assertEquals(1, gitee.calls)
+            assertEquals(1, slowGithub.calls)
+        }
+    }
+
+    @Test
+    fun automaticUsesGiteeWhenGithubComparisonFails() {
+        val giteeRelease = testGiteeRelease()
+        val gitee = StubSource(ReleaseProvider.GITEE, result = giteeRelease)
+        val failingGithub = StubSource(ReleaseProvider.GITHUB, failure = UpdateException("HTTP_500", "boom"))
+        selector(gitee, failingGithub).use { selector ->
+            assertEquals(giteeRelease, selector.fetch(UpdateChannel.AUTOMATIC, true, UpdateJob()))
+            assertEquals(1, gitee.calls)
+            assertEquals(1, failingGithub.calls)
+        }
+    }
+
+    @Test
     fun manuallySelectedSourceDoesNotFallback() {
         val gitee = StubSource(ReleaseProvider.GITEE, failure = UpdateException("GITEE_API_UNAVAILABLE", "Forbidden"))
         val github = StubSource(ReleaseProvider.GITHUB, result = testRelease())
@@ -201,12 +228,17 @@ class GiteeReleaseSourceTest {
         gitee: ReleaseSource,
         github: ReleaseSource,
         timeoutMs: Long = 2_000,
+        compareTimeoutMs: Long = 2_000,
     ): ReleaseSourceSelector =
         ReleaseSourceSelector(
             github = github,
             gitee = gitee,
             giteeTimeoutMs = timeoutMs,
-            executor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "test-release-source").apply { isDaemon = true } },
+            githubCompareTimeoutMs = compareTimeoutMs,
+            executor =
+                Executors.newFixedThreadPool(2) { runnable ->
+                    Thread(runnable, "test-release-source").apply { isDaemon = true }
+                },
         )
 
     private fun testGiteeRelease(): UpdateRelease =

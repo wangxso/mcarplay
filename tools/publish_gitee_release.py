@@ -26,8 +26,8 @@ MAX_RESPONSE_BYTES = 1_048_576
 MAX_REMOTE_ASSET_BYTES = MAX_APK_BYTES
 RETRY_ATTEMPTS = 3
 RETRY_BASE_DELAY_SECONDS = 1
-MIRROR_WAIT_ATTEMPTS = 12
-MIRROR_WAIT_INTERVAL_SECONDS = 5
+MIRROR_WAIT_ATTEMPTS = 30
+MIRROR_WAIT_INTERVAL_SECONDS = 20
 MAX_DOWNLOAD_REDIRECTS = 5
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
@@ -308,10 +308,12 @@ class GiteeReleasePublisher:
                 f"Gitee mirror commit not visible; waiting round {attempt}/{MIRROR_WAIT_ATTEMPTS} "
                 f"({MIRROR_WAIT_INTERVAL_SECONDS}s interval)"
             )
-            self._sleep(float(MIRROR_WAIT_INTERVAL_SECONDS))
+            if attempt < MIRROR_WAIT_ATTEMPTS:
+                self._sleep(float(MIRROR_WAIT_INTERVAL_SECONDS))
         raise GiteePublishError(
             f"Gitee mirror commit was unavailable after {MIRROR_WAIT_ATTEMPTS} rounds "
-            f"at {MIRROR_WAIT_INTERVAL_SECONDS}s intervals"
+            f"at {MIRROR_WAIT_INTERVAL_SECONDS}s intervals "
+            f"({MIRROR_WAIT_ATTEMPTS * MIRROR_WAIT_INTERVAL_SECONDS}s total)"
         )
 
     @staticmethod
@@ -371,8 +373,11 @@ class GiteeReleasePublisher:
         url = attachment.get("browser_download_url")
         if not isinstance(url, str) or not url:
             return False
-        # download_sha256 re-validates the URL and every redirect hop before fetching.
-        digest, size = self._retry("verify remote attachment", lambda: self.api.download_sha256(url))
+        # A broken/stale same-name attachment must not block uploading a replacement.
+        try:
+            digest, size = self._retry("verify remote attachment", lambda: self.api.download_sha256(url))
+        except GiteePublishError:
+            return False
         return size == expected_size and digest == expected_digest
 
     def _remove_duplicates(

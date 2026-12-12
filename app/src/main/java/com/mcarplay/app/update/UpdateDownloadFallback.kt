@@ -54,6 +54,14 @@ class UpdateDownloadFallback(
     }
 
     companion object {
-        val FALLBACK_CODES = setOf("MISSING_CHECKSUM", "CHECKSUM_MISMATCH", "VERSION_MISMATCH", "SIGNATURE_MISMATCH")
+        val FALLBACK_CODES =
+            setOf(
+                "MISSING_CHECKSUM",
+                "CHECKSUM_MISMATCH",
+                "VERSION_MISMATCH",
+                "SIGNATURE_MISMATCH",
+                "APK_TRUNCATED",
+                "APK_SIZE",
+            )
     }
 }

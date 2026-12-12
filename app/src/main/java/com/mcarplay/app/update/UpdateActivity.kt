@@ -130,26 +130,30 @@ class UpdateActivity : AppCompatActivity() {
             if (release == null) {
                 status.setText(R.string.update_no_release)
             } else {
-                val relation = relation(release)
-                status.text =
-                    when (relation) {
-                        UpdateRelation.NEWER ->
-                            getString(if (release.preview) R.string.update_new_preview else R.string.update_new_stable, release.version.tag)
-                        UpdateRelation.SAME -> getString(R.string.update_latest, release.version.tag)
-                        UpdateRelation.OLDER -> getString(R.string.update_older, release.version.tag)
-                        UpdateRelation.UNKNOWN_SAME_BASE -> getString(R.string.update_same_base, release.version.tag)
-                    }
-                // 发行说明是中英双语的 CHANGELOG 条目：只显示当前界面语言那一半
-                val body =
-                    ReleaseNotes.localize(release.notes, AppLanguage.current(this))?.let(WhatsNewDialog::render)
-                        ?: ReleaseNotes.plainText(release.notes.ifBlank { getString(R.string.update_no_notes) })
-                notes.text =
-                    SpannableStringBuilder(getString(R.string.update_release_notes, release.title, release.apk.size / 1024))
-                        .append(body)
-                if (BuildConfig.DEBUG) notes.append(getString(R.string.update_debug_warning))
-                if (BuildConfig.FLAVOR != "standard") notes.append(getString(R.string.update_remote_warning))
+                showRelease(release)
             }
         }
+    }
+
+    private fun showRelease(release: UpdateRelease) {
+        val relation = relation(release)
+        status.text =
+            when (relation) {
+                UpdateRelation.NEWER ->
+                    getString(if (release.preview) R.string.update_new_preview else R.string.update_new_stable, release.version.tag)
+                UpdateRelation.SAME -> getString(R.string.update_latest, release.version.tag)
+                UpdateRelation.OLDER -> getString(R.string.update_older, release.version.tag)
+                UpdateRelation.UNKNOWN_SAME_BASE -> getString(R.string.update_same_base, release.version.tag)
+            }
+        // 发行说明是中英双语的 CHANGELOG 条目：只显示当前界面语言那一半
+        val body =
+            ReleaseNotes.localize(release.notes, AppLanguage.current(this))?.let(WhatsNewDialog::render)
+                ?: ReleaseNotes.plainText(release.notes.ifBlank { getString(R.string.update_no_notes) })
+        notes.text =
+            SpannableStringBuilder(getString(R.string.update_release_notes, release.title, release.apk.size / 1024))
+                .append(body)
+        if (BuildConfig.DEBUG) notes.append(getString(R.string.update_debug_warning))
+        if (BuildConfig.FLAVOR != "standard") notes.append(getString(R.string.update_remote_warning))
     }
 
     private fun relation(release: UpdateRelease): UpdateRelation {
@@ -206,6 +210,7 @@ class UpdateActivity : AppCompatActivity() {
         }) { result ->
             candidate = result.release
             verified = result.artifact
+            showRelease(result.release)
             status.setText(R.string.update_verified)
             notes.append(getString(R.string.update_hash, result.artifact.sha256))
         }

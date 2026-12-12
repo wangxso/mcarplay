@@ -23,6 +23,8 @@ class UpdateDownloadFallbackTest {
                 "CHECKSUM_MISMATCH" to giteeWithChecksum,
                 "VERSION_MISMATCH" to giteeWithChecksum,
                 "SIGNATURE_MISMATCH" to giteeWithChecksum,
+                "APK_TRUNCATED" to giteeWithChecksum,
+                "APK_SIZE" to giteeWithChecksum,
             )
 
         for ((failureCode, giteeRelease) in cases) {
@@ -39,7 +41,9 @@ class UpdateDownloadFallbackTest {
                     directory = directory,
                     job = UpdateJob(),
                     verify = { _, candidate, _ ->
-                        if (candidate.provider == ReleaseProvider.GITEE && failureCode in setOf("VERSION_MISMATCH", "SIGNATURE_MISMATCH")) {
+                        if (candidate.provider == ReleaseProvider.GITEE &&
+                            failureCode in setOf("VERSION_MISMATCH", "SIGNATURE_MISMATCH", "APK_TRUNCATED", "APK_SIZE")
+                        ) {
                             throw UpdateException(failureCode, "Gitee verification failed")
                         }
                     },

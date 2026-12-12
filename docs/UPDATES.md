@@ -13,10 +13,12 @@ the current app session. If a connection or self-test is active, the check and p
 until the main screen is idle. Turning **更新提示** off suppresses automatic checks and
 dialogs; manual checks continue to work. Nothing is downloaded or installed automatically.
 
-**更新频道** defaults to **自动**. Automatic checks try Gitee for up to six seconds, then
-use GitHub if Gitee is unavailable or has no usable release. **GitHub** and **Gitee** select
-one source directly. **包含预发布版本** defaults to enabled and is remembered. Manual
-checks and update prompts share the saved channel and preview setting. Read the release
+**更新频道** defaults to **自动**. Automatic checks query Gitee and GitHub together: Gitee
+has six seconds to answer, and a reachable GitHub is compared within the same short window;
+if Gitee is unavailable or has no usable release, GitHub gets the full fallback timeout.
+**GitHub** and **Gitee** select one source directly. **包含预发布版本** defaults to enabled
+and is remembered. Manual checks and update prompts share the saved channel and preview
+setting. Read the release
 notes, tap **下载更新**, then **安装更新**. Android asks you to confirm installation.
 
 更新前请停车、断开 CarPlay 并停止 CarWith 自检。在首页打开 **检查更新** 可手动查询；页面打开时
@@ -26,9 +28,9 @@ notes, tap **下载更新**, then **安装更新**. Android asks you to confirm 
 查询和弹窗都会等到首页空闲后再继续。关闭 **更新提示** 会停用自动检查和弹窗，但手动检查仍可用；不会自动
 下载或安装。
 
-**更新频道** 默认为 **自动**：先查询 Gitee，最多等待六秒；Gitee 不可用或没有可用版本时回退到 GitHub。
-也可固定选择 **GitHub** 或 **Gitee**。**包含预发布版本** 默认开启并记住选择。手动查询和更新提示共用已保存
-的频道与预览设置。查看说明后依次点击 **下载更新**、**安装更新**；最终仍由 Android 系统请求确认。
+**更新频道** 默认为 **自动**：同时查询 Gitee 和 GitHub。Gitee 最多等六秒，GitHub 在同一个短窗口内参与
+版本比较；Gitee 不可用或没有可用版本时，GitHub 获得完整的回退等待。也可固定选择 **GitHub** 或 **Gitee**。
+**包含预发布版本** 默认开启并记住选择。手动查询和更新提示共用已保存的频道与预览设置。查看说明后依次点击 **下载更新**、**安装更新**；最终仍由 Android 系统请求确认。
 
 Channel, preview and prompt preferences share the `updates` preferences file. The channel
 defaults to automatic and the prompt defaults to enabled. The notification checker calls
@@ -46,16 +48,19 @@ Both use the same `ReleaseSourceSelector` and source selection rules.
   The release list supplies tag, body, prerelease and release ID; attachment size and
   `browser_download_url` come from `/releases/{release_id}/attach_files` because the release
   list does not include size.
-- Automatic selection bounds the Gitee lookup to six seconds. HTTP errors, anonymous API
-  limits, malformed responses, timeouts and an empty usable release list fall back to GitHub.
+- Automatic selection starts Gitee and GitHub together. Gitee is bounded to six seconds and
+  GitHub gets a six-second comparison window while Gitee answers; when Gitee fails or has no
+  usable release, GitHub gets the full fallback timeout. HTTP errors, anonymous API limits,
+  malformed responses, timeouts and an empty usable release list fall back to GitHub.
   A manually selected Gitee channel reports its error instead of silently changing sources.
 - Both sources must provide exactly one standard APK named `mcarplay-<base-version>.apk`
   (or the matching full test-tag name) and a SHA-256 digest or `SHA256SUMS.txt`. Releases
   are ordered by numeric `vX.Y.Z[-test.N]` tags. Drafts, malformed tags, duplicate APKs
   and releases without a checksum are skipped.
 - Stable-only mode uses GitHub's `/releases/latest` endpoint and filters Gitee releases.
-  Preview mode considers the latest 20 releases. A stable version sorts after test releases
-  with the same base version.
+  Gitee lists are read in pages of 50, up to 10 pages; stable-only search stops at the first
+  stable release or a short page. A stable version sorts after test releases with the same
+  base version.
 - `ReleaseSource` implementations keep provider URL validation separate. Forks must update
   both provider endpoints and allowed download paths before distributing builds.
 
@@ -63,13 +68,15 @@ GitHub：使用 `wangxso/mcarplay` 的公开 Releases API。
 Gitee：使用 `wangxs12/mcarplay` 的 Gitee API v5 公开发行列表；APK 不包含 Gitee 令牌。
 发行列表提供标签、说明、预览状态和 release ID；附件大小及 `browser_download_url` 另从
 `/releases/{release_id}/attach_files` 获取，因为发行列表不包含大小。
-自动模式最多等待六秒查询 Gitee。HTTP 错误、匿名 API 限流、响应异常、超时或没有可用发行项时，
-会回退到 GitHub。手动固定 Gitee 时会显示错误，不会暗中切换来源。
+自动模式同时启动 Gitee 和 GitHub 查询。Gitee 最多等待六秒；Gitee 有结果时，GitHub 只用一个六秒窗口参与
+版本比较。Gitee 失败、超时或没有可用发行项时，GitHub 获得完整的回退等待。HTTP 错误、匿名 API 限流、
+响应异常或超时都会回退到 GitHub。手动固定 Gitee 时会显示错误，不会暗中切换来源。
 
 两个来源都必须提供唯一标准 APK `mcarplay-<基础版本>.apk`（或与测试标签匹配的文件名），并提供 SHA-256
 digest 或 `SHA256SUMS.txt`。版本按 `vX.Y.Z[-test.N]` 数字比较；草稿、异常标签、重复 APK 或缺少校验值的发行项
 会跳过。正式版优先级高于相同基础版本的测试版。正式版模式使用 GitHub `/releases/latest` 并在 Gitee 列表中筛选；
-预览模式最多考虑最近 20 项。Fork 发布前须同时修改 `GitHubReleaseSource`、`GiteeReleaseSource` 的仓库端点和下载路径校验。
+Gitee 列表按每页 50 项、最多 10 页读取；正式版搜索在找到第一个正式版或遇到短页时停止。Fork 发布前须同时修改
+`GitHubReleaseSource`、`GiteeReleaseSource` 的仓库端点和下载路径校验。
 
 ## Publishing to the mirror / 发布到 Gitee 镜像
 

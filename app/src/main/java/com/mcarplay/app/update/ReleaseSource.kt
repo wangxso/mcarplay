@@ -193,10 +193,10 @@ class GiteeReleaseSource(
     }
 
     companion object {
-        const val API_URL = "https://gitee.com/api/v5/repos/wangxs12/mcarplay/releases?page=1&per_page=100&direction=desc"
+        const val API_URL = "https://gitee.com/api/v5/repos/wangxs12/mcarplay/releases?page=1&per_page=50&direction=desc"
         const val ATTACHMENTS_API_URL = "https://gitee.com/api/v5/repos/wangxs12/mcarplay/releases"
-        const val RELEASE_PAGE_SIZE = 100
-        const val MAX_RELEASE_PAGES = 100
+        const val RELEASE_PAGE_SIZE = 50
+        const val MAX_RELEASE_PAGES = 10
         private val TRUSTED_TRANSPORT_HOSTS = setOf("gitee.com", "foruda.gitee.com")
 
         private fun releasePageUrl(page: Int): String = API_URL.replace("page=1&", "page=$page&")
@@ -311,6 +311,8 @@ class ReleaseSourceSelector(
     private val github: ReleaseSource = GitHubReleaseSource(),
     private val gitee: ReleaseSource = GiteeReleaseSource(),
     private val giteeTimeoutMs: Long = DEFAULT_GITEE_TIMEOUT_MS,
+    private val githubCompareTimeoutMs: Long = GITHUB_COMPARE_TIMEOUT_MS,
+    private val githubFallbackTimeoutMs: Long = GITHUB_FALLBACK_TIMEOUT_MS,
     private val executor: java.util.concurrent.ExecutorService = DEFAULT_EXECUTOR,
 ) : AutoCloseable {
     fun fetch(
@@ -328,54 +330,96 @@ class ReleaseSourceSelector(
         includePreviews: Boolean,
         job: UpdateJob,
     ): UpdateRelease? {
-        val giteeRelease = fetchGiteeBounded(includePreviews, job)
+        // Start both lookups together so a blocked GitHub does not serialize behind Gitee.
         job.check()
-        val githubRelease =
-            try {
-                github.fetch(includePreviews, job)
-            } catch (error: Exception) {
-                job.check()
-                if (giteeRelease == null) throw error
-                null
+        val giteeJob = UpdateJob()
+        val githubJob = UpdateJob()
+        val giteeFuture: Future<UpdateRelease?> = executor.submit<UpdateRelease?> { gitee.fetch(includePreviews, giteeJob) }
+        val githubFuture: Future<UpdateRelease?> = executor.submit<UpdateRelease?> { github.fetch(includePreviews, githubJob) }
+        try {
+            val giteeRelease = awaitOptional(giteeFuture, giteeTimeoutMs, giteeJob, job)
+            val githubRelease =
+                if (giteeRelease == null) {
+                    awaitRequired(githubFuture, githubFallbackTimeoutMs, githubJob, job)
+                } else {
+                    awaitOptional(githubFuture, githubCompareTimeoutMs, githubJob, job)
+                }
+            return when {
+                giteeRelease == null -> githubRelease
+                githubRelease == null -> giteeRelease
+                githubRelease.version > giteeRelease.version -> githubRelease
+                else -> giteeRelease
             }
-        return when {
-            giteeRelease == null -> githubRelease
-            githubRelease == null -> giteeRelease
-            githubRelease.version > giteeRelease.version -> githubRelease
-            else -> giteeRelease
+        } finally {
+            cancelIfRunning(giteeFuture, giteeJob)
+            cancelIfRunning(githubFuture, githubJob)
         }
     }
 
-    private fun fetchGiteeBounded(
-        includePreviews: Boolean,
+    private fun awaitOptional(
+        future: Future<UpdateRelease?>,
+        timeoutMs: Long,
+        childJob: UpdateJob,
+        parentJob: UpdateJob,
+    ): UpdateRelease? =
+        try {
+            await(future, timeoutMs, parentJob)
+        } catch (error: ExecutionException) {
+            parentJob.check()
+            if (error.cause is Error) throw error.cause as Error
+            null
+        } catch (_: TimeoutException) {
+            cancelIfRunning(future, childJob)
+            null
+        }
+
+    private fun awaitRequired(
+        future: Future<UpdateRelease?>,
+        timeoutMs: Long,
+        childJob: UpdateJob,
+        parentJob: UpdateJob,
+    ): UpdateRelease? =
+        try {
+            await(future, timeoutMs, parentJob)
+        } catch (error: ExecutionException) {
+            parentJob.check()
+            val cause = error.cause
+            if (cause is Error) throw cause
+            if (cause is Exception) throw cause
+            throw UpdateException("UPDATE_FAILED", "更新检查失败")
+        } catch (_: TimeoutException) {
+            cancelIfRunning(future, childJob)
+            throw UpdateException("UPDATE_TIMEOUT", "更新检查超时")
+        }
+
+    private fun await(
+        future: Future<UpdateRelease?>,
+        timeoutMs: Long,
         parentJob: UpdateJob,
     ): UpdateRelease? {
-        val attemptJob = UpdateJob()
-        val future: Future<UpdateRelease?> = executor.submit<UpdateRelease?> { gitee.fetch(includePreviews, attemptJob) }
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(giteeTimeoutMs.coerceAtLeast(1))
-        try {
-            while (true) {
-                parentJob.check()
-                val remaining = deadline - System.nanoTime()
-                if (remaining <= 0) return null
-                try {
-                    return future.get(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS)
-                } catch (_: TimeoutException) {
-                    if (System.nanoTime() >= deadline) return null
-                } catch (error: ExecutionException) {
-                    parentJob.check()
-                    if (error.cause is Error) throw error.cause as Error
-                    return null
-                }
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1))
+        while (true) {
+            parentJob.check()
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0) throw TimeoutException()
+            try {
+                return future.get(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS)
+            } catch (_: TimeoutException) {
+                if (System.nanoTime() >= deadline) throw TimeoutException()
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw UpdateException("CANCELLED", "更新操作已取消")
             }
-        } catch (error: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw UpdateException("CANCELLED", "更新操作已取消")
-        } finally {
-            if (!future.isDone) {
-                attemptJob.cancel()
-                future.cancel(true)
-            }
+        }
+    }
+
+    private fun cancelIfRunning(
+        future: Future<*>,
+        childJob: UpdateJob,
+    ) {
+        if (!future.isDone) {
+            childJob.cancel()
+            future.cancel(true)
         }
     }
 
@@ -385,6 +429,8 @@ class ReleaseSourceSelector(
 
     companion object {
         const val DEFAULT_GITEE_TIMEOUT_MS = 6_000L
+        const val GITHUB_FALLBACK_TIMEOUT_MS = 45_000L
+        const val GITHUB_COMPARE_TIMEOUT_MS = 6_000L
         private val DEFAULT_EXECUTOR =
             Executors.newCachedThreadPool { runnable ->
                 Thread(runnable, "gitee-update-source").apply { isDaemon = true }

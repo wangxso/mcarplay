@@ -1,19 +1,36 @@
 import hashlib
+import io
 import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import ANY
+from unittest.mock import ANY, patch
 
 from publish_gitee_release import GiteeApi, GiteePublishError, GiteeReleasePublisher, release_files
 
 
 class FakeApi:
-    def __init__(self, existing=False, attachments=None, upload_failures=0, fail_uploads=False):
+    def __init__(
+        self,
+        existing=False,
+        attachments=None,
+        upload_failures=0,
+        fail_uploads=False,
+        tag_lookup_none=False,
+        create_missing_id_once=False,
+        commit_ready_after=0,
+        release_get_failures=0,
+    ):
         self.existing = existing
+        self.created = False
         self.attachments = attachments or []
         self.upload_failures = upload_failures
         self.fail_uploads = fail_uploads
+        self.tag_lookup_none = tag_lookup_none
+        self.create_missing_id_once = create_missing_id_once
+        self.commit_ready_after = commit_ready_after
+        self.commit_reads = 0
+        self.release_get_failures = release_get_failures
         self.next_attachment_id = 100
         self.downloads = {}
         self.sleeps = []
@@ -26,12 +43,24 @@ class FakeApi:
     def request(self, method, path, fields=None, upload=None):
         self.calls.append((method, path, fields, upload.name if upload else None))
         if method == "GET" and path.startswith("/commits/"):
+            self.commit_reads += 1
+            if self.commit_reads <= self.commit_ready_after:
+                raise GiteePublishError("missing", 404)
             return {"sha": path.rsplit("/", 1)[1]}
         if method == "GET" and path.startswith("/releases/tags/"):
-            if not self.existing:
+            if self.release_get_failures > 0:
+                self.release_get_failures -= 1
+                raise GiteePublishError("temporary", 503)
+            if self.tag_lookup_none:
+                return None
+            if not (self.existing or self.created):
                 raise GiteePublishError("missing", 404)
             return {"id": 42, "tag_name": "v0.1.9-test.2"}
         if method == "POST" and path == "/releases":
+            self.created = True
+            if self.create_missing_id_once:
+                self.create_missing_id_once = False
+                return {}
             return {"id": 42}
         if method == "GET" and path.startswith("/releases/42/attach_files?"):
             return list(self.attachments)
@@ -58,6 +87,35 @@ class FakeApi:
         if data is None:
             raise GiteePublishError("attachment download unavailable")
         return hashlib.sha256(data).hexdigest(), len(data)
+
+
+class FakeDownloadResponse:
+    def __init__(self, status=200, headers=None, body=b""):
+        self.status = status
+        self.headers = headers or {}
+        self._body = io.BytesIO(body)
+
+    def read(self, limit=-1):
+        return self._body.read(limit)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class FakeDownloadOpener:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request.full_url)
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
 
 
 class PublishGiteeReleaseTest(unittest.TestCase):
@@ -162,6 +220,124 @@ class PublishGiteeReleaseTest(unittest.TestCase):
 
         self.assertEqual([old], api.attachments)
         self.assertEqual(3, len([call for call in api.calls if call[0] == "POST" and call[3] == self.apk.name]))
+
+    def test_creates_release_when_tag_lookup_returns_empty_200(self):
+        api = FakeApi(tag_lookup_none=True)
+        GiteeReleasePublisher(api, sleeper=lambda _: None).publish(
+            "v0.1.9-test.2", "deadbeef", "# mcarplay v0.1.9-test.2\n\nnotes", self.artifact_dir
+        )
+
+        self.assertTrue(any(call[0] == "POST" and call[1] == "/releases" for call in api.calls))
+
+    def test_rereads_release_when_create_returns_no_id(self):
+        api = FakeApi(create_missing_id_once=True)
+        GiteeReleasePublisher(api, sleeper=lambda _: None).publish(
+            "v0.1.9-test.2", "deadbeef", "# mcarplay v0.1.9-test.2\n\nnotes", self.artifact_dir
+        )
+
+        self.assertEqual(1, len([call for call in api.calls if call[0] == "POST" and call[1] == "/releases"]))
+        self.assertGreaterEqual(
+            len([call for call in api.calls if call[0] == "GET" and call[1].startswith("/releases/tags/")]),
+            2,
+        )
+        self.assertTrue(any(call[0] == "POST" and call[3] == self.apk.name for call in api.calls))
+
+    def test_waits_for_delayed_mirror_commit_before_creating_release(self):
+        api = FakeApi(commit_ready_after=2)
+        sleeps = []
+        with patch("publish_gitee_release.MIRROR_WAIT_ATTEMPTS", 4), patch(
+            "publish_gitee_release.MIRROR_WAIT_INTERVAL_SECONDS", 0
+        ):
+            GiteeReleasePublisher(api, sleeper=sleeps.append).publish(
+                "v0.1.9-test.2", "deadbeef", "# mcarplay v0.1.9-test.2\n\nnotes", self.artifact_dir
+            )
+
+        self.assertEqual(2, len(sleeps))
+        self.assertEqual(3, api.commit_reads)
+        self.assertTrue(any(call[0] == "POST" and call[1] == "/releases" for call in api.calls))
+
+    def test_mirror_wait_times_out_before_creating_release(self):
+        api = FakeApi(commit_ready_after=99)
+        sleeps = []
+        with patch("publish_gitee_release.MIRROR_WAIT_ATTEMPTS", 3), patch(
+            "publish_gitee_release.MIRROR_WAIT_INTERVAL_SECONDS", 0
+        ):
+            with self.assertRaisesRegex(GiteePublishError, "unavailable after 3 rounds"):
+                GiteeReleasePublisher(api, sleeper=sleeps.append).publish(
+                    "v0.1.9-test.2", "deadbeef", "# mcarplay v0.1.9-test.2\n\nnotes", self.artifact_dir
+                )
+
+        self.assertEqual(2, len(sleeps))
+        self.assertFalse(any(call[0] == "POST" and call[1] == "/releases" for call in api.calls))
+
+    def test_broken_same_name_attachment_does_not_block_replacement(self):
+        old_url = "https://gitee.com/wangxs12/mcarplay/attach_files/8/download"
+        api = FakeApi(
+            existing=True,
+            attachments=[{"id": 8, "name": self.apk.name, "browser_download_url": old_url}],
+        )
+        GiteeReleasePublisher(api, sleeper=lambda _: None).publish(
+            "v0.1.9-test.2", "deadbeef", "# mcarplay v0.1.9-test.2\n\nnotes", self.artifact_dir
+        )
+
+        self.assertTrue(any(call[0] == "POST" and call[3] == self.apk.name for call in api.calls))
+        self.assertIn(("DELETE", "/releases/42/attach_files/8", None, None), api.calls)
+
+    def test_download_validates_initial_url_and_every_redirect_hop(self):
+        api = GiteeApi("test-secret")
+        with self.assertRaisesRegex(GiteePublishError, "untrusted"):
+            api.download_sha256("https://attacker.invalid/file")
+
+        foreign = FakeDownloadOpener(
+            [
+                FakeDownloadResponse(302, {"Location": "https://attacker.invalid/file"}),
+                FakeDownloadResponse(200, body=b"payload"),
+            ]
+        )
+        api = GiteeApi("test-secret", download_opener=foreign)
+        with self.assertRaisesRegex(GiteePublishError, "untrusted"):
+            api.download_sha256("https://gitee.com/file")
+
+        trusted = FakeDownloadOpener(
+            [
+                FakeDownloadResponse(302, {"Location": "https://foruda.gitee.com/file"}),
+                FakeDownloadResponse(200, body=b"payload"),
+            ]
+        )
+        api = GiteeApi("test-secret", download_opener=trusted)
+        digest, size = api.download_sha256("https://gitee.com/file")
+        self.assertEqual(hashlib.sha256(b"payload").hexdigest(), digest)
+        self.assertEqual(7, size)
+
+        token_redirect = FakeDownloadOpener(
+            [FakeDownloadResponse(302, {"Location": "https://gitee.com/file?access_token=abc"})]
+        )
+        api = GiteeApi("test-secret", download_opener=token_redirect)
+        with self.assertRaisesRegex(GiteePublishError, "untrusted"):
+            api.download_sha256("https://gitee.com/file")
+
+        looping = FakeDownloadOpener(
+            [FakeDownloadResponse(302, {"Location": "https://gitee.com/again"}) for _ in range(10)]
+        )
+        api = GiteeApi("test-secret", download_opener=looping)
+        with self.assertRaisesRegex(GiteePublishError, "redirect limit"):
+            api.download_sha256("https://gitee.com/file")
+
+    def test_retries_transient_release_reads_and_fails_closed_when_exhausted(self):
+        api = FakeApi(release_get_failures=2)
+        GiteeReleasePublisher(api, sleeper=lambda _: None).publish(
+            "v0.1.9-test.2", "deadbeef", "# mcarplay v0.1.9-test.2\n\nnotes", self.artifact_dir
+        )
+        self.assertEqual(
+            3,
+            len([call for call in api.calls if call[0] == "GET" and call[1].startswith("/releases/tags/")]),
+        )
+
+        api = FakeApi(release_get_failures=99)
+        with self.assertRaisesRegex(GiteePublishError, "after 3 attempts"):
+            GiteeReleasePublisher(api, sleeper=lambda _: None).publish(
+                "v0.1.9-test.2", "deadbeef", "# mcarplay v0.1.9-test.2\n\nnotes", self.artifact_dir
+            )
 
     def test_missing_token_fails_closed(self):
         with self.assertRaisesRegex(GiteePublishError, "GITEE_TOKEN is required"):
