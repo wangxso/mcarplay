@@ -1,7 +1,6 @@
 package com.mcarplay.app.update
 
 import android.content.Context
-import org.json.JSONArray
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -26,21 +25,13 @@ class UpdateNotificationTest {
     @Before
     fun clearSettings() {
         context = RuntimeEnvironment.getApplication()
-        context
-            .getSharedPreferences("settings", Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .commit()
+        clearUpdatePreferences()
         UpdateNotificationProcessState.resetForTests()
     }
 
     @After
     fun cleanSettings() {
-        context
-            .getSharedPreferences("settings", Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .commit()
+        clearUpdatePreferences()
         UpdateNotificationProcessState.resetForTests()
     }
 
@@ -51,10 +42,23 @@ class UpdateNotificationTest {
 
         UpdateNotificationPrefs.setEnabled(context, false)
         assertFalse(UpdateNotificationPrefs.enabled(context))
-        assertFalse(context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("update_notifications", true))
+        assertFalse(updatePreferences().getBoolean(UpdatePreferences.KEY_UPDATE_PROMPT_ENABLED, true))
 
         UpdateNotificationPrefs.setEnabled(context, true)
         assertTrue(UpdateNotificationPrefs.enabled(context))
+    }
+
+    @Test
+    fun migratesExistingNotificationSettingIntoSharedUpdatePreferences() {
+        context
+            .getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("update_notifications", false)
+            .commit()
+
+        assertFalse(UpdateNotificationPrefs.enabled(context))
+        assertFalse(UpdatePreferences.promptEnabled(updatePreferences()))
+        assertFalse(context.getSharedPreferences("settings", Context.MODE_PRIVATE).contains("update_notifications"))
     }
 
     @Test
@@ -287,24 +291,16 @@ class UpdateNotificationTest {
         val networkThread = AtomicReference<Thread>()
         val callbackThread = AtomicReference<Thread>()
         val completed = CountDownLatch(1)
-        val baseTransport =
-            MemoryTransport(
-                mapOf(
-                    UpdateSource.API_URL to JSONArray().put(releaseJson("v0.1.2-test.1")).toString().toByteArray(),
-                ),
-            )
-        val transport =
-            UpdateTransport { url, job ->
+        val source =
+            StubSource(ReleaseProvider.GITHUB, testRelease()) {
                 networkThread.set(Thread.currentThread())
-                baseTransport.open(url, job)
             }
         val background = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "update-check-test") }
         val callback = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "update-callback-test") }
-        val checker = UpdateNotificationChecker(transport, background, callback)
+        val checker = checker(source, background, callback)
 
         try {
             checker.check(
-                includePreviews = true,
                 job = UpdateJob(),
                 installedBase = requireNotNull(ReleaseVersion.parse("0.1.1")),
                 installedTag = "v0.1.1",
@@ -320,7 +316,7 @@ class UpdateNotificationTest {
             assertEquals("update-check-test", networkThread.get().name)
             assertNotSame(networkThread.get(), callbackThread.get())
             assertEquals("update-callback-test", callbackThread.get().name)
-            assertEquals(listOf(UpdateSource.API_URL), baseTransport.opened)
+            assertEquals(1, source.calls)
         } finally {
             background.shutdownNow()
             callback.shutdownNow()
@@ -331,31 +327,23 @@ class UpdateNotificationTest {
     fun cancelledChecksReportCancellationBeforeAndDuringOpen() {
         val base = requireNotNull(ReleaseVersion.parse("0.1.1"))
         val cancelledBeforeOpen = UpdateJob().apply { cancel() }
-        val unopened = UpdateTransport { _, _ -> error("Cancelled job must not open the transport") }
+        val unopened = StubSource(ReleaseProvider.GITHUB, testRelease())
         assertEquals("CANCELLED", checkImmediately(unopened, cancelledBeforeOpen, base, "v0.1.1").exceptionCode())
 
-        var closed = false
         val cancelledDuringOpen = UpdateJob()
-        val cancellingTransport =
-            UpdateTransport { _, job ->
+        val cancellingSource =
+            StubSource(ReleaseProvider.GITHUB, testRelease()) { job ->
                 job.cancel()
-                UpdateResponse(java.io.ByteArrayInputStream("ignored".toByteArray())) { closed = true }
             }
-        assertEquals("CANCELLED", checkImmediately(cancellingTransport, cancelledDuringOpen, base, "v0.1.1").exceptionCode())
-        assertTrue(closed)
+        assertEquals("CANCELLED", checkImmediately(cancellingSource, cancelledDuringOpen, base, "v0.1.1").exceptionCode())
     }
 
     @Test
     fun checkerReturnsNullForAReleaseThatIsNotNewer() {
-        val transport =
-            MemoryTransport(
-                mapOf(
-                    UpdateSource.API_URL to JSONArray().put(releaseJson("v0.1.2-test.1")).toString().toByteArray(),
-                ),
-            )
+        val source = StubSource(ReleaseProvider.GITHUB, testRelease())
         val result =
             checkImmediately(
-                transport,
+                source,
                 UpdateJob(),
                 requireNotNull(ReleaseVersion.parse("0.1.2")),
                 "v0.1.2",
@@ -383,16 +371,37 @@ class UpdateNotificationTest {
             nowMillis = nowMillis,
         )
 
+    private fun clearUpdatePreferences() {
+        context
+            .getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+        updatePreferences().edit().clear().commit()
+    }
+
+    private fun updatePreferences() = context.getSharedPreferences(UpdatePreferences.PREFERENCES_NAME, Context.MODE_PRIVATE)
+
+    private fun checker(
+        source: ReleaseSource,
+        background: java.util.concurrent.Executor,
+        callback: java.util.concurrent.Executor,
+    ): UpdateNotificationChecker {
+        UpdatePreferences.setChannel(updatePreferences(), UpdateChannel.GITHUB)
+        val unusedGitee = StubSource(ReleaseProvider.GITEE)
+        val selector = ReleaseSourceSelector(github = source, gitee = unusedGitee)
+        return UpdateNotificationChecker(updatePreferences(), selector, background, callback)
+    }
+
     private fun checkImmediately(
-        transport: UpdateTransport,
+        source: ReleaseSource,
         job: UpdateJob,
         installedBase: ReleaseVersion,
         installedTag: String,
-    ): Result<GitHubRelease?> {
-        var result: Result<GitHubRelease?>? = null
+    ): Result<UpdateRelease?> {
+        var result: Result<UpdateRelease?>? = null
         val directExecutor = java.util.concurrent.Executor { task -> task.run() }
-        UpdateNotificationChecker(transport, directExecutor, directExecutor).check(
-            includePreviews = true,
+        checker(source, directExecutor, directExecutor).check(
             job = job,
             installedBase = installedBase,
             installedTag = installedTag,
@@ -400,5 +409,32 @@ class UpdateNotificationTest {
         return requireNotNull(result)
     }
 
-    private fun Result<GitHubRelease?>.exceptionCode(): String? = (exceptionOrNull() as? UpdateException)?.code
+    private fun Result<UpdateRelease?>.exceptionCode(): String? = (exceptionOrNull() as? UpdateException)?.code
+
+    private class StubSource(
+        override val provider: ReleaseProvider,
+        private val result: UpdateRelease? = null,
+        private val onFetch: (UpdateJob) -> Unit = {},
+    ) : ReleaseSource {
+        var calls = 0
+
+        override fun fetch(
+            includePreviews: Boolean,
+            job: UpdateJob,
+        ): UpdateRelease? {
+            calls++
+            job.check()
+            onFetch(job)
+            job.check()
+            return result
+        }
+
+        override fun requireDownloadUrl(
+            url: String,
+            tag: String,
+            name: String,
+        ) = Unit
+
+        override fun requireTransportUrl(url: String) = Unit
+    }
 }

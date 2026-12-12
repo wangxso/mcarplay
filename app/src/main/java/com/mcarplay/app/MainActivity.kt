@@ -76,7 +76,7 @@ import com.mcarplay.app.ui.TargetPickerController
 import com.mcarplay.app.ui.WhatsNewDialog
 import com.mcarplay.app.ui.kit.StepperView
 import com.mcarplay.app.ui.reconnectGuidanceBlock
-import com.mcarplay.app.update.GitHubHttp
+import com.mcarplay.app.update.DefaultUpdateSources
 import com.mcarplay.app.update.ReleaseNotes
 import com.mcarplay.app.update.ReleaseVersion
 import com.mcarplay.app.update.UpdateException
@@ -85,6 +85,7 @@ import com.mcarplay.app.update.UpdateNotificationChecker
 import com.mcarplay.app.update.UpdateNotificationPolicy
 import com.mcarplay.app.update.UpdateNotificationPrefs
 import com.mcarplay.app.update.UpdateNotificationProcessState
+import com.mcarplay.app.update.UpdatePreferences
 import com.mcarplay.app.update.WhatsNew
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
@@ -188,7 +189,8 @@ class MainActivity : AppCompatActivity() {
 
     private val updateNotificationChecker by lazy {
         UpdateNotificationChecker(
-            transport = GitHubHttp,
+            preferences = getSharedPreferences(UpdatePreferences.PREFERENCES_NAME, Context.MODE_PRIVATE),
+            selector = DefaultUpdateSources.selector,
             backgroundExecutor =
                 java.util.concurrent.Executor { task ->
                     Bg.run("update-notification") { task.run() }
@@ -1241,9 +1243,7 @@ class MainActivity : AppCompatActivity() {
         val job = UpdateJob()
         UpdateNotificationProcessState.recordAttempt(now)
         updateNotificationJob = job
-        val includePreviews = getSharedPreferences("updates", Context.MODE_PRIVATE).getBoolean("includePreviews", true)
         updateNotificationChecker.check(
-            includePreviews = includePreviews,
             job = job,
             installedBase = installedBase,
             installedTag = BuildConfig.RELEASE_TAG,
