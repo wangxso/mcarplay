@@ -121,6 +121,12 @@
             android:name=".SettingsContentActivity"
             android:exported="false" />
 
+        <!-- Default-off root-only wired CarPlay experiment. MainActivity exposes it only after opt-in. -->
+        <activity
+            android:name=".ui.UsbWiredConnectActivity"
+            android:exported="false"
+            android:theme="@style/Theme.CarPlaySender" />
+
         <service
             android:name=".service.CarPlayService"
             android:exported="false"

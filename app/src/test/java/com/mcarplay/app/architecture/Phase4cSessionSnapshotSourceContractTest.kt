@@ -34,6 +34,7 @@ class Phase4cSessionSnapshotSourceContractTest {
                 "ui/LogExportController.kt",
                 "ui/car/CarDashboardActivity.kt",
                 "update/UpdateActivity.kt",
+                "ui/UsbNcmAutoConnector.kt",
             )
         val remoteRoot = File(SourceTree.repoRoot, "app/src/remote/java/com/mcarplay/app")
         val remotePaths =
@@ -42,7 +43,6 @@ class Phase4cSessionSnapshotSourceContractTest {
                 File(remoteRoot, "bridge/ReinstallFlow.kt"),
                 File(remoteRoot, "bridge/RemoteDiagnosticCollector.kt"),
                 File(remoteRoot, "bridge/UsbMediaBenchActivity.kt"),
-                File(remoteRoot, "ui/UsbNcmAutoConnector.kt"),
             )
         val consumers = consumerPaths.map(::source) + remotePaths.map { it.readText() }
 

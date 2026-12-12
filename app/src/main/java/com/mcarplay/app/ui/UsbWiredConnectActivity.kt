@@ -17,6 +17,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.mcarplay.app.MainActivity
 import com.mcarplay.app.R
+import com.mcarplay.app.compat.CompatibilityPrefs
 
 /** 实验性 USB 有线 CarPlay 入口：打开页面不会自动申请 root，需用户确认后才开始。 */
 class UsbWiredConnectActivity : AppCompatActivity() {
@@ -31,6 +32,10 @@ class UsbWiredConnectActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!CompatibilityPrefs.experimentalWiredUsb(this)) {
+            finish()
+            return
+        }
         title = getString(R.string.wired_title)
         val pad = (20 * resources.displayMetrics.density).toInt()
         val root =

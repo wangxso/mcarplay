@@ -5,10 +5,10 @@
 状态：**Active**。Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。
 Phase S1（#205）、R4b-1 shadow（#201/#243）与 C2 UDP 2s（#244）已在候选 `0a88efaa` 上完成
 G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPlay 6/6 L2 与 JVM 回放覆盖，
-2026-12-10 人工判定通过；R4b-1 已由 PR #243 合入（`76b74ff6`）。R4b-2（#207）已由 PR #249
-合入，合入提交为 `8ae320a68ba8bb9d201c5c7f08515c9725f6680b`。R4c（#209）已由 PR #253 合入，
-UI 与 Remote Bridge 统一读取只读 `SessionSnapshot`。本功能分支基于该 `dev` 重放 BMW 兼容路径，
-不改变 `SessionStateHolder` 权威或快照行为；脏会话标记、一次性恢复与有界优雅断开属于生命周期安全网，
+2026-12-10 人工判定通过；R4b-1 已由 PR #243 合入（`76b74ff6`）。R4b-2（#207）于 2026-12-12 随 PR #249 合入
+`dev`（`8ae320a6`）；R4c（#209）随后随 PR #253 合入（`6b37e899`），UI 与 Remote Bridge 已迁移到只读
+`SessionSnapshot`。当前基线已包含该迁移。BMW iDrive 8 兼容路径已由 PR #256 重放到 `dev`（`83f0f8f5`），
+仍位于默认关闭的手动预设与逐次确认之后；脏会话标记、一次性恢复与有界优雅断开属于生命周期安全网，
 不推进 R 轨状态迁移阶段。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
@@ -21,9 +21,9 @@ UI 与 Remote Bridge 统一读取只读 `SessionSnapshot`。本功能分支基�
 
 | 项 | 当前值 |
 | --- | --- |
-| R 轨道 | Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。Phase 4b 首阶段为本地 shadow 候选 |
-| Phase 4b/4c | R4b-1 shadow、R4b-2（#207）与 R4c（#209）均已合入（PR #243 / #249 / #253）；`SessionStateHolder` 与 `SessionSnapshot` 是当前权威 |
-| 生命周期安全网 | `ActiveSessionMarkerStore`、`DirtySessionRecovery` 与 `GracefulTeardownCoordinator` 在 #241 候选中实现；不读写 `SessionStateHolder` 或改变快照契约 |
+| R 轨道 | Phase 0–3c、4a-1a、4a-1b、4a-2a/2b 与 R4b-1/2 已合入 `dev`（PR #162 / #167 / #194 / #243 / #249） |
+| Phase 4b/4c | R4b-1 shadow、R4b-2（#207）与 R4c（#209）UI/Remote Bridge `SessionSnapshot` 迁移均已合入 PR #243 / #249 / #253；`SessionStateHolder` 与 `SessionSnapshot` 是当前权威 |
+| 生命周期安全网 | `ActiveSessionMarkerStore`、`DirtySessionRecovery` 与 `GracefulTeardownCoordinator` 已在 PR #256 合入；不读写 `SessionStateHolder` 或改变快照契约 |
 | C 轨道 | C0 zero-retry 审计与 C1-1 SYN 真值表为 P0；C2–C4 待拆 |
 | 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
 
@@ -510,7 +510,7 @@ C 轨道不重写整个协议栈，而是在既有 `ReceiverProfile.Signals`、`
 4. **门面 API 不变**：MainActivity、CarPlayService、UpdateActivity、`remote` flavor 的 `BridgeCommands` 调用的公开成员保持签名，
    内部改为转发；`sessionStarting`、`videoSender` 这类直接暴露的可变字段在 Phase 4c 统一换成 `SessionSnapshot` 后再删。
 5. **门面方法保持同步语义**：`startConnection()`、`disconnect()`、`cancelConnecting()` 返回前状态已经翻转，界面随后读到的是新状态。
-6. 不在视频、音频、UI 线程上做磁盘 I/O；`applicationId`、`run-as` 路径不动；`remote` 代码不进 `standard`。
+6. 不在视频、音频、UI 线程上做磁盘 I/O；`applicationId`、`run-as` 路径不动；remote 调试桥、服务器与命令白名单代码不进 `standard`。有线 USB 实验代码仅作为默认关闭的 root opt-in 编入 `standard`，显式启用前入口保持隐藏，且不改变无线/CarWith 的启动路径或 Shizuku 授权。
 
 ## 5. 分阶段实施
 
@@ -723,7 +723,7 @@ S1 在现产品源上先验证内容接入与通用发送链解耦，不改发�
   `SessionShadow` 只保存单调 round token 与当前轮最近一次不可变对照，不保存会话状态/身份/phase，也不执行
   `SessionAction`。
 - 观察接线涉及交接、取消、停止与重连决策；候选没有移动这些副作用。共享 `disconnect()` 仍走原来的清理顺序与
-  `DisconnectTail` USB cleanup，Remote USB 行为由原测试与 remote USB 门禁覆盖。
+  `DisconnectTail` USB cleanup；有线 USB 协议测试在 standard 与 remote 变体共用，bridge 测试保持 remote 专属。
 - 首帧观察从屏幕计划创建时冻结 scope/client/generation 并与当前身份对照；若旧身份的 `onFirstVideoFrame` 到达，shadow
   预测忽略，现有回调路径仍报告 `MARK_MEDIA_READY` 并执行原副作用，所以会保留 mismatch。候选不新增回调过滤；需由独立复审确认此时序是否可达或应另行立项。
 - 观察结果经现有日志面输出 `SHADOW: round=N coverage=... event=... branch=... predictedPhase/Actions=... observedPhase/Actions=...`。
@@ -1014,6 +1014,12 @@ CarWith：<版本>    小米 CarLife：<版本>
 `AUDIO_PROFILE_PROBE_MS` 20 秒（2026-10-19，拆链发生在起流后 6.5 秒）、`WIFI_BIND_WAIT_S` 15 秒。
 
 ## 修订记录
+
+**2026-12-12 R4c 基线与有线实验源码边界修订**：
+
+- R4c（#209）UI/Remote Bridge `SessionSnapshot` 迁移已随 PR #253 合入 `dev`；本文件基线更新到 `6b37e899`。
+- 将 root-only 有线 CarPlay 实验的 UI、USB gadget、usbmux/lockdown 和台架脚本移入共享 `main` 源码；standard 可编译该实验，但入口默认隐藏，必须显式启用设置后才显示。Activity 与连接器在关闭状态下拒绝启动。
+- remote bridge、服务器与命令白名单仍只位于 `remote`；标准 APK 不含 bridge 类、权限或组件。该变化没有新增车辆兼容证据或支持声明。
 
 **2026-12-08 第四次修订**（Wave 2-C / Issue #205 rebase）：
 

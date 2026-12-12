@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- remote 变体叠加：远程调试桥专属权限与组件。只在 remote 变体合并，日常/发布包无此文件。 -->
+<!-- remote 变体叠加：远程调试桥专属权限与组件。只在 remote 变体合并，standard 不包含这些桥代码。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
@@ -15,12 +15,6 @@
         android:name=".bridge.BridgeApp"
         android:usesCleartextTraffic="true"
         tools:replace="android:name,android:usesCleartextTraffic">
-        <!-- Root-only experimental wired CarPlay bench. -->
-        <activity
-            android:name=".ui.UsbWiredConnectActivity"
-            android:exported="false"
-            android:theme="@style/Theme.CarPlaySender" />
-
         <activity
             android:name=".bridge.UsbMediaBenchActivity"
             android:exported="true"

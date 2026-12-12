@@ -19,11 +19,11 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 | --- | --- | --- |
 | Phase 0–3c | 组件拆分、架构护栏、可取消等待、统一轮次归属 | 已完成并合入 |
 | Phase 4a-1a | 两个具名非终态蓝牙 detach 请求 | PR #162 已合入 `dev`（`e4e3e11`），[DiPlay 0.2.22 T1 台架验收通过](https://github.com/wangxso/mcarplay/pull/162#issuecomment-7352119099) |
-| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | PR #167 已实现，待 T1 台架验收和合入 `dev` |
-| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | PR #167 已实现，待 T1 台架验收和合入 `dev` |
-| Phase 4a-2b | 媒体启动、事件接线与屏幕计划工厂 | 未开始 |
-| Phase 4b | shadow `SessionPhase` 与事件矩阵，确认后切换权威 | 未开始 |
-| Phase 4c | `SessionSnapshot` 与 UI 只读状态 | 未开始 |
+| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | 已合入 `dev` |
+| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | 已合入 `dev` |
+| Phase 4a-2b | 媒体启动、事件接线与屏幕计划工厂 | 已合入 `dev` |
+| Phase 4b | shadow `SessionPhase` 与事件矩阵，确认后切换权威 | R4b-1/#243 与 R4b-2/#249 已合入 `dev` |
+| Phase 4c | `SessionSnapshot` 与 UI 只读状态 | R4c/#209 随 PR #253 合入 `dev@6b37e899` |
 | Phase 5/6 | `AirPlayClient`、`MainActivity` 后续治理 | 可选/低优先级 |
 
 | C 阶段 | 核心交付 | 状态/门槛 |
@@ -40,7 +40,7 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 | --- | --- | --- |
 | 蓝牙 iAP2 | 已实现 | 身份、窗口、链路协商、MFi、EA 和媒体键路径存在；仅在已记录接收端上验证 |
 | 无线 Wi-Fi 交接 | 已实现 | 台架和奇瑞手动路径已到达音画触控；自动热点/冷启动未广泛验收 |
-| USB 有线实验入口 | 仅 `remoteDebug`，默认关闭 | MacPlay/DiPlay USB 台架记录见 `docs/WIRED-CARPLAY.md`；真实车机 USB 角色切换仍未验证 |
+| USB 有线实验入口 | `standard` 默认关闭、显式 opt-in；root 台架实验 | UI/USB gadget 代码编入共享 `main`，入口仅在启用设置后出现；关闭设置会停止正在运行的 wired session；remote bridge 仍只在 `remote`。MacPlay/DiPlay 台架记录见 `docs/WIRED-CARPLAY.md`；没有真实车机 USB 角色切换证据，不构成车辆支持声明 |
 | mDNS 与端点发现 | 已实现 | 与蓝牙身份、晚到 `0x4301` 和 ctrl 邀请共同工作；未知接收端仍有差异 |
 | MFi 认证流程 | 已实现，发送端侧 | 挑战长度、auth-setup 和隧道认证；mcarplay 不是 MFi 认证产品 |
 | AirPlay 配对与加密 | 已实现 | pair-setup、pair-verify、流加密与信任恢复均有协议测试与设备证据 |
@@ -83,6 +83,11 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 ## 实施记录（倒序）
 
+- **12 月 12 日 standard 默认关闭的 root 有线 CarPlay 实验入口（本地验证，不新增车辆证据）：** 将既有 wired UI、FunctionFS gadget、usbmux/lockdown、host-side iAP2 与 NCM root 脚本从 `remote` 移入共享 `main`，使 standard 可包含该功能；设置开关沿用默认 `false`，关闭时主页不显示入口，Activity 与连接器再次校验开关后才可请求 root，开始操作仍需用户确认，关闭设置会停止正在运行的 wired session。remote 调试桥、服务器、命令白名单和 bridge 组件继续仅属于 `remote`；未改无线/CarWith 正常启动、CarPlayService、Shizuku grants 或 standard 包名。该功能仍标记为 root 台架实验；本次没有实车 USB 角色切换或车辆兼容性证据。验证通过：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:lintStandardRelease :app:assembleStandardRelease`（standard JVM 2,838/2,838）及 `./gradlew :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`（115/115：26 bridge + 89 USB）；两 flavor APK dex/manifest 检查确认 standard 无 bridge 类与 remote-only 权限。
+
+- **12 月 12 日 W3-B #209 R4c UI 快照迁移合入：** UI、服务和 Remote Bridge 统一读取只读 `SessionSnapshot`；PR #253 已合入 `dev`，当前架构基线为 `6b37e899`。
+
+- **12 月 12 日 wired experiment review follow-up：** 修正 Python 台架工具与等待测试对共享 `main` 脚本路径的引用，`--peer` 只保留 USB peer route 语义并与 root 脚本参数对齐；root 资源启动前关闭设置会取消启动而跳过无效回滚，回滚失败时保留重试状态。Python 工具测试 104/104 通过。
 - **12 月 12 日 BMW iDrive 8 PR #241 rebase（基于 `origin/dev@6b37e899`，离线门禁通过）：** 将原提交 `7a791929` 移植到含 #249/#253 的当前基线。冲突处理中，`SessionController` 生命周期接线沿用 #249 的 `SessionStateHolder` 权威与 #253 的只读 `SessionSnapshot`；保留 #222 `ProjectionSource`、#229 目标绑定 Wi-Fi 凭据、#243 shadow 状态与 #244 UDP 2 秒预算。BMW SDP 槽位调整仍只由用户手动选择 iDrive 8 并在连接时确认触发；MGU-44 的画面接管由画像门控，其他 BMW 代际、未知接收端及 CHERY 负例保持正常路径。补齐脏会话恢复取消/接口 scope、保存热点凭据恢复与新邀请核验、同 SSID 已保存网络绑定、Suggestion 信任模式切换、750 ms 有界断开和逐帧有效性检查。未进行新实车验收，不扩大支持声明。
   独立 Claude 复审报告为 `CHANGES_REQUESTED`（1 个 P0、5 个 P1）：修复 `EventCommandRouter` 与测试的 `EventReply?` 返回类型；接入启动新连接时取消恢复、视频就绪时主屏一次性声明、已连接受信同名网络回退、按 untrusted 模式替换建议，以及选定已配对目标的保存凭据恢复并要求本轮新鲜邀请。另补 2 分钟 BSSID 缓存过期、断开 750 ms 总预算、非取消确认对话框、避免同目标重复停止系统服务、记录 Wireless iAP SDP 诊断、链路本地 IPv6 scope 限定及持久凭据保留说明。
   完整门禁命令 `./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'` 通过；standard JVM 2,840 项、过滤 remote bridge/USB 115 项，均 0 失败 / 0 错误 / 0 跳过，Spotless、lint 与 standard debug APK 构建通过。另运行 BMW/Wi-Fi/teardown、screen ownership 与 event reply 聚焦测试并通过。
