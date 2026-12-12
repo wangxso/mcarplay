@@ -268,6 +268,10 @@ The dashboard optionally requests the Phone permission (`READ_PHONE_STATE`) to s
 label for each active SIM. The permission is not needed for CarWith; if denied, per-SIM indicators are hidden.
 mcarplay does not record SIM identifiers or phone numbers.
 
+The optional weather card uses an approximate location (rounded to roughly 1 km) to request current conditions
+from Open-Meteo. It sends no account, device identifier or precise coordinates; switch the center card to clock,
+driving or spectrum to stop the requests.
+
 Choose **Enable audio** at connection time and grant recording and screen capture permission. Android's playback capture rules and each app's capture policy determine which audio reaches the car. Both display sources default to an app-only car hotspot connection, preserving the phone's internet route. **Prefer car network** overrides that default for the next connection. Disconnect before selecting a different display source.
 
 ## Interface
