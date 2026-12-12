@@ -99,7 +99,7 @@ class AttemptScopeWiringTest {
             MigrationSite("!wasCancelled()", "if (pending != null && scope.isActive) {"),
             MigrationSite("ownsConnection()", "targetCurrent = { scope.isCurrent },"),
             MigrationSite("!wasCancelled()", "scopeActive = { scope.isActive },"),
-            MigrationSite("wasCancelled()", "cachedRetryCancelled = { !scope.isActive },"),
+            MigrationSite("wasCancelled()", "retryCancelled = { !scope.isActive || appContext?.let(AutoConnectPrefs::enabled) != true },"),
         )
 
     /** 在已去注释/字符串的源码中取块体或表达式体函数。 */
@@ -302,7 +302,7 @@ class AttemptScopeWiringTest {
             functionBody(controllerCode, "private fun dispatchJoinHandoff("),
             "targetCurrent = { scope.isCurrent }",
             "scopeActive = { scope.isActive }",
-            "cachedRetryCancelled = { !scope.isActive }",
+            "retryCancelled = { !scope.isActive || appContext?.let(AutoConnectPrefs::enabled) != true }",
         )
     }
 

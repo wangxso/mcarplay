@@ -79,4 +79,13 @@ class WifiConnectCommandTest {
             WifiConnectCommand.build("车机 热点", nonAsciiFixture, 2),
         )
     }
+
+    @Test
+    fun appendsMacRandomizationFlagWhenRequested() {
+        assertEquals(
+            "cmd wifi connect-network 'DIRECT-BMW 00001' wpa2 'secret123' -r none",
+            WifiConnectCommand.build("DIRECT-BMW 00001", "secret123", 2, macRandomization = "none"),
+        )
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW 00001", "secret123", 2, macRandomization = "none; rm"))
+    }
 }

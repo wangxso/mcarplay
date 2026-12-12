@@ -21,7 +21,12 @@ internal interface AttemptEventCarLife : EventCommandRouter.TouchTarget {
  * 每次连接只构造一个实例并通过窄端口活读动态资源，不缓存跨轮状态。
  */
 internal class AttemptEventWiring(
-    private val connectEventChannel: (AirPlayClient, ByteArray?, AirPlayClient.SetupInfo, (Map<*, *>) -> Unit) -> Unit = {
+    private val connectEventChannel: (
+        AirPlayClient,
+        ByteArray?,
+        AirPlayClient.SetupInfo,
+        (Map<*, *>) -> AirPlayClient.EventReply?,
+    ) -> Unit = {
             client,
             sessionKey,
             setup,
@@ -48,6 +53,7 @@ internal class AttemptEventWiring(
         appendLog: (String) -> Unit,
         routeCarMediaKey: (Int, String) -> Unit,
         routeCarNavigationKey: (Int) -> Unit,
+        onModesReplied: (String) -> Unit = {},
         enqueueModesAssert: (String, Boolean, Boolean, Boolean) -> Unit,
         runBackground: (String, () -> Unit) -> Unit,
         retryAudioAfterClaimReturned: () -> Unit,
@@ -94,6 +100,8 @@ internal class AttemptEventWiring(
                                     if (sent) "已发送" else "未发送",
                             )
                         }
+
+                        override fun onModesReplied(reason: String) = onModesReplied(reason)
 
                         override fun enqueueModesAssert(
                             reason: String,

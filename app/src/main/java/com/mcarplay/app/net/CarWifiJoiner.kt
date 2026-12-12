@@ -114,7 +114,7 @@ internal class CarWifiHandoffRequest<N : Any>(
     val pendingEndpoint: CarWifiPendingEndpointPort?,
     val targetCurrent: () -> Boolean,
     val scopeActive: () -> Boolean,
-    val cachedRetryCancelled: () -> Boolean,
+    val retryCancelled: () -> Boolean,
     val handoffCancelled: () -> Boolean,
     val freshInvite: () -> Boolean,
     val continueWithNetwork: (Boolean) -> Unit,
@@ -535,6 +535,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         targetBinding: String? = null,
         forceRejoin: Boolean = false,
         endpointFingerprint: String? = null,
+        allowSpecifier: Boolean = true,
         onResult: (Boolean) -> Unit = {},
     ) {
         fun run(): Boolean {
@@ -591,7 +592,24 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     return false
                 }
             }
-            // 2) 回退：应用专属网络（不主动保存为系统网络）
+            // 2) 非 Shizuku 持久 MAC 路径：通过系统网络建议（WifiNetworkSuggestion）以按 SSID 固定 MAC 加入热点；
+            //    建议被接受后保持同一入网身份；关联失败结束本轮，不切换到临时随机 MAC。
+            val suggested =
+                synchronized(wifiBindLock) {
+                    if (cancelled()) return false
+                    joinCarWifiBySuggestionLocked(
+                        wifi,
+                        localOnly = !allowExistingSystemWifi(internetNetwork),
+                        shellReady = shellReady,
+                        targetBinding = targetBinding,
+                        forceRejoin = forceRejoin,
+                        endpointFingerprint = endpointFingerprint,
+                        isCancelled = cancelled,
+                    )
+                }
+            if (suggested != null) return suggested is CarWifiLink.JoinResult.Joined
+            if (!allowSpecifier || cancelled()) return false
+            // 3) 回退：应用专属网络（不主动保存为系统网络）
             if (shellReady && shellWifiDisabled() && !waitForWifiEnabled(isCancelled = cancelled)) return false
             if (cancelled()) return false
             if (internetNetwork == CarWifiInternetPreference.PHONE && shellReady) {
@@ -635,7 +653,18 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             }
             return !cancelled() &&
                 joinedThisRound &&
-                !boundIdentityConflict(wifi, targetBinding, endpointFingerprint = endpointFingerprint, includePendingForce = false)
+                !boundIdentityConflict(
+                    wifi,
+                    targetBinding,
+                    endpointFingerprint = endpointFingerprint,
+                    includePendingForce = false,
+                ) &&
+                boundNetworkFor(
+                    wifi,
+                    requireReceiverBand = !allowExistingSystemWifi(internetNetwork),
+                    targetBinding = targetBinding,
+                    endpointFingerprint = endpointFingerprint,
+                ) != null
         }
 
         background("wifi-auto-join") {
@@ -681,6 +710,21 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ): CarWifiLink.JoinResult<N> {
         val internetNetwork = preferredInternetNetwork()
         if (!useSystemWifi(internetNetwork, shellReady)) {
+            val suggested =
+                synchronized(wifiBindLock) {
+                    if (isCancelled()) return CarWifiLink.JoinResult.Unavailable
+                    joinCarWifiBySuggestionLocked(
+                        wifi,
+                        localOnly = !allowExistingSystemWifi(internetNetwork),
+                        shellReady = shellReady,
+                        targetBinding = targetBinding,
+                        forceRejoin = forceRejoin,
+                        endpointFingerprint = endpointFingerprint,
+                        sleepFn = sleepFn,
+                        isCancelled = isCancelled,
+                    )
+                }
+            if (suggested != null) return suggested
             return joinCarWifiSpecifier(
                 wifi,
                 allowExistingSystemWifi = allowExistingSystemWifi(internetNetwork),
@@ -719,6 +763,20 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     }
 
     private fun preferredInternetNetwork(): CarWifiInternetPreference = readPreference()
+
+    private fun boundNetworkFor(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        requireReceiverBand: Boolean,
+        targetBinding: String? = null,
+        endpointFingerprint: String? = null,
+    ): N? {
+        if (boundCarSsid != wifi.ssid) return null
+        val connector = wifiConnector ?: return null
+        if (boundIdentityConflict(wifi, targetBinding, endpointFingerprint = endpointFingerprint, includePendingForce = false)) {
+            return null
+        }
+        return connector.currentNetwork?.takeIf { !requireReceiverBand || connector.matchesReceiverBand(it, wifi.channel) }
+    }
 
     /**
      * 静默加入车机热点（**两步式，全程 0 弹窗**）。
@@ -791,13 +849,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             val beforeVerified = if (requireRejoinProof) verifiedNetworkFor(wifi.ssid) else null
             val ownedBefore = prepareOwnedNetworkForJoin(wifi, targetBinding, isCancelled, endpointFingerprint)
             if (identityRotationEnabled() && isCancelled()) return CarWifiLink.JoinResult.Unavailable
-            val command = WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType)
-            if (command == null) {
-                appendLog("WIFI: 安全网络凭据不完整——不生成 connect-network 命令（不合成开放热点）")
-                return CarWifiLink.JoinResult.Unavailable
-            }
             // 命令把连接投给 WifiService 就返回，exit=0 不代表已连上 —— 必须轮询 SSID
-            val result = shell.exec(command, 20_000L)
+            val persistentMacCommand =
+                WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType, macRandomization = "none")
+                    ?: return CarWifiLink.JoinResult.Unavailable
+            val result = shell.exec(persistentMacCommand, 20_000L)
             if (!result.ok) {
                 appendLog(
                     "WIFI: connect-network 失败（exit=${result.exitCode} " +
@@ -939,6 +995,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         endpointFingerprint: String? = null,
     ): CarWifiLink.JoinResult<N> {
         val connector = wifiConnector ?: return CarWifiLink.JoinResult.Unavailable
+        val requireReceiverBand = !allowExistingSystemWifi && WifiIdentity.bandForChannel(wifi.channel) != null
         if (allowExistingSystemWifi && !forceRejoin && liveWifiMatches(wifi.ssid) == true) {
             if (boundIdentityConflict(wifi, targetBinding, isCancelled, endpointFingerprint)) {
                 appendLog("WIFI: [身份] 当前同名网络的 binding/安全类型/频道与目标不符——不直接绑定现有连接")
@@ -967,12 +1024,13 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         val result =
             try {
                 synchronized(wifiBindLock) {
-                    val existing = connector.currentNetwork
-                    if (!forceRejoin &&
-                        boundCarSsid == wifi.ssid &&
-                        existing != null &&
-                        !boundIdentityConflict(wifi, targetBinding, isCancelled, endpointFingerprint)
-                    ) {
+                    val existing =
+                        if (forceRejoin) {
+                            null
+                        } else {
+                            boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint)
+                        }
+                    if (existing != null) {
                         appendLog("WIFI: 应用专属网络已在位——跳过重复加入")
                         CarWifiLink.JoinResult.Joined(existing)
                     } else {
@@ -980,7 +1038,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             ssid = wifi.ssid,
                             passphrase = wifi.passphrase,
                             securityType = wifi.securityType,
+                            channel = wifi.channel,
                             timeoutMillis = SPECIFIER_JOIN_TIMEOUT_MS,
+                            requireReceiverBand = requireReceiverBand,
                             isCancelled = isCancelled,
                             quickFallback =
                                 if (allowSystemFallback) {
@@ -1132,7 +1192,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 ?.distinct()
                 ?: savedNetworkIds(wifi.ssid)
         val preExisting = savedIds == null || savedIds.isNotEmpty()
-        val command = WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType) ?: return null
+        val command =
+            WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType, macRandomization = "none") ?: return null
         val r = shell.exec(command, 10_000L)
         if (!r.ok) {
             appendLog("WIFI: connect-network 失败（${r.output.take(80)}）")
@@ -1174,6 +1235,140 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         }
         appendLog("WIFI: connect-network 后 9s 未切到车机热点——按失败返回（系统网络已登记，会话末清除）")
         return null
+    }
+
+    /**
+     * 非 Shizuku 持久 MAC 入网：提交 `WifiNetworkSuggestion`（Android 默认按 SSID 固定持久 MAC，
+     * 避免 `WifiNetworkSpecifier` 每次生成全新随机 MAC 导致车机重连不认设备），短等系统关联后核验绑定。
+     * null 表示未提交建议，允许调用方选用其他入网方式；已提交后的失败终止本轮入网。
+     */
+    private fun joinCarWifiBySuggestionLocked(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        localOnly: Boolean,
+        shellReady: Boolean,
+        targetBinding: String? = null,
+        forceRejoin: Boolean = false,
+        endpointFingerprint: String? = null,
+        sleepFn: (Long) -> Unit = sleep,
+        isCancelled: () -> Boolean,
+    ): CarWifiLink.JoinResult<N>? {
+        val connector = wifiConnector ?: return null
+        val requireReceiverBand = localOnly && WifiIdentity.bandForChannel(wifi.channel) != null
+        val existing =
+            if (forceRejoin) {
+                null
+            } else {
+                boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint)
+            }
+        val beforeBound = if (forceRejoin) connector.currentNetwork else null
+        val beforeVerified = if (forceRejoin) verifiedNetworkFor(wifi.ssid) else null
+        val suggestionAccepted = connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)
+        if (existing != null) {
+            return CarWifiLink.JoinResult.Joined(existing)
+        }
+        if (!suggestionAccepted) {
+            return null
+        }
+        if (localOnly && !forceRejoin) {
+            val trustedSaved =
+                connector
+                    .trustedWifiNetwork(wifi.ssid)
+                    ?.takeIf { connector.matchesReceiverBand(it, wifi.channel) }
+            if (trustedSaved != null) {
+                if (!bindVerifiedAndRegister(wifi.ssid, trustedSaved, isCancelled, null)) {
+                    appendLog("WIFI: 已连接同名的用户保存网络，但未能绑定核验过的 Network——本轮入网失败")
+                    return CarWifiLink.JoinResult.Unavailable
+                }
+                val bound = connector.currentNetwork ?: trustedSaved
+                boundCarSsid = wifi.ssid
+                rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
+                reannounce(wifi.ssid, true, bound)
+                appendLog("WIFI: 已绑定当前连接的同名用户保存网络（不修改或删除系统保存项）")
+                return CarWifiLink.JoinResult.Joined(bound)
+            }
+        }
+        triggerFullChannelScanForSuggestion(shellReady, connector)
+        if (isCancelled()) {
+            connector.release()
+            return CarWifiLink.JoinResult.Unavailable
+        }
+        var lastScanAt = uptimeMillis()
+        val deadline = lastScanAt + SUGGESTION_JOIN_WAIT_MS
+        while (!isCancelled() && uptimeMillis() < deadline) {
+            val verified =
+                if (requireReceiverBand) {
+                    connector.verifiedWifiNetwork(wifi.ssid)?.takeIf { connector.matchesReceiverBand(it, wifi.channel) }
+                } else {
+                    verifiedNetworkFor(wifi.ssid)
+                }
+            if (verified != null) {
+                if (forceRejoin) {
+                    val liveProof = liveIdentityMatches(wifi, isCancelled)
+                    val changed = networkHandleChanged(beforeBound, beforeVerified, verified)
+                    if (liveProof != true || !changed) {
+                        appendLog(
+                            "WIFI: [身份] 持久 MAC 建议未能证明本轮切到目标网络" +
+                                "（liveIdentityKnown=${liveProof == true} networkChanged=$changed）——不绑定旧句柄",
+                        )
+                        connector.release()
+                        return CarWifiLink.JoinResult.Unavailable
+                    }
+                }
+                if (bindVerifiedAndRegister(wifi.ssid, verified, isCancelled, null)) {
+                    appendLog("WIFI: 已通过持久 MAC 网络建议加入 \"${wifi.ssid}\"（无需 Shizuku，重连保持固定 MAC）")
+                    val bound = connector.currentNetwork ?: verified
+                    boundCarSsid = wifi.ssid
+                    rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
+                    reannounce(wifi.ssid, true, bound)
+                    return CarWifiLink.JoinResult.Joined(bound)
+                }
+                return CarWifiLink.JoinResult.Unavailable
+            }
+            val now = uptimeMillis()
+            if (now - lastScanAt >= SUGGESTION_RESCAN_INTERVAL_MS) {
+                lastScanAt = now
+                triggerFullChannelScanForSuggestion(shellReady, connector)
+            }
+            sleepFn(500L)
+        }
+        if (isCancelled()) {
+            return CarWifiLink.JoinResult.Unavailable
+        }
+        connector.release()
+        appendLog("WIFI: 持久 MAC 网络建议 ${SUGGESTION_JOIN_WAIT_MS / 1000}s 内未关联，本轮入网失败")
+        return CarWifiLink.JoinResult.Unavailable
+    }
+
+    /**
+     * 蓝牙刚连上目标车机时，若有本地持久化的热点凭据，提前提交持久 MAC 建议并触发全信道扫描，
+     * 绕过部分 ROM（如 HyperOS）的 partial scan 跳过 5G 高信道，缩短 0x5703 到手后的入网等待。
+     */
+    fun prewarmPersistentSuggestion(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        localOnly: Boolean = true,
+    ) {
+        if (connectCancelled) return
+        val connector = wifiConnector ?: return
+        val targetBinding = wifi.observation?.binding
+        if (boundNetworkFor(wifi, requireReceiverBand = localOnly, targetBinding = targetBinding) != null) return
+        val shellReady = shellWifiReady()
+        if (connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)) {
+            appendLog("WIFI: 蓝牙预热持久 MAC 建议并触发全信道扫描 \"${wifi.ssid}\" ch=${wifi.channel}")
+            triggerFullChannelScanForSuggestion(shellReady, connector)
+        } else if (localOnly && WifiIdentity.bandForChannel(wifi.channel) != null) {
+            triggerFullChannelScanForSuggestion(shellReady, connector)
+        }
+    }
+
+    private fun triggerFullChannelScanForSuggestion(
+        shellReady: Boolean,
+        connector: CarWifiLink<N>,
+    ) {
+        if (shellReady) {
+            runCatching { shell.exec("cmd wifi start-scan", 5_000L) }
+        } else {
+            connector.triggerWifiScan()
+        }
     }
 
     /** 绑定当前已连接的 WiFi 并短等绑定完成（兜底路径共用）。返回绑定的网络或 null。 */
@@ -1629,7 +1824,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             }
         if (identityRotationEnabled() && isCancelled()) return
         val command =
-            WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType)
+            WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType, macRandomization = "none")
                 ?: run {
                     appendLog("WIFI: 安全网络凭据不完整——不生成 connect-network 命令（不合成开放热点）")
                     manualJoinCarWifi(wifi, isCancelled, sleepFn, awaitLatchFn)
@@ -1809,7 +2004,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             startFallback()
                         } else {
                             early.thenAccept { success ->
-                                if (success || request.handoffCancelled() || isDetached()) {
+                                if (success || request.handoffCancelled() || isDetached() || request.retryCancelled()) {
                                     joined(success)
                                 } else {
                                     startFallback()
@@ -1833,7 +2028,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             continueWithNetwork(true)
                             return@joinAccessoryWifi
                         }
-                        if (request.cachedRetryCancelled()) {
+                        if (request.retryCancelled()) {
                             continueWithNetwork(false)
                             return@joinAccessoryWifi
                         }
@@ -1993,14 +2188,15 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         endpointFingerprint: String? = null,
         onResult: (Boolean) -> Unit,
     ) {
+        val targetBinding = wifi.observation?.binding
+        val requireReceiverBand =
+            !allowExistingSystemWifi(preferredInternetNetwork()) && WifiIdentity.bandForChannel(wifi.channel) != null
         val finish: (Boolean) -> Unit = { success ->
-            if (success) rememberBoundIdentity(wifi, endpointFingerprint = endpointFingerprint)
+            if (success) rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
             onResult(success)
         }
         if (!forceRejoin &&
-            boundCarSsid == wifi.ssid &&
-            wifiConnector?.currentNetwork != null &&
-            !boundIdentityConflict(wifi, endpointFingerprint = endpointFingerprint)
+            boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint) != null
         ) {
             appendLog(">>> 已绑定车机热点，跳过重复绑定")
             finish(true)
@@ -2053,9 +2249,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             settled = true
                             val bound =
                                 !forceRejoin &&
-                                    !boundIdentityConflict(wifi, endpointFingerprint = endpointFingerprint) &&
-                                    boundCarSsid == wifi.ssid &&
-                                    wifiConnector?.currentNetwork != null
+                                    boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint) != null
                             finish(bound)
                             return@background
                         }
@@ -2437,6 +2631,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
 
         /** `cmd wifi set-wifi-enabled enabled` 之后等 WLAN 真正开启的时间窗。 */
         internal const val WIFI_ENABLE_WAIT_MS = 10_000L
+
+        /** `WifiNetworkSuggestion` 持久 MAC 建议提交后，等系统自动关联的短窗。 */
+        internal const val SUGGESTION_JOIN_WAIT_MS = 12_000L
+        internal const val SUGGESTION_RESCAN_INTERVAL_MS = 3_000L
 
         /** 等用户确认「连接车机热点」系统弹窗的上限（应用专属网络）。 */
         internal const val SPECIFIER_JOIN_TIMEOUT_MS = 40_000L

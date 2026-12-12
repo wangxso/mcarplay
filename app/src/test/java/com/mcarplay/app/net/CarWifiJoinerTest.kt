@@ -24,6 +24,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 
 /**
@@ -96,9 +97,11 @@ class CarWifiJoinerTest {
 
         data class JoinCarPlayNetwork(
             val ssid: String,
+            val channel: Int,
             val timeoutMillis: Long,
             val hasQuickFallback: Boolean,
             val hasDeepFallback: Boolean,
+            val requireReceiverBand: Boolean,
         ) : Trace
 
         data class BindVerifiedNetwork(
@@ -163,6 +166,7 @@ class CarWifiJoinerTest {
         var uniqueWifiNetwork: WifiId? = null
         var systemStateBySsid: MutableMap<String, CarWifiLink.SystemWifiState> = mutableMapOf()
         var verifiedBySsid: MutableMap<String, WifiId?> = mutableMapOf()
+        var trustedBySsid: MutableMap<String, WifiId?> = mutableMapOf()
         var bindVerifiedResult: Boolean = true
         var onBindCurrentWifi: ((String?, String?, (Boolean) -> Unit) -> Unit)? = null
         var liveIdentity: LiveWifiIdentity? = null
@@ -184,7 +188,21 @@ class CarWifiJoinerTest {
                 ) -> CarWifiLink.JoinResult<WifiId>
             )? = null
         var nextJoinResult: CarWifiLink.JoinResult<WifiId> = CarWifiLink.JoinResult.Unavailable
+        var suggestResult: Boolean = false
+        var onSuggestCarPlayNetwork: ((String, String, Int, Int) -> Boolean)? = null
+        val suggestedSsids = ArrayList<String>()
+        val suggestedLocalOnly = ArrayList<Boolean>()
         var releaseCount: Int = 0
+        val frequencies = mutableMapOf<WifiId, Int>()
+
+        override fun matchesReceiverBand(
+            network: WifiId,
+            channel: Int,
+        ): Boolean {
+            val band = WifiIdentity.bandForChannel(channel) ?: return true
+            val frequency = frequencies[network] ?: return true
+            return WifiIdentity.frequencyMatchesBand(frequency, band)
+        }
 
         override fun currentWifiNetwork(): WifiId? = currentNetwork ?: activeWifiNetwork
 
@@ -199,11 +217,27 @@ class CarWifiJoinerTest {
 
         override fun verifiedWifiNetwork(ssid: String): WifiId? = verifiedBySsid[ssid]
 
+        override fun trustedWifiNetwork(ssid: String): WifiId? = trustedBySsid[ssid]
+
+        override fun suggestCarPlayNetwork(
+            ssid: String,
+            passphrase: String,
+            securityType: Int,
+            channel: Int,
+            localOnly: Boolean,
+        ): Boolean {
+            suggestedSsids += ssid
+            suggestedLocalOnly += localOnly
+            return onSuggestCarPlayNetwork?.invoke(ssid, passphrase, securityType, channel) ?: suggestResult
+        }
+
         override fun joinCarPlayNetwork(
             ssid: String,
             passphrase: String,
             securityType: Int,
+            channel: Int,
             timeoutMillis: Long,
+            requireReceiverBand: Boolean,
             isCancelled: () -> Boolean,
             quickFallback: (() -> WifiId?)?,
             deepFallback: (() -> WifiId?)?,
@@ -213,9 +247,11 @@ class CarWifiJoinerTest {
             trace +=
                 Trace.JoinCarPlayNetwork(
                     ssid = ssid,
+                    channel = channel,
                     timeoutMillis = timeoutMillis,
                     hasQuickFallback = quickFallback != null,
                     hasDeepFallback = deepFallback != null,
+                    requireReceiverBand = requireReceiverBand,
                 )
             val custom = onJoinCarPlayNetwork
             val result =
@@ -263,6 +299,13 @@ class CarWifiJoinerTest {
                 currentNetwork = network
             }
             return bindVerifiedResult
+        }
+
+        var onWifiScan: () -> Unit = {}
+
+        override fun triggerWifiScan(): Boolean {
+            onWifiScan()
+            return true
         }
 
         override fun release() {
@@ -574,7 +617,7 @@ class CarWifiJoinerTest {
         val clears = ArrayList<Unit>()
         var targetCurrent: Boolean = true
         var scopeActive: Boolean = true
-        var cachedRetryCancelled: Boolean = false
+        var retryCancelled: Boolean = false
         var handoffCancelled: Boolean = false
         var freshInvite: Boolean = false
         var beginOfStep: (() -> Unit)? = null
@@ -594,6 +637,7 @@ class CarWifiJoinerTest {
             requireCurrentBinding: Boolean = false,
             pendingEndpoint: CarWifiPendingEndpointPort? = null,
             inviteNetwork: () -> WifiId? = { null },
+            earlyJoin: CompletableFuture<Boolean>? = null,
         ): CarWifiHandoffRequest<WifiId> =
             CarWifiHandoffRequest(
                 sourceLabel = "endpoint",
@@ -612,13 +656,14 @@ class CarWifiJoinerTest {
                 pendingEndpoint = pendingEndpoint,
                 targetCurrent = { targetCurrent },
                 scopeActive = { scopeActive },
-                cachedRetryCancelled = { cachedRetryCancelled },
+                retryCancelled = { retryCancelled },
                 handoffCancelled = { handoffCancelled },
                 freshInvite = { freshInvite },
                 continueWithNetwork = { results += it },
                 releaseHandoff = { releases += Unit },
                 clearCachedCredentials = { clears += Unit },
                 inviteNetwork = inviteNetwork,
+                earlyJoin = earlyJoin,
             )
 
         fun dispatch(request: CarWifiHandoffRequest<WifiId>) {
@@ -634,7 +679,7 @@ class CarWifiJoinerTest {
     @Test
     fun j02_preferenceReadDynamicallyAtEachEntryAndPolicyControlsSystemPaths() {
         val harness = Harness()
-        val wifi = wifiConfig()
+        val wifi = wifiConfig(channel = 157)
         harness.preference = CarWifiInternetPreference.PHONE
         harness.shellReady = true
         harness.shell.listNetworksOutput = "Network Id      SSID      Security type\n"
@@ -654,6 +699,7 @@ class CarWifiJoinerTest {
             harness.logs.contains("NETWORK: 手机流量优先——跳过系统级存储与 connect-network 兜底"),
         )
         val joinCall = harness.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().single()
+        assertEquals(157, joinCall.channel)
         assertEquals(40_000L, joinCall.timeoutMillis)
         assertFalse("PHONE 模式必须禁用 quickFallback", joinCall.hasQuickFallback)
         assertFalse("PHONE 模式必须禁用 deepFallback", joinCall.hasDeepFallback)
@@ -912,7 +958,7 @@ class CarWifiJoinerTest {
                 .filterIsInstance<Trace.ShellExec>()
                 .first { it.command.startsWith("cmd wifi connect-network") }
         assertEquals(
-            "cmd wifi connect-network 'CarHotspot-O'\\''Reilly' wpa2 '${syntheticWifiFixture("quoted")}'\\''suffix'",
+            "cmd wifi connect-network 'CarHotspot-O'\\''Reilly' wpa2 '${syntheticWifiFixture("quoted")}'\\''suffix' -r none",
             connectCmd.command,
         )
         assertEquals(10_000L, connectCmd.timeoutMs)
@@ -1054,7 +1100,7 @@ class CarWifiJoinerTest {
     }
 
     @Test
-    fun phoneModeDoesNotReadSavedNetworksOrBlockEitherPrivateJoinEntry() {
+    fun phoneModeDoesNotForgetConflictingSavedNetworksBeforePrivateJoinEntry() {
         val wifi = wifiConfig()
         for (system in CarWifiLink.SystemWifiState.entries) {
             for (early in listOf(true, false)) {
@@ -1073,7 +1119,9 @@ class CarWifiJoinerTest {
                 val call = h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().single()
                 assertFalse(call.hasQuickFallback || call.hasDeepFallback)
                 assertTrue(h.trace.filterIsInstance<Trace.Ask>().isEmpty())
-                assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().all { it.command == "cmd wifi status" })
+                val shellCommands = h.trace.filterIsInstance<Trace.ShellExec>().map { it.command }
+                assertTrue(shellCommands.none { it == "cmd wifi list-networks" || it.startsWith("cmd wifi forget-network") })
+                assertTrue(shellCommands.none { it.startsWith("cmd wifi connect-network") })
             }
         }
     }
@@ -3657,5 +3705,439 @@ class CarWifiJoinerTest {
         assertEquals(listOf("2-502", "2-502", "Car Hotspot"), rows.map { it.ssid })
         assertEquals(listOf(0), WifiSavedNetworks.idsOf(output, "2-502"))
         assertEquals(listOf(3), WifiSavedNetworks.idsOf(output, "Car Hotspot"))
+    }
+
+    @Test
+    fun suggestionPathJoinsWithPersistentMacWithoutSpecifier() {
+        val h = Harness()
+        h.shellReady = false
+        val target = WifiId("net-suggestion")
+        h.link.suggestResult = true
+        h.onSleep = { _, count ->
+            if (count == 2) {
+                h.verifiedNetworkBySsid["DIRECT-BMW"] = target
+            }
+        }
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertEquals(true, joined)
+        assertEquals(listOf("DIRECT-BMW"), h.link.suggestedSsids)
+        assertTrue(
+            "网络建议成功时不得触发会生成临时随机 MAC 的 specifier",
+            h.trace.none { it is Trace.JoinCarPlayNetwork },
+        )
+        assertTrue(
+            "网络建议成功后应记录持久 MAC 日志",
+            h.logs.any { it.contains("持久 MAC 网络建议加入") },
+        )
+    }
+
+    @Test
+    fun passivePreparationDoesNotRequestSpecifierWhenSuggestionIsUnavailable() {
+        val h = Harness()
+        h.shellReady = false
+        h.link.suggestResult = false
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("specifier"))
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi, allowSpecifier = false) { joined = it }
+
+        assertEquals(false, joined)
+        assertEquals(listOf("DIRECT-BMW"), h.link.suggestedSsids)
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
+    fun acceptedSuggestionTimeoutDoesNotChangeMacThroughSpecifier() {
+        val h = Harness()
+        h.shellReady = false
+        val startedAt = h.clock.read()
+        val scanTimes = mutableListOf<Long>()
+        h.link.onWifiScan = { scanTimes += h.clock.read() - startedAt }
+        val specifierNet = WifiId("net-specifier")
+        h.link.suggestResult = true
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(specifierNet)
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertEquals(false, joined)
+        assertEquals(listOf(0L, 3_000L, 6_000L, 9_000L), scanTimes)
+        assertEquals(1, h.link.releaseCount)
+        assertEquals(listOf("DIRECT-BMW"), h.link.suggestedSsids)
+        assertEquals(
+            "持久 MAC 网络建议超时不得切换入网身份",
+            0,
+            h.trace.count { it is Trace.JoinCarPlayNetwork },
+        )
+        assertTrue(
+            "网络建议超时后应记录失败",
+            h.logs.any { it.contains("本轮入网失败") },
+        )
+    }
+
+    @Test
+    fun phonePreferenceKeepsPersistentSuggestionLocalToCarPlay() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        h.link.suggestResult = true
+        h.link.verifiedBySsid["DIRECT-BMW"] = WifiId("car")
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
+    fun carPreferenceAllowsSuggestedNetworkAsSystemInternet() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shellReady = false
+        h.link.suggestResult = true
+        h.verifiedNetworkBySsid["DIRECT-BMW"] = WifiId("car")
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+
+        h.joiner.autoJoinCarWifi(wifi)
+
+        assertEquals(listOf(false), h.link.suggestedLocalOnly)
+    }
+
+    @Test
+    fun directJoinAlsoKeepsPhoneInternetPreference() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.link.suggestResult = true
+        val car = WifiId("car")
+        h.link.verifiedBySsid["DIRECT-BMW"] = car
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+
+        val joined = h.joiner.joinCarWifi(wifi, shellReady = false)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(car), joined)
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
+    fun phoneJoinReplacesSameSsidOnWrongBandWithConstrainedSpecifier() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        val wrong = WifiId("2.4 GHz")
+        val target = WifiId("5 GHz")
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = wrong
+        h.link.frequencies[wrong] = 2462
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(target)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(target), h.joiner.joinCarWifi(wifi, shellReady = false))
+
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        val request = h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().single()
+        assertEquals(157, request.channel)
+        assertTrue(request.requireReceiverBand)
+        assertFalse(request.hasQuickFallback)
+        assertFalse(request.hasDeepFallback)
+    }
+
+    @Test
+    fun phoneSuggestionCannotUseSameSsidFromSystemWifi() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        h.link.suggestResult = true
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("system")
+
+        assertEquals(CarWifiLink.JoinResult.Unavailable, h.joiner.joinCarWifi(wifi, shellReady = false))
+        assertNull(h.link.currentNetwork)
+    }
+
+    @Test
+    fun endpointDoesNotRepeatFailedWifiJoinWhenRetriesAreOff() {
+        val h = Harness()
+        val handoff = h.handoff().apply { retryCancelled = true }
+        val wifi = wifiConfig(channel = 157)
+        val early = CompletableFuture<Boolean>()
+        handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+        early.complete(false)
+
+        assertEquals(listOf(false), handoff.results)
+        assertTrue(h.backgroundNames().isEmpty())
+    }
+
+    @Test
+    fun cancellationDuringSuggestionSubmissionReleasesItsRequest() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        var cancelled = false
+        h.link.onSuggestCarPlayNetwork = { _, _, _, _ ->
+            cancelled = true
+            true
+        }
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi, cancelled = { cancelled }) { joined = it }
+
+        assertEquals(false, joined)
+        assertEquals(1, h.link.releaseCount)
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
+    fun cancellationWhileWaitingLeavesSuggestionCleanupToItsOwner() {
+        val h = Harness()
+        h.shellReady = false
+        h.link.suggestResult = true
+        var cancelled = false
+        h.onSleep = { _, _ -> cancelled = true }
+        var scans = 0
+        h.link.onWifiScan = { scans++ }
+        val wifi = wifiConfig(channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi, cancelled = { cancelled }) { joined = it }
+
+        assertEquals(false, joined)
+        assertEquals(1, scans)
+        assertEquals(0, h.link.releaseCount)
+        assertTrue(h.logs.none { it.contains("本轮入网失败") })
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
+    fun directJoinStopsWhenAcceptedPersistentSuggestionTimesOut() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        h.link.suggestResult = true
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        val result = h.joiner.joinCarWifi(wifi, shellReady = false)
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
+    fun phoneModeWithShellReadyPreservesUserSavedNetworksBeforeSuggestion() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.shell.listNetworksOutput =
+            """
+            Network Id      SSID                         Security type
+            4               HomeWiFi                     wpa2-psk
+            12              DIRECT-BMW                   wpa2-psk
+            19              DIRECT-BMW                   sae
+            """.trimIndent()
+        val car = WifiId("car-untrusted")
+        h.link.verifiedBySsid["DIRECT-BMW"] = car
+        val events = mutableListOf<String>()
+        h.shell.customHandler = { command, _ ->
+            events += "shell:$command"
+            when {
+                command == "cmd wifi list-networks" -> CarWifiShellResult(0, h.shell.listNetworksOutput)
+                command.startsWith("cmd wifi forget-network ") -> CarWifiShellResult(0, "")
+                command == "cmd wifi start-scan" -> CarWifiShellResult(0, "")
+                else -> null
+            }
+        }
+        h.link.onSuggestCarPlayNetwork = { ssid, _, _, _ ->
+            events += "suggest:$ssid"
+            true
+        }
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertEquals(
+            listOf(
+                "suggest:DIRECT-BMW",
+                "shell:cmd wifi start-scan",
+            ),
+            events,
+        )
+        assertTrue(h.logs.none { it.contains("已清除冲突的系统保存网络") })
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi connect-network") },
+        )
+    }
+
+    @Test
+    fun phoneModeBindsAlreadyConnectedTrustedSavedNetworkWithoutForgettingIt() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.link.suggestResult = true
+        val savedNetwork = WifiId("saved-trusted")
+        h.link.trustedBySsid["CarHotspot-5G"] = savedNetwork
+        h.link.frequencies[savedNetwork] = 5180
+
+        val result = h.joiner.joinCarWifi(wifiConfig(), shellReady = false)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(savedNetwork), result)
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertEquals(savedNetwork, h.link.currentNetwork)
+        assertTrue(h.logs.any { it.contains("已绑定当前连接的同名用户保存网络") })
+        assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") })
+    }
+
+    @Test
+    fun phoneModeWithShellDisabledSkipsForgettingSavedNetworks() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        h.shell.listNetworksOutput =
+            """
+            Network Id      SSID                         Security type
+            12              DIRECT-BMW                   wpa2-psk
+            """.trimIndent()
+        h.link.suggestResult = true
+        val car = WifiId("car-untrusted")
+        h.link.verifiedBySsid["DIRECT-BMW"] = car
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().isEmpty())
+    }
+
+    @Test
+    fun carModeSkipsForgettingSavedNetworksBeforeSuggestion() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shellReady = true
+        h.shell.connectNetworkExitCode = 1
+        h.shell.listNetworksOutput =
+            """
+            Network Id      SSID                         Security type
+            12              DIRECT-BMW                   wpa2-psk
+            """.trimIndent()
+        h.link.suggestResult = true
+        val car = WifiId("car-trusted")
+        h.verifiedNetworkBySsid["DIRECT-BMW"] = car
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertEquals(listOf(false), h.link.suggestedLocalOnly)
+        assertTrue(
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .none { it.command == "cmd wifi list-networks" || it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun phoneModeSuggestionDoesNotQuerySavedNetworks() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.shell.customHandler = { command, _ ->
+            if (command == "cmd wifi list-networks") throw IllegalStateException("shizuku died")
+            null
+        }
+        h.link.suggestResult = true
+        val car = WifiId("car-untrusted")
+        h.link.verifiedBySsid["DIRECT-BMW"] = car
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertEquals(listOf("DIRECT-BMW"), h.link.suggestedSsids)
+        assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi list-networks" })
+    }
+
+    @Test
+    fun phoneModeSuggestionJoinPreservesUserSavedDuplicate() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.shell.listNetworksOutput =
+            """
+            Network Id      SSID                         Security type
+            33              DIRECT-BMW                   wpa2-psk
+            """.trimIndent()
+        val car = WifiId("car-untrusted")
+        h.link.verifiedBySsid["DIRECT-BMW"] = car
+        h.link.suggestResult = true
+        val events = mutableListOf<String>()
+        h.shell.customHandler = { command, _ ->
+            events += "shell:$command"
+            when {
+                command == "cmd wifi list-networks" -> CarWifiShellResult(0, h.shell.listNetworksOutput)
+                command.startsWith("cmd wifi forget-network ") -> CarWifiShellResult(0, "")
+                else -> null
+            }
+        }
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertEquals(true, joined)
+        assertFalse(events.any { it.startsWith("shell:cmd wifi forget-network") })
+        assertFalse(events.any { it == "shell:cmd wifi list-networks" })
+    }
+
+    @Test
+    fun carModeSuggestionJoinDoesNotRegisterCleanupOrForget() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shellReady = true
+        h.link.suggestResult = true
+        val car = WifiId("car-trusted")
+        h.verifiedNetworkBySsid["DIRECT-BMW"] = car
+        val events = mutableListOf<String>()
+        h.shell.customHandler = { command, _ ->
+            events += "shell:$command"
+            when {
+                command == "cmd wifi list-networks" -> CarWifiShellResult(0, h.shell.listNetworksOutput)
+                command.startsWith("cmd wifi forget-network ") -> CarWifiShellResult(0, "")
+                else -> null
+            }
+        }
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertEquals(true, joined)
+        assertFalse(events.any { it.startsWith("shell:cmd wifi forget-network") })
+    }
+
+    @Test
+    fun phoneModeSuggestionJoinWithoutSavedNetworkDoesNotForgetOnCleanup() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.shell.listNetworksOutput = "Network Id      SSID                         Security type\n"
+        val car = WifiId("car-untrusted")
+        h.link.verifiedBySsid["DIRECT-BMW"] = car
+        h.link.suggestResult = true
+        val events = mutableListOf<String>()
+        h.shell.customHandler = { command, _ ->
+            events += "shell:$command"
+            when {
+                command == "cmd wifi list-networks" -> CarWifiShellResult(0, h.shell.listNetworksOutput)
+                command.startsWith("cmd wifi forget-network ") -> CarWifiShellResult(0, "")
+                else -> null
+            }
+        }
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertEquals(true, joined)
+        assertFalse(events.any { it.startsWith("shell:cmd wifi forget-network") })
+        assertFalse(events.any { it == "shell:cmd wifi list-networks" })
     }
 }

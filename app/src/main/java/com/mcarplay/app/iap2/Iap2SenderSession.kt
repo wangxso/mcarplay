@@ -5,6 +5,7 @@ import com.mcarplay.app.compat.ReceiverFingerprint
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.transport.Iap2LinkChannel
+import com.mcarplay.app.util.DeviceIdentity
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
@@ -104,6 +105,8 @@ class Iap2SenderSession(
     /** 有新邀请但尚无法安全关联当前链路时，保活交由主控请求用户确认。 */
     private val unverifiedInvitePending: () -> Boolean = { false },
     private val notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
+    private val nowNanos: () -> Long = System::nanoTime,
+    private val recvControlPacket: (Long) -> Iap2LinkEngine.Event.Control? = channel::recvControlPacket,
 ) {
     /** 从 0x5703 + 0x4301 解析出的接收端信息。 */
     data class CarPlayEndpoint(
@@ -339,7 +342,7 @@ class Iap2SenderSession(
         timeoutMillis: Long = 60_000L,
         allowIdentificationDowngrade: Boolean = false,
     ): CarPlayEndpoint {
-        val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+        val deadline = nowNanos() + timeoutMillis * 1_000_000L
         if (!channel.awaitReady(remainingMillis(deadline))) {
             throw IOException("iAP2 链路协商超时")
         }
@@ -602,7 +605,7 @@ class Iap2SenderSession(
                         } else {
                             deadline
                         }
-                    while (wifiConfiguration == null && System.nanoTime() < credentialDeadline) {
+                    while (wifiConfiguration == null && nowNanos() < credentialDeadline) {
                         wifiConfiguration =
                             expectOrNull(
                                 Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION,
@@ -691,7 +694,7 @@ class Iap2SenderSession(
             startSession =
                 expectOrNull(
                     Iap2MessageIds.CARPLAY_START_SESSION,
-                    minOf(deadline, System.nanoTime() + startSessionWindow),
+                    minOf(deadline, nowNanos() + startSessionWindow),
                 )
         }
         var endpoint =
@@ -1056,11 +1059,11 @@ class Iap2SenderSession(
             val request = if (requireResponse) SentRequest() else null
             send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge), request = request)
             log("iap2 tx=0xaa02 challenge=${size}B（第 ${position + 1} 次，窗口 ${windowMillis}ms）")
-            val window = minOf(System.nanoTime() + windowMillis * 1_000_000L, deadline)
+            val window = minOf(nowNanos() + windowMillis * 1_000_000L, deadline)
             var gotResponse = false
             var gotFailure = false
             while (true) {
-                val remaining = (window - System.nanoTime()) / 1_000_000L
+                val remaining = (window - nowNanos()) / 1_000_000L
                 if (remaining <= 0) break
                 val control = recvFrame(remaining)
                 if (control == null) {
@@ -1216,7 +1219,7 @@ class Iap2SenderSession(
                 log("iap2 0x4301 已到（早于 0x5703）——停止等待旧协议凭据，改用 0x4301 自带 AP 信息")
                 return null
             }
-            if (!channel.isAlive || System.nanoTime() >= deadlineNanos) return null
+            if (!channel.isAlive || nowNanos() >= deadlineNanos) return null
         }
     }
 
@@ -1242,7 +1245,7 @@ class Iap2SenderSession(
     private fun wifiRescueDeadline(
         deadlineNanos: Long,
         millis: Long,
-    ): Long = minOf(deadlineNanos, System.nanoTime() + millis * 1_000_000L)
+    ): Long = minOf(deadlineNanos, nowNanos() + millis * 1_000_000L)
 
     private fun send(
         messageId: Int,
@@ -1393,7 +1396,7 @@ class Iap2SenderSession(
             return it.frame
         }
         while (true) {
-            val remaining = (deadlineNanos - System.nanoTime()) / 1_000_000L
+            val remaining = (deadlineNanos - nowNanos()) / 1_000_000L
             if (remaining <= 0) return null
             val control = recvNewFrame(remaining)
             if (control == null) {
@@ -1430,7 +1433,7 @@ class Iap2SenderSession(
         // 声明会发（或没有清单可判）才等窗口；超时文案必须区分这两种情形——
         // 声明会发却没到时写「该接收端不发 StartHID」会误导排查（issue #66，
         // 2026-11-15 保时捷 NEW 轮的实测：声明 StartHID=会发，2s 内未到）。
-        val hidWindowNanos = minOf(System.nanoTime() + START_HID_WAIT_NANOS, deadline)
+        val hidWindowNanos = minOf(nowNanos() + START_HID_WAIT_NANOS, deadline)
         // 必须走 expectOrNull 而不是自己 recvFrame：后者会把非 0x6800 帧直接丢掉。
         // 2026-11-19 奔驰 MBUX 实车日志：0x4301 在 StartHID 窗口内先到（车机随后
         // 34 秒才重发），旧实现把它当普通日志吞掉，8 秒窗口空等后误弹「未收到车机
@@ -1470,7 +1473,7 @@ class Iap2SenderSession(
             return it
         }
         if (timeoutMillis <= 0) return null
-        val packet = channel.recvControlPacket(timeoutMillis) ?: return null
+        val packet = recvControlPacket(timeoutMillis) ?: return null
         receivedFrames.addAll(parser.offer(packet.bytes, packet.acknowledgement))
         return receivedFrames.removeFirstOrNull()
     }
@@ -1762,7 +1765,7 @@ class Iap2SenderSession(
     }
 
     private fun remainingMillis(deadlineNanos: Long): Long {
-        val remaining = (deadlineNanos - System.nanoTime()) / 1_000_000L
+        val remaining = (deadlineNanos - nowNanos()) / 1_000_000L
         return remaining.coerceIn(0, 60_000L)
     }
 
@@ -1772,11 +1775,7 @@ class Iap2SenderSession(
         }
 
     /** 设备 UUID：由蓝牙 MAC 确定性派生，跨会话稳定（车机按它标识设备）。 */
-    private fun deviceUuid(): String =
-        java.util.UUID
-            .nameUUIDFromBytes(bluetoothMac.toByteArray())
-            .toString()
-            .uppercase()
+    private fun deviceUuid(): String = DeviceIdentity.iap2DeviceUuid(bluetoothMac)
 
     /**
      * NUL 结尾的 CSM 字符串。**必须去掉全部尾部 NUL，不能只去一个**：

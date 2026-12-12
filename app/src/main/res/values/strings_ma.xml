@@ -160,4 +160,8 @@
     <string name="ma_overlay_title">需要「显示在其他应用上层」权限</string>
     <string name="ma_overlay_body">%1$s\n\n用途：无操作时真息屏（屏幕断电但不锁屏，防止手机锁屏后车机触摸失效）。不会读取或遮挡其他应用内容，点击屏幕立即恢复。</string>
     <string name="ma_connected_usb_subline">已连接 · USB 有线 · %1$02d:%2$02d · 正在推送画面</string>
+    <string name="ma_sdp_confirm_title">调整蓝牙服务顺序</string>
+    <string name="ma_sdp_confirm_body">为所选车机「%1$s」调整蓝牙服务顺序，以尝试恢复 iDrive 8 的回连。确认后将通过 Shizuku 强制停止小米互联、妙享和 Google Play 服务，以调整服务顺序。强制停止可能影响互联、通知和其他功能；这些服务可能不会自动恢复，可能需要手动打开相关应用或重启手机。是否继续？</string>
+    <string name="ma_sdp_skip">跳过并连接</string>
+    <string name="ma_sdp_accept">确认调整</string>
 </resources>

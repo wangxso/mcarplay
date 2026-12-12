@@ -1,0 +1,154 @@
+package com.mcarplay.app.net
+
+import android.Manifest
+import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowConnectivityManager
+import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.shadows.ShadowNetworkCapabilities
+import org.robolectric.util.ReflectionHelpers
+
+@RunWith(RobolectricTestRunner::class)
+@Config(
+    sdk = [35],
+    application = Application::class,
+    shadows = [WifiNetworkObservationTest.Connectivity::class],
+)
+class WifiNetworkObservationTest {
+    private val application = RuntimeEnvironment.getApplication()
+    private val manager = application.getSystemService(ConnectivityManager::class.java)
+    private val connectivity = shadowOf(manager) as Connectivity
+    private val connector =
+        WifiCarPlayConnector(application, automaticRetries = { false }, log = {}).also {
+            shadowOf(application).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+    @Test
+    fun trustedWifiSsidReadsAndLossMonitorRequireTrusted() {
+        connectivity.addWifi(101, "Untrusted", trusted = false)
+        val target = connectivity.addWifi(102, "System Wi-Fi", trusted = true)
+        connectivity.active = target
+        val lost = mutableListOf<String>()
+        connector.onNetworkLost = { lost += it }
+
+        assertEquals("System Wi-Fi", connector.currentWifiSsid())
+        assertEquals(target, connector.verifiedWifiNetwork("System Wi-Fi"))
+        assertEquals(CarWifiLink.SystemWifiState.TARGET, connector.systemActiveWifiState("System Wi-Fi"))
+        assertTrue(connector.bindVerifiedNetwork(target, "System Wi-Fi"))
+
+        assertEquals(4, connectivity.requests.size)
+        assertTrue(connectivity.requests.all { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) })
+        assertTrue(connectivity.requests.none { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) })
+        connectivity.lose(target)
+        assertEquals(listOf("System Wi-Fi"), lost)
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun untrustedBoundHotspotIsReadableAndOnlyItsLossUnbindsIt() {
+        val other = connectivity.addWifi(101, "System Wi-Fi", trusted = true)
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        connectivity.active = other
+        val lost = mutableListOf<String>()
+        connector.onNetworkLost = { lost += it }
+
+        assertTrue(connector.bindVerifiedNetwork(target, "Car hotspot"))
+        assertEquals("Car hotspot", connector.currentWifiSsid())
+        assertEquals(target, connector.verifiedWifiNetwork("Car hotspot"))
+        assertNull(connector.verifiedWifiNetwork("System Wi-Fi"))
+        assertEquals(CarWifiLink.SystemWifiState.TARGET, connector.systemActiveWifiState("System Wi-Fi"))
+
+        val requests = connectivity.requests
+        assertEquals(5, requests.size)
+        assertTrue(requests.dropLast(1).none { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) })
+        assertTrue(requests.last().hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
+        connectivity.lose(other)
+        assertTrue(lost.isEmpty())
+        assertEquals(target, manager.boundNetworkForProcess)
+        connectivity.lose(target)
+        assertEquals(listOf("Car hotspot"), lost)
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun localOnlySuggestionAllowsUntrustedAndRejectsTrustedNetworkWithSameSsid() {
+        val target = connectivity.addWifi(101, "Car hotspot", trusted = false)
+        connectivity.addWifi(102, "Car hotspot", trusted = true)
+
+        assertTrue(connector.suggestCarPlayNetwork("Car hotspot", "password", 2, 0, localOnly = true))
+
+        assertFalse(connectivity.requests.single().hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
+        assertEquals(target, connector.verifiedWifiNetwork("Car hotspot"))
+    }
+
+    @Implements(ConnectivityManager::class)
+    class Connectivity : ShadowConnectivityManager() {
+        var active: Network? = null
+        val requests = mutableListOf<NetworkRequest>()
+        private val networks = linkedMapOf<Network, NetworkCapabilities>()
+        private val listeners = mutableMapOf<ConnectivityManager.NetworkCallback, NetworkRequest>()
+
+        @Implementation
+        override fun getActiveNetwork(): Network? = active
+
+        @Implementation
+        override fun registerNetworkCallback(
+            request: NetworkRequest,
+            callback: ConnectivityManager.NetworkCallback,
+        ) {
+            requests += request
+            listeners[callback] = request
+            networks.forEach { (network, capabilities) ->
+                if (request.canBeSatisfiedBy(capabilities)) callback.onCapabilitiesChanged(network, capabilities)
+            }
+        }
+
+        @Implementation
+        override fun unregisterNetworkCallback(callback: ConnectivityManager.NetworkCallback) {
+            listeners.remove(callback)
+        }
+
+        fun addWifi(
+            id: Int,
+            ssid: String,
+            trusted: Boolean,
+        ): Network {
+            val network = ShadowNetwork.newInstance(id)
+            val capabilities = ShadowNetworkCapabilities.newInstance()
+            val shadow = shadowOf(capabilities)
+            shadow.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            // Android 15 adds NOT_VCN_MANAGED to these requests; model unmanaged Wi-Fi interfaces.
+            shadow.addCapability(ReflectionHelpers.getStaticField(NetworkCapabilities::class.java, "NET_CAPABILITY_NOT_VCN_MANAGED"))
+            if (!trusted) shadow.removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            shadow.setTransportInfo(WifiInfo.Builder().setSsid(ssid.toByteArray()).build())
+            networks[network] = capabilities
+            setNetworkCapabilities(network, capabilities)
+            return network
+        }
+
+        fun lose(network: Network) {
+            val capabilities = networks.remove(network) ?: return
+            setNetworkCapabilities(network, null)
+            if (active == network) active = null
+            listeners.toMap().forEach { (callback, request) ->
+                if (request.canBeSatisfiedBy(capabilities)) callback.onLost(network)
+            }
+        }
+    }
+}
