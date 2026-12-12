@@ -364,7 +364,7 @@ class PublishGiteeReleaseTest(unittest.TestCase):
         request, timeout = requests[0]
         self.assertIn("access_token=test-secret", request.full_url)
         self.assertNotIn(b"test-secret", request.data)
-        self.assertEqual(180, timeout)
+        self.assertEqual(600, timeout)
 
     def test_http_error_body_is_reported_without_token(self):
         def too_large(request, timeout):
