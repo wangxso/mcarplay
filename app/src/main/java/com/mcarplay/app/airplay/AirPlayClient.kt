@@ -62,6 +62,16 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
+ * 实际是否在会话 SETUP 提议 `mainBuffered`：接收端策略意图 ∩ 本端发送端实现能力。
+ *
+ * 策略层保留各接收端的原始意图（如手动奔驰始终撤回）；发送端能力是全局事实，
+ * 二者分开表达。当前 [ReceiverCompatibility.SENDER_IMPLEMENTS_BUFFERED_AUDIO] 为
+ * `false`，因此任何接收端都不会收到未实现的 type-103 通道声明。
+ */
+internal fun effectiveMainBufferedAudioOffer(policy: ReceiverCompatibility.Policy): Boolean =
+    policy.offerMainBufferedAudio && ReceiverCompatibility.SENDER_IMPLEMENTS_BUFFERED_AUDIO
+
+/**
  * MBUX 绝对会话 URI（HyperCar 0.1.0.588 同车机成功轮的请求形状）。
  *
  * 只改 SETUP `/setup`、屏幕 SETUP `/`、RECORD `/`、TEARDOWN `/` 四类请求；
@@ -1682,17 +1692,25 @@ class AirPlayClient(
             } else {
                 null
             }
+        // 策略意图与发送端实现的交集：只有真正具备 type-103 缓冲音频发送端时才提议。
+        // 本端当前只有 UDP type 100/102 实时音频（SENDER_IMPLEMENTS_BUFFERED_AUDIO=false），
+        // 因此无论接收端策略如何，都不在初始 SETUP 声明一条永远发不出数据的通道。
+        val offerMainBuffered = effectiveMainBufferedAudioOffer(policy)
         val body =
             buildSessionSetupBody(
                 deviceId,
                 timingServer.port,
                 encrypted = cipher != null,
                 macAddress = wifiMac?.mac ?: PLACEHOLDER_WIFI_MAC,
-                includeMainBuffered = policy.offerMainBufferedAudio,
+                includeMainBuffered = offerMainBuffered,
                 includeHevc = policy.offerHevc,
             )
-        if (!policy.offerMainBufferedAudio) {
-            log("AIRPLAY: 不提议 mainBuffered（本端仅实现 UDP type100/101 音频，未实现 type103 缓冲音频）")
+        if (!offerMainBuffered) {
+            log(
+                "AIRPLAY: 不提议 mainBuffered（策略意图=${policy.offerMainBufferedAudio}，" +
+                    "发送端实现=${ReceiverCompatibility.SENDER_IMPLEMENTS_BUFFERED_AUDIO}；" +
+                    "type100/102 实时音频不受影响）",
+            )
         }
         if (!policy.offerHevc) {
             log("AIRPLAY: 不提议 HEVC（本端视频编码器固定 H.264）")
@@ -4550,7 +4568,12 @@ class AirPlayClient(
         encrypted: Boolean = true,
         /** 本机 Wi-Fi 地址；取不到时沿用 catplay 的占位值。 */
         macAddress: String = PLACEHOLDER_WIFI_MAC,
-        /** false = 不提议 `mainBuffered`：本端没有 type 103 缓冲音频发送端。 */
+        /**
+         * false = 不提议 `mainBuffered`：本端没有 type 103 缓冲音频发送端。
+         *
+         * 会话路径传入的是 `Policy.offerMainBufferedAudio && SENDER_IMPLEMENTS_BUFFERED_AUDIO`
+         * 的交集；这里的默认值只服务直接构造报文的测试/诊断调用，保持历史行为。
+         */
         includeMainBuffered: Boolean = true,
         /** false = 不提议 `hevc`：本端只发送 H.264；默认关闭，避免能力声明与编码器不一致。 */
         includeHevc: Boolean = false,
