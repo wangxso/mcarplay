@@ -108,89 +108,86 @@ asset paths before distributing APKs that check for updates.
 `SHA256SUMS.txt`、`signing-certificate.txt` 和同一签名密钥。Fork 发布前须同时修改 GitHub/Gitee
 `ReleaseSource` 端点及允许的资产路径。
 
-## Gitee mirror and token
+## Gitee mirror and pipeline
 
-The signed tag workflow can mirror the exact files from `dist/release/` to
-`https://gitee.com/wangxs12/mcarplay`: the APK, `SHA256SUMS.txt`,
-`signing-certificate.txt` and bilingual changelog notes. The APK is built and signed
-once; the workflow uploads those same bytes to both release hosts. The in-app updater
-still checks SHA-256, package/version and the installed signing certificate before
-offering the Android installer.
+The signed tag workflow publishes only to GitHub. The Gitee mirror is produced by the Gitee
+Go pipeline `.workflow/release-pipeline.yml`:
 
-Create a Gitee personal access token with the **`projects` scope**, which permits release
-and attachment operations for `wangxs12/mcarplay`. Add it to the GitHub repository under
-**Settings → Secrets and variables → Actions → New repository secret**:
+1. Enable Gitee Go for `wangxs12/mcarplay` and create a pipeline from
+   `.workflow/release-pipeline.yml`.
+2. After the GitHub release is published, run the pipeline with the variables `TAG` (for
+   example `v0.1.9-test.2`) and `BASE_VERSION` (for example `0.1.9`).
+3. The pipeline downloads the same signed APK, `SHA256SUMS.txt` and
+   `signing-certificate.txt` from GitHub, verifies the APK SHA-256, generates the release
+   notes from `CHANGELOG.md`, and creates or updates the matching Gitee release with the
+   `release@gitee` plugin.
 
-| Secret | Meaning |
-| --- | --- |
-| `GITEE_TOKEN` | Gitee personal access token for the mirror repository |
-
-The token is used only by the release workflow's Python publisher. It is not a Gradle
-property, build input, source file or APK resource. The tagged workflow fails if this
-secret is missing or Gitee cannot verify the mirror, so configure it before publishing.
-Automatic app updates use anonymous Gitee API requests and fall back to GitHub when Gitee
-has no usable release or its anonymous API is limited.
+`release@gitee` uses the repository's Gitee credentials, so this path needs no
+`GITEE_TOKEN` and no GitHub secret. Android build and signing stay in GitHub Actions; Gitee
+Go only mirrors the already-signed files. The code repository mirror is a separate
+operation: configure Gitee's repository import or pull mirror in the **GitHub → Gitee**
+direction. Do not build or sign the APK on Gitee.
 
 ### Manual fallback
 
-If the CI secret is unavailable, download the signed APK, `SHA256SUMS.txt` and
-`signing-certificate.txt` from the GitHub release. Create or open the matching Gitee
-release tag and upload those three files plus the same bilingual release notes. Do not
-rebuild or re-sign the APK for the mirror. The helper can also publish a local
-`dist/release/` directory after a signed build:
+If the Gitee Go pipeline is unavailable, download the signed APK, `SHA256SUMS.txt` and
+`signing-certificate.txt` from the GitHub release and upload them to the matching Gitee
+release in the web UI, or run the helper from a network with fast Gitee access. The helper
+needs a Gitee personal access token with the **`projects` scope** in the shell environment:
 
 ```bash
 python tools/release_notes.py --tag v0.1.9-test.2 --output /tmp/mcarplay-release-notes.md
-python tools/publish_gitee_release.py \
+GITEE_TOKEN=... python tools/publish_gitee_release.py \
   --tag v0.1.9-test.2 \
   --commit "$(git rev-parse v0.1.9-test.2^{})" \
   --notes-file /tmp/mcarplay-release-notes.md \
   --artifact-dir dist/release
 ```
 
-Set `GITEE_TOKEN` in the shell's environment through a secure prompt or secret manager
-before running the helper; do not put its value in the command line or shell history.
-The helper checks the APK checksum and certificate report, skips an existing same-name
-attachment only after matching its downloaded SHA-256 and size, and verifies replacement
-bytes before deleting stale attachments. Upload and cleanup retry three times, then fail.
-It refuses to publish if the token appears in release notes or any release file.
+Set `GITEE_TOKEN` through a secure prompt or secret manager; do not put its value in the
+command line or shell history. The helper checks the APK checksum and certificate report,
+skips an existing same-name attachment only after matching its downloaded SHA-256 and size,
+and verifies replacement bytes before deleting stale attachments. It refuses to publish if
+the token appears in release notes or any release file. The GitHub repository secret
+`GITEE_TOKEN` is optional and is only for such manual or local publishing; the tagged
+release workflow no longer uses it.
 
-The code repository mirror is a separate operation: configure Gitee's repository import
-or pull mirror in the **GitHub → Gitee** direction. It does not build or sign Android APKs.
-This release workflow is the only signed artifact publisher; no Gitee Go signing build is
-used.
+### Gitee 镜像与流水线
 
-### Gitee 镜像与令牌
+签名标签工作流只发布到 GitHub。Gitee 镜像由 Gitee Go 流水线
+`.workflow/release-pipeline.yml` 生成：
 
-签名标签工作流可把 `dist/release/` 的同一批文件镜像到
-`https://gitee.com/wangxs12/mcarplay`：APK、`SHA256SUMS.txt`、`signing-certificate.txt` 和双语
-更新说明。APK 只构建、签名一次，工作流将相同字节上传到两个发行站点。应用内更新仍会在打开
-Android 安装器前检查 SHA-256、包名/版本和当前签名证书。
+1. 在 `wangxs12/mcarplay` 开通 Gitee Go，并从 `.workflow/release-pipeline.yml`
+   创建流水线。
+2. GitHub release 发布后，用变量 `TAG`（如 `v0.1.9-test.2`）和 `BASE_VERSION`（如 `0.1.9`）
+   运行流水线。
+3. 流水线从 GitHub 下载同一批签名 APK、`SHA256SUMS.txt` 和 `signing-certificate.txt`，校验
+   APK SHA-256，从 `CHANGELOG.md` 生成发行说明，再用 `release@gitee` 插件创建或更新同标签
+   Gitee Release。
 
-在 Gitee 创建带 **`projects` scope** 的个人访问令牌，用于对 `wangxs12/mcarplay` 读取、创建/更新
-Release 及上传附件，
-然后在 GitHub 仓库 **Settings → Secrets and variables → Actions → New repository secret** 添加：
-
-| Secret | 用途 |
-| --- | --- |
-| `GITEE_TOKEN` | 访问 Gitee 镜像仓库发行项的个人访问令牌 |
-
-令牌只交给发行工作流中的 Python 发布脚本，不是 Gradle 属性、构建输入、源码或 APK 资源。
-未配置密钥或 Gitee 镜像校验失败时，标签工作流会失败，因此发布前须配置该密钥。应用查询公开 Gitee API
-时不使用令牌；若 Gitee 没有可用发行项或匿名 API 受限，自动频道会回退到 GitHub。
+`release@gitee` 使用仓库自身的 Gitee 凭据，这条路径不需要 `GITEE_TOKEN`，也不需要 GitHub
+secret。Android 构建和签名仍只在 GitHub Actions；Gitee Go 只镜像已签名文件。代码仓库镜像单独
+配置为 Gitee 从 **GitHub → Gitee** 拉取/导入，不要在 Gitee 上构建或签名 APK。
 
 ### 手动备用发布
 
-如果暂时无法配置 CI 密钥，可从 GitHub Release 下载正式签名 APK、`SHA256SUMS.txt` 和
-`signing-certificate.txt`，在 Gitee 创建或打开相同标签的 Release，再上传这三个文件及相同的双语说明。
-镜像时不要重新构建或签名 APK。完成本地签名构建后，也可使用上面的 Python 帮助脚本发布 `dist/release/`。
+如果暂时无法使用 Gitee Go 流水线，可从 GitHub Release 下载签名 APK、`SHA256SUMS.txt` 和
+`signing-certificate.txt`，在 Gitee 网页创建或打开相同标签的 Release 并上传；或在访问 Gitee
+较快的网络中运行本地脚本。脚本需要 shell 环境中的 Gitee 个人访问令牌（**`projects` scope**）：
 
-运行前通过安全提示或密钥管理器把 `GITEE_TOKEN` 放入 shell 环境；不要把令牌写到命令行或 shell 历史。
-脚本会核对 APK 校验值和证书报告；只有下载并比对 SHA-256 与大小后才跳过同名附件。替换时先上传并验证新文件，
-再删除旧附件。上传和清理最多重试三次，耗尽后失败；发行说明或资产包含令牌也会拒绝发布。
+```bash
+python tools/release_notes.py --tag v0.1.9-test.2 --output /tmp/mcarplay-release-notes.md
+GITEE_TOKEN=... python tools/publish_gitee_release.py \
+  --tag v0.1.9-test.2 \
+  --commit "$(git rev-parse v0.1.9-test.2^{})" \
+  --notes-file /tmp/mcarplay-release-notes.md \
+  --artifact-dir dist/release
+```
 
-代码仓库镜像与发行附件发布分开配置：如需同步源码，请配置 Gitee 从 **GitHub → Gitee** 拉取/导入，
-不会构建或签名 Android APK。签名产物只由本 GitHub Actions 工作流构建和发布，不使用 Gitee Go 签名构建。
+通过安全提示或密钥管理器设置 `GITEE_TOKEN`，不要把令牌值写到命令行或 shell 历史。脚本会核对
+APK 校验值和证书报告；只有下载并比对 SHA-256 与大小后才跳过同名附件，替换时先上传并验证新文件，
+再删除旧附件；发行说明或资产包含令牌也会拒绝发布。GitHub 仓库 secret `GITEE_TOKEN` 为可选项，
+只用于这类手动或本地发布；标签工作流已不再使用。
 
 ## 中文快速操作
 
