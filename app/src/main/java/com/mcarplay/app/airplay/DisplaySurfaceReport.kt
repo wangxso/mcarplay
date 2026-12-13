@@ -139,10 +139,7 @@ internal object DisplaySurfaceReport {
         val displayGeometry = geometryOf(primaryDisplay, "displays[0]")
         val rawPixelW = displayGeometry?.width
         val rawPixelH = displayGeometry?.height
-        val panelHeightMismatch =
-            rawPixelH?.let { h ->
-                videoSurfaceGeometry(panels).any { it.geometry.height != null && it.geometry.height != h }
-            } ?: false
+        val panelHeightMismatch = hasPanelHeightMismatch(primaryDisplay, panels)
 
         val resolvedLegacyW = legacyWidth ?: rawPixelW?.takeIf { it >= MIN_DIMENSION }
         val resolvedLegacyH = legacyHeight ?: rawPixelH?.takeIf { it >= MIN_DIMENSION }
@@ -153,15 +150,9 @@ internal object DisplaySurfaceReport {
                     pixelHeight = rawPixelH,
                     physicalWidthMm = (primaryDisplay?.get("widthPhysical") as? Number)?.toDouble(),
                     physicalHeightMm = (primaryDisplay?.get("heightPhysical") as? Number)?.toDouble(),
-                    rotationDegrees =
-                        (
-                            (
-                                primaryDisplay?.get(
-                                    "rotation",
-                                ) ?: primaryDisplay?.get("rotationDegrees")
-                            ) as? Number
-                        )?.toInt() ?: 0,
+                    rotationDegrees = rotationOf(primaryDisplay),
                     viewAreas = DisplayGeometry.parseViewAreas(primaryDisplay?.get("viewAreas")),
+                    initialViewAreaIndex = initialViewAreaIndex(primaryDisplay),
                 )
             } else {
                 null
@@ -196,6 +187,71 @@ internal object DisplaySurfaceReport {
         return "legacy=$legacyText shadow=${resolved.squaredWidth}x${resolved.squaredHeight} " +
             "scale=${resolved.recommendedScale}x aspect=$aspectText rot=${resolved.effectiveRotationDegrees}" +
             "$viewAreaText$fallbackText diff=$diffText"
+    }
+
+    /**
+     * C4-3: build the one effective stream geometry shared by display negotiation and HID input.
+     *
+     * Returns null when `/info displays[0]` has no usable pixel geometry, when the same-UUID
+     * `displayPanels` video surface disagrees with `displays[0]`, or when the dimensions are
+     * outside the encoder budget. In all of those cases the caller must keep the current
+     * negotiation and touch mapping: a paired switch is only safe when the video surface is
+     * unambiguous. Physical size is optional ([DisplayGeometry.resolve] falls back to raw pixels).
+     */
+    fun streamGeometry(
+        display: Map<*, *>?,
+        panels: List<*>?,
+        displayUuid: String?,
+    ): DisplayGeometry.StreamGeometry? {
+        val width = validDimension(display?.get("widthPixels")) ?: return null
+        val height = validDimension(display?.get("heightPixels")) ?: return null
+        if (!validGeometry(width, height)) return null
+        val videoSurface = panelVideoGeometry(displayUuid, panels)
+        if (videoSurface != null && (videoSurface.width != width || videoSurface.height != height)) return null
+        val input =
+            DisplayGeometry.DisplayInput(
+                pixelWidth = width,
+                pixelHeight = height,
+                physicalWidthMm = (display?.get("widthPhysical") as? Number)?.toDouble(),
+                physicalHeightMm = (display?.get("heightPhysical") as? Number)?.toDouble(),
+                rotationDegrees = rotationOf(display),
+                viewAreas = DisplayGeometry.parseViewAreas(display?.get("viewAreas")),
+                initialViewAreaIndex = initialViewAreaIndex(display),
+            )
+        val resolved = DisplayGeometry.resolve(input)
+        return DisplayGeometry.buildStreamGeometry(
+            input = input,
+            displayWidth = width,
+            displayHeight = height,
+            encodedWidth = resolved.squaredWidth,
+            encodedHeight = resolved.squaredHeight,
+        )
+    }
+
+    /**
+     * The canvas that screen negotiation should request: the effective geometry when the
+     * experiment produced a valid snapshot, otherwise the legacy value unchanged.
+     */
+    fun effectiveStreamSize(
+        legacyWidth: Int,
+        legacyHeight: Int,
+        geometry: DisplayGeometry.StreamGeometry?,
+    ): Pair<Int, Int> = if (geometry != null) geometry.encodedWidth to geometry.encodedHeight else legacyWidth to legacyHeight
+
+    /** One PII-free diagnostic line for the C4-3 snapshot. */
+    fun describeStreamGeometry(geometry: DisplayGeometry.StreamGeometry?): String = geometry?.describe() ?: "缺"
+
+    private fun rotationOf(display: Map<*, *>?): Int =
+        ((display?.get("rotation") ?: display?.get("rotationDegrees")) as? Number)?.toInt() ?: 0
+
+    private fun initialViewAreaIndex(display: Map<*, *>?): Int? = (display?.get("initialViewArea") as? Number)?.toInt()?.takeIf { it >= 0 }
+
+    private fun hasPanelHeightMismatch(
+        display: Map<*, *>?,
+        panels: List<*>?,
+    ): Boolean {
+        val height = geometryOf(display, "displays[0]")?.height ?: return false
+        return videoSurfaceGeometry(panels).any { it.geometry.height != null && it.geometry.height != height }
     }
 
     /**

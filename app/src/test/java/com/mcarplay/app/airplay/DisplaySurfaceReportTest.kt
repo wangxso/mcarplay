@@ -471,4 +471,101 @@ class DisplaySurfaceReportTest {
         val nullLine = DisplaySurfaceReport.describeShadowDiff(null, legacyWidth = 1280, legacyHeight = 720)
         assertEquals("legacy=1280x720 shadow=缺 diff=missing_display", nullLine)
     }
+
+    // ---- C4-3: 同一份生效几何快照 ----
+
+    @Test
+    fun c43StreamGeometryCarriesEncodedCanvasViewAreaAndRotation() {
+        val display =
+            mapOf(
+                "uuid" to displayUuid,
+                "widthPixels" to 1920L,
+                "heightPixels" to 720L,
+                "widthPhysical" to 290L,
+                "heightPhysical" to 110L,
+                "viewAreas" to
+                    listOf(
+                        mapOf("originXPixels" to 0L, "originYPixels" to 0L, "widthPixels" to 1920L, "heightPixels" to 720L),
+                        mapOf("originXPixels" to 160L, "originYPixels" to 0L, "widthPixels" to 1600L, "heightPixels" to 720L),
+                    ),
+                "initialViewArea" to 1L,
+            )
+        val geometry = DisplaySurfaceReport.streamGeometry(display, null, displayUuid)!!
+        assertEquals(1920, geometry.displayWidth)
+        assertEquals(720, geometry.displayHeight)
+        assertEquals(1920, geometry.encodedWidth)
+        assertEquals(728, geometry.encodedHeight)
+        assertEquals(160, geometry.activeViewArea?.originX)
+        assertEquals(1600, geometry.activeViewArea?.width)
+        assertEquals(0, geometry.rotationDegrees)
+        assertFalse(geometry.usedFallback)
+
+        val line = DisplaySurfaceReport.describeStreamGeometry(geometry)
+        assertTrue(line, line.contains("display=1920x720 encoded=1920x728"))
+        assertTrue(line, line.contains("viewArea=1600x720@(160,0)"))
+        assertFalse("Raw display UUID must not leak: $line", line.contains(displayUuid))
+        assertEquals(line, DiagnosticRedactor().redact(line))
+        assertEquals("缺", DisplaySurfaceReport.describeStreamGeometry(null))
+
+        val rotated =
+            DisplaySurfaceReport.streamGeometry(
+                display = display - "widthPhysical" - "heightPhysical" - "viewAreas" - "initialViewArea" + ("rotation" to 90L),
+                panels = null,
+                displayUuid = displayUuid,
+            )!!
+        assertEquals(720, rotated.encodedWidth)
+        assertEquals(1920, rotated.encodedHeight)
+        assertEquals(90, rotated.rotationDegrees)
+        assertTrue(rotated.usedFallback)
+    }
+
+    @Test
+    fun c43StreamGeometryRefusesConflictingOrInvalidMetadata() {
+        // 同一 UUID 的 displayPanels 视频表面与 displays[0] 不一致：视频实际落在哪块表面无法确定，
+        // 画面和触控必须成对切换，因此放弃实验并保持现行几何。
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(display, listOf(panel), displayUuid))
+        // 几何一致的表面不构成冲突。
+        assertTrue(
+            DisplaySurfaceReport.streamGeometry(display, listOf(panel + ("heightPixels" to 1278L)), displayUuid) != null,
+        )
+        // 不同 UUID 的面板是别的屏幕，不影响本屏。
+        val otherPanel = panel + ("initialVideoStreams" to listOf(mapOf("uuid" to "11111111-2222-3333-4444-555555555555")))
+        assertTrue(DisplaySurfaceReport.streamGeometry(display, listOf(otherPanel), displayUuid) != null)
+
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(null, null, displayUuid))
+        assertEquals(
+            null,
+            DisplaySurfaceReport.streamGeometry(display + ("widthPixels" to 0L), null, displayUuid),
+        )
+        assertEquals(
+            null,
+            DisplaySurfaceReport.streamGeometry(display + ("widthPixels" to 1.5), null, displayUuid),
+        )
+        assertEquals(
+            null,
+            DisplaySurfaceReport.streamGeometry(display + ("widthPixels" to Long.MAX_VALUE), null, displayUuid),
+        )
+        assertEquals(
+            null,
+            DisplaySurfaceReport.streamGeometry(display + ("heightPixels" to 100_000L), null, displayUuid),
+        )
+    }
+
+    @Test
+    fun c43EffectiveStreamSizeFallsBackToLegacyWhenGeometryIsMissing() {
+        val geometry =
+            DisplaySurfaceReport.streamGeometry(
+                display =
+                    mapOf(
+                        "widthPixels" to 1280L,
+                        "heightPixels" to 720L,
+                        "widthPhysical" to 154L,
+                        "heightPhysical" to 86L,
+                    ),
+                panels = null,
+                displayUuid = null,
+            )!!
+        assertEquals(1280 to 720, DisplaySurfaceReport.effectiveStreamSize(1280, 720, geometry))
+        assertEquals(1920 to 1080, DisplaySurfaceReport.effectiveStreamSize(1920, 1080, null))
+    }
 }

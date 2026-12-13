@@ -1,6 +1,8 @@
 package com.mcarplay.app.airplay
 
+import com.mcarplay.app.input.TouchReports
 import kotlin.math.floor
+import kotlin.math.roundToInt
 
 /**
  * C4-1 pure-function display & touch geometry model derived from CarKit's
@@ -17,6 +19,9 @@ object DisplayGeometry {
     const val ASPECT_CORRECTION_LOW = 0.99
     const val SCALE_3X_WIDTH_THRESHOLD = 1122.0
     const val SCALE_3X_HEIGHT_THRESHOLD = 684.0
+
+    /** H.264 canvas alignment floor shared by [StreamGeometry] and [mapHidToSource]. */
+    internal const val MIN_STREAM_DIMENSION = 2
 
     data class ViewArea(
         val originX: Int = 0,
@@ -37,6 +42,11 @@ object DisplayGeometry {
         val rotationDegrees: Int = 0,
         val zoomFactor: Double = 1.0,
         val viewAreas: List<ViewArea> = emptyList(),
+        /**
+         * `/info displays[0].initialViewArea`：CarPlay 声明当前 UI 使用哪个 `viewAreas` 下标。
+         * null / 越界时沿用第一项（既有 C4-1 行为），不因单个接收端字段异常拒绝连接。
+         */
+        val initialViewAreaIndex: Int? = null,
     )
 
     data class SquaredSize(
@@ -65,6 +75,132 @@ object DisplayGeometry {
         val normalizedX: Double,
         val normalizedY: Double,
     )
+
+    /**
+     * C4-3 one stream generation's effective geometry, shared by display negotiation and HID input.
+     *
+     * [displayWidth] / [displayHeight] are the receiver surface the HID digitizer reports against
+     * (`/info displays[0]` raw pixels). [encodedWidth] / [encodedHeight] are the effective stream
+     * canvas after non-square-pixel correction and rotation; they are what screen negotiation asks
+     * CarWith to produce. [activeViewArea] is the UI region inside the display (already clamped),
+     * and [rotationDegrees] is the clockwise rotation the receiver applies from stream canvas to
+     * display.
+     *
+     * Touch is inverse-mapped through this same snapshot so video and input can never disagree:
+     * HID logical range -> display -> active view area -> unrotate -> CarWith source canvas.
+     */
+    data class StreamGeometry(
+        val displayWidth: Int,
+        val displayHeight: Int,
+        val encodedWidth: Int,
+        val encodedHeight: Int,
+        val activeViewArea: ViewArea? = null,
+        val rotationDegrees: Int = 0,
+        val usedFallback: Boolean = false,
+        val fallbackReasons: List<String> = emptyList(),
+    ) {
+        val isValid: Boolean
+            get() =
+                displayWidth >= DisplayGeometry.MIN_STREAM_DIMENSION &&
+                    displayHeight >= DisplayGeometry.MIN_STREAM_DIMENSION &&
+                    encodedWidth >= DisplayGeometry.MIN_STREAM_DIMENSION &&
+                    encodedHeight >= DisplayGeometry.MIN_STREAM_DIMENSION
+
+        /** PII-free diagnostic text; raw receiver UUIDs never enter this representation. */
+        fun describe(): String {
+            val viewArea =
+                activeViewArea
+                    ?.let {
+                        " viewArea=${it.width}x${it.height}@(${it.originX},${it.originY})"
+                    }.orEmpty()
+            val fallback =
+                if (fallbackReasons.isNotEmpty()) " fallback=[${fallbackReasons.joinToString(",")}]" else ""
+            return "display=${displayWidth}x$displayHeight encoded=${encodedWidth}x$encodedHeight " +
+                "rot=$rotationDegrees$viewArea$fallback"
+        }
+    }
+
+    /**
+     * Bind an already-resolved display surface to the effective encoded canvas for this generation.
+     *
+     * Returns null when the raw surface is missing/invalid so callers keep the existing geometry
+     * instead of inventing one. Physical dimensions are optional: [resolve] falls back to raw pixels.
+     */
+    fun buildStreamGeometry(
+        input: DisplayInput?,
+        displayWidth: Int,
+        displayHeight: Int,
+        encodedWidth: Int,
+        encodedHeight: Int,
+    ): StreamGeometry? {
+        if (input == null) return null
+        if (displayWidth < MIN_STREAM_DIMENSION || displayHeight < MIN_STREAM_DIMENSION) return null
+        if (encodedWidth < MIN_STREAM_DIMENSION || encodedHeight < MIN_STREAM_DIMENSION) return null
+        val resolved = resolve(input)
+        return StreamGeometry(
+            displayWidth = displayWidth,
+            displayHeight = displayHeight,
+            encodedWidth = encodedWidth,
+            encodedHeight = encodedHeight,
+            activeViewArea = resolved.activeViewArea,
+            rotationDegrees = resolved.effectiveRotationDegrees,
+            usedFallback = resolved.usedFallback,
+            fallbackReasons = resolved.fallbackReasons,
+        )
+    }
+
+    /**
+     * C4-3 inverse HID mapping into the CarWith source canvas.
+     *
+     * 1. Normalize the absolute HID value by the digitizer's logical range.
+     * 2. If an active view area exists, place it inside the receiver display (letterbox/pillarbox).
+     * 3. Undo the receiver's clockwise canvas rotation.
+     * 4. Scale the normalized position onto [sourceWidth] / [sourceHeight].
+     *
+     * Returns null when the range or snapshot is unusable; callers fall back to the legacy
+     * `mapCarLifeTouch` path, so a receiver without valid metadata keeps today's behavior.
+     */
+    fun mapHidToSource(
+        touchX: Int,
+        touchY: Int,
+        hidRange: TouchReports.CoordinateRange,
+        geometry: StreamGeometry,
+        sourceWidth: Int,
+        sourceHeight: Int,
+    ): Pair<Int, Int>? {
+        if (!hidRange.isValid || !geometry.isValid || sourceWidth <= 0 || sourceHeight <= 0) return null
+        val displayU =
+            ((touchX.toDouble() - hidRange.minX) / (hidRange.maxX.toDouble() - hidRange.minX)).coerceIn(0.0, 1.0)
+        val displayV =
+            ((touchY.toDouble() - hidRange.minY) / (hidRange.maxY.toDouble() - hidRange.minY)).coerceIn(0.0, 1.0)
+        val viewArea = geometry.activeViewArea?.takeIf { it.width > 0 && it.height > 0 }
+        val (streamU, streamV) =
+            if (viewArea != null) {
+                val displayX = displayU * geometry.displayWidth
+                val displayY = displayV * geometry.displayHeight
+                ((displayX - viewArea.originX) / viewArea.width).coerceIn(0.0, 1.0) to
+                    ((displayY - viewArea.originY) / viewArea.height).coerceIn(0.0, 1.0)
+            } else {
+                displayU to displayV
+            }
+        val (canvasU, canvasV) = inverseRotate(streamU, streamV, geometry.rotationDegrees)
+        val sourceX = (canvasU * (sourceWidth - 1)).roundToInt().coerceIn(0, sourceWidth - 1)
+        val sourceY = (canvasV * (sourceHeight - 1)).roundToInt().coerceIn(0, sourceHeight - 1)
+        return sourceX to sourceY
+    }
+
+    /** Inverse of a clockwise canvas rotation: display normalized -> unrotated canvas normalized. */
+    private fun inverseRotate(
+        u: Double,
+        v: Double,
+        rotationDegrees: Int,
+    ): Pair<Double, Double> =
+        when (normalizeRotation(rotationDegrees)) {
+            90 -> v to (1.0 - u)
+            180 -> (1.0 - u) to (1.0 - v)
+            270 -> (1.0 - v) to u
+            else -> u to v
+        }
 
     data class ShadowDiff(
         val legacyWidth: Int?,
@@ -216,7 +352,13 @@ object DisplayGeometry {
                     area
                 }
             }
-        val primaryViewArea = sanitizedViewAreas.firstOrNull()
+        val requestedViewArea =
+            input.initialViewAreaIndex?.let { index ->
+                sanitizedViewAreas.getOrNull(index).also { area ->
+                    if (area == null) reasons += "ignored_invalid_initial_view_area"
+                }
+            }
+        val primaryViewArea = requestedViewArea ?: sanitizedViewAreas.firstOrNull()
         val heuristicW = primaryViewArea?.width?.toDouble() ?: squared.width.toDouble()
         val heuristicH = primaryViewArea?.height?.toDouble() ?: squared.height.toDouble()
         val scale =

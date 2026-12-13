@@ -22,6 +22,7 @@ object CompatibilityPrefs {
     private const val KEY_EXPERIMENTAL_WIRED_USB = "compat_experimental_wired_usb"
     private const val KEY_ENDPOINT_CANDIDATE_RACE = "compat_endpoint_candidate_race"
     private const val KEY_CREDENTIAL_IDENTITY = "compat_credential_identity"
+    private const val KEY_STREAM_GEOMETRY_EXPERIMENT = "compat_stream_geometry_experiment"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
     const val ENDPOINT_CANDIDATE_RACE_DEFAULT = false
@@ -30,6 +31,7 @@ object CompatibilityPrefs {
     const val CHERY_DISABLE_BLUETOOTH_DEFAULT = false
     const val TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT = false
     const val CREDENTIAL_IDENTITY_DEFAULT = false
+    const val STREAM_GEOMETRY_EXPERIMENT_DEFAULT = false
 
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 在无 Context 调用处读取；启动与设置变更时同步。 */
     @Volatile
@@ -39,6 +41,16 @@ object CompatibilityPrefs {
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 读取「尺寸不符即转码」实验开关。 */
     @Volatile
     var transcodeOnGeometryMismatchRuntime: Boolean = TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT
+        private set
+
+    /**
+     * 进程内缓存：C4-3 同一流几何实验（默认关）。
+     *
+     * 开启后，同一份生效几何同时驱动屏幕协商和 HID 逆映射；关闭时两者一起回到现行基线。
+     * 按接收端连接生效，开关变化在下次策略冻结/重连时整体切换，避免画面与触控短暂使用不同坐标系。
+     */
+    @Volatile
+    var streamGeometryExperimentRuntime: Boolean = STREAM_GEOMETRY_EXPERIMENT_DEFAULT
         private set
 
     /**
@@ -63,6 +75,7 @@ object CompatibilityPrefs {
         cheryDisableBluetoothRuntime = cheryDisableBluetooth(context)
         transcodeOnGeometryMismatchRuntime = transcodeOnGeometryMismatch(context)
         credentialIdentityRuntime = credentialIdentity(context)
+        streamGeometryExperimentRuntime = streamGeometryExperiment(context)
     }
 
     /** Recognize a generic identity only for a receiver previously confirmed by its normal identity. */
@@ -235,5 +248,29 @@ object CompatibilityPrefs {
             .putBoolean(KEY_TRANSCODE_ON_GEOMETRY_MISMATCH, enabled)
             .apply()
         transcodeOnGeometryMismatchRuntime = enabled
+    }
+
+    /**
+     * 实验开关（默认关，C4-3）：同一份生效显示几何同时驱动屏幕协商与 HID 逻辑坐标逆映射。
+     *
+     * 只有本轮 `/info` 给出可用的 `displays[0]` 几何、且视频表面无 `displayPanels` 冲突时才生效；
+     * 无有效元数据时两侧都保持现行几何。回滚方式是关闭本开关（画面和触控成对回到基线），
+     * 不需要同时改两个独立设置。
+     */
+    fun streamGeometryExperiment(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_STREAM_GEOMETRY_EXPERIMENT, STREAM_GEOMETRY_EXPERIMENT_DEFAULT)
+
+    fun setStreamGeometryExperiment(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_STREAM_GEOMETRY_EXPERIMENT, enabled)
+            .apply()
+        streamGeometryExperimentRuntime = enabled
     }
 }
