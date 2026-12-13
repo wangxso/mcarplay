@@ -83,8 +83,13 @@ object DisplayGeometry {
      * (`/info displays[0]` raw pixels). [encodedWidth] / [encodedHeight] are the effective stream
      * canvas after non-square-pixel correction and rotation; they are what screen negotiation asks
      * CarWith to produce. [activeViewArea] is the UI region inside the display (already clamped),
-     * and [rotationDegrees] is the clockwise rotation the receiver applies from stream canvas to
-     * display.
+     * expressed in the **pre-rotation raw `displays[0]` pixel frame** — the same frame HID absolute
+     * coordinates use. [rotationDegrees] is the clockwise rotation the receiver applies from stream
+     * canvas to display, so it is applied *after* the view-area step.
+     *
+     * Dashboard note: the video path deliberately keeps the pre-experiment dimensions (#186);
+     * dashboard HID remains a receiver-surface inverse mapping onto the dashboard target, not the
+     * CarWith source-canvas pair.
      *
      * Touch is inverse-mapped through this same snapshot so video and input can never disagree:
      * HID logical range -> display -> active view area -> unrotate -> CarWith source canvas.
@@ -132,11 +137,12 @@ object DisplayGeometry {
         displayHeight: Int,
         encodedWidth: Int,
         encodedHeight: Int,
+        useInitialViewArea: Boolean = false,
     ): StreamGeometry? {
         if (input == null) return null
         if (displayWidth < MIN_STREAM_DIMENSION || displayHeight < MIN_STREAM_DIMENSION) return null
         if (encodedWidth < MIN_STREAM_DIMENSION || encodedHeight < MIN_STREAM_DIMENSION) return null
-        val resolved = resolve(input)
+        val resolved = resolve(input, useInitialViewArea)
         return StreamGeometry(
             displayWidth = displayWidth,
             displayHeight = displayHeight,
@@ -326,7 +332,16 @@ object DisplayGeometry {
         )
     }
 
-    fun resolve(input: DisplayInput): ResolutionResult {
+    /**
+     * @param useInitialViewArea when true, honour [DisplayInput.initialViewAreaIndex] over the
+     *   **raw** `viewAreas` list (so dropping an invalid earlier entry cannot shift the index).
+     *   C4-2 shadow diagnostics keep the default `false` so their output stays byte-identical
+     *   while the C4-3 experiment is off.
+     */
+    fun resolve(
+        input: DisplayInput,
+        useInitialViewArea: Boolean = false,
+    ): ResolutionResult {
         val reasons = ArrayList<String>()
         val normalizedRotation = normalizeRotation(input.rotationDegrees)
         val swapped = normalizedRotation == 90 || normalizedRotation == 270
@@ -341,24 +356,30 @@ object DisplayGeometry {
         }
 
         val sanitizedViewAreas =
-            input.viewAreas.mapNotNull { area ->
+            input.viewAreas.mapIndexedNotNull { index, area ->
                 if (area.width <= 0 || area.height <= 0) {
                     reasons += "ignored_non_positive_view_area"
                     null
                 } else if (area.originX < 0 || area.originY < 0) {
                     reasons += "clamped_negative_view_area_origin"
-                    area.copy(originX = area.originX.coerceAtLeast(0), originY = area.originY.coerceAtLeast(0))
+                    index to
+                        area.copy(originX = area.originX.coerceAtLeast(0), originY = area.originY.coerceAtLeast(0))
                 } else {
-                    area
+                    index to area
                 }
             }
         val requestedViewArea =
-            input.initialViewAreaIndex?.let { index ->
-                sanitizedViewAreas.getOrNull(index).also { area ->
-                    if (area == null) reasons += "ignored_invalid_initial_view_area"
+            if (useInitialViewArea) {
+                input.initialViewAreaIndex?.let { index ->
+                    sanitizedViewAreas
+                        .firstOrNull { it.first == index }
+                        ?.second
+                        .also { area -> if (area == null) reasons += "ignored_invalid_initial_view_area" }
                 }
+            } else {
+                null
             }
-        val primaryViewArea = requestedViewArea ?: sanitizedViewAreas.firstOrNull()
+        val primaryViewArea = requestedViewArea ?: sanitizedViewAreas.firstOrNull()?.second
         val heuristicW = primaryViewArea?.width?.toDouble() ?: squared.width.toDouble()
         val heuristicH = primaryViewArea?.height?.toDouble() ?: squared.height.toDouble()
         val scale =

@@ -256,6 +256,21 @@ object CompatibilityPrefs {
      * 只有本轮 `/info` 给出可用的 `displays[0]` 几何、且视频表面无 `displayPanels` 冲突时才生效；
      * 无有效元数据时两侧都保持现行几何。回滚方式是关闭本开关（画面和触控成对回到基线），
      * 不需要同时改两个独立设置。
+     *
+     * 生效时机：`ReceiverCompatibility.resolve` 在策略冻结时读取本值；开关变化在下次策略冻结
+     * （新连接/重连）时整体切换，避免同一连接内画面与触控短暂使用不同坐标系。C4-5 会把逐接收端
+     * 启用接到设置界面；在那之前本开关没有生产 UI 调用点，调试构建可用 ADB 写入：
+     *
+     * ```
+     * adb shell am force-stop com.mcarplay.app
+     * adb shell run-as com.mcarplay.app cat shared_prefs/settings.xml   # 确认文件存在
+     * adb shell run-as com.mcarplay.app sh -c \
+     *   'sed -i "/compat_stream_geometry_experiment/d" shared_prefs/settings.xml'
+     * adb shell run-as com.mcarplay.app sh -c \
+     *   'sed -i "s#</map>#    <boolean name=\"compat_stream_geometry_experiment\" value=\"true\" />\n</map>#" shared_prefs/settings.xml'
+     * ```
+     *
+     * 然后重新启动 App 并重连；关闭时把 `true` 改为 `false`（或删掉该行）并按同样步骤重启。
      */
     fun streamGeometryExperiment(context: Context): Boolean =
         context

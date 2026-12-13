@@ -295,6 +295,7 @@ class DisplayGeometryTest {
                     viewAreas = areas,
                     initialViewAreaIndex = 1,
                 ),
+                useInitialViewArea = true,
             )
         assertEquals(1600, declared.activeViewArea?.width)
         assertEquals(160, declared.activeViewArea?.originX)
@@ -307,8 +308,83 @@ class DisplayGeometryTest {
                     viewAreas = areas,
                     initialViewAreaIndex = 9,
                 ),
+                useInitialViewArea = true,
             )
         assertEquals(1000, invalid.activeViewArea?.width)
         assertTrue(invalid.fallbackReasons.contains("ignored_invalid_initial_view_area"))
+    }
+
+    @Test
+    fun initialViewAreaIndexStaysAlignedWithTheRawListAfterInvalidEntriesAreDropped() {
+        val raw =
+            listOf(
+                DisplayGeometry.ViewArea(originX = 0, originY = 0, width = 900, height = 720),
+                DisplayGeometry.ViewArea(originX = 0, originY = 0, width = 0, height = 720),
+                DisplayGeometry.ViewArea(originX = 160, originY = 0, width = 1600, height = 720),
+            )
+        val latest =
+            DisplayGeometry.resolve(
+                DisplayGeometry.DisplayInput(
+                    pixelWidth = 1920,
+                    pixelHeight = 720,
+                    viewAreas = raw,
+                    initialViewAreaIndex = 2,
+                ),
+                useInitialViewArea = true,
+            )
+        // Raw index 2 is the third entry; sanitizing must not shift it to the second.
+        assertEquals(1600, latest.activeViewArea?.width)
+        assertEquals(160, latest.activeViewArea?.originX)
+
+        // C4-2 shadow keeps the legacy first-area behavior when the flag is off.
+        val shadow =
+            DisplayGeometry.resolve(
+                DisplayGeometry.DisplayInput(
+                    pixelWidth = 1920,
+                    pixelHeight = 720,
+                    viewAreas = raw,
+                    initialViewAreaIndex = 2,
+                ),
+            )
+        assertEquals(900, shadow.activeViewArea?.width)
+    }
+
+    @Test
+    fun streamGeometryInverseRotationHandles270AndViewAreaFrame() {
+        val input270 = DisplayGeometry.DisplayInput(pixelWidth = 1280, pixelHeight = 720, rotationDegrees = 270)
+        val resolved270 = DisplayGeometry.resolve(input270)
+        assertEquals(720, resolved270.squaredWidth)
+        assertEquals(1280, resolved270.squaredHeight)
+        val geometry270 =
+            DisplayGeometry.buildStreamGeometry(
+                input = input270,
+                displayWidth = 1280,
+                displayHeight = 720,
+                encodedWidth = resolved270.squaredWidth,
+                encodedHeight = resolved270.squaredHeight,
+            )!!
+        val range = TouchReports.CoordinateRange(0, 1279, 0, 719)
+        // Display (0.25, 0.5) -> 270° inverse: (1-v, u) = (0.4993, 0.2502).
+        assertEquals(639 to 180, DisplayGeometry.mapHidToSource(320, 360, range, geometry270, 1280, 720))
+
+        val rotViewInput =
+            DisplayGeometry.DisplayInput(
+                pixelWidth = 1280,
+                pixelHeight = 720,
+                rotationDegrees = 90,
+                viewAreas = listOf(DisplayGeometry.ViewArea(originX = 100, originY = 50, width = 1000, height = 600)),
+            )
+        val rotViewResolved = DisplayGeometry.resolve(rotViewInput)
+        val rotView =
+            DisplayGeometry.buildStreamGeometry(
+                input = rotViewInput,
+                displayWidth = 1280,
+                displayHeight = 720,
+                encodedWidth = rotViewResolved.squaredWidth,
+                encodedHeight = rotViewResolved.squaredHeight,
+            )!!
+        // HID (640,360) -> display (640.5,360.5) -> view area (0.5405,0.5175)
+        // -> 90° inverse (0.5175,0.4595) -> source (662,330).
+        assertEquals(662 to 330, DisplayGeometry.mapHidToSource(640, 360, range, rotView, 1280, 720))
     }
 }

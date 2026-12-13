@@ -111,6 +111,40 @@ class StreamGeometryTouchReplayTest {
         harness.sendTouch(160, 360)
         assertTrue("旧 generation 事件沿用既有 stale 守卫", harness.target.sends.isEmpty())
         assertTrue("旧 generation 不得产生触摸诊断", harness.output.logs.isEmpty())
+
+        // A live generation still maps the release (UP) contact through the same snapshot.
+        harness.stale = false
+        harness.sendTouch(160, 360, down = true)
+        harness.sendTouch(160, 360, down = false)
+        assertEquals(
+            listOf(Triple(0, 360, true), Triple(0, 360, false)),
+            harness.target.sends,
+        )
+    }
+
+    @Test
+    fun noHidLogicalRangeFallsBackToLegacyDisplayFrameEvenWithSnapshot() {
+        val display =
+            mapOf(
+                "widthPixels" to 1280L,
+                "heightPixels" to 720L,
+                "widthPhysical" to 290L,
+                "heightPhysical" to 110L,
+            )
+        val geometry = DisplaySurfaceReport.streamGeometry(display, null, displayUuid)!!
+        assertTrue("实验编码画布应宽于 1280，才能区分两个回退分母", geometry.encodedWidth > 1280)
+
+        val harness =
+            Harness(
+                setup(geometry, geometry.encodedWidth, geometry.encodedHeight, legacyWidth = 1280, legacyHeight = 720),
+                hidRange = null,
+            )
+        harness.sendTouch(640, 360)
+        // Legacy 0..1279 -> 640. If the encoded 0..1897 range leaked through it would be ~432.
+        assertEquals(listOf(640 to 360), harness.target.sends.map { it.first to it.second })
+        assertTrue(
+            harness.output.logs.any { it.contains("无可用描述符，按 displays[0] 回退 1280x720") },
+        )
     }
 
     @Test
@@ -166,12 +200,13 @@ class StreamGeometryTouchReplayTest {
 
     private class Harness(
         setup: AirPlayClient.SetupInfo,
+        hidRange: TouchReports.CoordinateRange? = TouchReports.CoordinateRange(0, 1919, 0, 719),
     ) {
         val scope = FakeScope()
         val output = FakeOutput()
         val counters = FakeCounters()
         val target = FakeTouchTarget(videoWidth = 1280, videoHeight = 720)
-        val inputs = FakeInputs(hidRange = TouchReports.CoordinateRange(0, 1919, 0, 719))
+        val inputs = FakeInputs(hidRange = hidRange)
         var stale = false
 
         private val router =
@@ -199,8 +234,9 @@ class StreamGeometryTouchReplayTest {
         fun sendTouch(
             x: Int,
             y: Int,
+            down: Boolean = true,
         ) {
-            inputs.contact = TouchReports.Contact(slot = 0, xPixels = x, yPixels = y, down = true)
+            inputs.contact = TouchReports.Contact(slot = 0, xPixels = x, yPixels = y, down = down)
             router.onCommand(
                 linkedMapOf(
                     "type" to "hidSendReport",
@@ -212,7 +248,7 @@ class StreamGeometryTouchReplayTest {
     }
 
     private class FakeInputs(
-        val hidRange: TouchReports.CoordinateRange,
+        val hidRange: TouchReports.CoordinateRange?,
     ) : EventCommandRouter.EventInputs {
         var contact: TouchReports.Contact? = null
 
@@ -228,7 +264,7 @@ class StreamGeometryTouchReplayTest {
 
         override fun touchFormat(descriptor: ByteArray): TouchReports.Format? = null
 
-        override fun touchRange(descriptor: ByteArray): TouchReports.CoordinateRange = hidRange
+        override fun touchRange(descriptor: ByteArray): TouchReports.CoordinateRange? = hidRange
 
         override fun parseTouch(
             report: ByteArray,

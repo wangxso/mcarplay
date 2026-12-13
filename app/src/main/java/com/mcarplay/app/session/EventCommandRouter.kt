@@ -202,13 +202,17 @@ internal class EventCommandRouter(
                     // 触摸坐标不一定覆盖 displays[0]：部分车机对外声明 1280×720 视频面，
                     // 数字化仪却按物理 1920×720 面板报绝对值。优先使用描述符逻辑范围。
                     val hidRange = descriptor?.let { touchDescriptor(uuid, it).range }
+                    // 无 HID 描述符范围时的回退几何必须是实验前的 displays[0]，不能跟着
+                    // C4-3 的编码画布走：setup.displayWidth/Height 在实验开启时已被替换。
+                    val fallbackDisplayWidth = setup.legacyDisplayWidth
+                    val fallbackDisplayHeight = setup.legacyDisplayHeight
                     val sourceRange =
                         hidRange
                             ?: TouchReports.CoordinateRange(
                                 minX = 0,
-                                maxX = (setup.displayWidth - 1).coerceAtLeast(1),
+                                maxX = (fallbackDisplayWidth - 1).coerceAtLeast(1),
                                 minY = 0,
-                                maxY = (setup.displayHeight - 1).coerceAtLeast(1),
+                                maxY = (fallbackDisplayHeight - 1).coerceAtLeast(1),
                             )
                     val normalizedContacts = TouchReports.signedContacts(contacts, sourceRange)
                     val streamGeometry = setup.streamGeometry
@@ -216,9 +220,9 @@ internal class EventCommandRouter(
                         output.appendLog(
                             "EVENT: 触摸坐标范围 ${sourceRange.describe()}" +
                                 if (hidRange != null) {
-                                    "（HID 描述符；显示 ${setup.displayWidth}x${setup.displayHeight}）"
+                                    "（HID 描述符；显示 ${fallbackDisplayWidth}x$fallbackDisplayHeight）"
                                 } else {
-                                    "（无可用描述符，按 displays[0] 回退）"
+                                    "（无可用描述符，按 displays[0] 回退 ${fallbackDisplayWidth}x$fallbackDisplayHeight）"
                                 },
                         )
                         if (streamGeometry != null && hidRange != null) {
