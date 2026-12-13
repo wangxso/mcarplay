@@ -93,6 +93,13 @@ object MfiLengthMemory {
         )
     }
 
+    /** 一轮尝试规划：记忆与截断后的顺序，以及是否需要把轮换/回试游标写回持久化。 */
+    internal data class AttemptPlan(
+        val entry: Entry,
+        val order: List<Int>,
+        val persist: Boolean,
+    )
+
     /** 为一条新链路选档，并推进连续断链后的回试或全静默轮换。 */
     internal fun beginAttempts(
         context: Context?,
@@ -101,26 +108,9 @@ object MfiLengthMemory {
     ): Pair<Entry, List<Int>> {
         val key = persistableReceiverKey(identityText) ?: return Entry() to orderAttempts(baseline, Entry())
         return synchronized(memory) {
-            val entry = load(context, identityText)
-            val rotated = rotateSilentAttempts(entry, baseline)
-            if (rotated != null) {
-                val order = orderAttempts(baseline, rotated)
-                val next = rotated.copy(triedAlternates = rotated.triedAlternates + order.first())
-                save(context, key, next)
-                return@synchronized next to order
-            }
-            val order = orderAttempts(baseline, entry)
-            if (!entry.demoted) return@synchronized entry to order
-
-            val first = order.first()
-            val next =
-                if (first == entry.succeeded) {
-                    entry.copy(successDrops = 0, triedAlternates = emptySet())
-                } else {
-                    entry.copy(triedAlternates = entry.triedAlternates + first)
-                }
-            save(context, key, next)
-            next to order
+            val plan = planAttempts(load(context, identityText), baseline)
+            if (plan.persist) save(context, key, plan.entry)
+            plan.entry to plan.order
         }
     }
 
@@ -130,10 +120,7 @@ object MfiLengthMemory {
         length: Int,
     ) {
         if (length <= 0) return
-        update(context, identityText) { entry ->
-            // 成功即证伪该档位的 silent/rejected 旧结论（固件升级后行为可能变）
-            Entry(succeeded = length, silent = entry.silent - length, rejected = entry.rejected - length)
-        }
+        update(context, identityText) { entry -> applySuccess(entry, length) }
     }
 
     fun recordSilent(
@@ -141,13 +128,7 @@ object MfiLengthMemory {
         identityText: String,
         length: Int,
     ) {
-        update(context, identityText) { entry ->
-            when {
-                entry.succeeded == length && !entry.demoted -> entry.copy(successDrops = 0)
-                entry.succeeded == length || length in entry.rejected -> entry
-                else -> entry.copy(silent = entry.silent + length)
-            }
-        }
+        update(context, identityText) { entry -> applySilent(entry, length) }
     }
 
     fun recordLinkDrop(
@@ -169,16 +150,79 @@ object MfiLengthMemory {
         identityText: String,
         length: Int,
     ) {
-        update(context, identityText) { entry ->
-            entry.copy(
-                succeeded = entry.succeeded?.takeUnless { it == length },
-                rejected = entry.rejected + length,
-                silent = entry.silent - length,
-                successDrops = if (entry.succeeded == length) 0 else entry.successDrops,
-                triedAlternates = if (entry.succeeded == length) emptySet() else entry.triedAlternates,
-            )
-        }
+        update(context, identityText) { entry -> applyRejected(entry, length) }
     }
+
+    /**
+     * 纯函数：成功档位的学习。成功即证伪该档位的 silent/rejected 旧结论（固件升级后行为可能变）。
+     *
+     * C3-3 的实例作用域记忆复用同一语义，避免新旧路径对成功/静默/拒绝的解释分叉。
+     */
+    internal fun applySuccess(
+        entry: Entry,
+        length: Int,
+    ): Entry =
+        if (length <= 0) {
+            entry
+        } else {
+            Entry(succeeded = length, silent = entry.silent - length, rejected = entry.rejected - length)
+        }
+
+    /** 纯函数：等待窗口结束后仍无应答（链路未断）的学习。 */
+    internal fun applySilent(
+        entry: Entry,
+        length: Int,
+    ): Entry =
+        when {
+            entry.succeeded == length && !entry.demoted -> entry.copy(successDrops = 0)
+            entry.succeeded == length || length in entry.rejected -> entry
+            else -> entry.copy(silent = entry.silent + length)
+        }
+
+    /** 纯函数：0xAA04 一类明确拒绝的学习；拒绝优先于旧成功结论。 */
+    internal fun applyRejected(
+        entry: Entry,
+        length: Int,
+    ): Entry =
+        entry.copy(
+            succeeded = entry.succeeded?.takeUnless { it == length },
+            rejected = entry.rejected + length,
+            silent = entry.silent - length,
+            successDrops = if (entry.succeeded == length) 0 else entry.successDrops,
+            triedAlternates = if (entry.succeeded == length) emptySet() else entry.triedAlternates,
+        )
+
+    /**
+     * 纯函数：根据记忆决定本轮顺序。
+     *
+     * [budget] > 0 时只返回前 [budget] 个候选，作为本轮有界探测预算；0 或负数表示不截断。
+     * [persist] 只表示记忆中的游标发生变化，调用方决定是否落盘。
+     */
+    internal fun planAttempts(
+        entry: Entry,
+        baseline: List<Int>,
+        budget: Int = 0,
+    ): AttemptPlan {
+        val rotated = rotateSilentAttempts(entry, baseline)
+        if (rotated != null) {
+            val order = orderAttempts(baseline, rotated)
+            val next = rotated.copy(triedAlternates = rotated.triedAlternates + order.first())
+            return AttemptPlan(next, order.limitAttempts(budget), true)
+        }
+        val order = orderAttempts(baseline, entry)
+        if (!entry.demoted) return AttemptPlan(entry, order.limitAttempts(budget), false)
+
+        val first = order.first()
+        val next =
+            if (first == entry.succeeded) {
+                entry.copy(successDrops = 0, triedAlternates = emptySet())
+            } else {
+                entry.copy(triedAlternates = entry.triedAlternates + first)
+            }
+        return AttemptPlan(next, order.limitAttempts(budget), true)
+    }
+
+    private fun List<Int>.limitAttempts(budget: Int): List<Int> = if (budget > 0 && size > budget) take(budget) else this
 
     /** 链路由当前挑战主动断开：长度必须退出成功位并进入硬拒绝，避免下次仍排第一。 */
     fun recordHardRejected(

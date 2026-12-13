@@ -138,7 +138,7 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
   登记厂商、型号、AirPlay 版本、固件和两组几何。启用时以当前 AirPlay 目标检查实际 SPS，尺寸不同就转码。转码初始化失败
   时清掉待发的试验源帧，在同一 AirPlay 会话内按原尺寸重建一次 CarLife 源。
 - **输入**：继续按 HID 描述符、Usage 和报告结构解析触摸、旋钮与媒体键。触摸坐标优先使用描述符声明的 X/Y Logical Minimum/Maximum，而不是 `/info displays[0]`；两者可以不同（例如视频表面 1280×720、物理数字化仪 1920×720）。描述符缺失或范围无效时才回退 `displays[0]`。不因名称相似套用另一款接收端的布局。
-- **记忆隔离**：音频记忆键包含接收端实例标识（端点公钥/设备标识）、型号、制造商、固件、AirPlay 栈版本、features、EA 标识与音频能力指纹。持久化仅保存摘要；没有稳定实例和身份时不读写持久化记忆。切换接收端、固件或能力变化不会沿用旧档位结论。
+- **记忆隔离**：音频记忆键包含接收端实例标识（端点公钥/设备标识）、型号、制造商、固件、AirPlay 栈版本、features、EA 标识与音频能力指纹。持久化仅保存摘要；没有稳定实例和身份时不读写持久化记忆。切换接收端、固件或能力变化不会沿用旧档位结论。C3-3 起另提供实例作用域记忆契约（`compat/CompatibilityMemory`）：只有本机绑定派生的强实例才允许跨会话持久化，命名空间包含实例、固件、通道与策略项，并有 TTL、schema 升级失效、探测预算和手动重置；首个切片只验证隧道 MFi，默认关闭（见下文 2026-12-13 C3-3）。
 - **MFi 挑战长度**：`MfiLengthMemory` 按接收端握手身份保存成功、静默、拒绝和回试状态。没有成功档位且所有未拒绝候选都静默时，跨连接轮换首试档位，避免首帧毒化后永远重撞同一长度；成功即固化该档，拒绝档不参与轮换。冷启动基线由 `ReceiverCompatibility.Policy.preferLegacyMfi20First` 决定：已核验的 Audi/Delphi MIB、Harman、Porsche、Volkswagen 与 `VWdddd` 型号先发 20B，未知接收端和软件测试台仍先发 32B。Volkswagen ID MEB（`VW3161 / Volkswagen`）的 32B 停 ACK 证据与修复后实车边界见 `CARWITH-ENTRY-FINDINGS.md`。
 - **用户兜底开关**（默认关，`compat/CompatibilityPrefs`，界面在「车机设置 → 显示」）：「配对失败后尝试明文」在已连上 RTSP 的普通配对失败后恢复明文降级，403 与未连通 RTSP 仍禁止，且不影响断蓝牙重试许可；「音频格式未声明时仍尝试」在清单为空或无可用媒体格式时恢复协议基线与非媒体 PCM 档；「实验：源画面尺寸不符时直接转码」（`compat.transcode-on-geometry-mismatch`）在本轮取得合法 `/info displays[0]` 几何且 CarWith 首个 SPS 尺寸仍与车机流尺寸不符时，不等待 `forceKeyFrame` 风暴即启动手机端转码（手动「通用」预设显式关闭）。三者均为用户按需排查开关，不改变默认策略矩阵。
 - **定点恢复**：用户选择开启声音而旧记忆已禁用音频时，仅复位当前作用域；不清除其他接收端的记录。
@@ -450,3 +450,54 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 - `CompatibilityResolverPhasePolicyTest` 对每个边界 × 每个 `VehiclePreset` 断言冻结策略与旧 `ReceiverCompatibility.resolve()` 完全一致，并逐字段比对 `ResolvedPolicy.decisions`；覆盖设置变更、端点优先于 Bluetooth 与 `/info`、缺失事实、observation 保留和快照不可变。
 - `ReceiverCompatibilityIntegrationTest` 用进程内 AirPlay RTSP 对端覆盖实际切换路径：构造后为 `INITIAL_ENDPOINT`，`updateEndpoint()` 后为 `VERIFIED_ENDPOINT_UPDATE` 且与旧入口一致，`runSetup()` 拉取 `/info` 后为 `AIRPLAY_INFO`；另覆盖 `/info` 之后晚到端点、手动预设与设置刷新、运行期兼容开关刷新、Bluetooth 与端点声明冲突（端点胜出）、晚到端点和 `/info` 发布交错，以及同一快照在会话内重复读取的稳定性。关键切换断言同时比对 `receiverCompatibility()` 旧入口；声明冲突用例另外断言胜出来源。`resource-return` 主屏重建与 `VirtualIap2Link.refreshWifiConfiguration` 分支已改读同一访问器，但事件级行为仍由既有 `AirPlayEventChannelReplyTest` / `VirtualIap2LinkTest` 覆盖，本轮新增测试不重复驱动这两条事件链。未解释差异为 0。
 - 本阶段没有改变握手、资源仲裁、既有接收端例外、MFi 顺序或媒体时序，也没有新实车证据或车型兼容声明。回放/JVM 结果只证明本机算法与切换路径，不构成车辆支持证据。
+
+## 2026-12-13：C3-3 按稳定实例隔离兼容记忆（#215）
+
+### 基准与实际范围
+
+- 实际实施基线为 `dev @ 450613f2`（C3-2 #213 / PR #271 已合入；#180 的 MFi `receiverKey` 统一已合入）。任务拆分登记的 `f956ee6` 只用于拆分，不是本轮起点。
+- 生产改动只落在 `compat/CompatibilityMemory.kt`、`iap2/MfiLengthMemory.kt`（纯函数抽取）与 `airplay/VirtualIap2Link.kt`；测试在 `CompatibilityMemoryTest`、`MfiLengthMemoryTest` 与 `VirtualIap2LinkTest`。没有改 `AirPlayClient`、策略矩阵、蓝牙/音频调用点或 lint baseline。
+- 首个生产切片只切换隧道 MFi 读取。实验开关 `compat_memory_tunnel_mfi` 默认 `false`；关闭时 `VirtualIap2Link` 完全保持原 `MfiLengthMemory` 路径，握手、媒体时序和既有接收端策略不变。
+
+### 命名空间与强身份
+
+- 命名空间 = 稳定实例 + 固件 + 通道 + 策略项。实例只接受本机绑定派生的强键：`ReceiverCompatibility.Policy.memoryKey`（`rx1_`）或 `ReceiverFingerprint.handshake`（`mfi2_`）。
+- 固件取 0x1D01 参数 4；缺失记 `unknown`。通道为 `BLUETOOTH` / `IAP2_TUNNEL` / `AUDIO`，策略项为 `MFI_CHALLENGE_LENGTH` / `AUDIO_PROFILE`；任一维度不同都不共享结论。
+- 缺少强实例（空白、`unknown`、`tunnel`、仅 0x1D01 名称/型号/厂商拼接）时不生成键、不读写 SharedPreferences，只保留当轮记忆。同型号同固件的两台车机因此不会共用一条 `unknown` 档。
+
+### 失效、预算与重置
+
+- TTL 默认 30 天；读取时超过 TTL 或 schema 版本不匹配的记录失效并移除。
+- 存储上限 64 条，超出后按 `updatedAtMs` 淘汰最旧记录。
+- 单轮探测预算默认 3 档（与隧道基线 `[20, 32, 16]` 一致），由 `beginAttempts` 的 `budget` 截断。
+- 手动重置提供 `reset(namespace)`、`resetInstance(instance)` 与 `resetAll()`；只清 `compatibility_memory_v1` 的 `cm1_` 键，不触碰旧的 `mfi_length_memory`。
+
+### 学习故障矩阵
+
+| 结果 | 来源 | 是否落盘 |
+| --- | --- | --- |
+| 成功 | 首个候选收到 0xAA03 签名 | 是 |
+| 明确拒绝 | 0xAA04 | 是 |
+| 静默 | 链路未断但窗口内无应答 | 是 |
+| 普通网络失败 | 挑战等待中链路断开/复位 | 否 |
+| 用户取消 | 宿主停止 | 否 |
+
+迟到档位成功仍不训练（与原实现一致）。开关打开后的隧道切片中，链路断开不再把成功档记成硬拒绝；这是本轮唯一的有意行为差异。
+
+### 旧键迁移
+
+- 只迁移可证明属于同一实例且语义兼容的旧成功档：旧键必须通过强实例校验（`mfi2_` 绑定摘要），且新命名空间为空。
+- 当前隧道旧键由 0x1D01 名称/型号/厂商拼接，无法区分同型号同固件的两台设备，因此**不迁移**；静默/拒绝/回试游标带有旧实现语义，也不跨实现复用。
+
+### 隔离矩阵与覆盖
+
+- `CompatibilityMemoryTest`：同型号同固件双实例交替取回、蓝牙/隧道隔离、TTL、固件变化、schema 升级、手动重置、故障矩阵、弱身份当轮结果、探测预算、跨连接轮换、存储上限、旧键迁移与开关默认值。
+- `VirtualIap2LinkTest`：强实例 A/B 的隧道首试长度互不污染、蓝牙结论不进入隧道、固件变化重新探测、普通网络失败与取消不降级成功档、无强实例时仍按基线。
+- `MfiLengthMemoryTest` 与既有隧道/蓝牙用例继续覆盖旧默认路径，证明抽取纯函数没有改变旧排序语义。
+
+### 验证与边界
+
+- 门禁：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`。standard 单测 3084 个、remote 过滤单测 115 个，均 0 失败 / 0 跳过；Spotless、lint、standard debug APK 构建通过。
+- 只有 JVM 证据，没有实车验收。L3 仍需：开关打开的 debug 构建在两台同型号同固件接收端上交替重连并各自取回结论；固件升级后旧结论失效；TTL 与手动重置；匿名接收端不写盘；蓝牙与隧道结论隔离。
+- 当前 `AirPlayClient` 构造 `VirtualIap2Link` 时没有传 `mfiContext`，所以生产隧道路径即使打开运行时开关也只有进程内作用域；跨进程持久化需要后续切片把 Context 接入（不在本任务 allowed_files 内）。L3 通过前开关默认保持 `false`。
+- 回滚：把 `compat_memory_tunnel_mfi` 写回 `false`（或清掉运行时开关），隧道立即回到原 `MfiLengthMemory` 读取；新 `compatibility_memory_v1` 数据可用 `resetAll` 清除，旧 `mfi_length_memory` 未改动。
