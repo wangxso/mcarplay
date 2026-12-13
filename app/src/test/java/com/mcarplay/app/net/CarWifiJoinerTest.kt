@@ -4140,4 +4140,39 @@ class CarWifiJoinerTest {
         assertFalse(events.any { it.startsWith("shell:cmd wifi forget-network") })
         assertFalse(events.any { it == "shell:cmd wifi list-networks" })
     }
+
+    @Test
+    fun phoneModeOffersDisconnectOtherWifiAndForcesCarHotspot() {
+        val wifi = wifiConfig()
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shell.statusSsid = "Home-WiFi"
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("car-net")
+        h.dialogAnswers.addLast(true)
+
+        h.joiner.promptSpecifierFailed(wifi, shellReady = true)
+
+        assertTrue(h.logs.any { it.contains("用户确认临时切换系统 Wi-Fi 到车机热点") })
+        assertTrue(
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .any { it.command.startsWith("cmd wifi connect-network ") },
+        )
+        assertFalse(
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .any { it.command == "cmd wifi disconnect" },
+        )
+    }
+
+    @Test
+    fun disconnectOtherWifiPolicyRequiresPhoneModeShellAndDifferentSsid() {
+        assertTrue(shouldOfferDisconnectOtherWifi(true, true, "CAR", "HOME", false))
+        assertFalse(shouldOfferDisconnectOtherWifi(true, true, "CAR", "CAR", false))
+        assertFalse(shouldOfferDisconnectOtherWifi(true, true, "CAR", null, false))
+        assertFalse(shouldOfferDisconnectOtherWifi(true, true, "CAR", "HOME", true))
+        assertFalse(shouldOfferDisconnectOtherWifi(false, true, "CAR", "HOME", false))
+        assertFalse(shouldOfferDisconnectOtherWifi(true, false, "CAR", "HOME", false))
+    }
 }

@@ -485,6 +485,8 @@ internal class WifiCarPlayConnector(
             WifiNetworkSuggestion
                 .Builder()
                 .setSsid(ssid)
+                // CarPlay 配件热点通常不广播 SSID；广播热点也会响应 directed probe。
+                .setIsHiddenSsid(true)
                 .setPriority(100)
                 .setIsAppInteractionRequired(false)
                 .setMacRandomizationSetting(WifiNetworkSuggestion.RANDOMIZATION_PERSISTENT)
@@ -802,7 +804,12 @@ internal class WifiCarPlayConnector(
         constrainBand: Boolean = true,
     ): BuiltSpecifier? {
         return try {
-            val builder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+            val builder =
+                WifiNetworkSpecifier
+                    .Builder()
+                    .setSsid(ssid)
+                    // CarPlay 配件热点通常不广播 SSID；广播热点也会响应 directed probe。
+                    .setIsHiddenSsid(true)
             when (securityType) {
                 // 开放热点：无密码
                 0 -> Unit

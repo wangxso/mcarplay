@@ -67,6 +67,24 @@ internal enum class CarWifiInternetPreference {
     CAR,
 }
 
+/**
+ * 手机流量优先模式下，系统可能因为已连上另一张 validated Wi-Fi 而不采纳本地车机热点建议。
+ * 仅在能确认当前 SSID 确实是另一张网络、Shizuku 可用且本次连接尚未询问过时，才提示用户
+ * 临时断开它；不猜测不可读的 SSID，也不重复弹窗。
+ */
+internal fun shouldOfferDisconnectOtherWifi(
+    phoneMode: Boolean,
+    shellReady: Boolean,
+    targetSsid: String,
+    liveSsid: String?,
+    alreadyPrompted: Boolean,
+): Boolean =
+    phoneMode &&
+        shellReady &&
+        !alreadyPrompted &&
+        liveSsid != null &&
+        !WifiIdentity.matches(targetSsid, liveSsid)
+
 /** 端点网络分派的凭据来源（与 `WifiCredentialSource` 一一映射，net 不反向依赖 iap2）。 */
 internal enum class CarWifiHandoffSource {
     ACCESSORY,
@@ -169,6 +187,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     private val invitedWifiLabel: String,
 ) {
     private val wifiBindLock: Any = bindingLock
+    private var disconnectOtherWifiPrompted = false
 
     /** C2-3 身份实验的每进程盐与 App 自建网络 netId 登记；默认关闭时不使用。 */
     private val identityDigest = WifiNetworkIdentityDigest.shared
@@ -538,6 +557,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         allowSpecifier: Boolean = true,
         onResult: (Boolean) -> Unit = {},
     ) {
+        disconnectOtherWifiPrompted = false
+
         fun run(): Boolean {
             var joinedThisRound = false
 
@@ -1603,7 +1624,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ) {
         if (isCancelled()) return
         val phoneMode = preferredInternetNetwork() == CarWifiInternetPreference.PHONE
-        val liveSsidMatch = if (phoneMode) liveWifiSsid() == wifi.ssid else false
+        val liveSsid = if (phoneMode) liveWifiSsid() else null
+        val liveSsidMatch = liveSsid != null && WifiIdentity.matches(wifi.ssid, liveSsid)
         val systemWifiState =
             if (phoneMode && !liveSsidMatch) {
                 wifiConnector?.systemActiveWifiState(wifi.ssid)
@@ -1615,8 +1637,44 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (isCancelled()) return
         if (systemOnTarget) {
             appendLog("NETWORK: phone-private-join-failed systemOnCar=true")
+        } else if (phoneMode && liveSsid != null) {
+            appendLog("NETWORK: phone-private-join-failed systemOnCar=false systemWifiPresent=true")
         } else if (phoneMode && systemWifiState == CarWifiLink.SystemWifiState.UNKNOWN) {
             appendLog("NETWORK: phone-private-join-failed systemOnCar=unknown systemWifiPresent=true")
+        }
+        var switchedToCarHotspot = false
+        if (shouldOfferDisconnectOtherWifi(phoneMode, shellReady, wifi.ssid, liveSsid, disconnectOtherWifiPrompted)) {
+            disconnectOtherWifiPrompted = true
+            val disconnectChoice =
+                askWifiJoinChoice(
+                    CarWifiDialogPrompt(
+                        title = t(R.string.sc_disconnect_other_wifi_title),
+                        message = t(R.string.sc_disconnect_other_wifi_body, liveSsid.orEmpty(), wifi.ssid),
+                        positive = t(R.string.sc_disconnect_other_wifi_positive),
+                        negative = t(R.string.sc_disconnect_other_wifi_negative),
+                    ),
+                    isCancelled = isCancelled,
+                    awaitLatch = awaitLatchFn,
+                )
+            if (isCancelled()) return
+            if (disconnectChoice == true) {
+                appendLog("WIFI: 用户确认临时切换系统 Wi-Fi 到车机热点（强制 connect-network）")
+                val silent =
+                    joinCarWifiSilently(
+                        wifi,
+                        sleepFn,
+                        isCancelled,
+                        targetBinding,
+                        forceRejoin,
+                        endpointFingerprint,
+                    )
+                if (silent is CarWifiLink.JoinResult.Joined) return
+                switchedToCarHotspot = true
+                appendLog("WIFI: 强制切换车机热点失败（${silent::class.simpleName}）")
+            }
+        }
+        if (switchedToCarHotspot) {
+            appendLog("WIFI: 已尝试强制切换车机热点，仍失败——转入重试/手动加入提示")
         }
         val choice =
             askWifiJoinChoice(
