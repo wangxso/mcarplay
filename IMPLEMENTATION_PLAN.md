@@ -83,6 +83,9 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 ## 实施记录（倒序）
 
+- **12 月 13 日 Wi-Fi 入网修复（#265/#266）：** 手机流量优先且已连其他 validated Wi-Fi 时，系统不会采纳 untrusted 的持久 MAC 建议，入网 3×12s 超时。新增 Shizuku 读取当前 SSID、用户确认后 `cmd wifi connect-network` 强制切到车机热点并绑定，会话末清理自建网络；无 Shizuku 时弹出专门提示，引导到 WLAN 设置手动断开/加入。持久 MAC 建议与 `WifiNetworkSpecifier` 均按隐藏 SSID 提交。真车验证：Chery 车机在确认后成功切网；无 Shizuku 路径为 UI 引导，待更多设备验证。验证：standard JVM 3,052、过滤 remote 115、Python 123。
+- **12 月 13 日 Gitee 发布迁移到 Gitee Go（#264）：** GitHub 签名工作流只发布 GitHub；`.workflow/release-pipeline.yml` 在 Gitee Go 下载签名资产、校验 SHA-256、从 CHANGELOG 生成说明并用 `release@gitee` 创建/更新 Gitee Release。GitHub runner 到 Gitee 上传 17.6MB APK 超过 30 分钟任务上限，故不再由 GitHub Actions 发布 Gitee。
+
 - **12 月 12 日 standard 默认关闭的 root 有线 CarPlay 实验入口（本地验证，不新增车辆证据）：** 将既有 wired UI、FunctionFS gadget、usbmux/lockdown、host-side iAP2 与 NCM root 脚本从 `remote` 移入共享 `main`，使 standard 可包含该功能；设置开关沿用默认 `false`，关闭时主页不显示入口，Activity 与连接器再次校验开关后才可请求 root，开始操作仍需用户确认，关闭设置会停止正在运行的 wired session。remote 调试桥、服务器、命令白名单和 bridge 组件继续仅属于 `remote`；未改无线/CarWith 正常启动、CarPlayService、Shizuku grants 或 standard 包名。该功能仍标记为 root 台架实验；本次没有实车 USB 角色切换或车辆兼容性证据。验证通过：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:lintStandardRelease :app:assembleStandardRelease`（standard JVM 2,838/2,838）及 `./gradlew :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`（115/115：26 bridge + 89 USB）；两 flavor APK dex/manifest 检查确认 standard 无 bridge 类与 remote-only 权限。
 
 - **12 月 12 日 W3-B #209 R4c UI 快照迁移合入：** UI、服务和 Remote Bridge 统一读取只读 `SessionSnapshot`；PR #253 已合入 `dev`，当前架构基线为 `6b37e899`。
