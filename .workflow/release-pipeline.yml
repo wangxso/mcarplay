@@ -7,8 +7,9 @@
 #
 # Setup (Gitee repository -> DevOps / Gitee Go):
 #   1. Enable Gitee Go for the repository.
-#   2. Add a Gitee Go environment variable GITEE_TOKEN (mark it sensitive) with the
-#      Gitee personal access token's `projects` scope.
+#   2. Add a Gitee Go environment variable MCARPLAY_GITEE_TOKEN (mark it sensitive)
+#      with the Gitee personal access token's `projects` scope. Gitee reserves the
+#      GITEE_ prefix, so the helper's GITEE_TOKEN is mapped from this variable below.
 #   3. Create a pipeline from this file and set these variables at run time:
 #        TAG          release tag, e.g. v0.1.9-test.3
 #        BASE_VERSION appVersionName, e.g. 0.1.9 (the APK is mcarplay-<base>.apk)
@@ -34,7 +35,7 @@ stages:
           - set -e
           - test -n "$TAG"
           - test -n "$BASE_VERSION"
-          - test -n "$GITEE_TOKEN"
+          - test -n "$MCARPLAY_GITEE_TOKEN"
           - python3 --version
           - mkdir -p dist
           - curl -fL --retry 3 --connect-timeout 20 -o "dist/mcarplay-${BASE_VERSION}.apk" "https://github.com/wangxso/mcarplay/releases/download/${TAG}/mcarplay-${BASE_VERSION}.apk"
@@ -43,7 +44,7 @@ stages:
           - (cd dist && sha256sum -c SHA256SUMS.txt)
           - python3 tools/release_notes.py --tag "$TAG" --output dist/release-notes.md
           - ls -l dist
-          - COMMIT=$(curl -fsSL "https://api.github.com/repos/wangxso/mcarplay/commits/${TAG}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' || true); if [ -z "$COMMIT" ]; then COMMIT=$(git rev-parse "$TAG" 2>/dev/null || true); fi; test -n "$COMMIT"; python3 tools/publish_gitee_release.py --tag "$TAG" --commit "$COMMIT" --notes-file dist/release-notes.md --artifact-dir dist
+          - COMMIT=$(curl -fsSL "https://api.github.com/repos/wangxso/mcarplay/commits/${TAG}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' || true); if [ -z "$COMMIT" ]; then COMMIT=$(git rev-parse "$TAG" 2>/dev/null || true); fi; test -n "$COMMIT"; GITEE_TOKEN="$MCARPLAY_GITEE_TOKEN" python3 tools/publish_gitee_release.py --tag "$TAG" --commit "$COMMIT" --notes-file dist/release-notes.md --artifact-dir dist
         notify: []
         strategy:
           retry: '0'
