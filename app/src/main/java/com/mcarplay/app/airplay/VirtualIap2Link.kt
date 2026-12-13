@@ -2,6 +2,7 @@ package com.mcarplay.app.airplay
 
 import android.content.Context
 import android.os.SystemClock
+import com.mcarplay.app.compat.CompatibilityMemory
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.iap2.FileTransferSender
 import com.mcarplay.app.iap2.Iap2ControlStream
@@ -59,7 +60,10 @@ class VirtualIap2Link(
     private val tunnelWriter: () -> AirPlayClient.IapTunnelClient?,
     /** 节拍线程存活条件（宿主控制连接未关）。 */
     private val alive: () -> Boolean,
-    /** MFi 长度记忆的持久化上下文；null = 进程内记忆（单测）。 */
+    /**
+     * 实例作用域记忆的持久化上下文；null = 进程内记忆。
+     * AirPlayClient 只在实验开关打开时传入，关闭时旧 [MfiLengthMemory] 路径保持进程内语义。
+     */
     private val mfiContext: Context? = null,
     /** 时钟（单测可注入）。 */
     private val nowMillis: () -> Long = { SystemClock.uptimeMillis() },
@@ -68,6 +72,10 @@ class VirtualIap2Link(
     notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
     private val compatibility: () -> ReceiverCompatibility.Policy = { ReceiverCompatibility.resolve(ReceiverProfile.Signals()) },
     private val deviceUuid: () -> String? = { null },
+    /** C3-3 实验：隧道 MFi 是否走实例作用域记忆；null = 读取 [CompatibilityMemory.tunnelMfiScopeEnabled]。 */
+    private val memoryScopeOverride: Boolean? = null,
+    /** 宿主主动停止/用户取消：与普通链路失败区分，避免把取消写入长度结论。 */
+    private val sessionCancelled: () -> Boolean = { false },
 ) {
     private val notifications = Iap2Notifications(notificationIdempotence)
     private val lock = Any()
@@ -205,6 +213,11 @@ class VirtualIap2Link(
     private var mfiMemory = MfiLengthMemory.Entry()
     private var mfiOrder: List<Int> = emptyList()
 
+    /** C3-3 实验开关（默认关）：开启后隧道 MFi 走实例/固件/通道/策略项命名空间。 */
+    private val scopedMemoryEnabled = memoryScopeOverride ?: CompatibilityMemory.tunnelMfiScopeEnabled(mfiContext)
+    private var mfiScopedNamespace: CompatibilityMemory.Namespace? = null
+    private var mfiScopedMemory = MfiLengthMemory.Entry()
+
     /**
      * 固定隧道 MFi 挑战长度（策略给出；null = 按记忆/基线轮换）。固定时只发这一档、窗口 [PINNED_MFI_WINDOW_MS]，
      * 静默也不再追加挑战，直接 0xAA05。2026-11-02 艾瑞泽 8：车机为 MFi Auth 3.0 芯片，真 iPhone 隧道认证一次 0.45 s；
@@ -285,6 +298,8 @@ class VirtualIap2Link(
         mfiIdentity = null
         mfiOrder = emptyList()
         mfiMemory = MfiLengthMemory.Entry()
+        mfiScopedNamespace = null
+        mfiScopedMemory = MfiLengthMemory.Entry()
         mfiCertPreferredLength = null
         mfiPosition = -1
         mfiCurrentLength = 0
@@ -618,13 +633,38 @@ class VirtualIap2Link(
                     deferredCsms.clear()
                     val pendingLength = mfiCurrentLength
                     if (!mfiFinished && pendingLength > 0 && pinnedMfiLength == null && csmReassembly != CsmReassembly.PROBING) {
-                        mfiIdentity?.let {
-                            MfiLengthMemory.recordHardRejected(mfiContext, it, pendingLength)
+                        if (scopedMemoryEnabled) {
+                            val outcome =
+                                if (sessionCancelled()) {
+                                    CompatibilityMemory.Outcome.CANCELLED
+                                } else {
+                                    CompatibilityMemory.Outcome.NETWORK_FAILURE
+                                }
+                            mfiScopedMemory =
+                                CompatibilityMemory.record(
+                                    mfiContext,
+                                    mfiScopedNamespace,
+                                    mfiScopedMemory,
+                                    outcome,
+                                    pendingLength,
+                                )
+                            log(
+                                "IAPLINK: 隧道 MFi ${pendingLength}B 等待应答时链路断开——" +
+                                    if (outcome == CompatibilityMemory.Outcome.CANCELLED) {
+                                        "用户取消，不写入长度结论"
+                                    } else {
+                                        "普通网络失败，不写入长度结论（仅推进有界重试预算）"
+                                    },
+                            )
+                        } else {
+                            mfiIdentity?.let {
+                                MfiLengthMemory.recordHardRejected(mfiContext, it, pendingLength)
+                            }
+                            log(
+                                "IAPLINK: 隧道 MFi ${pendingLength}B 等待应答时链路断开" +
+                                    "——记入硬拒绝，后续不再优先此档",
+                            )
                         }
-                        log(
-                            "IAPLINK: 隧道 MFi ${pendingLength}B 等待应答时链路断开" +
-                                "——记入硬拒绝，后续不再优先此档",
-                        )
                         mfiCurrentLength = 0
                     }
                     log("IAPLINK: 虚拟链路终止 - ${event.reason ?: "EOF"}")
@@ -664,7 +704,18 @@ class VirtualIap2Link(
         // 固定长度或不可识别车机身份不做学习：既不让一次挂起污染顺序，也不制造 "unknown" 跨设备碰撞
         if (fallBackFromCsmProbeLocked("等待控制会话应答超时")) return
         if (pinnedMfiLength == null) {
-            mfiIdentity?.let { MfiLengthMemory.recordSilent(mfiContext, it, failed) }
+            if (scopedMemoryEnabled) {
+                mfiScopedMemory =
+                    CompatibilityMemory.record(
+                        mfiContext,
+                        mfiScopedNamespace,
+                        mfiScopedMemory,
+                        CompatibilityMemory.Outcome.SILENT,
+                        failed,
+                    )
+            } else {
+                mfiIdentity?.let { MfiLengthMemory.recordSilent(mfiContext, it, failed) }
+            }
         }
         log("IAPLINK: 隧道 MFi ${failed}B 静默 ${mfiWindowMillis}ms——记入记忆，换下一档重试")
         mfiCurrentLength = 0
@@ -678,17 +729,42 @@ class VirtualIap2Link(
     private fun startNextMfiChallengeLocked() {
         val identity = mfiIdentity
         if (mfiOrder.isEmpty()) {
-            mfiMemory = identity?.let { MfiLengthMemory.load(mfiContext, it) } ?: MfiLengthMemory.Entry()
             val pinned = pinnedMfiLength ?: mfiCertPreferredLength
-            mfiOrder = if (pinned != null) listOf(pinned) else MfiLengthMemory.orderAttempts(TUNNEL_MFI_BASELINE, mfiMemory)
-            if (pinned != null) {
-                val source = if (pinnedMfiLength != null) "接收端策略" else "Auth 3.0 证书识别"
-                log("IAPLINK: 隧道 MFi 固定 ${pinned}B（$source）——只发一次，窗口 ${PINNED_MFI_WINDOW_MS}ms")
-            } else if (!mfiMemory.isEmpty) {
-                log(
-                    "IAPLINK: 隧道 MFi 按车机记忆：${MfiLengthMemory.describe(mfiMemory)}" +
-                        " → 本轮顺序 ${mfiOrder.joinToString("/")}B",
-                )
+            when {
+                pinned != null -> {
+                    mfiOrder = listOf(pinned)
+                    val source = if (pinnedMfiLength != null) "接收端策略" else "Auth 3.0 证书识别"
+                    log("IAPLINK: 隧道 MFi 固定 ${pinned}B（$source）——只发一次，窗口 ${PINNED_MFI_WINDOW_MS}ms")
+                }
+
+                scopedMemoryEnabled -> {
+                    val (entry, order) =
+                        CompatibilityMemory.beginAttempts(
+                            mfiContext,
+                            mfiScopedNamespace,
+                            mfiScopedMemory,
+                            TUNNEL_MFI_BASELINE,
+                            CompatibilityMemory.DEFAULT_PROBE_BUDGET,
+                        )
+                    mfiScopedMemory = entry
+                    mfiOrder = order
+                    log(
+                        "IAPLINK: 隧道 MFi 实例作用域记忆：${CompatibilityMemory.describe(mfiScopedNamespace)}" +
+                            "，${CompatibilityMemory.describeEntry(mfiScopedMemory)}" +
+                            " → 本轮顺序 ${mfiOrder.joinToString("/")}B",
+                    )
+                }
+
+                else -> {
+                    mfiMemory = identity?.let { MfiLengthMemory.load(mfiContext, it) } ?: MfiLengthMemory.Entry()
+                    mfiOrder = MfiLengthMemory.orderAttempts(TUNNEL_MFI_BASELINE, mfiMemory)
+                    if (!mfiMemory.isEmpty) {
+                        log(
+                            "IAPLINK: 隧道 MFi 按车机记忆：${MfiLengthMemory.describe(mfiMemory)}" +
+                                " → 本轮顺序 ${mfiOrder.joinToString("/")}B",
+                        )
+                    }
+                }
             }
         }
         val limit = controlPayloadLimit()
@@ -730,7 +806,8 @@ class VirtualIap2Link(
             if (pinnedMfiLength != null) {
                 PINNED_MFI_WINDOW_MS
             } else {
-                MfiLengthMemory.challengeWindow(mfiCurrentLength, mfiMemory, base, TUNNEL_MFI_SILENT_WINDOW_MS)
+                val remembered = if (scopedMemoryEnabled) mfiScopedMemory else mfiMemory
+                MfiLengthMemory.challengeWindow(mfiCurrentLength, remembered, base, TUNNEL_MFI_SILENT_WINDOW_MS)
             }
         mfiChallengeSentAtMs = nowMillis()
         val challenge = ByteArray(mfiCurrentLength).also { SecureRandom().nextBytes(it) }
@@ -1016,7 +1093,21 @@ class VirtualIap2Link(
                         sends?.contains(ids.ACCESSORY_WIFI_CONFIGURATION) == true
                     // 通过 ReceiverProfile.stableIdentityKeyOf + MfiLengthMemory.tunnelIdentityText 统一生成隔离记忆键；
                     // 未知身份返回 null，跳过记忆读写避免 "unknown"/"tunnel" 跨设备碰撞。
-                    mfiIdentity = mfiIdentityOf(params)
+                    val signals = mfiSignalsOf(params)
+                    mfiIdentity = mfiIdentityOf(signals)
+                    // C3-3 实验：只有本机绑定派生的强实例（Policy.memoryKey）才进入实例作用域记忆；
+                    // 缺失时 namespace 为 null，退化为当轮结果，不写持久化。
+                    mfiScopedNamespace =
+                        if (scopedMemoryEnabled) {
+                            CompatibilityMemory.namespace(
+                                instance = compatibility().memoryKey,
+                                firmware = signals.firmwareVersion,
+                                channel = CompatibilityMemory.Channel.IAP2_TUNNEL,
+                                item = CompatibilityMemory.Item.MFI_CHALLENGE_LENGTH,
+                            )
+                        } else {
+                            null
+                        }
                 }
                 val rgComponents = RouteGuidanceCodec.parseDisplayComponents(frame.body)
                 routeGuidanceSession.onIdentifyComponents(rgComponents)
@@ -1051,7 +1142,18 @@ class VirtualIap2Link(
                     if (isCsmProbeReplyLocked(message)) fallBackFromCsmProbeLocked("收到 0xaa04")
                     return
                 }
-                mfiIdentity?.let { MfiLengthMemory.recordRejected(mfiContext, it, mfiCurrentLength) }
+                if (scopedMemoryEnabled) {
+                    mfiScopedMemory =
+                        CompatibilityMemory.record(
+                            mfiContext,
+                            mfiScopedNamespace,
+                            mfiScopedMemory,
+                            CompatibilityMemory.Outcome.EXPLICIT_REJECT,
+                            mfiCurrentLength,
+                        )
+                } else {
+                    mfiIdentity?.let { MfiLengthMemory.recordRejected(mfiContext, it, mfiCurrentLength) }
+                }
                 log("IAPLINK: 隧道 MFi ${mfiCurrentLength}B 被拒（0xaa04）——记入记忆，换下一档")
                 mfiCurrentLength = 0
                 startNextMfiChallengeLocked()
@@ -1098,7 +1200,18 @@ class VirtualIap2Link(
                     val succeededLength = mfiCurrentLength
                     val remembered = succeededLength > 0 && mfiPosition == 0
                     if (remembered) {
-                        mfiIdentity?.let { MfiLengthMemory.recordSuccess(mfiContext, it, succeededLength) }
+                        if (scopedMemoryEnabled) {
+                            mfiScopedMemory =
+                                CompatibilityMemory.record(
+                                    mfiContext,
+                                    mfiScopedNamespace,
+                                    mfiScopedMemory,
+                                    CompatibilityMemory.Outcome.SUCCESS,
+                                    succeededLength,
+                                )
+                        } else {
+                            mfiIdentity?.let { MfiLengthMemory.recordSuccess(mfiContext, it, succeededLength) }
+                        }
                     }
                     log(
                         "IAPLINK: 隧道 rx=0xaa03 签名 ${frame.body.size}B" +
@@ -1438,18 +1551,18 @@ class VirtualIap2Link(
         }
 
     /** 0x1D01 身份参数（经 [ReceiverProfile.Signals] 与 [MfiLengthMemory.tunnelIdentityText] 统一生成可持久化键）。 */
-    private fun mfiIdentityOf(params: Map<Int, Iap2Csm.Param>): String? {
-        val signals =
-            ReceiverProfile.Signals(
-                name = paramText(params, 0),
-                model = paramText(params, 1),
-                manufacturer = paramText(params, 2),
-                firmwareVersion = paramText(params, 4),
-                sendIds = params[6]?.value?.let(::u16List)?.toSet(),
-                receiveIds = params[7]?.value?.let(::u16List)?.toSet(),
-            )
-        return MfiLengthMemory.tunnelIdentityText(ReceiverProfile.stableIdentityKeyOf(signals))
-    }
+    private fun mfiIdentityOf(signals: ReceiverProfile.Signals): String? =
+        MfiLengthMemory.tunnelIdentityText(ReceiverProfile.stableIdentityKeyOf(signals))
+
+    private fun mfiSignalsOf(params: Map<Int, Iap2Csm.Param>): ReceiverProfile.Signals =
+        ReceiverProfile.Signals(
+            name = paramText(params, 0),
+            model = paramText(params, 1),
+            manufacturer = paramText(params, 2),
+            firmwareVersion = paramText(params, 4),
+            sendIds = params[6]?.value?.let(::u16List)?.toSet(),
+            receiveIds = params[7]?.value?.let(::u16List)?.toSet(),
+        )
 
     private fun paramText(
         params: Map<Int, Iap2Csm.Param>,
