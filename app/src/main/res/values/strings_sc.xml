@@ -80,4 +80,6 @@
     <string name="sc_disconnect_other_wifi_body">手机当前连接了其他 Wi-Fi（%1$s）。连接车机热点“%2$s”需要暂时把系统 Wi-Fi 切到车机热点；本次连接结束后请到 WLAN 设置切回原网络。是否继续？</string>
     <string name="sc_disconnect_other_wifi_positive">切换并继续</string>
     <string name="sc_disconnect_other_wifi_negative">取消</string>
+    <string name="sc_no_shizuku_wifi_title">没有 Shizuku，无法自动切换 Wi-Fi</string>
+    <string name="sc_no_shizuku_wifi_body">手机当前连接了其他 Wi-Fi（%1$s）。没有 Shizuku 时应用无法自动断开它；请先在系统 WLAN 中关闭/断开当前 Wi-Fi，或直接加入车机热点“%2$s”，然后回来重试。</string>
 </resources>

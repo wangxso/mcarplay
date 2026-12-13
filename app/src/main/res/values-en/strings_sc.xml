@@ -80,4 +80,6 @@
     <string name="sc_disconnect_other_wifi_body">The phone is connected to another Wi-Fi (%1$s). Joining the car hotspot “%2$s” requires temporarily switching the system Wi-Fi to the car hotspot; switch back in Wi-Fi settings after this session. Continue?</string>
     <string name="sc_disconnect_other_wifi_positive">Switch and continue</string>
     <string name="sc_disconnect_other_wifi_negative">Cancel</string>
+    <string name="sc_no_shizuku_wifi_title">Shizuku is required to switch Wi-Fi automatically</string>
+    <string name="sc_no_shizuku_wifi_body">The phone is connected to another Wi-Fi (%1$s). Without Shizuku the app cannot disconnect it; turn off or disconnect the current Wi-Fi in system Wi-Fi settings, or join the car hotspot “%2$s”, then retry.</string>
 </resources>
