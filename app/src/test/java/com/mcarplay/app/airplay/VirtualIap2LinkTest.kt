@@ -110,7 +110,8 @@ class VirtualIap2LinkTest {
     private class Harness(
         notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
         memoryKey: String? = null,
-        scopedMemory: Boolean? = null,
+        // 显式默认关闭：避免测试顺序改变时被进程级运行时开关带到实验路径。
+        scopedMemory: Boolean = false,
         sessionCancelled: () -> Boolean = { false },
     ) {
         var deviceUuid: String? = null
@@ -817,6 +818,15 @@ class VirtualIap2LinkTest {
             MfiLengthMemory.Entry(succeeded = 20),
             CompatibilityMemory.load(null, namespace),
         )
+        repeat(3) {
+            val (cancelled, _) = firstTunnelChallenge(key, sessionCancelled = { true })
+            cancelled.link.onCarBytes(resetLinkFrame())
+        }
+        assertEquals(
+            "重复取消不推进断链预算",
+            listOf(20),
+            firstTunnelChallenge(key).second,
+        )
     }
 
     @Test
@@ -827,6 +837,110 @@ class VirtualIap2LinkTest {
         assertTrue(h.controlFrames().any { it.second == 0xAA05 })
 
         assertEquals("无强实例时新链路仍从基线开始", listOf(20), firstTunnelChallenge(memoryKey = null).second)
+    }
+
+    /** scoped 路径的 SUCCESS/EXPLICIT_REJECT 写路径以及下一连接取回。 */
+    @Test
+    fun scopedTunnelWritesSuccessAndExplicitRejection() {
+        val key = "rx1_" + "1".repeat(40)
+        val namespace = scopedNamespace(key, "1.0")
+
+        val (first, firstChallenges) = firstTunnelChallenge(key)
+        assertEquals(listOf(20), firstChallenges)
+        first.carSends(0xAA04)
+        assertEquals("明确拒绝必须落盘", MfiLengthMemory.Entry(rejected = setOf(20)), CompatibilityMemory.load(null, namespace))
+        assertEquals("同一链路换下一档", listOf(20, 32), first.challengeLengths())
+
+        // 下一连接 20 沉底，32 在位置 0；成功即训练 32。
+        val (second, secondChallenges) = firstTunnelChallenge(key)
+        assertEquals(listOf(32), secondChallenges)
+        second.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        assertEquals(
+            MfiLengthMemory.Entry(succeeded = 32, rejected = setOf(20)),
+            CompatibilityMemory.load(null, namespace),
+        )
+
+        assertEquals("成功档在下一连接直接首选", listOf(32), firstTunnelChallenge(key).second)
+    }
+
+    /** scoped 路径的 SILENT 写路径与下一连接重排。 */
+    @Test
+    fun scopedTunnelWritesSilence() {
+        val key = "rx1_" + "2".repeat(40)
+        val namespace = scopedNamespace(key, "1.0")
+
+        val (first, firstChallenges) = firstTunnelChallenge(key)
+        assertEquals(listOf(20), firstChallenges)
+        first.clock += 7_000
+        first.link.onCarBytes(ByteArray(0))
+        assertEquals("静默必须落盘", MfiLengthMemory.Entry(silent = setOf(20)), CompatibilityMemory.load(null, namespace))
+        assertEquals("同一链路换下一档", listOf(20, 32), first.challengeLengths())
+
+        val (second, secondChallenges) = firstTunnelChallenge(key)
+        assertEquals("静默档沉底，32 在位置 0", listOf(32), secondChallenges)
+        second.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        assertEquals(
+            MfiLengthMemory.Entry(succeeded = 32, silent = setOf(20)),
+            CompatibilityMemory.load(null, namespace),
+        )
+    }
+
+    /** scoped 路径的全静默跨连接轮换（旧 tunnel 只按固定顺序，不写轮换游标）。 */
+    @Test
+    fun scopedTunnelRotationCursorAdvancesAcrossConnections() {
+        val key = "rx1_" + "3".repeat(40)
+        val namespace = scopedNamespace(key, "1.0")
+        listOf(20, 32, 16).forEach { length ->
+            CompatibilityMemory.record(
+                null,
+                namespace,
+                CompatibilityMemory.load(null, namespace),
+                CompatibilityMemory.Outcome.SILENT,
+                length,
+            )
+        }
+
+        assertEquals("第一次全静默轮换首试 32", listOf(32), firstTunnelChallenge(key).second)
+        assertEquals("第二次轮换首试 16", listOf(16), firstTunnelChallenge(key).second)
+    }
+
+    /**
+     * P1-1：链路断开不写长度拒绝，但同一首长度连续断开达到预算后移到队尾；
+     * 成功会清空预算。旧路径一次断链就 hard-reject，这是有意的差异。
+     */
+    @Test
+    fun scopedTunnelLinkDropsRotateAfterBudgetWithoutRulingOutTheLength() {
+        val key = "rx1_" + "4".repeat(40)
+        val namespace = scopedNamespace(key, "1.0")
+        CompatibilityMemory.record(null, namespace, MfiLengthMemory.Entry(), CompatibilityMemory.Outcome.SUCCESS, 20)
+
+        val (first, firstChallenges) = firstTunnelChallenge(key)
+        assertEquals(listOf(20), firstChallenges)
+        first.link.onCarBytes(resetLinkFrame())
+        assertEquals(
+            "单次网络失败不写长度结论",
+            MfiLengthMemory.Entry(succeeded = 20),
+            CompatibilityMemory.load(null, namespace),
+        )
+        assertEquals("预算未耗尽仍从 20 开始", listOf(20), firstTunnelChallenge(key).second)
+
+        val (second, secondChallenges) = firstTunnelChallenge(key)
+        assertEquals(listOf(20), secondChallenges)
+        second.link.onCarBytes(resetLinkFrame())
+        assertEquals(
+            "达到预算后仍不把长度写成拒绝",
+            MfiLengthMemory.Entry(succeeded = 20),
+            CompatibilityMemory.load(null, namespace),
+        )
+
+        val (third, thirdChallenges) = firstTunnelChallenge(key)
+        assertEquals("达到断链预算后 20 移到队尾，32 首试", listOf(32), thirdChallenges)
+        third.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        assertEquals(
+            "成功后清空断链预算",
+            MfiLengthMemory.Entry(succeeded = 32),
+            CompatibilityMemory.load(null, namespace),
+        )
     }
 
     @Test

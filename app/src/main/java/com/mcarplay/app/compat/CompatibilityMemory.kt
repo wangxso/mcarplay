@@ -90,6 +90,15 @@ object CompatibilityMemory {
     /** 单轮 MFi 探测档位上限；与当前隧道基线 `[20, 32, 16]` 一致。 */
     const val DEFAULT_PROBE_BUDGET = 3
 
+    /**
+     * 连续链路断开后把当前首试档位移到队尾的阈值。
+     *
+     * 链路断开本身不可归因到挑战长度，因此不写“拒绝/静默”结论；但若同一首长度连续
+     * [DEFAULT_DROP_BUDGET] 次把链路打断，继续原顺序会永久锁死。这里只推进一个有界重试
+     * 预算：把该档位移到队尾，成功或任何可归因结果会清空该预算。
+     */
+    const val DEFAULT_DROP_BUDGET = 2
+
     /** 持久化条目上限；超出后按 `updatedAtMs` 淘汰最旧记录。 */
     const val DEFAULT_MAX_ENTRIES = 64
 
@@ -99,8 +108,9 @@ object CompatibilityMemory {
     private const val SETTINGS_PREFS = "settings"
     private const val MEMORY_PREFS = "compatibility_memory_v1"
     private const val FIELD_SEP = '\u001f'
-    private val STRONG_PREFIXES = listOf("rx1_", "mfi2_")
-    private val WEAK_INSTANCE_VALUES = setOf("unknown", "tunnel", "unknown_tunnel", "unknown tunnel")
+
+    /** 只接受 `rx1_`+40 hex（[ReceiverCompatibility] 记忆键）或 `mfi2_`+64 hex（握手键）。 */
+    private val STRONG_INSTANCE = Regex("^(rx1_[0-9a-f]{40}|mfi2_[0-9a-f]{64})$")
 
     /** 进程内视图，只用于无 Context 的单测/纯 JVM；有 Context 时以 SharedPreferences 为准。 */
     private val memory = HashMap<String, Record>()
@@ -113,6 +123,9 @@ object CompatibilityMemory {
     private data class Record(
         val entry: MfiLengthMemory.Entry,
         val updatedAtMs: Long,
+        val dropStreak: Int = 0,
+        val lastDropLength: Int? = null,
+        val demoted: Set<Int> = emptySet(),
     )
 
     /** 实验开关：隧道 MFi 是否读取实例作用域记忆。默认关，关闭时完全保持旧路径。 */
@@ -134,12 +147,10 @@ object CompatibilityMemory {
             ?.apply()
     }
 
-    /** 只接受本机绑定派生的强实例键；弱身份返回 null（调用方必须退化为当轮结果）。 */
+    /** 只接受本机绑定派生的强实例键；弱身份或不完整摘要返回 null（调用方退化为当轮结果）。 */
     fun strongInstance(value: String?): StrongInstance? {
         val normalized = value?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return null
-        if (normalized in WEAK_INSTANCE_VALUES) return null
-        if (STRONG_PREFIXES.none { normalized.startsWith(it) }) return null
-        return StrongInstance(normalized)
+        return if (STRONG_INSTANCE.matches(normalized)) StrongInstance(normalized) else null
     }
 
     /**
@@ -156,11 +167,10 @@ object CompatibilityMemory {
         return Namespace(strong, normalizedFirmware, channel, item)
     }
 
-    /** 不包含原始身份文本的日志摘要。 */
+    /** 不包含原始身份文本或实例摘要的日志描述。 */
     fun describe(namespace: Namespace?): String =
         namespace?.let {
-            "instance=${it.instance.value.take(12)}… firmware=${it.firmware} " +
-                "channel=${it.channel} item=${it.item} ttl=${DEFAULT_TTL_MS / 3_600_000}h"
+            "firmware=${it.firmware} channel=${it.channel} item=${it.item} ttl=${DEFAULT_TTL_MS / 3_600_000}h"
         } ?: "无强实例（仅本轮结果）"
 
     fun describeEntry(entry: MfiLengthMemory.Entry): String = MfiLengthMemory.describe(entry)
@@ -191,18 +201,46 @@ object CompatibilityMemory {
         nowMs: Long = System.currentTimeMillis(),
         ttlMs: Long = DEFAULT_TTL_MS,
     ): Pair<MfiLengthMemory.Entry, List<Int>> {
-        val seed = if (namespace != null) load(context, namespace, nowMs, ttlMs) else current
-        val plan = MfiLengthMemory.planAttempts(seed, baseline, budget)
-        if (namespace != null && plan.persist) {
-            save(context, namespace, Record(plan.entry, nowMs))
+        val target =
+            namespace ?: run {
+                val plan = MfiLengthMemory.planAttempts(current, baseline, budget)
+                return plan.entry to plan.order
+            }
+        synchronized(memory) {
+            val stored = read(context, keyOf(target), nowMs, ttlMs)
+            val plan = MfiLengthMemory.planAttempts(stored?.entry ?: MfiLengthMemory.Entry(), baseline, budget)
+            var order = plan.order
+            var demoted =
+                stored
+                    ?.demoted
+                    .orEmpty()
+                    .filter { it in order }
+                    .toSet()
+            if (demoted.isNotEmpty()) {
+                val front = order.filterNot { it in demoted }
+                if (front.isEmpty()) {
+                    // 所有候选都被断链预算移过队尾：清空预算，避免永久锁死。
+                    demoted = emptySet()
+                } else {
+                    order = front + order.filter { it in demoted }
+                }
+            }
+            if (plan.persist || (stored != null && stored.demoted != demoted)) {
+                save(
+                    context,
+                    target,
+                    Record(plan.entry, nowMs, stored?.dropStreak ?: 0, stored?.lastDropLength, demoted),
+                )
+            }
+            return plan.entry to order
         }
-        return plan.entry to plan.order
     }
 
     /**
      * 记录一次学习结果并返回更新后的当轮记忆。
      *
-     * 停用/网络失败不落盘；即使没有强实例，也在当轮记忆里保留可归因结果，供本轮后续选档使用。
+     * 明确拒绝、静默超时和成功落盘；普通网络失败只推进有界断链预算（不写长度结论）；
+     * 用户取消不落盘。即使没有强实例，也在当轮记忆里保留可归因结果，供本轮后续选档使用。
      */
     fun record(
         context: Context?,
@@ -213,12 +251,38 @@ object CompatibilityMemory {
         nowMs: Long = System.currentTimeMillis(),
         ttlMs: Long = DEFAULT_TTL_MS,
     ): MfiLengthMemory.Entry {
-        val updated = applyOutcome(current, outcome, length)
-        // 可归因结果每次都刷新 updatedAt（重复观察也是新证据）；不可归因结果不落盘。
-        if (namespace != null && outcome.attributable && length > 0) {
-            save(context, namespace, Record(updated, nowMs))
+        val target = namespace ?: return applyOutcome(current, outcome, length)
+        synchronized(memory) {
+            val key = keyOf(target)
+            val stored = read(context, key, nowMs, ttlMs)
+            // 强实例以已落盘条目为准，避免并发调用用旧当轮副本覆盖。
+            val updated = applyOutcome(stored?.entry ?: current, outcome, length)
+            when (outcome) {
+                Outcome.CANCELLED -> return updated
+
+                Outcome.NETWORK_FAILURE -> {
+                    if (length <= 0) return updated
+                    val streak = if (stored?.lastDropLength == length) stored.dropStreak + 1 else 1
+                    var demoted = stored?.demoted.orEmpty()
+                    var nextStreak = streak
+                    if (streak >= DEFAULT_DROP_BUDGET) {
+                        demoted = demoted + length
+                        nextStreak = 0
+                        // 预算只用于把档位移出首试；全部移过后清空，避免永久锁死。
+                        if (demoted.size >= DEFAULT_PROBE_BUDGET) demoted = emptySet()
+                    }
+                    save(context, target, Record(updated, nowMs, nextStreak, length, demoted))
+                }
+
+                Outcome.SUCCESS, Outcome.EXPLICIT_REJECT, Outcome.SILENT -> {
+                    if (length > 0) {
+                        // 可归因结果清空断链预算，并刷新 TTL（重复观察也是新证据）。
+                        save(context, target, Record(updated, nowMs))
+                    }
+                }
+            }
+            return updated
         }
-        return updated
     }
 
     /** 纯函数形式的学习语义，便于单测和当轮记忆复用。 */
@@ -268,7 +332,13 @@ object CompatibilityMemory {
         remove(context, keyOf(target))
     }
 
-    /** 重置某实例在所有固件、通道和策略项下的记录。 */
+    /**
+     * 重置某实例键在所有通道和策略项下的记录。
+     *
+     * [instance] 通常是 `Policy.memoryKey`，它已经包含固件与能力指纹；固件变化会产生新的
+     * 实例键，因此本方法不会清除旧固件记录。需要清空全部固件时用 [resetAll]，或按旧键
+     * 单独调用 [reset]。
+     */
     fun resetInstance(
         context: Context?,
         instance: String?,
@@ -351,7 +421,8 @@ object CompatibilityMemory {
         if (keys.size <= DEFAULT_MAX_ENTRIES) return
         val oldest =
             keys
-                .mapNotNull { key -> decode(prefs.getString(key, null))?.let { key to it.updatedAtMs } }
+                // 无法解码/版本不符的记录按最旧处理，避免容量上限被坏键永久占满。
+                .map { key -> key to (decode(prefs.getString(key, null))?.updatedAtMs ?: Long.MIN_VALUE) }
                 .sortedBy { it.second }
                 .take(keys.size - DEFAULT_MAX_ENTRIES)
         if (oldest.isEmpty()) return
@@ -385,6 +456,9 @@ object CompatibilityMemory {
                     .sorted()
                     .joinToString(","),
             )
+            append(FIELD_SEP).append("drop=").append(record.dropStreak)
+            append(FIELD_SEP).append("dropLen=").append(record.lastDropLength ?: "")
+            append(FIELD_SEP).append("demoted=").append(record.demoted.sorted().joinToString(","))
         }
 
     private fun decode(raw: String?): Record? {
@@ -408,6 +482,9 @@ object CompatibilityMemory {
                     triedAlternates = parseLengths(fields["tried"]),
                 ),
             updatedAtMs = updatedAtMs,
+            dropStreak = fields["drop"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+            lastDropLength = fields["dropLen"]?.toIntOrNull()?.takeIf { it > 0 },
+            demoted = parseLengths(fields["demoted"]),
         )
     }
 

@@ -650,7 +650,7 @@ class VirtualIap2Link(
                                     if (outcome == CompatibilityMemory.Outcome.CANCELLED) {
                                         "用户取消，不写入长度结论"
                                     } else {
-                                        "普通网络失败，不写入长度结论"
+                                        "普通网络失败，不写入长度结论（仅推进有界重试预算）"
                                     },
                             )
                         } else {

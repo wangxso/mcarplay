@@ -20,15 +20,27 @@ import java.lang.reflect.Proxy
 class CompatibilityMemoryTest {
     private val baseline = listOf(20, 32, 16)
 
-    private fun instance(seed: String): String = "rx1_" + seed.padEnd(40, 'x').take(40)
+    private fun instance(seed: String): String =
+        "rx1_" +
+            seed
+                .toByteArray(Charsets.UTF_8)
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                .padEnd(40, '0')
+                .take(40)
 
     private fun namespace(
         seed: String,
         firmware: String = "1.0",
         channel: CompatibilityMemory.Channel = CompatibilityMemory.Channel.IAP2_TUNNEL,
+    ): CompatibilityMemory.Namespace = namespaceFor(instance(seed), firmware, channel)
+
+    private fun namespaceFor(
+        instanceKey: String,
+        firmware: String = "1.0",
+        channel: CompatibilityMemory.Channel = CompatibilityMemory.Channel.IAP2_TUNNEL,
     ): CompatibilityMemory.Namespace =
         CompatibilityMemory.namespace(
-            instance = instance(seed),
+            instance = instanceKey,
             firmware = firmware,
             channel = channel,
             item = CompatibilityMemory.Item.MFI_CHALLENGE_LENGTH,
@@ -36,8 +48,21 @@ class CompatibilityMemoryTest {
 
     @Test
     fun onlyBindingDerivedInstancesAreStrong() {
-        listOf(null, "", "   ", "unknown", "tunnel", "unknown tunnel", "Audi_MMI_3315 AUDI 5163 DELPHI tunnel").forEach {
-            assertNull("weak identity must not persist: '$it'", CompatibilityMemory.strongInstance(it))
+        listOf(
+            null,
+            "",
+            "   ",
+            "unknown",
+            "tunnel",
+            "unknown tunnel",
+            "Audi_MMI_3315 AUDI 5163 DELPHI tunnel",
+            "rx1_",
+            "rx1_tunnel",
+            "rx1_" + "g".repeat(40),
+            "mfi2_x",
+            "mfi2_" + "a".repeat(63),
+        ).forEach {
+            assertNull("weak or malformed identity must not persist: '$it'", CompatibilityMemory.strongInstance(it))
         }
         assertEquals(
             "rx1_0123456789abcdef0123456789abcdef01234567",
@@ -392,6 +417,151 @@ class CompatibilityMemoryTest {
         )
         assertNull("最旧条目应被淘汰", values[CompatibilityMemory.storageKey(targets.first())])
         assertTrue(values[CompatibilityMemory.storageKey(targets.last())] != null)
+    }
+
+    @Test
+    fun storageBoundAlsoEvictsUndecodableRecords() {
+        val values = mutableMapOf<String, Any?>()
+        val context = preferenceContext(values)
+        repeat(CompatibilityMemory.DEFAULT_MAX_ENTRIES) { index ->
+            CompatibilityMemory.record(
+                context,
+                namespace("valid-$index"),
+                MfiLengthMemory.Entry(),
+                CompatibilityMemory.Outcome.SUCCESS,
+                32,
+                nowMs = index.toLong(),
+            )
+        }
+        val corrupt = CompatibilityMemory.PREFIX + "corrupt"
+        values[corrupt] = "not-a-record"
+
+        CompatibilityMemory.record(
+            context,
+            namespace("capacity-trigger"),
+            MfiLengthMemory.Entry(),
+            CompatibilityMemory.Outcome.SUCCESS,
+            32,
+            nowMs = 1_000_000,
+        )
+
+        assertNull("无法解码的键也必须计入并最先淘汰", values[corrupt])
+        assertEquals(
+            CompatibilityMemory.DEFAULT_MAX_ENTRIES,
+            values.keys.count { it.startsWith(CompatibilityMemory.PREFIX) },
+        )
+    }
+
+    /**
+     * 连续断链只推进有界重试预算，不把长度写成拒绝；成功会清空预算。
+     * 这是 P1-1 的对象级语义，link 级覆盖见 `VirtualIap2LinkTest`。
+     */
+    @Test
+    fun repeatedNetworkFailuresMoveTheLeadingLengthBackWithoutRulingItOut() {
+        val values = mutableMapOf<String, Any?>()
+        val context = preferenceContext(values)
+        val target = namespace("drop-budget")
+        CompatibilityMemory.record(
+            context,
+            target,
+            MfiLengthMemory.Entry(),
+            CompatibilityMemory.Outcome.SUCCESS,
+            20,
+            nowMs = 1_000,
+        )
+
+        CompatibilityMemory.record(
+            context,
+            target,
+            MfiLengthMemory.Entry(),
+            CompatibilityMemory.Outcome.NETWORK_FAILURE,
+            20,
+            nowMs = 1_100,
+        )
+        assertEquals(
+            "单次网络失败不写长度结论",
+            MfiLengthMemory.Entry(succeeded = 20),
+            CompatibilityMemory.load(context, target, nowMs = 2_000),
+        )
+        assertEquals(
+            listOf(20, 32, 16),
+            CompatibilityMemory.beginAttempts(context, target, MfiLengthMemory.Entry(), baseline, nowMs = 2_000).second,
+        )
+
+        CompatibilityMemory.record(
+            context,
+            target,
+            MfiLengthMemory.Entry(),
+            CompatibilityMemory.Outcome.NETWORK_FAILURE,
+            20,
+            nowMs = 1_200,
+        )
+        assertEquals(
+            "达到断链预算也不把长度写成拒绝",
+            MfiLengthMemory.Entry(succeeded = 20),
+            CompatibilityMemory.load(context, target, nowMs = 2_100),
+        )
+        assertEquals(
+            "达到预算后该档移到队尾",
+            listOf(32, 16, 20),
+            CompatibilityMemory.beginAttempts(context, target, MfiLengthMemory.Entry(), baseline, nowMs = 2_100).second,
+        )
+
+        CompatibilityMemory.record(
+            context,
+            target,
+            MfiLengthMemory.Entry(),
+            CompatibilityMemory.Outcome.SUCCESS,
+            32,
+            nowMs = 3_000,
+        )
+        assertEquals(
+            "成功清空断链预算",
+            listOf(32, 20, 16),
+            CompatibilityMemory.beginAttempts(context, target, MfiLengthMemory.Entry(), baseline, nowMs = 3_100).second,
+        )
+    }
+
+    /**
+     * `Policy.memoryKey` 已包含固件，因此 `resetInstance` 只清当前实例键（当前固件）；
+     * 全部固件需要 `resetAll`。这是 P2-1 明确后的契约。
+     */
+    @Test
+    fun resetInstanceIsFirmwareScopedWhileResetAllClearsEveryFirmware() {
+        val values = mutableMapOf<String, Any?>()
+        val context = preferenceContext(values)
+        val oldInstance = instance("firmware-old")
+        val newInstance = instance("firmware-new")
+        val oldFirmware = namespaceFor(oldInstance, "1.0")
+        val newFirmware = namespaceFor(newInstance, "2.0")
+
+        CompatibilityMemory.record(
+            context,
+            oldFirmware,
+            MfiLengthMemory.Entry(),
+            CompatibilityMemory.Outcome.SUCCESS,
+            20,
+            nowMs = 1_000,
+        )
+        CompatibilityMemory.record(
+            context,
+            newFirmware,
+            MfiLengthMemory.Entry(),
+            CompatibilityMemory.Outcome.SUCCESS,
+            32,
+            nowMs = 1_000,
+        )
+
+        CompatibilityMemory.resetInstance(context, newInstance)
+        assertEquals(MfiLengthMemory.Entry(), CompatibilityMemory.load(context, newFirmware, nowMs = 2_000))
+        assertEquals(
+            "旧固件的实例键不会被新键重置",
+            MfiLengthMemory.Entry(succeeded = 20),
+            CompatibilityMemory.load(context, oldFirmware, nowMs = 2_000),
+        )
+
+        CompatibilityMemory.resetAll(context)
+        assertEquals(MfiLengthMemory.Entry(), CompatibilityMemory.load(context, oldFirmware, nowMs = 2_000))
     }
 
     @Test

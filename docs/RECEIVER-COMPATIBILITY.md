@@ -453,36 +453,42 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 
 ## 2026-12-13：C3-3 按稳定实例隔离兼容记忆（#215）
 
+### 分类与历史检查
+
+- 分类：**G2（运行时行为/本地记忆契约）**，不是接收端身份例外。本切片不新增品牌、型号或固件谓词，所有分歧由实例/固件/通道/策略项命名空间和本轮可观察结果驱动。
+- 已查关联历史：#180（统一 MFi `receiverKey`、拒绝 `unknown` 跨设备碰撞）、#213/PR #271（协议边界冻结 `ResolvedPolicy`）、#230（MFi 首档静默轮换）、#164 §8.1/§15、`MfiLengthMemoryTest`/`VirtualIap2LinkTest` 既有隧道记忆用例。未发现同型号同固件实例共享同一记忆键的既有修复；相似症状（重连仍撞同一长度）的根因分别是身份键过宽、断链被误记为硬拒绝和全静默无轮换，本切片分别用实例命名空间、有界断链预算和 `beginAttempts` 轮换处理，不合并成接收端身份规则。
+
 ### 基准与实际范围
 
 - 实际实施基线为 `dev @ 450613f2`（C3-2 #213 / PR #271 已合入；#180 的 MFi `receiverKey` 统一已合入）。任务拆分登记的 `f956ee6` 只用于拆分，不是本轮起点。
-- 生产改动只落在 `compat/CompatibilityMemory.kt`、`iap2/MfiLengthMemory.kt`（纯函数抽取）与 `airplay/VirtualIap2Link.kt`；测试在 `CompatibilityMemoryTest`、`MfiLengthMemoryTest` 与 `VirtualIap2LinkTest`。没有改 `AirPlayClient`、策略矩阵、蓝牙/音频调用点或 lint baseline。
-- 首个生产切片只切换隧道 MFi 读取。实验开关 `compat_memory_tunnel_mfi` 默认 `false`；关闭时 `VirtualIap2Link` 完全保持原 `MfiLengthMemory` 路径，握手、媒体时序和既有接收端策略不变。
+- 生产改动：新增 `compat/CompatibilityMemory.kt`；`iap2/MfiLengthMemory.kt` 抽取纯函数；`airplay/VirtualIap2Link.kt` 接入首个切片；`airplay/AirPlayClient.kt` 仅补 `mfiContext` 与 `sessionCancelled` 接线（review P1-3 要求的 scope 扩展，不改策略、握手或媒体时序）。测试在 `CompatibilityMemoryTest`、`MfiLengthMemoryTest` 与 `VirtualIap2LinkTest`；未改策略矩阵、蓝牙/音频调用点或 lint baseline。
+- 首个生产切片只切换隧道 MFi 读取。实验开关 `compat_memory_tunnel_mfi` 默认 `false`；关闭时 `VirtualIap2Link` 完全保持原 `MfiLengthMemory` 路径。
 
 ### 命名空间与强身份
 
-- 命名空间 = 稳定实例 + 固件 + 通道 + 策略项。实例只接受本机绑定派生的强键：`ReceiverCompatibility.Policy.memoryKey`（`rx1_`）或 `ReceiverFingerprint.handshake`（`mfi2_`）。
+- 命名空间 = 稳定实例 + 固件 + 通道 + 策略项。实例只接受本机绑定派生的完整摘要：`rx1_` + 40 个十六进制字符（`ReceiverCompatibility.Policy.memoryKey`）或 `mfi2_` + 64 个十六进制字符（`ReceiverFingerprint.handshake`）。`rx1_`、`rx1_tunnel`、非十六进制后缀等不完整键一律拒绝。
 - 固件取 0x1D01 参数 4；缺失记 `unknown`。通道为 `BLUETOOTH` / `IAP2_TUNNEL` / `AUDIO`，策略项为 `MFI_CHALLENGE_LENGTH` / `AUDIO_PROFILE`；任一维度不同都不共享结论。
 - 缺少强实例（空白、`unknown`、`tunnel`、仅 0x1D01 名称/型号/厂商拼接）时不生成键、不读写 SharedPreferences，只保留当轮记忆。同型号同固件的两台车机因此不会共用一条 `unknown` 档。
 
 ### 失效、预算与重置
 
 - TTL 默认 30 天；读取时超过 TTL 或 schema 版本不匹配的记录失效并移除。
-- 存储上限 64 条，超出后按 `updatedAtMs` 淘汰最旧记录。
+- 存储上限 64 条，超出后按 `updatedAtMs` 淘汰最旧记录；无法解码或版本不符的坏键也计入上限并优先淘汰。
 - 单轮探测预算默认 3 档（与隧道基线 `[20, 32, 16]` 一致），由 `beginAttempts` 的 `budget` 截断。
-- 手动重置提供 `reset(namespace)`、`resetInstance(instance)` 与 `resetAll()`；只清 `compatibility_memory_v1` 的 `cm1_` 键，不触碰旧的 `mfi_length_memory`。
+- 断链预算默认 2 次：同一首长度连续把链路打断达到阈值后移到队尾，但不写成拒绝；成功或任何可归因结果清空该预算。全部候选都被移过队尾时清空预算，避免永久锁死。
+- 手动重置提供 `reset(namespace)`、`resetInstance(instance)` 与 `resetAll()`；只清 `compatibility_memory_v1` 的 `cm1_` 键，不触碰旧的 `mfi_length_memory`。`instance` 通常是 `Policy.memoryKey`，它已包含固件与能力指纹，因此 `resetInstance` 只清当前实例键；固件变化后清旧键需用 `resetAll` 或按旧键单独 `reset`。
 
 ### 学习故障矩阵
 
 | 结果 | 来源 | 是否落盘 |
 | --- | --- | --- |
-| 成功 | 首个候选收到 0xAA03 签名 | 是 |
-| 明确拒绝 | 0xAA04 | 是 |
-| 静默 | 链路未断但窗口内无应答 | 是 |
-| 普通网络失败 | 挑战等待中链路断开/复位 | 否 |
+| 成功 | 首个候选收到 0xAA03 签名 | 是（长度结论） |
+| 明确拒绝 | 0xAA04 | 是（长度结论） |
+| 静默 | 链路未断但窗口内无应答 | 是（长度结论） |
+| 普通网络失败 | 挑战等待中链路断开/复位 | 否（只推进有界断链预算） |
 | 用户取消 | 宿主停止 | 否 |
 
-迟到档位成功仍不训练（与原实现一致）。开关打开后的隧道切片中，链路断开不再把成功档记成硬拒绝；这是本轮唯一的有意行为差异。
+迟到档位成功仍不训练（与原实现一致）。开关打开后的隧道切片与旧路径有三处有意差异：① 断链不再立即 `recordHardRejected`，改为不写长度结论、连续达到预算后移位；② 全静默时使用 `beginAttempts` 的跨连接轮换（旧隧道只按固定顺序）；③ 新增 TTL/schema/容量/手动重置契约。这些差异只在开关打开后生效。
 
 ### 旧键迁移
 
@@ -491,13 +497,13 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 
 ### 隔离矩阵与覆盖
 
-- `CompatibilityMemoryTest`：同型号同固件双实例交替取回、蓝牙/隧道隔离、TTL、固件变化、schema 升级、手动重置、故障矩阵、弱身份当轮结果、探测预算、跨连接轮换、存储上限、旧键迁移与开关默认值。
-- `VirtualIap2LinkTest`：强实例 A/B 的隧道首试长度互不污染、蓝牙结论不进入隧道、固件变化重新探测、普通网络失败与取消不降级成功档、无强实例时仍按基线。
+- `CompatibilityMemoryTest`：同型号同固件双实例交替取回、蓝牙/隧道隔离、TTL、固件变化、schema 升级、手动重置（含固件作用域）、故障矩阵、弱身份当轮结果、探测预算、跨连接轮换、容量上限与坏键淘汰、断链预算、旧键迁移与开关默认值。
+- `VirtualIap2LinkTest`：强实例 A/B 的隧道首试长度互不污染、蓝牙结论不进入隧道、固件变化重新探测、scoped `SUCCESS`/`EXPLICIT_REJECT`/`SILENT` 写路径及下一连接取回、全静默轮换游标、断链预算移位与成功清空、取消不写结论且不推进预算、无强实例时仍按基线。
 - `MfiLengthMemoryTest` 与既有隧道/蓝牙用例继续覆盖旧默认路径，证明抽取纯函数没有改变旧排序语义。
 
 ### 验证与边界
 
-- 门禁：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`。standard 单测 3084 个、remote 过滤单测 115 个，均 0 失败 / 0 跳过；Spotless、lint、standard debug APK 构建通过。
-- 只有 JVM 证据，没有实车验收。L3 仍需：开关打开的 debug 构建在两台同型号同固件接收端上交替重连并各自取回结论；固件升级后旧结论失效；TTL 与手动重置；匿名接收端不写盘；蓝牙与隧道结论隔离。
-- 当前 `AirPlayClient` 构造 `VirtualIap2Link` 时没有传 `mfiContext`，所以生产隧道路径即使打开运行时开关也只有进程内作用域；跨进程持久化需要后续切片把 Context 接入（不在本任务 allowed_files 内）。L3 通过前开关默认保持 `false`。
-- 回滚：把 `compat_memory_tunnel_mfi` 写回 `false`（或清掉运行时开关），隧道立即回到原 `MfiLengthMemory` 读取；新 `compatibility_memory_v1` 数据可用 `resetAll` 清除，旧 `mfi_length_memory` 未改动。
+- 门禁：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`。standard 单测 3091 个、remote 过滤单测 115 个，均 0 失败 / 0 跳过；Spotless、lint、standard debug APK 构建通过。
+- 只有 JVM 证据，没有实车验收。L3 仍需：开关打开的 debug 构建在两台同型号同固件接收端上交替重连并各自取回结论；固件升级后旧结论失效；TTL 与手动重置；匿名接收端不写盘；蓝牙与隧道结论隔离；断链预算不会导致永久重试或错误拒绝。
+- `AirPlayClient` 现在把 `mfiContext` 与 `sessionCancelled = { sessionStopping }` 传给 `VirtualIap2Link`，因此 `compat_memory_tunnel_mfi` 在下次构造链路时被读取，跨进程持久化可用。L3 可通过调试构建的共享偏好注入开启（与 C2-2 相同）；默认保持 `false`。
+- 回滚：把 `compat_memory_tunnel_mfi` 写回 `false`（或清掉运行时开关），下一次构造隧道链路即回到原 `MfiLengthMemory` 读取；新 `compatibility_memory_v1` 数据可用 `resetAll` 清除，旧 `mfi_length_memory` 未改动。

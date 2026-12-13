@@ -2551,6 +2551,10 @@ class AirPlayClient(
                             }
                         },
                         alive = { isSessionAlive(epoch) },
+                        // C3-3：隧道 MFi 实例作用域记忆的实验开关读取持久化偏好，并把宿主停止
+                        // 与普通链路失败区分；默认关闭时仍走原 MfiLengthMemory 路径。
+                        mfiContext = context,
+                        sessionCancelled = { sessionStopping },
                         compatibility = ::stagedReceiverCompatibility,
                         deviceUuid = { DeviceIdentity.iap2DeviceUuid(setupDeviceId()) },
                     ).also { created ->
