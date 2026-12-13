@@ -642,7 +642,19 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                         isCancelled = cancelled,
                     )
                 }
-            if (suggested != null) return suggested is CarWifiLink.JoinResult.Joined
+            if (suggested != null) {
+                if (suggested is CarWifiLink.JoinResult.Joined) return true
+                promptSpecifierFailed(
+                    wifi,
+                    shellReady,
+                    isCancelled = { !canPrompt() },
+                    targetBinding = targetBinding,
+                    forceRejoin = forceRejoin,
+                    endpointFingerprint = endpointFingerprint,
+                )
+                joinedThisRound = roundBound()
+                return false
+            }
             if (!allowSpecifier || cancelled()) return false
             // 3) 回退：应用专属网络（不主动保存为系统网络）
             if (shellReady && shellWifiDisabled() && !waitForWifiEnabled(isCancelled = cancelled)) return false

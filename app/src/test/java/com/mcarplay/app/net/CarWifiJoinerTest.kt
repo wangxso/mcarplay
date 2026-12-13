@@ -3765,6 +3765,26 @@ class CarWifiJoinerTest {
     }
 
     @Test
+    fun acceptedSuggestionTimeoutOffersManualWifiSwitchWithoutShizuku() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shellReady = false
+        h.shell.statusSsid = "Home-WiFi"
+        h.link.suggestResult = true
+        h.dialogAnswers.addLast(true)
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(false, joined)
+        assertTrue(h.logs.any { it.contains("没有 Shizuku——提示用户手动断开当前 Wi-Fi 后重试") })
+        assertEquals(listOf(wifi.passphrase), h.trace.filterIsInstance<Trace.CopyPassphrase>().map { it.passphrase })
+        assertTrue(h.trace.filterIsInstance<Trace.OpenWlanSettings>().isNotEmpty())
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
     fun acceptedSuggestionTimeoutDoesNotChangeMacThroughSpecifier() {
         val h = Harness()
         h.shellReady = false
