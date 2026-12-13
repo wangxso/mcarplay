@@ -307,7 +307,7 @@ check retries after one hour. Notifications follow the selected release channel 
 dismissible dialog for a newer release. Turning notifications off stops automatic checks
 and dialogs while keeping manual checks available. Nothing is downloaded or installed
 automatically. See
-[update behavior](docs/UPDATES.md) and [Gitee publishing setup](docs/GITHUB_SETUP.md#gitee-mirror-and-token).
+[update behavior](docs/UPDATES.md) and [Gitee publishing setup](docs/GITHUB_SETUP.md#gitee-mirror-and-pipeline).
 
 Downloads are checked against SHA-256, package/version, Android compatibility and
 the installed signing certificate. Both mirrors must host the same release-signed APK.
