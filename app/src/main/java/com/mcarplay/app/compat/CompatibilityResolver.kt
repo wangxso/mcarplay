@@ -8,7 +8,9 @@ import com.mcarplay.app.net.AirPlayFeatures
  *
  * C3-1 records the legacy answer and its inputs/sources. C3-2 additionally freezes the result per explicit protocol
  * boundary via [freeze]; consumers that read the frozen snapshot keep the legacy value while no longer recomputing it on
- * every call. The resolver still never selects a second policy, applies learned values or local constraints.
+ * every call. The resolver still never selects a second policy or applies learned values. The one local constraint it
+ * reports is the sender-capability HEVC gate: [ReceiverCompatibility.resolve] already applies it, so the resolver marks
+ * that `LOCAL_HARD_CONSTRAINT` candidate as the winning source for `OFFER_HEVC` instead of recomputing a second policy.
  */
 internal object CompatibilityResolver {
     private val genericDefaults =
@@ -19,9 +21,29 @@ internal object CompatibilityResolver {
             transcodeOnGeometryMismatch = false,
         )
 
+    /**
+     * 本端能力约束（架构优先级 1）。当前视频发送路径只有 AVC/H.264，所以 HEVC 提议必须为 false，
+     * 且来源应归因为 [DecisionSource.LOCAL_HARD_CONSTRAINT]，而不是某个接收端默认值或手动预设。
+     * 能力实现并验证后再移除此约束，届时 [ReceiverCompatibility.LocalVideoCapability.supportsHevc] 为 true。
+     */
+    private val localHardConstraints: List<CompatibilityOverrideCandidate> =
+        if (ReceiverCompatibility.LocalVideoCapability.supportsHevc) {
+            emptyList()
+        } else {
+            listOf(
+                CompatibilityOverrideCandidate(
+                    field = PolicyField.OFFER_HEVC,
+                    value = false,
+                    source = DecisionSource.LOCAL_HARD_CONSTRAINT,
+                    evidence = "本端视频发送路径只有 AVC/H.264（CarWith 透传、硬编、软转码）",
+                ),
+            )
+        }
+
     fun resolve(inputs: CompatibilityInputs): ResolvedPolicy {
         val automatic = inputs.resolveLegacy(VehiclePreset.AUTO)
         val legacy = if (inputs.preset == VehiclePreset.AUTO) automatic else inputs.resolveLegacy(inputs.preset)
+        val hardConstraints = localHardConstraints + inputs.hardConstraints
         val decisions =
             PolicyField.entries.map { field ->
                 val value = legacy.value(field)
@@ -95,9 +117,20 @@ internal object CompatibilityResolver {
                         inputs.learnedCandidates.filter { it.field == field }.forEach {
                             add(PolicyCandidate(it.value, it.source, it.evidence, selectedAsDecisionSource = false))
                         }
-                        inputs.hardConstraints.filter { it.field == field }.forEach {
-                            add(PolicyCandidate(it.value, it.source, it.evidence, selectedAsDecisionSource = false))
-                        }
+                        hardConstraints
+                            .filter { it.field == field }
+                            .forEachIndexed { index, candidate ->
+                                add(
+                                    PolicyCandidate(
+                                        candidate.value,
+                                        candidate.source,
+                                        candidate.evidence,
+                                        // 同一字段只标记首个本端约束为胜出来源，保持“每字段恰好一条”归因。
+                                        selectedAsDecisionSource =
+                                            source == DecisionSource.LOCAL_HARD_CONSTRAINT && index == 0,
+                                    ),
+                                )
+                            }
                     }
                 PolicyDecision(field, value, source, evidence, candidates)
             }
@@ -154,6 +187,11 @@ internal object CompatibilityResolver {
         // precedence boundary, so it must remain ahead of the manual iPhone-auth sequence in the trace.
         if (field == PolicyField.AUTH_SETUP_BEFORE_SESSION && hasAuthFeature(inputs.signals.features)) {
             return DecisionSource.AUTOMATIC to "AirPlay MFi feature 位在手动预设后重算"
+        }
+        // 本端能力约束优先于手动预设：HEVC 未实现时，任何预设或接收端声明都不能改变该提议。
+        if (field == PolicyField.OFFER_HEVC && !ReceiverCompatibility.LocalVideoCapability.supportsHevc) {
+            return DecisionSource.LOCAL_HARD_CONSTRAINT to
+                "本端视频发送路径只有 AVC/H.264（CarWith 透传、硬编、软转码）"
         }
         if (manual) return DecisionSource.MANUAL_PRESET to "VehiclePreset.${inputs.preset.name} 覆写字段"
         if (userOptionEvidence != null && value == userOptionValue(field, inputs, automatic)) {

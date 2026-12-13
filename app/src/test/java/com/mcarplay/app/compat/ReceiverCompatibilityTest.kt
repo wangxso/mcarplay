@@ -139,6 +139,113 @@ class ReceiverCompatibilityTest {
         }
     }
 
+    /** C3-4V：即使接收端声明 HEVC，本端能力也决定提议结果；任何手动预设都不能覆盖。 */
+    @Test
+    fun hevcOfferIsConstrainedByLocalCapabilityAcrossDeclarationsAndPresets() {
+        val receivers =
+            listOf(
+                ReceiverProfile.Signals(), // 未知接收端
+                ReceiverProfile.Signals(name = "HEVC receiver", model = "HEVC", manufacturer = "Other"),
+                winPlay,
+                diPlay,
+                mib3,
+                ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo"),
+                ReceiverProfile.Signals(manufacturer = "SAIC", model = "ROEWE", srcvers = "490.0"),
+            )
+        val declarations = listOf<Boolean?>(true, false, null)
+
+        receivers.forEach { signals ->
+            declarations.forEach { declaresHevc ->
+                VehiclePreset.entries.forEach { preset ->
+                    val policy = ReceiverCompatibility.resolve(signals, preset = preset, receiverDeclaresHevc = declaresHevc)
+                    assertFalse(
+                        "${signals.model}/${signals.manufacturer} declaresHevc=$declaresHevc preset=$preset 不得提议 HEVC",
+                        policy.offerHevc,
+                    )
+                }
+            }
+            // 接收端声明只影响能力交集，不得改变 H.264 的其余协商语义。
+            assertEquals(
+                ReceiverCompatibility.resolve(signals),
+                ReceiverCompatibility.resolve(signals, receiverDeclaresHevc = true),
+            )
+            assertTrue(
+                "${signals.model}/${signals.manufacturer} 仍保留 H.264 出画协商",
+                ReceiverCompatibility.resolve(signals).preferVehicleResolution,
+            )
+        }
+    }
+
+    @Test
+    fun localVideoCapabilityOnlyContainsFormatsTheSenderActuallyProduces() {
+        val capability = ReceiverCompatibility.LocalVideoCapability
+        assertEquals(
+            setOf(ReceiverCompatibility.VideoCodec.H264),
+            capability.sendableCodecs,
+        )
+        ReceiverCompatibility.LocalVideoSendPath.entries.forEach { path ->
+            assertEquals("${path.name} 的最终码流必须是 H.264", ReceiverCompatibility.VideoCodec.H264, path.outputCodec)
+        }
+        assertFalse(capability.supportsHevc)
+        assertFalse(capability.canOfferHevc(requested = true))
+        assertFalse(capability.offerHevc(receiverDeclaresHevc = true))
+        assertFalse(capability.offerHevc(receiverDeclaresHevc = null))
+
+        // 未来实现 HEVC 后仍必须同时满足接收端声明；单独本端能力不能放宽交集。
+        val futureCodecs = setOf(ReceiverCompatibility.VideoCodec.H264, ReceiverCompatibility.VideoCodec.HEVC)
+        assertTrue(capability.offerHevc(receiverDeclaresHevc = true, codecs = futureCodecs))
+        assertFalse(capability.offerHevc(receiverDeclaresHevc = false, codecs = futureCodecs))
+        assertFalse(capability.offerHevc(receiverDeclaresHevc = null, codecs = futureCodecs))
+    }
+
+    /** C3-4V：解析器必须把 HEVC 撤回归因为本端硬约束，而不是 Generic/AUTO 默认值。 */
+    @Test
+    fun resolverAttributesHevcWithdrawalToTheLocalHardConstraint() {
+        val inputs =
+            CompatibilityInputs.fromSources(
+                bluetooth = ReceiverProfile.Signals(features = AirPlayFeatures.HK_PAIRING_AND_ENCRYPT),
+                endpointFeatures = null,
+                endpointSourceVersion = null,
+                airPlayInfo = null,
+                mediaCapabilities = "",
+                receiverInstance = "hevc-local-constraint",
+                receiverObservation = null,
+                stage = CompatibilityStage.ENDPOINT_DISCOVERY,
+                preset = VehiclePreset.AUTO,
+                cheryDisableBluetooth = false,
+                transcodeOnGeometryMismatch = false,
+            )
+        val decision = CompatibilityResolver.resolve(inputs).decision(PolicyField.OFFER_HEVC)
+        assertEquals(false, decision.value)
+        assertEquals(DecisionSource.LOCAL_HARD_CONSTRAINT, decision.source)
+        val selected = decision.candidates.filter { it.selectedAsDecisionSource }
+        assertEquals(1, selected.size)
+        assertEquals(DecisionSource.LOCAL_HARD_CONSTRAINT, selected.single().source)
+
+        // 输入侧补充的本端约束只保留为候选，不重复标记为胜出来源。
+        val withDownstreamCandidate =
+            inputs.copy(
+                hardConstraints =
+                    listOf(
+                        CompatibilityOverrideCandidate(
+                            field = PolicyField.OFFER_HEVC,
+                            value = false,
+                            source = DecisionSource.LOCAL_HARD_CONSTRAINT,
+                            evidence = "duplicate downstream candidate",
+                        ),
+                    ),
+            )
+        val candidates =
+            CompatibilityResolver
+                .resolve(withDownstreamCandidate)
+                .decision(PolicyField.OFFER_HEVC)
+                .candidates
+                .filter { it.source == DecisionSource.LOCAL_HARD_CONSTRAINT }
+        assertEquals(2, candidates.size)
+        assertEquals(1, candidates.count { it.selectedAsDecisionSource })
+        assertTrue(candidates.any { !it.selectedAsDecisionSource })
+    }
+
     /** issue #127：出画协商对所有接收端自动启用，只有手动「通用」预设关闭。 */
     @Test
     fun vehicleResolutionIsAutomaticForEveryReceiverExceptTheGenericPreset() {
