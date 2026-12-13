@@ -60,7 +60,10 @@ class VirtualIap2Link(
     private val tunnelWriter: () -> AirPlayClient.IapTunnelClient?,
     /** 节拍线程存活条件（宿主控制连接未关）。 */
     private val alive: () -> Boolean,
-    /** MFi 长度记忆的持久化上下文；null = 进程内记忆（单测）。 */
+    /**
+     * 实例作用域记忆的持久化上下文；null = 进程内记忆。
+     * AirPlayClient 只在实验开关打开时传入，关闭时旧 [MfiLengthMemory] 路径保持进程内语义。
+     */
     private val mfiContext: Context? = null,
     /** 时钟（单测可注入）。 */
     private val nowMillis: () -> Long = { SystemClock.uptimeMillis() },

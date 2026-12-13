@@ -147,6 +147,21 @@ object CompatibilityMemory {
             ?.apply()
     }
 
+    /** 隧道 MFi 实验的一次性决策：开关值与是否把 Context 交给持久化。 */
+    data class TunnelMfiExperiment(
+        val enabled: Boolean,
+        val context: Context?,
+    )
+
+    /**
+     * 关闭时必须返回 `context = null`，保证旧 [MfiLengthMemory] 隧道路径仍按历史生产行为
+     * 使用进程内记忆；只有显式打开后才允许跨进程持久化。
+     */
+    fun tunnelMfiExperiment(context: Context?): TunnelMfiExperiment {
+        val enabled = tunnelMfiScopeEnabled(context)
+        return TunnelMfiExperiment(enabled, context?.takeIf { enabled })
+    }
+
     /** 只接受本机绑定派生的强实例键；弱身份或不完整摘要返回 null（调用方退化为当轮结果）。 */
     fun strongInstance(value: String?): StrongInstance? {
         val normalized = value?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return null
@@ -208,23 +223,30 @@ object CompatibilityMemory {
             }
         synchronized(memory) {
             val stored = read(context, keyOf(target), nowMs, ttlMs)
-            val plan = MfiLengthMemory.planAttempts(stored?.entry ?: MfiLengthMemory.Entry(), baseline, budget)
-            var order = plan.order
+            val entry = stored?.entry ?: MfiLengthMemory.Entry()
+            val plan = MfiLengthMemory.planAttempts(entry, baseline, budget)
+            // 断链预算只在非拒绝候选内移位；rejected 是明确拒绝证据，必须保持在队尾。
+            val movable = plan.order.filter { it !in entry.rejected }
+            val rejectedTail = plan.order.filter { it in entry.rejected }
             var demoted =
                 stored
                     ?.demoted
                     .orEmpty()
-                    .filter { it in order }
+                    .filter { it in movable }
                     .toSet()
-            if (demoted.isNotEmpty()) {
-                val front = order.filterNot { it in demoted }
-                if (front.isEmpty()) {
-                    // 所有候选都被断链预算移过队尾：清空预算，避免永久锁死。
-                    demoted = emptySet()
+            val order =
+                if (demoted.isEmpty()) {
+                    plan.order
                 } else {
-                    order = front + order.filter { it in demoted }
+                    val front = movable.filterNot { it in demoted }
+                    if (front.isEmpty()) {
+                        // 非拒绝候选都已被移过：清空预算并回退 plan 顺序，避免永久锁死。
+                        demoted = emptySet()
+                        plan.order
+                    } else {
+                        front + movable.filter { it in demoted } + rejectedTail
+                    }
                 }
-            }
             if (plan.persist || (stored != null && stored.demoted != demoted)) {
                 save(
                     context,
@@ -264,13 +286,15 @@ object CompatibilityMemory {
                     if (length <= 0) return updated
                     val streak = if (stored?.lastDropLength == length) stored.dropStreak + 1 else 1
                     var demoted = stored?.demoted.orEmpty()
-                    var nextStreak = streak
-                    if (streak >= DEFAULT_DROP_BUDGET) {
-                        demoted = demoted + length
-                        nextStreak = 0
-                        // 预算只用于把档位移出首试；全部移过后清空，避免永久锁死。
-                        if (demoted.size >= DEFAULT_PROBE_BUDGET) demoted = emptySet()
-                    }
+                    val nextStreak =
+                        if (streak >= DEFAULT_DROP_BUDGET) {
+                            // 只记录“该档连续断链”这一预算事实；是否清除由 [beginAttempts]
+                            // 按实际候选与 rejected 集合决定，避免固定阈值与后端候选数不一致。
+                            demoted = demoted + length
+                            0
+                        } else {
+                            streak
+                        }
                     save(context, target, Record(updated, nowMs, nextStreak, length, demoted))
                 }
 

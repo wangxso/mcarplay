@@ -7,6 +7,7 @@ import com.mcarplay.app.iap2.MfiLengthMemory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
@@ -523,6 +524,89 @@ class CompatibilityMemoryTest {
     }
 
     /**
+     * P1-A：断链预算只能移动非拒绝候选，明确拒绝的档位必须保持在队尾；
+     * 非拒绝候选全部被移过时回退 plan 顺序，不能把 rejected 顶到首位。
+     */
+    @Test
+    fun dropBudgetNeverPromotesAnExplicitlyRejectedLength() {
+        val values = mutableMapOf<String, Any?>()
+        val context = preferenceContext(values)
+        val target = namespace("rejected-drop")
+
+        CompatibilityMemory.record(
+            context,
+            target,
+            MfiLengthMemory.Entry(),
+            CompatibilityMemory.Outcome.EXPLICIT_REJECT,
+            16,
+            nowMs = 1_000,
+        )
+        repeat(2) { index ->
+            CompatibilityMemory.record(
+                context,
+                target,
+                MfiLengthMemory.Entry(),
+                CompatibilityMemory.Outcome.NETWORK_FAILURE,
+                20,
+                nowMs = 1_100L + index,
+            )
+        }
+        assertEquals(
+            "拒绝档 16 必须留在队尾",
+            listOf(32, 20, 16),
+            CompatibilityMemory.beginAttempts(context, target, MfiLengthMemory.Entry(), baseline, nowMs = 2_000).second,
+        )
+
+        repeat(2) { index ->
+            CompatibilityMemory.record(
+                context,
+                target,
+                MfiLengthMemory.Entry(),
+                CompatibilityMemory.Outcome.NETWORK_FAILURE,
+                32,
+                nowMs = 2_100L + index,
+            )
+        }
+        val afterAllMovableDemoted =
+            CompatibilityMemory.beginAttempts(context, target, MfiLengthMemory.Entry(), baseline, nowMs = 3_000).second
+        assertEquals("非拒绝候选全被移过时回退 plan 顺序", listOf(20, 32, 16), afterAllMovableDemoted)
+        assertEquals("明确拒绝的 16 仍必须在最后", 16, afterAllMovableDemoted.last())
+    }
+
+    /** 断链预算的清空阈值取决于实际候选数，不是固定 3。 */
+    @Test
+    fun dropBudgetFallbackUsesTheActualCandidateCount() {
+        val values = mutableMapOf<String, Any?>()
+        val context = preferenceContext(values)
+        val target = namespace("drop-two")
+        repeat(2) { index ->
+            CompatibilityMemory.record(
+                context,
+                target,
+                MfiLengthMemory.Entry(),
+                CompatibilityMemory.Outcome.NETWORK_FAILURE,
+                20,
+                nowMs = 1_000L + index,
+            )
+        }
+        repeat(2) { index ->
+            CompatibilityMemory.record(
+                context,
+                target,
+                MfiLengthMemory.Entry(),
+                CompatibilityMemory.Outcome.NETWORK_FAILURE,
+                32,
+                nowMs = 1_100L + index,
+            )
+        }
+        assertEquals(
+            "两档都被移过时按实际候选清空预算",
+            listOf(20, 32),
+            CompatibilityMemory.beginAttempts(context, target, MfiLengthMemory.Entry(), listOf(20, 32), nowMs = 2_000).second,
+        )
+    }
+
+    /**
      * `Policy.memoryKey` 已包含固件，因此 `resetInstance` 只清当前实例键（当前固件）；
      * 全部固件需要 `resetAll`。这是 P2-1 明确后的契约。
      */
@@ -626,13 +710,20 @@ class CompatibilityMemoryTest {
 
         assertFalse(CompatibilityMemory.tunnelMfiScopeEnabled(context))
         assertFalse(CompatibilityMemory.TUNNEL_MFI_SCOPE_DEFAULT)
+        val off = CompatibilityMemory.tunnelMfiExperiment(context)
+        assertFalse(off.enabled)
+        assertNull("关闭时不得把 Context 交给旧 MfiLengthMemory 路径", off.context)
 
         CompatibilityMemory.setTunnelMfiScope(context, true)
         assertTrue(CompatibilityMemory.tunnelMfiScopeEnabled(context))
         assertTrue(values[CompatibilityMemory.TUNNEL_MFI_SCOPE_KEY] as Boolean)
+        val on = CompatibilityMemory.tunnelMfiExperiment(context)
+        assertTrue(on.enabled)
+        assertSame("开启时才允许跨进程持久化", context, on.context)
 
         CompatibilityMemory.setTunnelMfiScope(context, false)
         assertFalse("回滚只需写回 false", CompatibilityMemory.tunnelMfiScopeEnabled(context))
+        assertNull("回滚后旧路径恢复进程内记忆", CompatibilityMemory.tunnelMfiExperiment(context).context)
     }
 
     @Suppress("UNCHECKED_CAST")

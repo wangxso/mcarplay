@@ -8,6 +8,7 @@ import com.mcarplay.app.audio.AudioSender
 import com.mcarplay.app.audio.AudioTuning
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.CompatibilityInputs
+import com.mcarplay.app.compat.CompatibilityMemory
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.CompatibilityResolver
 import com.mcarplay.app.compat.CompatibilityStage
@@ -2536,6 +2537,9 @@ class AirPlayClient(
             iapLink ?: synchronized(this) {
                 iapLink ?: run {
                     val epoch = connectionEpoch
+                    // C3-3：一次判定同时锁定实验开关与持久化 Context；关闭时必须传 null，
+                    // 旧隧道 MfiLengthMemory 路径才能保持历史进程内语义。
+                    val tunnelMemory = CompatibilityMemory.tunnelMfiExperiment(context)
                     VirtualIap2Link(
                         log = { line -> log(line) },
                         sendEventIap = { data -> sendIapForGeneration(data, epoch) },
@@ -2551,9 +2555,10 @@ class AirPlayClient(
                             }
                         },
                         alive = { isSessionAlive(epoch) },
-                        // C3-3：隧道 MFi 实例作用域记忆的实验开关读取持久化偏好，并把宿主停止
-                        // 与普通链路失败区分；默认关闭时仍走原 MfiLengthMemory 路径。
-                        mfiContext = context,
+                        // C3-3：只在实验开启时把 Context 交给隧道记忆，并把宿主停止与普通
+                        // 链路失败区分；默认关闭时仍走原 MfiLengthMemory 进程内路径。
+                        mfiContext = tunnelMemory.context,
+                        memoryScopeOverride = tunnelMemory.enabled,
                         sessionCancelled = { sessionStopping },
                         compatibility = ::stagedReceiverCompatibility,
                         deviceUuid = { DeviceIdentity.iap2DeviceUuid(setupDeviceId()) },
