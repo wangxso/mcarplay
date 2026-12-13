@@ -6,8 +6,8 @@
     <string name="dc_endpoint_pending">Bluetooth is connected; still waiting for the receiver to send its hotspot and address</string>
     <string name="dc_location_required">Android 12 needs the location permission and location services to join the hotspot</string>
     <string name="dc_wifi_lost">The car network was lost; check the receiver hotspot and the phone Wi-Fi, then reconnect</string>
-    <string name="dc_wifi_permission">Allow the Nearby Wi-Fi devices permission and try again</string>
-    <string name="dc_wifi_join_failed">Could not bind to the car network; check Wi-Fi, the Nearby devices permission and the system join prompt</string>
+    <string name="dc_wifi_permission">Allow the Nearby Wi-Fi devices and location permissions, then try again</string>
+    <string name="dc_wifi_join_failed">Could not bind to the car network; check Wi-Fi, the Nearby devices and location permissions, and the system join prompt</string>
     <string name="dc_airplay_connect_failed">Could not connect to the car\'s AirPlay port; check that both devices are on the same network and the receiver\'s AirPlay service is running</string>
     <string name="dc_pairing_failed">AirPlay pairing did not complete; check the receiver\'s prompts and restart it if needed</string>
     <string name="dc_setup_failed">The CarPlay session was not set up; send a diagnostic report so the receiver\'s response can be checked</string>

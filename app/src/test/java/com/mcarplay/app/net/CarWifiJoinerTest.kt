@@ -4178,12 +4178,11 @@ class CarWifiJoinerTest {
 
     @Test
     fun manualWifiSwitchPolicyRequiresNoShellAndDifferentSsid() {
-        assertTrue(shouldOfferManualWifiSwitch(true, false, "CAR", "HOME", false))
-        assertFalse(shouldOfferManualWifiSwitch(true, true, "CAR", "HOME", false))
-        assertFalse(shouldOfferManualWifiSwitch(true, false, "CAR", "CAR", false))
-        assertFalse(shouldOfferManualWifiSwitch(true, false, "CAR", null, false))
-        assertFalse(shouldOfferManualWifiSwitch(true, false, "CAR", "HOME", true))
-        assertFalse(shouldOfferManualWifiSwitch(false, false, "CAR", "HOME", false))
+        assertTrue(shouldOfferManualWifiSwitch(false, "CAR", "HOME", false))
+        assertFalse(shouldOfferManualWifiSwitch(true, "CAR", "HOME", false))
+        assertFalse(shouldOfferManualWifiSwitch(false, "CAR", "CAR", false))
+        assertFalse(shouldOfferManualWifiSwitch(false, "CAR", null, false))
+        assertFalse(shouldOfferManualWifiSwitch(false, "CAR", "HOME", true))
     }
 
     @Test
@@ -4198,6 +4197,23 @@ class CarWifiJoinerTest {
         h.joiner.promptSpecifierFailed(wifi, shellReady = false)
 
         assertTrue(h.logs.any { it.contains("没有 Shizuku——提示用户手动断开当前 Wi-Fi 后重试") })
+        assertEquals(listOf(wifi.passphrase), h.trace.filterIsInstance<Trace.CopyPassphrase>().map { it.passphrase })
+        assertTrue(h.trace.filterIsInstance<Trace.OpenWlanSettings>().isNotEmpty())
+    }
+
+    @Test
+    fun noShizukuCarPriorityAlsoOffersManualWifiSwitch() {
+        val wifi = wifiConfig()
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shellReady = false
+        h.shell.statusSsid = "Home-WiFi"
+        h.dialogAnswers.addLast(true)
+
+        h.joiner.promptSpecifierFailed(wifi, shellReady = false)
+
+        assertTrue(h.logs.any { it.contains("没有 Shizuku——提示用户手动断开当前 Wi-Fi 后重试") })
+        assertEquals(listOf(wifi.passphrase), h.trace.filterIsInstance<Trace.CopyPassphrase>().map { it.passphrase })
         assertTrue(h.trace.filterIsInstance<Trace.OpenWlanSettings>().isNotEmpty())
     }
 }

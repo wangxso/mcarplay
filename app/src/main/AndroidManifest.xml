@@ -14,8 +14,8 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
-    <!-- WifiNetworkSpecifier（应用专属网络）在 Android 12/12L（API 31-32）仍要求位置权限；
-         13+ 由 NEARBY_WIFI_DEVICES 取代，运行时不再申请这两个权限。
+    <!-- WifiNetworkSpecifier（应用专属网络）在 Android 12/12L（API 31-32）要求位置权限；
+         Android 13+ 仍用精确位置权限从带位置信息的网络回调核验 SSID。
          声明层面必须 FINE+COARSE 成对（lint CoarseFineLocation 强制要求）。 -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />

@@ -1,5 +1,31 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-13：Pixel 5 / HyperOS 连接 WinPlay 时的 Wi-Fi 权限与切换问题
+
+- **环境与来源：** Pixel 5，HyperOS `OS1.0.7.0.UMSMIXM` / Android 14；CarWith `3.1.5-20240911`、
+  Xiaomi CarLife `8.4.9`；应用 `0.1.9 (1090000)` standard/release；接收端 WinPlay（Windows，AirPlay
+  `950.7.1`，应用固件未在报告中独立确认）。原始支持报告与设备日志本地留档，不入库。
+- **失败事实：** 蓝牙、iAP2、热点凭据和 AirPlay 端点均正常。首次安装在 Android 13+ 只补授
+  `NEARBY_WIFI_DEVICES`，`ACCESS_FINE_LOCATION=false`；系统曾短暂关联 WinPlay 热点，但连接器无法从带位置
+  信息的网络回调核验 SSID，12 秒后清理网络，界面持续报“未能加入车机热点”。
+- **系统切换行为：** 补授精确位置权限后，HyperOS 仍保留已联网的 `WANG_5G`。网络建议已加入 Wi-Fi 配置且
+  扫描到 WinPlay 热点，但系统日志多次记录 `Current connected network already sufficient. Skip network
+  selection`；没有 Shizuku 时应用不能执行系统级 `connect-network`，需要用户手动切到 WinPlay 热点。
+- **修复后的设备步骤：** 在系统 WLAN 选择 WinPlay 热点并粘贴应用复制到剪贴板的密码后，手机取得
+  `192.168.137.x` 地址且可 ping 通接收端主机；Windows 端重新发起连接后，iAP2、配对、会话与 AirPlay
+  通道完成。用户确认已接通；应用日志记录 AirPlay keepalive、feedback，以及 CarWith `1280×720` 视频帧发送。
+  蓝牙 ACL 在 Wi-Fi/AirPlay 接管后释放属于本次 WinPlay 流程的正常现象。
+- **对应修改：** Android 13+ 的启动检查同时申请 `NEARBY_WIFI_DEVICES`、精确和粗略位置权限；无 Shizuku 且
+  当前连接其他 Wi-Fi 时，不再受网络优先级选项限制，统一提示手动切换，复制热点密码并等待重新绑定。
+- **同类报告交叉核对：** 另一份脱敏报告来自 Xiaomi `25102RKBEC` / Android 17、CarWith `4.0.25`、
+  CarLife `8.9.1`，接收端 CHERY `cloudrive_tiggo_chery`，同样为 `ACCESS_FINE_LOCATION=false`。应用进程
+  重启后的三次重连都在持久 MAC 网络建议上等待 12 秒；而重启前的应用专属网络会话已经发送 272 个视频帧和
+  312 个音频包，随后由接收端关闭控制/媒体 socket。前者与本次 SSID 核验根因一致；后者是另一条接收端会话
+  终止路径，不并入本次修复。
+- **证据边界：** 实机复现使用修复前 `0.1.9`，通过系统手动授权、切换热点和 WinPlay 重连取得通过；本 PR
+  的新 APK 尚未在设备上安装，因此这里证明根因和手动恢复路径，不把新构建标记为已实机验收。声音与触控未单独
+  确认。
+
 ## 2026-12-11：W3-A #207 R4b-2 3 场景 L3（77742aa9）
 
 - **候选/构建：** `77742aa9`（dev `4de41315` + R4b-2 权威切换）；standard `com.mcarplay.app` `0.1.9-debug`（versionCode 1090000），APK SHA-256 `78f386c097199be5f11071e8285287100ba8690cf968bde51018066db59ec53b`；Chery Arrizo 8。
