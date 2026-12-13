@@ -4175,4 +4175,29 @@ class CarWifiJoinerTest {
         assertFalse(shouldOfferDisconnectOtherWifi(false, true, "CAR", "HOME", false))
         assertFalse(shouldOfferDisconnectOtherWifi(true, false, "CAR", "HOME", false))
     }
+
+    @Test
+    fun manualWifiSwitchPolicyRequiresNoShellAndDifferentSsid() {
+        assertTrue(shouldOfferManualWifiSwitch(true, false, "CAR", "HOME", false))
+        assertFalse(shouldOfferManualWifiSwitch(true, true, "CAR", "HOME", false))
+        assertFalse(shouldOfferManualWifiSwitch(true, false, "CAR", "CAR", false))
+        assertFalse(shouldOfferManualWifiSwitch(true, false, "CAR", null, false))
+        assertFalse(shouldOfferManualWifiSwitch(true, false, "CAR", "HOME", true))
+        assertFalse(shouldOfferManualWifiSwitch(false, false, "CAR", "HOME", false))
+    }
+
+    @Test
+    fun noShizukuOpensWlanSettingsWhenOtherWifiIsDetected() {
+        val wifi = wifiConfig()
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        h.shell.statusSsid = "Home-WiFi"
+        h.dialogAnswers.addLast(true)
+
+        h.joiner.promptSpecifierFailed(wifi, shellReady = false)
+
+        assertTrue(h.logs.any { it.contains("没有 Shizuku——提示用户手动断开当前 Wi-Fi 后重试") })
+        assertTrue(h.trace.filterIsInstance<Trace.OpenWlanSettings>().isNotEmpty())
+    }
 }

@@ -85,6 +85,20 @@ internal fun shouldOfferDisconnectOtherWifi(
         liveSsid != null &&
         !WifiIdentity.matches(targetSsid, liveSsid)
 
+/** 没有 Shizuku 时无法执行 `cmd wifi`，只能提示用户到系统 WLAN 手动断开/切换。 */
+internal fun shouldOfferManualWifiSwitch(
+    phoneMode: Boolean,
+    shellReady: Boolean,
+    targetSsid: String,
+    liveSsid: String?,
+    alreadyPrompted: Boolean,
+): Boolean =
+    phoneMode &&
+        !shellReady &&
+        !alreadyPrompted &&
+        liveSsid != null &&
+        !WifiIdentity.matches(targetSsid, liveSsid)
+
 /** 端点网络分派的凭据来源（与 `WifiCredentialSource` 一一映射，net 不反向依赖 iap2）。 */
 internal enum class CarWifiHandoffSource {
     ACCESSORY,
@@ -188,6 +202,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
 ) {
     private val wifiBindLock: Any = bindingLock
     private var disconnectOtherWifiPrompted = false
+    private var manualWifiSwitchPrompted = false
 
     /** C2-3 身份实验的每进程盐与 App 自建网络 netId 登记；默认关闭时不使用。 */
     private val identityDigest = WifiNetworkIdentityDigest.shared
@@ -558,6 +573,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         onResult: (Boolean) -> Unit = {},
     ) {
         disconnectOtherWifiPrompted = false
+        manualWifiSwitchPrompted = false
 
         fun run(): Boolean {
             var joinedThisRound = false
@@ -1675,6 +1691,26 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         }
         if (switchedToCarHotspot) {
             appendLog("WIFI: 已尝试强制切换车机热点，仍失败——转入重试/手动加入提示")
+        }
+        if (shouldOfferManualWifiSwitch(phoneMode, shellReady, wifi.ssid, liveSsid, manualWifiSwitchPrompted)) {
+            manualWifiSwitchPrompted = true
+            val manualChoice =
+                askWifiJoinChoice(
+                    CarWifiDialogPrompt(
+                        title = t(R.string.sc_no_shizuku_wifi_title),
+                        message = t(R.string.sc_no_shizuku_wifi_body, liveSsid.orEmpty(), wifi.ssid),
+                        positive = t(R.string.sc_open_wifi_settings),
+                        negative = t(R.string.sc_cancel),
+                    ),
+                    isCancelled = isCancelled,
+                    awaitLatch = awaitLatchFn,
+                )
+            if (isCancelled()) return
+            if (manualChoice == true) {
+                appendLog("WIFI: 没有 Shizuku——提示用户手动断开当前 Wi-Fi 后重试")
+                openWlanSettings()
+                return
+            }
         }
         val choice =
             askWifiJoinChoice(
