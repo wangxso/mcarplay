@@ -136,3 +136,96 @@ internal fun ReceiverCompatibility.Policy.valuesByField(): Map<PolicyField, Any?
 
 /** A stable digest for grouping inputs without exposing a receiver key in the comparison result. */
 internal fun CompatibilityInputs.receiverInstanceFingerprint(): String? = receiverInstance?.let { ReceiverFingerprint.digest(listOf(it)) }
+
+/**
+ * An explicit protocol boundary that produces a frozen per-stage [ResolvedPolicy].
+ *
+ * [ResolvedPolicy] itself is immutable; the boundary label records where a consumer-visible snapshot came from, so
+ * diagnostics and tests can tell a protocol fact change apart from a user-settings refresh.
+ */
+internal enum class PolicyFreezeBoundary {
+    /**
+     * The endpoint snapshot present when `AirPlayClient` is constructed.
+     *
+     * In the wireless CarWith path this is normally the post-identification endpoint, but mDNS, USB and synthetic
+     * endpoints also construct an `AirPlayClient` without an iAP2 identification, so this boundary stays neutral.
+     */
+    INITIAL_ENDPOINT,
+
+    /** iAP2 identification accepted in `Iap2SenderSession`: Bluetooth identity, firmware and EA/declaration facts are final. */
+    IAP2_IDENTIFIED,
+
+    /** A verified endpoint (late 0x4301 or mDNS refresh) replaced the current one. */
+    VERIFIED_ENDPOINT_UPDATE,
+
+    /** AirPlay `/info` was parsed and cached. */
+    AIRPLAY_INFO,
+
+    /** User preset/compatibility switches changed; protocol facts stay at the last boundary. */
+    SETTINGS_CHANGED,
+}
+
+/**
+ * The user-controlled inputs that may legitimately change without a protocol boundary.
+ *
+ * A frozen snapshot compares this value on every read. When it differs, the policy is re-resolved from the retained
+ * protocol facts instead of re-reading a newer endpoint or `/info`; that keeps late facts on their boundary while a
+ * settings change still takes effect. Add a field here whenever `ReceiverCompatibility.resolve` starts reading another
+ * runtime setting, otherwise that setting would not invalidate the frozen snapshot.
+ */
+internal data class PolicySettings(
+    val preset: VehiclePreset,
+    val cheryDisableBluetooth: Boolean,
+    val transcodeOnGeometryMismatch: Boolean,
+)
+
+internal fun CompatibilityInputs.policySettings(): PolicySettings =
+    PolicySettings(preset, cheryDisableBluetooth, transcodeOnGeometryMismatch)
+
+/**
+ * Immutable policy snapshot resolved once at a protocol boundary.
+ *
+ * [inputs] are retained so a later user-settings change can be re-resolved from the same protocol facts. Consumers read
+ * [resolved] instead of recomputing `ReceiverCompatibility.resolve` on every call; the legacy entry
+ * (`AirPlayClient.receiverCompatibility`) stays available as the rollback and comparison path.
+ *
+ * [boundary] is the latest event that produced this snapshot; [factsBoundary] stays on the protocol boundary whose facts
+ * are retained, so a settings refresh never hides whether the inputs came from iAP2, an endpoint update or `/info`.
+ */
+internal data class FrozenPolicy(
+    val resolved: ResolvedPolicy,
+    val boundary: PolicyFreezeBoundary,
+    val factsBoundary: PolicyFreezeBoundary,
+    val reason: String,
+    val inputs: CompatibilityInputs,
+) {
+    init {
+        require(factsBoundary != PolicyFreezeBoundary.SETTINGS_CHANGED) {
+            "factsBoundary must be an explicit protocol boundary"
+        }
+    }
+
+    val policy: ReceiverCompatibility.Policy get() = resolved.legacyPolicy
+
+    /** Re-resolve from the frozen protocol facts with newer user settings; otherwise keep this snapshot. */
+    fun withSettings(settings: PolicySettings): FrozenPolicy {
+        if (inputs.policySettings() == settings) return this
+        val nextInputs =
+            inputs.copy(
+                preset = settings.preset,
+                cheryDisableBluetooth = settings.cheryDisableBluetooth,
+                transcodeOnGeometryMismatch = settings.transcodeOnGeometryMismatch,
+            )
+        return FrozenPolicy(
+            resolved = CompatibilityResolver.resolve(nextInputs),
+            boundary = PolicyFreezeBoundary.SETTINGS_CHANGED,
+            factsBoundary = factsBoundary,
+            reason = "用户预设/兼容开关变更（沿用 $factsBoundary 的协议事实）",
+            inputs = nextInputs,
+        )
+    }
+
+    override fun toString(): String =
+        "FrozenPolicy(boundary=$boundary, facts=$factsBoundary, stage=${resolved.stage}, preset=${inputs.preset}, " +
+            "factCount=${inputs.facts.size}, receiver=${resolved.receiverInstanceFingerprint?.take(12) ?: "unknown"})"
+}

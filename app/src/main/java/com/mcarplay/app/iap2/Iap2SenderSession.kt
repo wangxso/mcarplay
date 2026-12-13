@@ -1,8 +1,14 @@
 package com.mcarplay.app.iap2
 
+import com.mcarplay.app.compat.CompatibilityInputs
+import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.CompatibilityResolver
+import com.mcarplay.app.compat.CompatibilityStage
+import com.mcarplay.app.compat.PolicyFreezeBoundary
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverFingerprint
 import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.compat.VehiclePresetRuntime
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.transport.Iap2LinkChannel
 import com.mcarplay.app.util.DeviceIdentity
@@ -383,7 +389,28 @@ class Iap2SenderSession(
 
         // ---- MFi（跳过校验：0xAA05 自报成功）----
         val identityText = identityText(identification)
-        val receiverPolicy = ReceiverCompatibility.resolve(receiverSignals)
+        // C3-2 boundary: identification accepted and EA declarations merged. Freeze once so the MFi choices below read a
+        // per-stage immutable policy instead of re-resolving. The same snapshot is what AirPlayClient receives later via
+        // the endpoint's receiverSignals.
+        val receiverPolicy =
+            CompatibilityResolver
+                .freeze(
+                    CompatibilityInputs.fromSources(
+                        bluetooth = receiverSignals,
+                        endpointFeatures = null,
+                        endpointSourceVersion = null,
+                        airPlayInfo = null,
+                        mediaCapabilities = "",
+                        receiverInstance = null,
+                        receiverObservation = null,
+                        stage = CompatibilityStage.BLUETOOTH_IDENTIFICATION,
+                        preset = VehiclePresetRuntime.current,
+                        cheryDisableBluetooth = CompatibilityPrefs.cheryDisableBluetoothRuntime,
+                        transcodeOnGeometryMismatch = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+                    ),
+                    PolicyFreezeBoundary.IAP2_IDENTIFIED,
+                    "iAP2 识别完成",
+                ).policy
         if (receiverPolicy.preferLegacyMfi20First) {
             log("iap2 识别为真车系（$identityText）——MFi 首选 20B（真 iPhone 实录长度；32B 对真车处置不稳定）")
         }

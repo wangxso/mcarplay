@@ -11,7 +11,10 @@ import com.mcarplay.app.compat.CompatibilityInputs
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.CompatibilityResolver
 import com.mcarplay.app.compat.CompatibilityStage
+import com.mcarplay.app.compat.FrozenPolicy
 import com.mcarplay.app.compat.InfoRequest
+import com.mcarplay.app.compat.PolicyFreezeBoundary
+import com.mcarplay.app.compat.PolicySettings
 import com.mcarplay.app.compat.ReceiverCapabilities
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
@@ -19,6 +22,7 @@ import com.mcarplay.app.compat.ReceiverProbePlan
 import com.mcarplay.app.compat.ResolvedPolicy
 import com.mcarplay.app.compat.VehiclePreset
 import com.mcarplay.app.compat.VehiclePresetRuntime
+import com.mcarplay.app.compat.policySettings
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.iap2.Iap2Csm
 import com.mcarplay.app.iap2.Iap2MessageIds
@@ -221,6 +225,21 @@ class AirPlayClient(
     /** 握手阶段缓存的 /info（音频协商用：audioType/格式/延迟按车机声明选）。 */
     @Volatile
     private var negotiatedInfo: Map<*, *>? = null
+
+    /**
+     * C3-2：最近一个协议边界冻结的不可变策略快照。
+     *
+     * protocol facts 只在 [PolicyFreezeBoundary] 事件发生时变化；这里在构造（初始端点快照）、[updateEndpoint]
+     * （已核验端点更新）和 `/info` 解析后各解析一次。消费者读该快照，不再在每次读取时隐式重算。
+     */
+    @Volatile
+    private var frozenPolicy: FrozenPolicy? = null
+
+    private val policyFreezeLock = Any()
+
+    init {
+        freezeCompatibilityPolicy(PolicyFreezeBoundary.INITIAL_ENDPOINT, "构造时的初始端点快照")
+    }
 
     // ---- 对外流程 ----
 
@@ -535,13 +554,111 @@ class AirPlayClient(
         )
     }
 
+    /**
+     * Existing dynamic policy entry, kept for out-of-scope consumers and as the C3-2 rollback/comparison path.
+     * Protocol consumers in this client read [stagedReceiverCompatibility] instead.
+     */
     fun receiverCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ReceiverCompatibility.Policy =
         resolvedCompatibility(preset).legacyPolicy
 
     /** Read-only C3-1 comparison at the latest facts currently available to this AirPlay client. */
-    internal fun resolvedCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ResolvedPolicy {
+    internal fun resolvedCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ResolvedPolicy =
+        CompatibilityResolver.resolve(compatibilityInputs(preset, negotiatedInfo))
+
+    /** C3-2: the immutable snapshot frozen at the last explicit protocol boundary. */
+    internal fun frozenCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): FrozenPolicy {
+        val settings =
+            PolicySettings(
+                preset = preset,
+                cheryDisableBluetooth = CompatibilityPrefs.cheryDisableBluetoothRuntime,
+                transcodeOnGeometryMismatch = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+            )
+        frozenPolicy?.let { current -> if (current.inputs.policySettings() == settings) return current }
+        return synchronized(policyFreezeLock) {
+            val current = frozenPolicy
+            val snapshot =
+                if (current == null) {
+                    CompatibilityResolver.freeze(
+                        compatibilityInputs(preset, negotiatedInfo),
+                        PolicyFreezeBoundary.INITIAL_ENDPOINT,
+                        "首次读取回退到初始端点快照",
+                    )
+                } else {
+                    // A user-settings change re-resolves from the retained protocol facts; it never re-reads a
+                    // newer endpoint or /info without the matching boundary.
+                    current.withSettings(settings)
+                }
+            frozenPolicy = snapshot
+            snapshot
+        }
+    }
+
+    /** Resolved policy used by protocol consumers; frozen at the last boundary. */
+    internal fun stagedCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ResolvedPolicy =
+        frozenCompatibility(preset).resolved
+
+    /** Legacy [ReceiverCompatibility.Policy] view of [stagedCompatibility]. */
+    internal fun stagedReceiverCompatibility(preset: VehiclePreset = VehiclePresetRuntime.current): ReceiverCompatibility.Policy =
+        stagedCompatibility(preset).legacyPolicy
+
+    /** Test/diagnostic view of the snapshot published during construction or by the latest protocol boundary. */
+    internal fun frozenCompatibilitySnapshot(): FrozenPolicy = frozenPolicy ?: error("frozen policy is published during construction")
+
+    /**
+     * Resolve a protocol boundary while holding [policyFreezeLock].
+     *
+     * The caller must already hold the lock. `negotiatedInfo` is read here, not at the call site, so an
+     * endpoint-update freeze and an `/info` publication cannot interleave into a snapshot that drops `/info` facts.
+     */
+    private fun freezeLocked(
+        boundary: PolicyFreezeBoundary,
+        reason: String,
+    ): FrozenPolicy =
+        CompatibilityResolver
+            .freeze(
+                compatibilityInputs(VehiclePresetRuntime.current, negotiatedInfo),
+                boundary,
+                reason,
+            ).also { frozenPolicy = it }
+
+    private fun freezeCompatibilityPolicy(
+        boundary: PolicyFreezeBoundary,
+        reason: String,
+    ): FrozenPolicy = synchronized(policyFreezeLock) { freezeLocked(boundary, reason) }
+
+    /**
+     * Publish parsed `/info` and its frozen snapshot atomically.
+     *
+     * `negotiatedInfo` and `frozenPolicy` change in one critical section. A concurrent verified-endpoint freeze either
+     * observes the published map or runs before it; in both orders the final snapshot contains the `/info` facts.
+     */
+    internal fun publishNegotiatedInfo(info: Map<*, *>): FrozenPolicy =
+        synchronized(policyFreezeLock) {
+            negotiatedInfo = info
+            freezeLocked(PolicyFreezeBoundary.AIRPLAY_INFO, "AirPlay /info")
+        }
+
+    /** Publish a verified endpoint and its frozen snapshot atomically under the same lock as [negotiatedInfo]. */
+    private fun publishVerifiedEndpoint(
+        next: Iap2SenderSession.CarPlayEndpoint,
+        reason: String,
+    ): FrozenPolicy =
+        synchronized(policyFreezeLock) {
+            endpoint = next
+            freezeLocked(PolicyFreezeBoundary.VERIFIED_ENDPOINT_UPDATE, reason)
+        }
+
+    /**
+     * Merge Bluetooth, discovered endpoint and `/info` facts in their existing precedence.
+     *
+     * [info] is read under [policyFreezeLock] by the boundary callers, so the snapshot cannot pair a newer cached
+     * `/info` with stale endpoint facts or vice versa.
+     */
+    private fun compatibilityInputs(
+        preset: VehiclePreset,
+        info: Map<*, *>?,
+    ): CompatibilityInputs {
         val current = endpoint
-        val info = negotiatedInfo
         val formats =
             (info?.get("audioFormats") as? List<*>)
                 .orEmpty()
@@ -567,21 +684,19 @@ class AirPlayClient(
                     srcvers = it["sourceVersion"] as? String,
                 )
             }
-        val inputs =
-            CompatibilityInputs.fromSources(
-                bluetooth = current.receiverSignals,
-                endpointFeatures = current.advertisedFeatures,
-                endpointSourceVersion = current.sourceVersion,
-                airPlayInfo = infoSignals,
-                mediaCapabilities = formats,
-                receiverInstance = current.publicKey ?: current.deviceIdentifier,
-                receiverObservation = current.observation,
-                stage = if (info == null) CompatibilityStage.ENDPOINT_DISCOVERY else CompatibilityStage.AIRPLAY_INFO,
-                preset = preset,
-                cheryDisableBluetooth = CompatibilityPrefs.cheryDisableBluetoothRuntime,
-                transcodeOnGeometryMismatch = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
-            )
-        return CompatibilityResolver.resolve(inputs)
+        return CompatibilityInputs.fromSources(
+            bluetooth = current.receiverSignals,
+            endpointFeatures = current.advertisedFeatures,
+            endpointSourceVersion = current.sourceVersion,
+            airPlayInfo = infoSignals,
+            mediaCapabilities = formats,
+            receiverInstance = current.publicKey ?: current.deviceIdentifier,
+            receiverObservation = current.observation,
+            stage = if (info == null) CompatibilityStage.ENDPOINT_DISCOVERY else CompatibilityStage.AIRPLAY_INFO,
+            preset = preset,
+            cheryDisableBluetooth = CompatibilityPrefs.cheryDisableBluetoothRuntime,
+            transcodeOnGeometryMismatch = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+        )
     }
 
     /**
@@ -612,10 +727,13 @@ class AirPlayClient(
                 old.publicKey == next.publicKey &&
                 old.deviceIdentifier == next.deviceIdentifier
         if (old == next) return false
-        endpoint = next
+        // C3-2 boundary: verified endpoint facts (late 0x4301 / mDNS refresh) may change pairing and handoff policy.
+        // The endpoint and its snapshot are published under the policy lock, so a concurrent /info publication cannot
+        // be overwritten by a snapshot built from the pre-/info cache.
+        publishVerifiedEndpoint(next, reason)
         capabilityDigest?.let { ReceiverDetectionRuntime.capabilities(next.observation, it, negotiatedInfoRequest) }
         if (unchanged) {
-            log(ReceiverCompatibility.describe(receiverCompatibility()))
+            log(ReceiverCompatibility.describe(stagedReceiverCompatibility()))
             return true
         }
         endpointGeneration++
@@ -738,7 +856,7 @@ class AirPlayClient(
                     close()
                     return null
                 }
-                if (!iphonePairingTypeFailed && receiverCompatibility().iphoneAuthSequence) {
+                if (!iphonePairingTypeFailed && stagedReceiverCompatibility().iphoneAuthSequence) {
                     iphonePairingTypeFailed = true
                     log("AIRPLAY: X-Apple-HKP: 0 下配对失败——后续尝试回退为 2")
                 }
@@ -764,7 +882,7 @@ class AirPlayClient(
     @Volatile
     private var iphonePairingTypeFailed = false
 
-    private fun pairingTypeHeader(): String = if (!iphonePairingTypeFailed && receiverCompatibility().iphoneAuthSequence) "0" else "2"
+    private fun pairingTypeHeader(): String = if (!iphonePairingTypeFailed && stagedReceiverCompatibility().iphoneAuthSequence) "0" else "2"
 
     /**
      * iPhone 同款会话内 MFi 认证（`POST /auth-setup`，MFi-SAP）：请求体为版本 0x01 + 本端 X25519 公钥，
@@ -791,7 +909,7 @@ class AirPlayClient(
 
     /** iPhone 同款客户端头（策略 [ReceiverCompatibility.Policy.sendAppleClientHeaders]）；不需要时为空。 */
     private fun appleClientHeadersMap(): Map<String, String> =
-        if (receiverCompatibility().sendAppleClientHeaders) {
+        if (stagedReceiverCompatibility().sendAppleClientHeaders) {
             linkedMapOf(
                 "X-Apple-Client-Name" to SENDER_CLIENT_NAME,
                 "X-Apple-ProtocolVersion" to "1",
@@ -1316,7 +1434,12 @@ class AirPlayClient(
 
     /** BMW MGU-44 only: claim the initial screen once the video pipeline is ready to produce frames. */
     internal fun claimInitialScreenWhenVideoReady(): Boolean {
-        if (!receiverCompatibility().claimScreenWhenVideoReady || cancelled || !isConnectionCurrent(connectionGeneration)) return false
+        if (!stagedReceiverCompatibility().claimScreenWhenVideoReady ||
+            cancelled ||
+            !isConnectionCurrent(connectionGeneration)
+        ) {
+            return false
+        }
         if (!modes.claimScreenForInitialConnection()) return false
         armInitialScreenClaimAck()
         val announced = assertModes(expectedEpoch = connectionGeneration, acknowledgeInitialScreenClaim = true)
@@ -1520,7 +1643,7 @@ class AirPlayClient(
         // （close() 与事件读取线程的汇总日志并发，先清会把刚结束那轮的统计抹掉）。
         modesAckCounts.clear()
         val deviceId = setupDeviceId()
-        val policy = receiverCompatibility()
+        val policy = stagedReceiverCompatibility()
         log(ReceiverCompatibility.describe(policy))
         sessionUri =
             if (policy.absoluteSessionUri) {
@@ -1637,7 +1760,7 @@ class AirPlayClient(
         var infoRoot: Map<*, *>? = null
         val infoMap = loadInfoWithDiagnostics()
         val preset = VehiclePresetRuntime.current
-        val compat = receiverCompatibility(preset)
+        val compat = stagedReceiverCompatibility(preset)
         val enabledFeatures = (root["enabledFeatures"] as? List<*>)?.map { it.toString() }.orEmpty()
         log(ReceiverCompatibility.describe(compat))
         infoRoot = infoMap
@@ -1899,7 +2022,9 @@ class AirPlayClient(
             }
         if (info == null) return null
         logInfoSummary(info)
-        negotiatedInfo = info
+        // C3-2 boundary: /info adds identity, capabilities and media declarations. The cache and frozen snapshot are
+        // published in one critical section so a concurrent endpoint update cannot erase these facts.
+        publishNegotiatedInfo(info)
         capabilityDigest?.let { ReceiverDetectionRuntime.capabilities(endpoint.observation, it, negotiatedInfoRequest) }
         return info
     }
@@ -2189,7 +2314,7 @@ class AirPlayClient(
             log("TUNNEL: 未配对会话没有共享密钥——跳过 iAP 隧道（触摸不可用）")
             return null
         }
-        if (receiverCompatibility().skipIapTunnel) {
+        if (stagedReceiverCompatibility().skipIapTunnel) {
             log("TUNNEL: 接收端兼容策略跳过 type-130——不 SETUP iAP 隧道")
             return null
         }
@@ -2426,10 +2551,10 @@ class AirPlayClient(
                             }
                         },
                         alive = { isSessionAlive(epoch) },
-                        compatibility = ::receiverCompatibility,
+                        compatibility = ::stagedReceiverCompatibility,
                         deviceUuid = { DeviceIdentity.iap2DeviceUuid(setupDeviceId()) },
                     ).also { created ->
-                        created.pinnedMfiLength = receiverCompatibility().pinnedMfiChallengeLength
+                        created.pinnedMfiLength = stagedReceiverCompatibility().pinnedMfiChallengeLength
                         created.onMediaKey = { keyCode ->
                             if (iapLink === created && isSessionAlive(epoch)) onMediaKey?.invoke(keyCode)
                         }
@@ -2496,7 +2621,7 @@ class AirPlayClient(
         val generation = linkGeneration ?: ReceiverProfile.LinkGeneration.EVENT_LINK
         val link = obtainIapLink()
         link.setGeneration(generation)
-        if (receiverCompatibility().probeControlIapAfterScreenSetup) {
+        if (stagedReceiverCompatibility().probeControlIapAfterScreenSetup) {
             link.armMib3()
             controlIapLinkArmed = true
         } else {
@@ -3527,7 +3652,7 @@ class AirPlayClient(
                                 }
                             if (changeModes) {
                                 val fallbackBody =
-                                    if (reply == null && receiverCompatibility().rebuildScreenOnResourceReturn) {
+                                    if (reply == null && stagedReceiverCompatibility().rebuildScreenOnResourceReturn) {
                                         changeModesReplyBody()
                                     } else {
                                         null
