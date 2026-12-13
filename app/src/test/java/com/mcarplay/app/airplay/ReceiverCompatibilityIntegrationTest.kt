@@ -5,6 +5,9 @@ import android.content.Intent
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.SessionHandoffOwnership
 import com.mcarplay.app.audio.AudioCodec
+import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.CompatibilityStage
+import com.mcarplay.app.compat.PolicyFreezeBoundary
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.compat.VehiclePreset
@@ -24,6 +27,8 @@ import org.junit.Test
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -525,6 +530,315 @@ class ReceiverCompatibilityIntegrationTest {
         )
 
     @Test
+    fun frozenPolicyTracksIap2EndpointAndInfoBoundaries() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            peer.reply = { request ->
+                when (request.path) {
+                    "/setup" -> request.respond(200, BinaryPlist.encode(mapOf("eventPort" to 0L, "timingPort" to 0L)))
+                    "/info" ->
+                        request.respond(
+                            200,
+                            BinaryPlist.encode(
+                                mapOf(
+                                    "manufacturer" to "Info maker",
+                                    "model" to "Info model",
+                                    "features" to AirPlayFeatures.HK_PAIRING_AND_ENCRYPT,
+                                    "displays" to listOf(mapOf("uuid" to "display-test")),
+                                ),
+                            ),
+                        )
+
+                    else -> request.respond(200)
+                }
+            }
+            val client =
+                AirPlayClient(
+                    endpoint().copy(airPlayPort = peer.port, receiverSignals = ReceiverProfile.Signals()),
+                    log = {},
+                )
+            try {
+                val identified = client.frozenCompatibilitySnapshot()
+                assertEquals(PolicyFreezeBoundary.INITIAL_ENDPOINT, identified.boundary)
+                assertEquals(CompatibilityStage.ENDPOINT_DISCOVERY, identified.resolved.stage)
+                assertEquals(ReceiverCompatibility.PairingMode.PROBE, identified.policy.pairingMode)
+
+                assertTrue(client.reconnect())
+                assertTrue(
+                    client.updateEndpoint(
+                        client.currentEndpoint.copy(advertisedFeatures = AirPlayFeatures.HK_PAIRING_AND_ENCRYPT),
+                        "verified endpoint",
+                    ),
+                )
+                val endpointSnapshot = client.frozenCompatibilitySnapshot()
+                assertEquals(PolicyFreezeBoundary.VERIFIED_ENDPOINT_UPDATE, endpointSnapshot.boundary)
+                assertEquals(ReceiverCompatibility.PairingMode.PAIR_AND_ENCRYPT, endpointSnapshot.policy.pairingMode)
+                assertEquals(
+                    "frozen and legacy entries agree after the endpoint boundary",
+                    client.receiverCompatibility(),
+                    endpointSnapshot.policy,
+                )
+
+                assertNotNull(client.runSetup())
+                val infoSnapshot = client.frozenCompatibilitySnapshot()
+                assertEquals(PolicyFreezeBoundary.AIRPLAY_INFO, infoSnapshot.boundary)
+                assertEquals(CompatibilityStage.AIRPLAY_INFO, infoSnapshot.resolved.stage)
+                assertEquals("Info maker", infoSnapshot.inputs.signals.manufacturer)
+                assertEquals("frozen and legacy entries agree after /info", client.receiverCompatibility(), infoSnapshot.policy)
+                assertSame("repeated reads must not recompute the frozen snapshot", infoSnapshot, client.frozenCompatibilitySnapshot())
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun lateEndpointAfterInfoRefreshesFrozenPolicyAtTheEndpointBoundary() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            peer.reply = { request ->
+                when (request.path) {
+                    "/setup" -> request.respond(200, BinaryPlist.encode(mapOf("eventPort" to 0L, "timingPort" to 0L)))
+                    "/info" ->
+                        request.respond(
+                            200,
+                            BinaryPlist.encode(
+                                mapOf(
+                                    "manufacturer" to "Info maker",
+                                    "model" to "Info model",
+                                    "features" to AirPlayFeatures.HK_PAIRING_AND_ENCRYPT,
+                                    "displays" to listOf(mapOf("uuid" to "display-test")),
+                                ),
+                            ),
+                        )
+
+                    else -> request.respond(200)
+                }
+            }
+            val client =
+                AirPlayClient(
+                    endpoint().copy(airPlayPort = peer.port, receiverSignals = ReceiverProfile.Signals()),
+                    log = {},
+                )
+            try {
+                assertTrue(client.reconnect())
+                assertNotNull(client.runSetup())
+                assertEquals(
+                    ReceiverCompatibility.PairingMode.PAIR_AND_ENCRYPT,
+                    client.stagedReceiverCompatibility().pairingMode,
+                )
+
+                assertTrue(
+                    client.updateEndpoint(
+                        client.currentEndpoint.copy(advertisedFeatures = 0),
+                        "late 0x4301 clears HomeKit pairing",
+                    ),
+                )
+                val late = client.frozenCompatibilitySnapshot()
+                assertEquals(PolicyFreezeBoundary.VERIFIED_ENDPOINT_UPDATE, late.boundary)
+                assertEquals("the cached /info facts stay on their own boundary", CompatibilityStage.AIRPLAY_INFO, late.resolved.stage)
+                assertEquals(ReceiverCompatibility.PairingMode.ADVERTISED_PLAIN, late.policy.pairingMode)
+                assertEquals(client.receiverCompatibility(), late.policy)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun manualPresetIsFrozenAndSettingsChangesRefreshFromTheSameProtocolFacts() {
+        val previousPreset = VehiclePresetRuntime.current
+        try {
+            VehiclePresetRuntime.current = VehiclePreset.AUTO
+            val client = AirPlayClient(endpoint().copy(receiverSignals = ReceiverProfile.Signals()), log = {})
+            try {
+                val automatic = client.stagedReceiverCompatibility()
+                val automaticSnapshot = client.frozenCompatibilitySnapshot()
+                assertFalse(automatic.skipIapTunnel)
+                assertEquals(ReceiverCompatibility.PairingMode.PROBE, automatic.pairingMode)
+
+                VehiclePresetRuntime.current = VehiclePreset.CHERY
+                val manual = client.stagedReceiverCompatibility()
+                val manualSnapshot = client.frozenCompatibilitySnapshot()
+
+                assertTrue("manual preset must be applied on the frozen snapshot", manual.skipIapTunnel)
+                assertEquals(32, manual.pinnedMfiChallengeLength)
+                assertEquals("legacy entry still agrees after the settings refresh", client.receiverCompatibility(), manual)
+                assertEquals(PolicyFreezeBoundary.SETTINGS_CHANGED, manualSnapshot.boundary)
+                assertEquals(PolicyFreezeBoundary.INITIAL_ENDPOINT, manualSnapshot.factsBoundary)
+                assertEquals(
+                    "settings refresh retains the original protocol facts",
+                    automaticSnapshot.inputs.signals,
+                    manualSnapshot.inputs.signals,
+                )
+                assertEquals(automaticSnapshot.inputs.facts, manualSnapshot.inputs.facts)
+            } finally {
+                client.close()
+            }
+        } finally {
+            VehiclePresetRuntime.current = previousPreset
+        }
+    }
+
+    @Test
+    fun lateEndpointFreezeCannotDropInfoPublishedWhileItWaits() {
+        val client = AirPlayClient(endpoint().copy(receiverSignals = ReceiverProfile.Signals()), log = {})
+        try {
+            val info =
+                mapOf(
+                    "manufacturer" to "Info maker",
+                    "model" to "Info model",
+                    "features" to AirPlayFeatures.HK_PAIRING_AND_ENCRYPT,
+                    "displays" to listOf(mapOf("uuid" to "display-test")),
+                )
+            val lock = field("policyFreezeLock").get(client)!!
+            val workerStarted = CountDownLatch(1)
+            val worker =
+                Thread(
+                    {
+                        workerStarted.countDown()
+                        client.updateEndpoint(
+                            client.currentEndpoint.copy(advertisedFeatures = AirPlayFeatures.HK_PAIRING_AND_ENCRYPT),
+                            "late 0x4301",
+                        )
+                    },
+                    "late-endpoint-freeze",
+                ).apply { isDaemon = true }
+            var blocked = false
+            synchronized(lock) {
+                worker.start()
+                assertTrue("endpoint worker must start", workerStarted.await(2, TimeUnit.SECONDS))
+                val deadline = System.currentTimeMillis() + 2_000
+                while (worker.state != Thread.State.BLOCKED && System.currentTimeMillis() < deadline) Thread.sleep(1)
+                blocked = worker.state == Thread.State.BLOCKED
+                // Publish /info while the endpoint freeze waits for the same lock. Before the fix the endpoint freeze
+                // had already captured the pre-/info cache and would overwrite the /info snapshot after this block.
+                client.publishNegotiatedInfo(info)
+            }
+            assertTrue("the endpoint freeze must wait for the policy lock", blocked)
+            worker.join(5_000)
+            assertFalse(worker.isAlive)
+
+            val snapshot = client.frozenCompatibilitySnapshot()
+            assertEquals(PolicyFreezeBoundary.VERIFIED_ENDPOINT_UPDATE, snapshot.boundary)
+            assertEquals(PolicyFreezeBoundary.VERIFIED_ENDPOINT_UPDATE, snapshot.factsBoundary)
+            assertEquals("the /info facts must survive the endpoint boundary", "Info maker", snapshot.inputs.signals.manufacturer)
+            assertEquals("Info model", snapshot.inputs.signals.model)
+            assertEquals(CompatibilityStage.AIRPLAY_INFO, snapshot.resolved.stage)
+            assertEquals(ReceiverCompatibility.PairingMode.PAIR_AND_ENCRYPT, snapshot.policy.pairingMode)
+            assertEquals("frozen and legacy entries agree after the interleaving", client.receiverCompatibility(), snapshot.policy)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun runtimeCompatibilityPrefsRefreshFrozenPolicyBetweenBoundaries() {
+        val previousPreset = VehiclePresetRuntime.current
+        val previousChery = CompatibilityPrefs.cheryDisableBluetoothRuntime
+        val previousTranscode = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime
+        try {
+            VehiclePresetRuntime.current = VehiclePreset.AUTO
+            setCompatibilityRuntime("cheryDisableBluetoothRuntime", false)
+            setCompatibilityRuntime("transcodeOnGeometryMismatchRuntime", false)
+            val client =
+                AirPlayClient(
+                    endpoint().copy(
+                        receiverSignals = ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo", srcvers = "320.17.7"),
+                    ),
+                    log = {},
+                )
+            try {
+                val before = client.stagedReceiverCompatibility()
+                assertFalse(before.releaseBluetoothAfterSetup)
+                assertFalse(before.transcodeOnGeometryMismatch)
+
+                setCompatibilityRuntime("cheryDisableBluetoothRuntime", true)
+                setCompatibilityRuntime("transcodeOnGeometryMismatchRuntime", true)
+                val after = client.stagedReceiverCompatibility()
+
+                assertTrue("runtime Chery opt-in must re-resolve the frozen snapshot", after.releaseBluetoothAfterSetup)
+                assertTrue("runtime transcode switch must re-resolve the frozen snapshot", after.transcodeOnGeometryMismatch)
+                assertEquals("frozen and legacy entries agree after runtime pref changes", client.receiverCompatibility(), after)
+                val snapshot = client.frozenCompatibilitySnapshot()
+                assertEquals(PolicyFreezeBoundary.SETTINGS_CHANGED, snapshot.boundary)
+                assertEquals(PolicyFreezeBoundary.INITIAL_ENDPOINT, snapshot.factsBoundary)
+            } finally {
+                client.close()
+            }
+        } finally {
+            VehiclePresetRuntime.current = previousPreset
+            setCompatibilityRuntime("cheryDisableBluetoothRuntime", previousChery)
+            setCompatibilityRuntime("transcodeOnGeometryMismatchRuntime", previousTranscode)
+        }
+    }
+
+    @Test
+    fun endpointDeclarationsOverrideBluetoothFeaturesInTheFrozenPolicy() {
+        val client =
+            AirPlayClient(
+                endpoint().copy(
+                    receiverSignals =
+                        ReceiverProfile.Signals(
+                            model = "WinPlay",
+                            manufacturer = "Roylyl",
+                            firmwareVersion = "1.2.4",
+                            features = AirPlayFeatures.MFI_SAP,
+                            externalAccessoryProtocols = setOf("io.github.roylyl.winplay"),
+                        ),
+                ),
+                log = {},
+            )
+        try {
+            assertTrue(
+                client.updateEndpoint(
+                    client.currentEndpoint.copy(advertisedFeatures = AirPlayFeatures.HK_PAIRING_AND_ENCRYPT),
+                    "endpoint declares HomeKit",
+                ),
+            )
+            val encrypted = client.frozenCompatibilitySnapshot()
+            assertEquals(ReceiverCompatibility.PairingMode.PAIR_AND_ENCRYPT, encrypted.policy.pairingMode)
+            assertEquals("WinPlay identity survives the merge", "Roylyl", encrypted.inputs.signals.manufacturer)
+            val selectedFeatures = encrypted.inputs.facts.single { it.field == "features" && it.selected }
+            assertEquals(
+                "endpoint features win over the Bluetooth declaration",
+                com.mcarplay.app.compat.CompatibilityFactSource.MDNS,
+                selectedFeatures.source,
+            )
+
+            assertTrue(client.updateEndpoint(client.currentEndpoint.copy(advertisedFeatures = 0), "endpoint clears HomeKit"))
+            assertEquals(ReceiverCompatibility.PairingMode.ADVERTISED_PLAIN, client.stagedReceiverCompatibility().pairingMode)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun sessionConsumersReadOneFrozenSnapshotUntilTheNextBoundary() {
+        val previousPreset = VehiclePresetRuntime.current
+        try {
+            VehiclePresetRuntime.current = VehiclePreset.MERCEDES_MB_E
+            val client =
+                AirPlayClient(
+                    endpoint().copy(receiverSignals = ReceiverProfile.Signals(model = "MB_E-P-4", manufacturer = "Mercedes-Benz")),
+                    log = {},
+                )
+            try {
+                val first = client.stagedReceiverCompatibility()
+                val snapshot = client.frozenCompatibilitySnapshot()
+                assertTrue(first.rebuildScreenOnResourceReturn)
+                repeat(4) {
+                    assertEquals("session media rebuild reads the same policy", first, client.stagedReceiverCompatibility())
+                    assertSame("no implicit recomputation between boundaries", snapshot, client.frozenCompatibilitySnapshot())
+                }
+                assertEquals(client.receiverCompatibility(), first)
+            } finally {
+                client.close()
+            }
+        } finally {
+            VehiclePresetRuntime.current = previousPreset
+        }
+    }
+
+    @Test
     fun metadataOnlyUpdateChangesPolicyWithoutClosingControlConnection() {
         val endpoint = endpoint()
         val client = AirPlayClient(endpoint, log = {})
@@ -1021,6 +1335,16 @@ class ReceiverCompatibilityIntegrationTest {
         value: Boolean,
     ) {
         (field("initialSetupWritten").get(client) as AtomicBoolean).set(value)
+    }
+
+    private fun setCompatibilityRuntime(
+        name: String,
+        value: Boolean,
+    ) {
+        CompatibilityPrefs::class.java
+            .getDeclaredField(name)
+            .apply { isAccessible = true }
+            .setBoolean(CompatibilityPrefs, value)
     }
 
     private fun field(name: String) = AirPlayClient::class.java.getDeclaredField(name).apply { isAccessible = true }

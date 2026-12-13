@@ -6,8 +6,9 @@ import com.mcarplay.app.net.AirPlayFeatures
 /**
  * Read-only adapter around [ReceiverCompatibility.resolve].
  *
- * C3-1 records the legacy answer and its inputs/sources so later phases can compare a frozen policy at each protocol
- * boundary. It deliberately does not select a second policy or apply learned values and local constraints.
+ * C3-1 records the legacy answer and its inputs/sources. C3-2 additionally freezes the result per explicit protocol
+ * boundary via [freeze]; consumers that read the frozen snapshot keep the legacy value while no longer recomputing it on
+ * every call. The resolver still never selects a second policy, applies learned values or local constraints.
  */
 internal object CompatibilityResolver {
     private val genericDefaults =
@@ -110,6 +111,22 @@ internal object CompatibilityResolver {
             facts = inputs.facts,
             decisions = decisions,
         )
+    }
+
+    /**
+     * Resolve once at [boundary] and retain the exact inputs that produced the answer.
+     *
+     * C3-2 consumers read the returned snapshot instead of calling [resolve] implicitly on every policy read. The
+     * snapshot value still comes from `ReceiverCompatibility.resolve`, so the frozen and legacy entries agree at the
+     * moment of freezing.
+     */
+    fun freeze(
+        inputs: CompatibilityInputs,
+        boundary: PolicyFreezeBoundary,
+        reason: String,
+    ): FrozenPolicy {
+        require(boundary != PolicyFreezeBoundary.SETTINGS_CHANGED) { "freeze requires an explicit protocol boundary" }
+        return FrozenPolicy(resolve(inputs), boundary, boundary, reason, inputs)
     }
 
     private fun CompatibilityInputs.resolveLegacy(preset: VehiclePreset): ReceiverCompatibility.Policy =

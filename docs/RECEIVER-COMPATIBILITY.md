@@ -1,6 +1,6 @@
 # CarPlay 接收端兼容策略
 
-更新：2026-12-12。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
+更新：2026-12-13。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
 
 逐接收端实例、固件、候选 SHA、手机系统和场景的画面/声音/触控/重连结果、证据层级、反例与复核期限，
 统一见 [`VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」](VEHICLE-COVERAGE.md#接收端兼容证据知识库)。
@@ -427,3 +427,26 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 独立 Claude 对照审查结论为 APPROVE，无 P0/P1，也未发现新增泛化或限制。已处理的 P2 包括：明确候选来源标记含义、仅对启用的偏好标注用户来源、说明 CARLETTER Generic 标签过滤、从值差异推断手动来源以消除重复清单、标明缺失事实阶段由快照提供，并补充非循环策略期望与来源边界测试。
 
 本阶段没有设备行为改动或新实车验收。若删除对照入口，`ReceiverCompatibility.resolve()` 仍可独立读取并继续供旧消费者使用。
+
+## 2026-12-13：C3-2 协议阶段边界冻结 ResolvedPolicy（#213）
+
+### 基准与实现边界
+
+- 实际实施基线为 `dev @ 0ac3f81f`。前置 C3-1（#210）已由 PR #254 合入，merge commit 为 `94462df9`；W3-B（#253）已由 PR #253 合入，merge commit 为 `6b37e899`。拆分任务登记基线 `f956ee6` 只用于任务拆分，不是本轮起点。
+- C3-1 的 `CompatibilityResolver.resolve()` 每次读取都会按当时的 Bluetooth、端点和 `/info` 事实重算同一份 `Policy`，这是隐式动态重算。C3-2 在明确协议边界各解析一次，并把结果保存为不可变 `FrozenPolicy`（`ResolvedPolicy` + 输入事实 + `PolicyFreezeBoundary`）；`AirPlayClient` 内的协议消费者改读该快照，不再每次读取时重算。
+- `AirPlayClient` 侧只有三处协议事实变化点：构造时的初始端点快照（`INITIAL_ENDPOINT`；无线 CarWith 通常是识别后的端点，mDNS/USB/合成端点也走同一兜底）、`updateEndpoint()`（`VERIFIED_ENDPOINT_UPDATE`，含晚到 `0x4301` 与配对期间 mDNS 刷新）和 `parseInfoBody()`（`AIRPLAY_INFO`，AirPlay `/info`）。`AirPlayClient.endpoint` 的其余写入只改 `airPlayPort`，不进入策略输入。`Iap2SenderSession` 在 0x1D02 识别接受并合并 EA 声明后以 `IAP2_IDENTIFIED` 冻结一次，供 MFi 首试长度等选择使用。
+- `/info` 缓存（`negotiatedInfo`）与冻结快照在同一个 `policyFreezeLock` 临界区发布；端点更新也把 `endpoint` 赋值和快照发布放进同一临界区，并在锁内读取 `negotiatedInfo`。因此晚到 `0x4301` 与 `/info` 交错时，最终快照不会丢失 `/info` 事实。`CompatibilityResolverPhasePolicyTest` 覆盖设置与事实边界，`ReceiverCompatibilityIntegrationTest` 用可控线程锁交错验证该顺序。
+- 旧 observation、旧 client/generation 与缺失事实沿用原兜底：`CompatibilityInputs.fromSources()` 仍按 Bluetooth → 端点/mDNS → `/info` 的既有优先级合并；端点更新缺少 observation/身份时保留旧值；缺失字段生成 `CompatibilityFactSource.NONE` 的非选中事实。冻结不改写这些规则。
+- 用户预设与兼容开关可能在没有协议边界时变化。`FrozenPolicy.withSettings()` 用最近边界保留的协议事实重新解析，不重新读取更新的端点或 `/info`；因此设置变更立即生效，而晚到事实仍停留在自己的边界。快照的 `boundary` 记录最近触发事件（设置刷新时为 `SETTINGS_CHANGED`），`factsBoundary` 保留这些事实来自哪个协议边界，重复设置刷新不会丢失来源。快照不可变，重复读取返回同一实例。边界冻结执行期间已读取旧快照的消费者仍看到上一个边界的值，旧入口消费者可能短暂看到新事实；这是“冻结在上一边界”的既有语义，不追求边界写入瞬间的跨消费者原子一致。
+
+### 消费者切换与回滚
+
+- 已切换：`AirPlayClient` 内的配对头、Apple 客户端头、iAP2 隧道跳过、MFi 固定长度、事件通道探测、主屏接管、`/info` 后的几何/资源仲裁、`VirtualIap2Link` 的 `refreshWifiConfiguration` 回调，以及 `Iap2SenderSession` 的识别期 MFi 选择。
+- 未切换（保持现有动态读取入口）：`SessionController`、`session/` 中的蓝牙断连动作、邀请重连、媒体启动和回屏资格判断仍读 `client.receiverCompatibility()`；`receiverIdentity()` 的记忆键也继续读旧入口，因为它已按 `negotiatedInfo`/`endpoint` 身份自行记忆，切换不改变行为。`receiverCompatibility()` 与 `resolvedCompatibility()` 原样保留，作为只读对照和逐消费者回退目标。
+- 回滚方式是逐个消费者改回 `receiverCompatibility()` / `ReceiverCompatibility.resolve()`；只读对照与快照机制可独立保留，不需要整体撤销。
+
+### 对照矩阵与覆盖
+
+- `CompatibilityResolverPhasePolicyTest` 对每个边界 × 每个 `VehiclePreset` 断言冻结策略与旧 `ReceiverCompatibility.resolve()` 完全一致，并逐字段比对 `ResolvedPolicy.decisions`；覆盖设置变更、端点优先于 Bluetooth 与 `/info`、缺失事实、observation 保留和快照不可变。
+- `ReceiverCompatibilityIntegrationTest` 用进程内 AirPlay RTSP 对端覆盖实际切换路径：构造后为 `INITIAL_ENDPOINT`，`updateEndpoint()` 后为 `VERIFIED_ENDPOINT_UPDATE` 且与旧入口一致，`runSetup()` 拉取 `/info` 后为 `AIRPLAY_INFO`；另覆盖 `/info` 之后晚到端点、手动预设与设置刷新、运行期兼容开关刷新、Bluetooth 与端点声明冲突（端点胜出）、晚到端点和 `/info` 发布交错，以及同一快照在会话内重复读取的稳定性。关键切换断言同时比对 `receiverCompatibility()` 旧入口；声明冲突用例另外断言胜出来源。`resource-return` 主屏重建与 `VirtualIap2Link.refreshWifiConfiguration` 分支已改读同一访问器，但事件级行为仍由既有 `AirPlayEventChannelReplyTest` / `VirtualIap2LinkTest` 覆盖，本轮新增测试不重复驱动这两条事件链。未解释差异为 0。
+- 本阶段没有改变握手、资源仲裁、既有接收端例外、MFi 顺序或媒体时序，也没有新实车证据或车型兼容声明。回放/JVM 结果只证明本机算法与切换路径，不构成车辆支持证据。
