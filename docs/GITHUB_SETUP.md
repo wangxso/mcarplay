@@ -113,20 +113,23 @@ asset paths before distributing APKs that check for updates.
 The signed tag workflow publishes only to GitHub. The Gitee mirror is produced by the Gitee
 Go pipeline `.workflow/release-pipeline.yml`:
 
-1. Enable Gitee Go for `wangxs12/mcarplay` and create a pipeline from
-   `.workflow/release-pipeline.yml`.
-2. After the GitHub release is published, run the pipeline with the variables `TAG` (for
-   example `v0.1.9-test.2`) and `BASE_VERSION` (for example `0.1.9`).
-3. The pipeline downloads the same signed APK, `SHA256SUMS.txt` and
+1. Enable Gitee Go for `wangxs12/mcarplay` and add a Gitee Go environment
+   variable `GITEE_TOKEN` (mark it sensitive) with the Gitee personal access token's
+   **`projects` scope**.
+2. Create a pipeline from `.workflow/release-pipeline.yml`.
+3. After the GitHub release is published, run the pipeline with the variables `TAG` (for
+   example `v0.1.9-test.3`) and `BASE_VERSION` (for example `0.1.9`).
+4. The pipeline downloads the same signed APK, `SHA256SUMS.txt` and
    `signing-certificate.txt` from GitHub, verifies the APK SHA-256, generates the release
-   notes from `CHANGELOG.md`, and creates or updates the matching Gitee release with the
-   `release@gitee` plugin.
+   notes from `CHANGELOG.md`, and runs the tested
+   `tools/publish_gitee_release.py` helper to create or update the matching Gitee release.
+   The helper reads `GITEE_TOKEN` from the Gitee Go environment variable.
 
-`release@gitee` uses the repository's Gitee credentials, so this path needs no
-`GITEE_TOKEN` and no GitHub secret. Android build and signing stay in GitHub Actions; Gitee
-Go only mirrors the already-signed files. The code repository mirror is a separate
-operation: configure Gitee's repository import or pull mirror in the **GitHub → Gitee**
-direction. Do not build or sign the APK on Gitee.
+Android build and signing stay in GitHub Actions; Gitee Go only mirrors the already-signed
+files. The code repository mirror is a separate operation: configure Gitee's repository
+import or pull mirror in the **GitHub → Gitee** direction. Do not build or sign the APK on
+Gitee. The GitHub repository secret `GITEE_TOKEN` is optional and is only for manual or
+local publishing.
 
 ### Manual fallback
 
@@ -157,17 +160,19 @@ release workflow no longer uses it.
 签名标签工作流只发布到 GitHub。Gitee 镜像由 Gitee Go 流水线
 `.workflow/release-pipeline.yml` 生成：
 
-1. 在 `wangxs12/mcarplay` 开通 Gitee Go，并从 `.workflow/release-pipeline.yml`
-   创建流水线。
-2. GitHub release 发布后，用变量 `TAG`（如 `v0.1.9-test.2`）和 `BASE_VERSION`（如 `0.1.9`）
+1. 在 `wangxs12/mcarplay` 开通 Gitee Go，并在 Gitee Go 环境变量中添加
+   `GITEE_TOKEN`（标记为敏感信息），使用带 **`projects` scope** 的 Gitee 个人访问令牌。
+2. 从 `.workflow/release-pipeline.yml` 创建流水线。
+3. GitHub release 发布后，用变量 `TAG`（如 `v0.1.9-test.3`）和 `BASE_VERSION`（如 `0.1.9`）
    运行流水线。
-3. 流水线从 GitHub 下载同一批签名 APK、`SHA256SUMS.txt` 和 `signing-certificate.txt`，校验
-   APK SHA-256，从 `CHANGELOG.md` 生成发行说明，再用 `release@gitee` 插件创建或更新同标签
-   Gitee Release。
+4. 流水线从 GitHub 下载同一批签名 APK、`SHA256SUMS.txt` 和 `signing-certificate.txt`，校验
+   APK SHA-256，从 `CHANGELOG.md` 生成发行说明，再运行已测试的
+   `tools/publish_gitee_release.py` 创建或更新同标签 Gitee Release。脚本从 Gitee Go
+   环境变量读取 `GITEE_TOKEN`。
 
-`release@gitee` 使用仓库自身的 Gitee 凭据，这条路径不需要 `GITEE_TOKEN`，也不需要 GitHub
-secret。Android 构建和签名仍只在 GitHub Actions；Gitee Go 只镜像已签名文件。代码仓库镜像单独
-配置为 Gitee 从 **GitHub → Gitee** 拉取/导入，不要在 Gitee 上构建或签名 APK。
+Android 构建和签名仍只在 GitHub Actions；Gitee Go 只镜像已签名文件。代码仓库镜像单独配置为
+Gitee 从 **GitHub → Gitee** 拉取/导入，不要在 Gitee 上构建或签名 APK。GitHub 仓库 secret
+`GITEE_TOKEN` 为可选项，只用于手动或本地发布。
 
 ### 手动备用发布
 
