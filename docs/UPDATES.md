@@ -83,23 +83,23 @@ Gitee 列表按每页 50 项、最多 10 页读取；正式版搜索在找到第
 The signed release workflow publishes `dist/release/` to GitHub only. Gitee publishing runs
 in the Gitee Go pipeline `.workflow/release-pipeline.yml`: after the GitHub release exists,
 run **Gitee Release Upload** with the pipeline variables `TAG` (for example
-`v0.1.9-test.2`) and `BASE_VERSION` (for example `0.1.9`). The pipeline downloads the same
+`v0.1.9-test.3`) and `BASE_VERSION` (for example `0.1.9`). The pipeline downloads the same
 signed APK, `SHA256SUMS.txt` and `signing-certificate.txt` from the GitHub release, checks
-the APK SHA-256, generates the release notes from `CHANGELOG.md`, then creates or updates
-the matching Gitee release with the `release@gitee` plugin. That plugin uses the
-repository's Gitee credentials, so this path does not need `GITEE_TOKEN`. Android build and
-signing stay in GitHub Actions; Gitee Go only mirrors the already-signed files. The
-`tools/publish_gitee_release.py` helper remains for local or manual publishing with
-`GITEE_TOKEN`. See [Gitee mirror and pipeline setup](GITHUB_SETUP.md#gitee-mirror-and-pipeline).
+the APK SHA-256, generates the release notes from `CHANGELOG.md`, then runs the tested
+`tools/publish_gitee_release.py` helper (reading `GITEE_TOKEN` from the Gitee Go environment
+variables) to create or update the matching Gitee release. Android build and signing stay
+in GitHub Actions; Gitee Go only mirrors the already-signed files. The same helper can also
+be run locally for manual publishing. See
+[Gitee mirror and pipeline setup](GITHUB_SETUP.md#gitee-mirror-and-pipeline).
 
 签名发行工作流只把 `dist/release/` 发布到 GitHub。Gitee 发布由 Gitee Go 流水线
 `.workflow/release-pipeline.yml` 完成：GitHub release 创建后，用流水线变量 `TAG`（如
-`v0.1.9-test.2`）和 `BASE_VERSION`（如 `0.1.9`）运行 **Gitee Release Upload**；流水线从 GitHub
+`v0.1.9-test.3`）和 `BASE_VERSION`（如 `0.1.9`）运行 **Gitee Release Upload**；流水线从 GitHub
 release 下载同一批签名 APK、`SHA256SUMS.txt` 和 `signing-certificate.txt`，校验 APK SHA-256，
-从 `CHANGELOG.md` 生成发行说明，再用 `release@gitee` 插件创建或更新同标签 Gitee Release。
-该插件使用仓库自身的 Gitee 凭据，因此这条路径不需要 `GITEE_TOKEN`。Android 构建和签名仍只在
-GitHub Actions，Gitee Go 只镜像已签名文件。`tools/publish_gitee_release.py` 仍用于本地或手动
-发布（需要 `GITEE_TOKEN`）。配置见 [Gitee 镜像与流水线](GITHUB_SETUP.md#gitee-mirror-and-pipeline)。
+从 `CHANGELOG.md` 生成发行说明，再运行已测试的 `tools/publish_gitee_release.py`（从 Gitee Go
+环境变量读取 `GITEE_TOKEN`）创建或更新同标签 Gitee Release。Android 构建和签名仍只在
+GitHub Actions，Gitee Go 只镜像已签名文件。同一脚本也可用于本地手动发布。配置见
+[Gitee 镜像与流水线](GITHUB_SETUP.md#gitee-mirror-and-pipeline)。
 
 If the Gitee Go pipeline cannot be used, download the exact signed files and release notes
 from GitHub and upload them to the matching Gitee tag without rebuilding or resigning. Verify

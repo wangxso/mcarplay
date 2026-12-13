@@ -1,73 +1,49 @@
 # Gitee Go pipeline: publish an existing GitHub release to the matching Gitee release.
 #
 # Why this runs on Gitee Go: uploading the ~18 MB APK from a GitHub-hosted runner to
-# Gitee takes longer than the release job's 30-minute budget. The Gitee Go runner is
-# inside the same network as Gitee, so it downloads the already-signed GitHub assets
-# once and uploads them locally with the release@gitee plugin.
+# Gitee takes longer than the release job's 30-minute budget. This pipeline runs next to
+# Gitee, downloads the already-signed GitHub assets once, verifies the APK SHA-256, and
+# uses the tested tools/publish_gitee_release.py helper to create/update the release.
 #
 # Setup (Gitee repository -> DevOps / Gitee Go):
 #   1. Enable Gitee Go for the repository.
-#   2. Create a pipeline from this file and set these pipeline variables at run time:
-#        TAG          release tag, e.g. v0.1.9-test.2
+#   2. Add a Gitee Go environment variable GITEE_TOKEN (mark it sensitive) with the
+#      Gitee personal access token's `projects` scope.
+#   3. Create a pipeline from this file and set these variables at run time:
+#        TAG          release tag, e.g. v0.1.9-test.3
 #        BASE_VERSION appVersionName, e.g. 0.1.9 (the APK is mcarplay-<base>.apk)
-#   3. Run the pipeline after the GitHub release is published.
+#   4. Run the pipeline after the GitHub release is published.
 #
-# The release@gitee plugin uses the repository's Gitee credentials; it does not need
-# GITEE_TOKEN. The tag must already exist on Gitee (the code mirror syncs tags).
-#
-# Stable releases: change prerelease to false (or create a second pipeline).
+# The Gitee mirror must contain the release commit; the helper waits up to 10 minutes.
 version: '1.0'
 name: gitee-release
 displayName: Gitee Release Upload
 
 stages:
-  - name: fetch-release
-    displayName: 下载 GitHub 发行资产
+  - name: fetch-and-publish
+    displayName: 下载并发布到 Gitee
     strategy: naturally
     trigger: auto
     executor: []
     steps:
       - step: build@python
-        name: fetch_release
-        displayName: 下载并校验发行资产
+        name: publish_release
+        displayName: 下载 GitHub 资产并发布 Gitee Release
         pythonVersion: '3.9'
         commands:
+          - set -e
           - test -n "$TAG"
           - test -n "$BASE_VERSION"
+          - test -n "$GITEE_TOKEN"
+          - python3 --version
           - mkdir -p dist
           - curl -fL --retry 3 --connect-timeout 20 -o "dist/mcarplay-${BASE_VERSION}.apk" "https://github.com/wangxso/mcarplay/releases/download/${TAG}/mcarplay-${BASE_VERSION}.apk"
           - curl -fL --retry 3 --connect-timeout 20 -o "dist/SHA256SUMS.txt" "https://github.com/wangxso/mcarplay/releases/download/${TAG}/SHA256SUMS.txt"
           - curl -fL --retry 3 --connect-timeout 20 -o "dist/signing-certificate.txt" "https://github.com/wangxso/mcarplay/releases/download/${TAG}/signing-certificate.txt"
           - (cd dist && sha256sum -c SHA256SUMS.txt)
           - python3 tools/release_notes.py --tag "$TAG" --output dist/release-notes.md
-        artifacts:
-          - name: RELEASE_ASSETS
-            path:
-              - dist/
-        notify: []
-        strategy:
-          retry: '0'
-
-  - name: publish-gitee
-    displayName: 发布到 Gitee
-    strategy: naturally
-    trigger: auto
-    executor: []
-    steps:
-      - step: release@gitee
-        name: release_gitee
-        displayName: Gitee Release
-        releaseName: mcarplay ${TAG}
-        description: dist/release-notes.md
-        tagName: ${TAG}
-        upstreamArtifact:
-          - RELEASE_ASSETS
-        assertFiles:
-          - dist/mcarplay-${BASE_VERSION}.apk
-          - dist/SHA256SUMS.txt
-          - dist/signing-certificate.txt
-        prerelease: true
-        allowUpdate: true
+          - ls -l dist
+          - COMMIT=$(curl -fsSL "https://api.github.com/repos/wangxso/mcarplay/commits/${TAG}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' || true); if [ -z "$COMMIT" ]; then COMMIT=$(git rev-parse "$TAG" 2>/dev/null || true); fi; test -n "$COMMIT"; python3 tools/publish_gitee_release.py --tag "$TAG" --commit "$COMMIT" --notes-file dist/release-notes.md --artifact-dir dist
         notify: []
         strategy:
           retry: '0'
