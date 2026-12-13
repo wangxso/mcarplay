@@ -79,8 +79,17 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           ./gradlew --no-daemon --console=plain -Pmcarplay.requireReleaseSigning=true \
-            spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardRelease :app:assembleStandardRelease \
-            :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'
+            spotlessCheck :app:lintStandardRelease :app:assembleStandardRelease
+      - name: Run release tests
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          # Keep the end-to-end virtual-receiver tests away from lint/assemble CPU contention.
+          ./gradlew --no-daemon --console=plain -Pmcarplay.requireReleaseSigning=true \
+            :app:testStandardDebugUnitTest :app:testRemoteDebugUnitTest \
+            --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'
       - name: Verify and package signed APK
         run: |
           python - <<'PY'
