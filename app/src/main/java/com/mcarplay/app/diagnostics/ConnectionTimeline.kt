@@ -26,7 +26,7 @@ enum class DiagnosticCode(
     ENDPOINT_PENDING("蓝牙已连接，仍在等待接收端提供热点和地址信息"),
     LOCATION_REQUIRED("Android 12 需允许位置权限并开启位置服务以加入热点"),
     WIFI_LOST("车机网络已丢失，请检查接收端热点及手机 WLAN 后重连"),
-    WIFI_PERMISSION("请允许「附近 WLAN 设备」和位置权限后重试"),
+    WIFI_PERMISSION("请允许「附近 WLAN 设备」权限后重试；使用持久 MAC 建议时还需位置权限"),
     WIFI_JOIN_FAILED("未能绑定车机网络，请检查 WLAN、附近设备与位置权限及系统加入确认框"),
     AIRPLAY_CONNECT_FAILED("未能连接车机 AirPlay 端口，请检查两点是否在同一车机网络，并确认接收端 AirPlay 服务已启动"),
     PAIRING_FAILED("未完成 AirPlay 配对，请检查接收端提示，必要时重启接收端后重试"),

@@ -97,6 +97,14 @@ class WifiNetworkObservationTest {
         assertEquals(target, connector.verifiedWifiNetwork("Car hotspot"))
     }
 
+    @Test
+    fun persistentSuggestionRequiresSsidVerificationAccess() {
+        shadowOf(application).denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+
+        assertFalse(connector.suggestCarPlayNetwork("Car hotspot", "password", 2, 0, localOnly = true))
+        assertTrue(connectivity.requests.isEmpty())
+    }
+
     @Implements(ConnectivityManager::class)
     class Connectivity : ShadowConnectivityManager() {
         var active: Network? = null

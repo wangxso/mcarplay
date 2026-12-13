@@ -15,7 +15,7 @@
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
     <!-- WifiNetworkSpecifier（应用专属网络）在 Android 12/12L（API 31-32）要求位置权限；
-         Android 13+ 仍用精确位置权限从带位置信息的网络回调核验 SSID。
+         Android 13+ 的精确位置权限用于核验持久 MAC 网络建议，拒绝后回退到 specifier。
          声明层面必须 FINE+COARSE 成对（lint CoarseFineLocation 强制要求）。 -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />

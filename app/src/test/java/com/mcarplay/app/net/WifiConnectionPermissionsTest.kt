@@ -14,6 +14,10 @@ class WifiConnectionPermissionsTest {
             ),
             WifiConnectionPermissions.requiredRuntimePermissions(32),
         )
+        assertEquals(
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION),
+            WifiConnectionPermissions.essentialRuntimePermissions(32),
+        )
     }
 
     @Test
@@ -25,6 +29,10 @@ class WifiConnectionPermissionsTest {
                 Manifest.permission.ACCESS_FINE_LOCATION,
             ),
             WifiConnectionPermissions.requiredRuntimePermissions(33),
+        )
+        assertEquals(
+            listOf(Manifest.permission.NEARBY_WIFI_DEVICES),
+            WifiConnectionPermissions.essentialRuntimePermissions(33),
         )
     }
 }

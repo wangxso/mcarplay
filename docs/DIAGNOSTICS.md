@@ -456,7 +456,7 @@ vehicle compatibility; the affected user's phone/head unit must still be reteste
 | Code | Next check |
 | --- | --- |
 | `BT_PERMISSION`, `BT_DISABLED` | Bluetooth permission denied, or Bluetooth switched off. |
-| `WIFI_PERMISSION` | Android 13+ nearby-WLAN-devices permission denied. |
+| `WIFI_PERMISSION` | Android 13+ nearby-WLAN-devices permission denied, or the optional precise-location path needed for persistent-MAC suggestion SSID verification is unavailable. |
 | `LOCATION_REQUIRED` | Android 12 WLAN permission/location-service prerequisite. |
 | `ENDPOINT_PENDING` | Awaiting receiver information; not a terminal failure. |
 | `BT_LINK_CLOSED` | Control link ended before session establishment. |

@@ -3750,6 +3750,21 @@ class CarWifiJoinerTest {
     }
 
     @Test
+    fun directJoinFallsBackToSpecifierWhenSuggestionCannotVerifySsid() {
+        val h = Harness()
+        h.shellReady = false
+        h.link.suggestResult = false
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("specifier"))
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertEquals(1, h.trace.count { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
     fun acceptedSuggestionTimeoutDoesNotChangeMacThroughSpecifier() {
         val h = Harness()
         h.shellReady = false

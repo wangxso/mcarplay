@@ -507,17 +507,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Android 12/12L 的 WifiNetworkSpecifier 需要位置权限与位置服务；Android 13+ 仍需精确位置权限，
-     * 因为连接器必须从带位置信息的网络回调核验 SSID，不能只凭热点已出现就绑定任意 Wi-Fi。
+     * Android 12/12L 的 WifiNetworkSpecifier 需要精确位置权限与位置服务。Android 13+ 的 Nearby 权限
+     * 足以使用 specifier；精确位置只增强持久 MAC 网络建议，拒绝后回退到 specifier。
      */
     private fun ensureWifiLocationReady(onReady: () -> Unit) {
-        val missing =
+        val requested = WifiConnectionPermissions.requiredRuntimePermissions(Build.VERSION.SDK_INT)
+        val missingEssential =
             WifiConnectionPermissions
-                .requiredRuntimePermissions(Build.VERSION.SDK_INT)
+                .essentialRuntimePermissions(Build.VERSION.SDK_INT)
                 .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) {
+        if (missingEssential.isNotEmpty()) {
             pendingStartAfterLocationPermission.set(true)
-            wifiPermissionLauncher.launch(missing.toTypedArray())
+            wifiPermissionLauncher.launch(
+                requested
+                    .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                    .toTypedArray(),
+            )
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -555,7 +560,7 @@ class MainActivity : AppCompatActivity() {
         onReady()
     }
 
-    /** WLAN 权限授权后自动继续启动连接。 */
+    /** WLAN 必需权限授权后自动继续启动连接；被拒绝的精确位置只关闭持久 MAC 建议路径。 */
     private val pendingStartAfterLocationPermission =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
@@ -563,10 +568,10 @@ class MainActivity : AppCompatActivity() {
     private val wifiPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             val granted =
-                WifiConnectionPermissions.requiredRuntimePermissions(Build.VERSION.SDK_INT).all {
+                WifiConnectionPermissions.essentialRuntimePermissions(Build.VERSION.SDK_INT).all {
                     ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
                 }
-            log("WIFI: 所需权限授权: $granted")
+            log("WIFI: 必需权限授权: $granted")
             if (pendingStartAfterLocationPermission.compareAndSet(true, false)) {
                 ConnectionDiagnostics.permissionResult(
                     granted,

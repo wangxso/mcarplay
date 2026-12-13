@@ -27,7 +27,10 @@ CODE_ADVICE: dict[str, tuple[str, str]] = {
     ),
     "ENDPOINT_PENDING": ("蓝牙已连接，仍在等待接收端提供热点和地址信息，不是终止性失败。", "保持接收端在 CarPlay 等待界面，稍等后看是否继续。"),
     "LOCATION_REQUIRED": ("Android 12 加入热点需要位置权限和位置服务。", "允许位置权限并打开系统位置服务后重试。"),
-    "WIFI_PERMISSION": ("「附近 WLAN 设备」权限被拒绝（Android 13+）。", "在应用权限中允许「附近 WLAN 设备」后重试。"),
+    "WIFI_PERMISSION": (
+        "Android 13+ 缺少加入热点所需的「附近 WLAN 设备」权限。",
+        "允许「附近 WLAN 设备」后重试；要使用持久 MAC 网络建议，还需允许精确位置并开启位置服务。",
+    ),
     "WIFI_JOIN_FAILED": (
         "未能加入或绑定车机热点。",
         "确认 WLAN 已开启、附近设备权限已允许，并留意系统的「加入网络」确认框；接收端热点需正常广播。",
