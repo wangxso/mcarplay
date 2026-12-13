@@ -3785,6 +3785,31 @@ class CarWifiJoinerTest {
     }
 
     @Test
+    fun acceptedSuggestionTimeoutReturnsSuccessAfterManualWifiJoin() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shellReady = false
+        h.shell.statusSsid = "Home-WiFi"
+        h.link.suggestResult = true
+        h.dialogAnswers.addLast(true)
+        h.onSleep = { _, count ->
+            if (count >= 25) {
+                h.shell.statusSsid = "DIRECT-BMW"
+                h.verifiedNetworkBySsid["DIRECT-BMW"] = WifiId("manual-car-wifi")
+            }
+        }
+        val wifi = WifiConfiguration(ssid = "DIRECT-BMW", passphrase = "secret", securityType = 2, channel = 157)
+        var joined: Boolean? = null
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isNotEmpty())
+        assertEquals(listOf(wifi.passphrase), h.trace.filterIsInstance<Trace.CopyPassphrase>().map { it.passphrase })
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
     fun acceptedSuggestionTimeoutDoesNotChangeMacThroughSpecifier() {
         val h = Harness()
         h.shellReady = false

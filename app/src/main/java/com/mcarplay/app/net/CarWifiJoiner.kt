@@ -653,49 +653,49 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     endpointFingerprint = endpointFingerprint,
                 )
                 joinedThisRound = roundBound()
-                return false
-            }
-            if (!allowSpecifier || cancelled()) return false
-            // 3) 回退：应用专属网络（不主动保存为系统网络）
-            if (shellReady && shellWifiDisabled() && !waitForWifiEnabled(isCancelled = cancelled)) return false
-            if (cancelled()) return false
-            if (internetNetwork == CarWifiInternetPreference.PHONE && shellReady) {
-                appendLog("NETWORK: 手机流量优先——跳过系统级存储与 connect-network 兜底")
-            }
-            val result =
-                synchronized(wifiBindLock) {
-                    if (cancelled()) return false
-                    joinCarWifiSpecifier(
-                        wifi,
-                        allowExistingSystemWifi = allowExistingSystemWifi(internetNetwork),
-                        allowSystemFallback = allowSystemFallback(internetNetwork),
-                        targetBinding = targetBinding,
-                        forceRejoin = forceRejoin,
-                        endpointFingerprint = endpointFingerprint,
-                        isCancelled = cancelled,
-                    )
+            } else {
+                if (!allowSpecifier || cancelled()) return false
+                // 3) 回退：应用专属网络（不主动保存为系统网络）
+                if (shellReady && shellWifiDisabled() && !waitForWifiEnabled(isCancelled = cancelled)) return false
+                if (cancelled()) return false
+                if (internetNetwork == CarWifiInternetPreference.PHONE && shellReady) {
+                    appendLog("NETWORK: 手机流量优先——跳过系统级存储与 connect-network 兜底")
                 }
-            if (cancelled()) return false
-            when (result) {
-                is CarWifiLink.JoinResult.Joined -> {
-                    joinedThisRound = true
-                    return true
-                }
-
-                CarWifiLink.JoinResult.Unsupported -> {
-                    if (internetNetwork == CarWifiInternetPreference.CAR) {
-                        appendLog("WIFI: 热点安全类型 ${wifi.securityType} 无法用应用专属网络表达——退回系统级加入")
-                        legacyJoinCarWifi(wifi, shellReady, isCancelled = cancelled)
-                    } else {
-                        appendLog("WIFI: 手机流量优先——该热点安全类型无法使用应用专属网络，请到 WLAN 手动加入")
-                        promptSpecifierFailed(wifi, shellReady, isCancelled = { !canPrompt() })
+                val result =
+                    synchronized(wifiBindLock) {
+                        if (cancelled()) return false
+                        joinCarWifiSpecifier(
+                            wifi,
+                            allowExistingSystemWifi = allowExistingSystemWifi(internetNetwork),
+                            allowSystemFallback = allowSystemFallback(internetNetwork),
+                            targetBinding = targetBinding,
+                            forceRejoin = forceRejoin,
+                            endpointFingerprint = endpointFingerprint,
+                            isCancelled = cancelled,
+                        )
                     }
-                    joinedThisRound = roundBound()
-                }
+                if (cancelled()) return false
+                when (result) {
+                    is CarWifiLink.JoinResult.Joined -> {
+                        joinedThisRound = true
+                        return true
+                    }
 
-                CarWifiLink.JoinResult.Unavailable -> {
-                    promptSpecifierFailed(wifi, shellReady, isCancelled = { !canPrompt() })
-                    joinedThisRound = roundBound()
+                    CarWifiLink.JoinResult.Unsupported -> {
+                        if (internetNetwork == CarWifiInternetPreference.CAR) {
+                            appendLog("WIFI: 热点安全类型 ${wifi.securityType} 无法用应用专属网络表达——退回系统级加入")
+                            legacyJoinCarWifi(wifi, shellReady, isCancelled = cancelled)
+                        } else {
+                            appendLog("WIFI: 手机流量优先——该热点安全类型无法使用应用专属网络，请到 WLAN 手动加入")
+                            promptSpecifierFailed(wifi, shellReady, isCancelled = { !canPrompt() })
+                        }
+                        joinedThisRound = roundBound()
+                    }
+
+                    CarWifiLink.JoinResult.Unavailable -> {
+                        promptSpecifierFailed(wifi, shellReady, isCancelled = { !canPrompt() })
+                        joinedThisRound = roundBound()
+                    }
                 }
             }
             return !cancelled() &&
