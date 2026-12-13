@@ -3,6 +3,24 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.9-test.3] - 2026-12-13
+
+> Test prerelease for the Wi-Fi join fixes and the Gitee Go publishing move. It adds a confirmed switch to the car hotspot when another Wi-Fi is connected, hidden-SSID suggestions, and manual guidance for users without Shizuku.
+
+### English
+- **Wi-Fi join when another Wi-Fi is connected:** in phone-data mode Android does not leave a validated Wi-Fi for the untrusted car-hotspot suggestion, so the join timed out. After the normal attempt, the app reads the current SSID via Shizuku and offers to switch the system Wi-Fi to the car hotspot with `cmd wifi connect-network`, then retries. The switch requires user confirmation and the app cleans up the network it created at session end. Without Shizuku, a dedicated dialog opens Wi-Fi settings and explains how to disconnect the current Wi-Fi or join the car hotspot manually.
+- **Hidden car hotspots:** persistent-MAC suggestions and app-private `WifiNetworkSpecifier` requests now mark the car hotspot as hidden, matching common CarPlay accessory hotspots.
+- **Gitee publishing:** the signed release workflow publishes only to GitHub. The Gitee release is produced by the Gitee Go pipeline `.workflow/release-pipeline.yml`, which downloads the signed GitHub assets, verifies the APK SHA-256, generates notes from `CHANGELOG.md` and creates or updates the matching Gitee release. Android build and signing stay in GitHub Actions.
+- **Validation:** standard JVM 3,052/3,052, filtered remote 115/115 and Python tools 123/123; `spotlessCheck`, `lintStandardDebug`, `assembleStandardDebug`, `lintStandardRelease` and `assembleStandardRelease` passed.
+
+### 简体中文
+- **已连其他 Wi-Fi 时的入网：** 手机流量优先模式下，Android 不会为 untrusted 的车机热点建议离开已 validated 的 Wi-Fi，入网会超时。现在正常入网失败后，应用会通过 Shizuku 读取当前 SSID，提示用户确认后执行 `cmd wifi connect-network` 把系统 Wi-Fi 切到车机热点并重试；会话结束时清理应用创建的网络。没有 Shizuku 时会弹出专门提示，引导用户到 WLAN 设置断开当前 Wi-Fi 或手动加入车机热点。
+- **隐藏车机热点：** 持久 MAC 建议和应用专属 `WifiNetworkSpecifier` 都会把车机热点按隐藏 SSID 处理，匹配常见的 CarPlay 配件热点。
+- **Gitee 发布：** 签名发行工作流只发布到 GitHub；Gitee release 由 Gitee Go 流水线 `.workflow/release-pipeline.yml` 生成，下载 GitHub 上的签名资产、校验 APK SHA-256、从 `CHANGELOG.md` 生成说明并创建或更新同标签 Gitee Release。Android 构建和签名仍只在 GitHub Actions。
+- **验证：** standard JVM 3,052/3,052，过滤后的 remote 115/115，Python 工具 123/123；`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug`、`lintStandardRelease`、`assembleStandardRelease` 均通过。
+
+完整变更： [v0.1.9-test.2...v0.1.9-test.3](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.2...v0.1.9-test.3)
+
 ## [v0.1.9-test.2] - 2026-12-12
 
 > Test prerelease for the next integration train. It adds the default-off USB wired CarPlay experiment to the standard
