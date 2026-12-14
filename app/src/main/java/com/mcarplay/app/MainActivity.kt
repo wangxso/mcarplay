@@ -52,6 +52,7 @@ import com.mcarplay.app.legal.needsDisclaimerAtLaunch
 import com.mcarplay.app.media.MediaSessionsState
 import com.mcarplay.app.media.NavigationGuidanceState
 import com.mcarplay.app.media.NotificationAccess
+import com.mcarplay.app.net.WifiConnectionPermissions
 import com.mcarplay.app.service.BatteryExemption
 import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ExternalHuService
@@ -440,10 +441,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /**
-     * 启动连接的前置检查：蓝牙权限 → 蓝牙开关 → WLAN 位置权限（仅 Android 12/12L）。
-     * 任一不满足都弹窗引导（蓝牙关闭时可一键跳系统蓝牙设置），通过后回调继续。
-     */
+    /** 启动连接的前置检查：蓝牙权限 → 蓝牙开关 → WLAN 权限与服务。 */
     private fun ensureBluetoothReady(onReady: () -> Unit) {
         if (usesCarWith() && !CarLifeLauncher.isAvailable(this)) {
             ConnectionDiagnostics.precheck(DiagnosticCode.CARWITH_FAILED)
@@ -509,26 +507,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 应用专属网络（WifiNetworkSpecifier）在 Android 12/12L 需要位置权限与位置服务；
-     * 13+ 由 NEARBY_WIFI_DEVICES 接管、不再要求定位。缺权限时系统会直接
-     * `requestNetwork` 失败（表现为「未能加入车机热点」，很难自查），因此前置拦截。
+     * Android 12/12L 的 WifiNetworkSpecifier 需要精确位置权限与位置服务。Android 13+ 的 Nearby 权限
+     * 足以使用 specifier；精确位置只增强持久 MAC 网络建议，拒绝后回退到 specifier。
      */
     private fun ensureWifiLocationReady(onReady: () -> Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) {
-                pendingStartAfterLocationPermission.set(true)
-                locationPermissionLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
-                return
-            }
-            onReady()
+        val requested = WifiConnectionPermissions.requiredRuntimePermissions(Build.VERSION.SDK_INT)
+        val missingEssential =
+            WifiConnectionPermissions
+                .essentialRuntimePermissions(Build.VERSION.SDK_INT)
+                .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missingEssential.isNotEmpty()) {
+            pendingStartAfterLocationPermission.set(true)
+            wifiPermissionLauncher.launch(
+                requested
+                    .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                    .toTypedArray(),
+            )
             return
         }
-        val granted =
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-                PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            pendingStartAfterLocationPermission.set(true)
-            locationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            onReady()
             return
         }
         val locationOn =
@@ -562,14 +560,18 @@ class MainActivity : AppCompatActivity() {
         onReady()
     }
 
-    /** 位置权限授权后自动继续启动连接（仅 Android 12/12L）。 */
+    /** WLAN 必需权限授权后自动继续启动连接；被拒绝的精确位置只关闭持久 MAC 建议路径。 */
     private val pendingStartAfterLocationPermission =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
 
-    private val locationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            log("WIFI: 所需权限授权: $granted")
+    private val wifiPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            val granted =
+                WifiConnectionPermissions.essentialRuntimePermissions(Build.VERSION.SDK_INT).all {
+                    ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+                }
+            log("WIFI: 必需权限授权: $granted")
             if (pendingStartAfterLocationPermission.compareAndSet(true, false)) {
                 ConnectionDiagnostics.permissionResult(
                     granted,

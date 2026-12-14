@@ -87,14 +87,12 @@ internal fun shouldOfferDisconnectOtherWifi(
 
 /** 没有 Shizuku 时无法执行 `cmd wifi`，只能提示用户到系统 WLAN 手动断开/切换。 */
 internal fun shouldOfferManualWifiSwitch(
-    phoneMode: Boolean,
     shellReady: Boolean,
     targetSsid: String,
     liveSsid: String?,
     alreadyPrompted: Boolean,
 ): Boolean =
-    phoneMode &&
-        !shellReady &&
+    !shellReady &&
         !alreadyPrompted &&
         liveSsid != null &&
         !WifiIdentity.matches(targetSsid, liveSsid)
@@ -644,48 +642,60 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                         isCancelled = cancelled,
                     )
                 }
-            if (suggested != null) return suggested is CarWifiLink.JoinResult.Joined
-            if (!allowSpecifier || cancelled()) return false
-            // 3) 回退：应用专属网络（不主动保存为系统网络）
-            if (shellReady && shellWifiDisabled() && !waitForWifiEnabled(isCancelled = cancelled)) return false
-            if (cancelled()) return false
-            if (internetNetwork == CarWifiInternetPreference.PHONE && shellReady) {
-                appendLog("NETWORK: 手机流量优先——跳过系统级存储与 connect-network 兜底")
-            }
-            val result =
-                synchronized(wifiBindLock) {
-                    if (cancelled()) return false
-                    joinCarWifiSpecifier(
-                        wifi,
-                        allowExistingSystemWifi = allowExistingSystemWifi(internetNetwork),
-                        allowSystemFallback = allowSystemFallback(internetNetwork),
-                        targetBinding = targetBinding,
-                        forceRejoin = forceRejoin,
-                        endpointFingerprint = endpointFingerprint,
-                        isCancelled = cancelled,
-                    )
+            if (suggested != null) {
+                if (suggested is CarWifiLink.JoinResult.Joined) return true
+                promptSpecifierFailed(
+                    wifi,
+                    shellReady,
+                    isCancelled = { !canPrompt() },
+                    targetBinding = targetBinding,
+                    forceRejoin = forceRejoin,
+                    endpointFingerprint = endpointFingerprint,
+                )
+                joinedThisRound = roundBound()
+            } else {
+                if (!allowSpecifier || cancelled()) return false
+                // 3) 回退：应用专属网络（不主动保存为系统网络）
+                if (shellReady && shellWifiDisabled() && !waitForWifiEnabled(isCancelled = cancelled)) return false
+                if (cancelled()) return false
+                if (internetNetwork == CarWifiInternetPreference.PHONE && shellReady) {
+                    appendLog("NETWORK: 手机流量优先——跳过系统级存储与 connect-network 兜底")
                 }
-            if (cancelled()) return false
-            when (result) {
-                is CarWifiLink.JoinResult.Joined -> {
-                    joinedThisRound = true
-                    return true
-                }
-
-                CarWifiLink.JoinResult.Unsupported -> {
-                    if (internetNetwork == CarWifiInternetPreference.CAR) {
-                        appendLog("WIFI: 热点安全类型 ${wifi.securityType} 无法用应用专属网络表达——退回系统级加入")
-                        legacyJoinCarWifi(wifi, shellReady, isCancelled = cancelled)
-                    } else {
-                        appendLog("WIFI: 手机流量优先——该热点安全类型无法使用应用专属网络，请到 WLAN 手动加入")
-                        promptSpecifierFailed(wifi, shellReady, isCancelled = { !canPrompt() })
+                val result =
+                    synchronized(wifiBindLock) {
+                        if (cancelled()) return false
+                        joinCarWifiSpecifier(
+                            wifi,
+                            allowExistingSystemWifi = allowExistingSystemWifi(internetNetwork),
+                            allowSystemFallback = allowSystemFallback(internetNetwork),
+                            targetBinding = targetBinding,
+                            forceRejoin = forceRejoin,
+                            endpointFingerprint = endpointFingerprint,
+                            isCancelled = cancelled,
+                        )
                     }
-                    joinedThisRound = roundBound()
-                }
+                if (cancelled()) return false
+                when (result) {
+                    is CarWifiLink.JoinResult.Joined -> {
+                        joinedThisRound = true
+                        return true
+                    }
 
-                CarWifiLink.JoinResult.Unavailable -> {
-                    promptSpecifierFailed(wifi, shellReady, isCancelled = { !canPrompt() })
-                    joinedThisRound = roundBound()
+                    CarWifiLink.JoinResult.Unsupported -> {
+                        if (internetNetwork == CarWifiInternetPreference.CAR) {
+                            appendLog("WIFI: 热点安全类型 ${wifi.securityType} 无法用应用专属网络表达——退回系统级加入")
+                            legacyJoinCarWifi(wifi, shellReady, isCancelled = cancelled)
+                        } else {
+                            appendLog("WIFI: 手机流量优先——该热点安全类型无法使用应用专属网络，请到 WLAN 手动加入")
+                            promptSpecifierFailed(wifi, shellReady, isCancelled = { !canPrompt() })
+                        }
+                        joinedThisRound = roundBound()
+                    }
+
+                    CarWifiLink.JoinResult.Unavailable -> {
+                        promptSpecifierFailed(wifi, shellReady, isCancelled = { !canPrompt() })
+                        joinedThisRound = roundBound()
+                    }
                 }
             }
             return !cancelled() &&
@@ -1640,7 +1650,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ) {
         if (isCancelled()) return
         val phoneMode = preferredInternetNetwork() == CarWifiInternetPreference.PHONE
-        val liveSsid = if (phoneMode) liveWifiSsid() else null
+        val liveSsid = liveWifiSsid()
         val liveSsidMatch = liveSsid != null && WifiIdentity.matches(wifi.ssid, liveSsid)
         val systemWifiState =
             if (phoneMode && !liveSsidMatch) {
@@ -1692,7 +1702,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (switchedToCarHotspot) {
             appendLog("WIFI: 已尝试强制切换车机热点，仍失败——转入重试/手动加入提示")
         }
-        if (shouldOfferManualWifiSwitch(phoneMode, shellReady, wifi.ssid, liveSsid, manualWifiSwitchPrompted)) {
+        if (shouldOfferManualWifiSwitch(shellReady, wifi.ssid, liveSsid, manualWifiSwitchPrompted)) {
             manualWifiSwitchPrompted = true
             val manualChoice =
                 askWifiJoinChoice(
@@ -1708,7 +1718,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             if (isCancelled()) return
             if (manualChoice == true) {
                 appendLog("WIFI: 没有 Shizuku——提示用户手动断开当前 Wi-Fi 后重试")
-                openWlanSettings()
+                manualJoinCarWifi(wifi, isCancelled, sleepFn, awaitLatchFn)
                 return
             }
         }

@@ -480,6 +480,10 @@ internal class WifiCarPlayConnector(
         localOnly: Boolean,
     ): Boolean {
         if (ssid.isBlank()) return false
+        if (!WifiConnectionPermissions.canReadWifiSsid(context)) {
+            log("WiFi: 缺少精确位置权限或位置服务，无法核验持久 MAC 建议——改用应用专属网络")
+            return false
+        }
         val wifi = context.applicationContext.getSystemService(WifiManager::class.java) ?: return false
         val builder =
             WifiNetworkSuggestion
