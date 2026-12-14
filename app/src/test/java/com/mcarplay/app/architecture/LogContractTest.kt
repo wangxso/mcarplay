@@ -23,6 +23,7 @@ class LogContractTest {
             "screen_off" to listOf("STREAM_END_SCREEN_OFF"),
             "battery_opt" to listOf("POWER: 未豁免电池优化"),
             "phone_hotspot_conflict" to listOf("NETWORK: phone-private-join-failed systemOnCar=true"),
+            "wifi_local_only_failure" to listOf("WiFi: 应用专属网络失败阶段="),
             "transcode" to listOf("VIDEO: 转码统计"),
         )
 
