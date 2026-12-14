@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicReference
 class VirtualAirPlayRtspReceiverTest {
     private fun clientFor(
         port: Int,
-        logs: MutableList<String> = mutableListOf(),
+        logs: MutableList<String> = CopyOnWriteArrayList(),
     ): AirPlayClient {
         val endpoint =
             Iap2SenderSession.CarPlayEndpoint(
