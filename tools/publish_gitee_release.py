@@ -14,13 +14,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
 
 
 OWNER = "wangxs12"
+GITHUB_OWNER = "wangxso"
 REPOSITORY = "mcarplay"
 API_ROOT = f"https://gitee.com/api/v5/repos/{OWNER}/{REPOSITORY}"
+GITHUB_RELEASES_ATOM = f"https://github.com/{GITHUB_OWNER}/{REPOSITORY}/releases.atom"
+ATOM_NS = "{http://www.w3.org/2005/Atom}"
 MAX_APK_BYTES = 100_000_000
 MAX_RESPONSE_BYTES = 1_048_576
 MAX_REMOTE_ASSET_BYTES = MAX_APK_BYTES
@@ -207,14 +211,54 @@ class GiteeApi:
         return digest.hexdigest(), size
 
 
-def release_files(artifact_dir: Path, tag: str, token: str) -> list[Path]:
+def latest_release_tag(opener: Callable[..., Any] | None = None) -> str:
+    """Return the newest GitHub release tag that matches the app release format.
+
+    The releases atom feed lists published releases (including prereleases) newest
+    first and does not need a GitHub token, so the Gitee Go pipeline can derive the
+    tag without any per-run configuration.
+    """
+    safe_opener = opener or urllib.request.urlopen
+    request = urllib.request.Request(
+        GITHUB_RELEASES_ATOM,
+        headers={"Accept": "application/atom+xml", "User-Agent": "mcarplay-gitee-release-publisher"},
+    )
+    try:
+        with safe_opener(request, timeout=API_TIMEOUT_SECONDS) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise GiteePublishError("GitHub releases feed could not be read") from None
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise GiteePublishError("GitHub releases feed is oversized")
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        raise GiteePublishError("GitHub releases feed is invalid") from None
+    for entry in root.findall(f"{ATOM_NS}entry"):
+        link = entry.find(f"{ATOM_NS}link")
+        href = link.get("href", "") if link is not None else ""
+        match = re.search(r"/releases/tag/([^/?#]+)\Z", href)
+        if not match:
+            continue
+        tag = urllib.parse.unquote(match.group(1))
+        if RELEASE_TAG.fullmatch(tag):
+            return tag
+    raise GiteePublishError("GitHub releases feed has no app release tag")
+
+
+def release_asset_names(tag: str) -> list[str]:
     match = RELEASE_TAG.fullmatch(tag)
     if not match:
         raise GiteePublishError("Release tag must be vX.Y.Z or vX.Y.Z-test.N")
     base = ".".join(match.groups()[:3])
-    apk = artifact_dir / f"mcarplay-{base}.apk"
-    checksums = artifact_dir / "SHA256SUMS.txt"
-    certificate = artifact_dir / "signing-certificate.txt"
+    return [f"mcarplay-{base}.apk", "SHA256SUMS.txt", "signing-certificate.txt"]
+
+
+def release_files(artifact_dir: Path, tag: str, token: str) -> list[Path]:
+    names = release_asset_names(tag)
+    apk = artifact_dir / names[0]
+    checksums = artifact_dir / names[1]
+    certificate = artifact_dir / names[2]
     files = [apk, checksums, certificate]
     for path in files:
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
@@ -242,6 +286,17 @@ class GiteeReleasePublisher:
     def __init__(self, api: GiteeApi, sleeper: Callable[[float], None] = time.sleep):
         self.api = api
         self._sleep = sleeper
+
+    def is_published(self, tag: str) -> bool:
+        """True when the Gitee release exists and already carries every release asset."""
+        names = release_asset_names(tag)
+        tag_path = f"/releases/tags/{urllib.parse.quote(tag, safe='')}"
+        release = self._get_release(tag_path)
+        if release is None:
+            return False
+        attachments = self._list_attachments(f"/releases/{release['id']}/attach_files")
+        present = {item.get("name") for item in attachments if isinstance(item.get("name"), str)}
+        return all(name in present for name in names)
 
     def publish(self, tag: str, commit: str, notes: str, artifact_dir: Path) -> None:
         token = self.api.token
@@ -437,11 +492,36 @@ class GiteeReleasePublisher:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True)
-    parser.add_argument("--commit", required=True)
-    parser.add_argument("--notes-file", required=True, type=Path)
-    parser.add_argument("--artifact-dir", required=True, type=Path)
+    parser.add_argument("--latest-tag", action="store_true", help="print the newest GitHub release tag and exit")
+    parser.add_argument("--check-published", action="store_true", help="exit 0 when the tag's Gitee release already has every asset")
+    parser.add_argument("--tag")
+    parser.add_argument("--commit")
+    parser.add_argument("--notes-file", type=Path)
+    parser.add_argument("--artifact-dir", type=Path)
     args = parser.parse_args(argv)
+    if args.latest_tag:
+        try:
+            print(latest_release_tag())
+        except GiteePublishError as error:
+            print(f"Could not resolve the latest GitHub release tag: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if not args.tag:
+        parser.error("--tag is required unless --latest-tag is used")
+    if args.check_published:
+        token = os.environ.get("GITEE_TOKEN", "")
+        try:
+            published = GiteeReleasePublisher(GiteeApi(token)).is_published(args.tag)
+        except GiteePublishError as error:
+            print(f"Gitee release check failed: {error}", file=sys.stderr)
+            return 2
+        if published:
+            print(f"Gitee release {args.tag} already has every release asset")
+            return 0
+        print(f"Gitee release {args.tag} is not complete yet")
+        return 1
+    if not (args.commit and args.notes_file and args.artifact_dir):
+        parser.error("--commit, --notes-file and --artifact-dir are required")
     token = os.environ.get("GITEE_TOKEN", "")
     try:
         notes = args.notes_file.read_text(encoding="utf-8")
