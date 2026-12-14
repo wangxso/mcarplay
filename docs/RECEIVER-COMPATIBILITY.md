@@ -1,6 +1,6 @@
 # CarPlay 接收端兼容策略
 
-更新：2026-12-13。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
+更新：2026-12-14。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
 
 逐接收端实例、固件、候选 SHA、手机系统和场景的画面/声音/触控/重连结果、证据层级、反例与复核期限，
 统一见 [`VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」](VEHICLE-COVERAGE.md#接收端兼容证据知识库)。
@@ -579,3 +579,117 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 - 门禁：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`。standard 单测 3101 个、remote 过滤单测 115 个，均 0 失败 / 0 跳过；Spotless、lint、standard debug APK 构建通过。
 - 只有 JVM/L1/L2 证据；**L3 待做**：在当前已验证接收端上对照有/无 `mainBuffered` 提议的带音频冷启动、音乐与导航提示、仅视频和动态补启，并记录同一候选的协议顺序与音画结果。L3 通过前不宣称任何车型音频通过，也不把本门控写成设备验证结论。
 - 回滚/实验：`SENDER_IMPLEMENTS_BUFFERED_AUDIO` 是唯一实际提议门控，改为 `true` 即恢复旧的“按策略提议”行为（仅应在真正实现 type-103 的构建中使用）；策略层的手动奔驰撤回独立保留。撤回本切片不影响其它音频兼容规则。
+
+## 2026-12-14：C4-4~6 几何灰度证据与按端回退验收（#214）
+
+### 任务与基线
+
+- 分类：**能力驱动的默认关闭实验验收（C4-4~6），不是接收端例外，也不是启用决定**。C4-3 的生效几何只由本轮 `/info` 能力事实和 `displayPanels` 冲突判定驱动，不按车型、品牌或固件分支；本轮不新增 G3 规则，不改变任何默认值或 `app/lint-baseline.xml`。
+- 首个实施基线：`dev @ 7c1b9600cae3919f28377a39a5e796816aad8df8`；2026-12-15 rebase 到 `dev @ 3a771853` 后复核：`CompatibilityPrefs` 开关名 `compat_stream_geometry_experiment`、`ReceiverCompatibility` 的 `compat.stream-geometry`/`useStreamGeometry` 与 `DisplaySurfaceReport.streamGeometry`/`CarWithVideoNegotiation.decide` 行为均未变化，`dev` 自 `7c1b9600` 起的新提交（#281 iAP2 时序、Wi-Fi 切换/权限、socket lease、发布流水线）不触及 C4-3 路径。前置 C4-3 #211 / PR #275 合入 `97489a84`，TI-8 #206 / PR #220 合入 `472843a3`，均已核对为当前 HEAD 的祖先；任务拆分基线 `f956ee6` 只用于拆分，不是本轮候选。本任务候选提交 SHA 记录在 #214 Draft PR；本节只登记实施基线，不把它写成设备候选。
+- 本轮改动：只新增证据/矩阵文档与 `app/src/test/java/com/mcarplay/app/replay/StreamGeometryReleaseRollbackMatrixTest.kt`；`observable_behavior_changes=0`。实验仍默认关闭，未按任何接收端启用，也没有生产代码、默认策略、Gradle 或 lint baseline 变更。
+- 完成边界：本任务停在独立复审与 L3 门禁前。下文所有“候选”都不是设备通过；未取得同候选 L3 前不得启用，也不得写成车型或品牌支持。
+
+### 历史检查与根因边界
+
+- 已查：`docs/ARCHITECTURE-REFACTOR.md` 的 C4 行、[Issue #164](https://github.com/wangxso/mcarplay/issues/164) §4.2/§6/§12/§14、[#190](https://github.com/wangxso/mcarplay/issues/190)、#211/PR #275（C4-3）、#206/PR #220（TI-8）、#62（`displayPanels` 1728 实验）、#127（车机尺寸协商）、#149（奇瑞 1920×720）、#186（仪表盘几何路径）、#214 本任务；`DisplayGeometry`、`DisplaySurfaceReport`、`AirPlayClient` 的 `/info` 分支、`AttemptScreenPlanFactory`、`EventCommandRouter`，以及 `DisplayGeometryTest`、`DisplaySurfaceReportTest`、`StreamGeometryTouchReplayTest`、`StreamGeometryDashboardTouchTest`。
+- 规则台账：C3G-A18（`preferVehicleResolution` 通用能力）、A22（尺寸不符转码）、A23（宽高比转码与软件端排除）、M11/M23/M24/M38/M47/M48（手动预设字段）、P14（首帧几何转码）、P17（HID 描述符范围优先）。这些规则都不以 C4-3 为前提，也不被本任务改写。
+- 结论：本轮没有发现需要新增接收端例外的根因。C4-3 是“同一份生效几何同时驱动画面与输入”的通用算法；证据缺口在设备侧，不在身份谓词。相似症状（奇瑞 1280/1920 偏移裁切、MB_E 1728 面板冲突）按现有能力/运行时事实分别处理，不合并为一个身份规则。
+
+### C4-3 当前可观察边界（源码事实，非设备结论）
+
+- **关闭（默认）**：`useStreamGeometry=false`，`SetupInfo.streamGeometry=null`；屏幕协商使用既有 `displays[0]`/面板几何，HID 使用描述符逻辑范围（缺失时回退 `displays[0]`）经 `mapCarLifeTouch`。日志不出现 `C4-3`。
+- **开启**：仅当本轮 `/info displays[0]` 有合法像素几何、`displayPanels` 中没有同 UUID 的冲突视频表面、视区在原始显示帧内、且修正后的编码画布在 CarWith 精确请求预算内时，才生成 `StreamGeometry` 快照。快照的 `encodedWidth/Height` 是屏幕协商的输入；HID 按“HID 逻辑范围 → 显示 → 有效视区 → 反向旋转 → CarWith 源画布”用同一快照逆映射。**协商优先级**：`CarWithVideoNegotiation.decide` 仍会让非 CANDIDATE 的登记布局覆盖该输入；当前 P1 画像的登记布局是 `1920×720`，因此实际 `0x18007` 请求是 `1920×720`，而不是快照算出的 `1922×720`。L3 必须分别记录快照 encoded、登记布局与实际请求/SPS。
+- **成对回退**：几何缺失、面板表面冲突、视区越界、修正画布超预算或实验关闭时，`streamGeometry` 为 `null`；屏幕协商与 HID 同时回到现行基线，不存在只切换一侧的中间态。开关变化在策略冻结/重连时整体生效，避免同一连接内画面和触控短暂使用不同坐标系。
+- **旧规则隔离**：C4-3 生效时不叠加 #62 的 `experimentalPanelGeometry`（`AirPlayClient` 在快照非空时把它置空）；仪表盘继续使用实验前的显示尺寸（#186）；`transcodeOnGeometryMismatch`/`transcodeOnAspectMismatch`/`transcodeFromStart` 等策略字段不因本开关改变；HID 描述符缺失时仍保留旧的 `mapCarLifeTouch` 回退。
+- **无持久记忆**：当前 C4-3 只有进程内偏好 `compat_stream_geometry_experiment`（默认 `false`，无生产 UI 调用点），没有按接收端的几何记忆或自动启用路径。手动“通用”预设显式清除 `useStreamGeometry` 与 `compat.stream-geometry` 标签。
+
+### C4-4 精确匹配候选（待验证，不启用）
+
+“精确匹配”指本轮 `/info` 输入画像足以无歧义地重建有效几何，并且已记录的面板/真机行为可与算法输出对照；它不是按接收端名称匹配。以下候选都必须先完成同候选 L3，当前不得写入任何启用列表。
+
+| 候选 | 精确输入画像 | 算法输出（L1/L2） | 既有可引用证据 | 为什么仍只是候选 | 所需 L3 |
+| --- | --- | --- | --- | --- | --- |
+| C4-4-P1 | `CHERY / Tiggo / 320.17.7`；`displays[0]=1280×720`、`243×91mm`；无 `viewAreas`/`initialViewArea`/`displayPanels` | 非方像素修正 → 编码 `1922×720` | 2026-12-01 报告的五次 `/info` 均为该画像；真 iPhone 在同一布局创建 `1922×720` 虚拟屏（`720×243/91≈1922.6`）；2026-11-28 报告同画像存在触摸偏移/右侧裁切反例 | 两份报告都缺完整首个 VideoConfig/SPS、源/目标矩形和 HID 逻辑范围；C4-3 本身没有任何实车对照 | 同一候选、固定手机与车机，A/B 记录实际 SPS、出画比例、四角+中心+黑边触点、重连；关闭实验确认成对回退 |
+| C4-4-P2 | `CHERY / Tiggo / 320.17.7`；`displays[0]=1920×720`、`292×109mm`；面板元数据未记录（需复核） | 修正比例约 1.005，在 ±1% 内 → 编码 `1920×720` | 2026-11-26 报告该 `/info` 画像；M1E 样本 2026-10-31 单独记录视频 `1920×720`（不是 `/info` 证据，也未重复 mm）；2026-11-26–27 同画像 T2 轮实际 SPS `1920×720` | 固件/年款/报告实例未与 P1 分开登记；同画像在不同报告出现两种 `displays[0]`，不能按身份合并 | 同上，且必须核对车机固件与 P1 是否同一实例 |
+| C4-4-P3（通用回退，不命名） | 任意未知/其他品牌接收端，`displays[0]` 合法 + 无面板冲突 | 由物理尺寸决定修正；无物理尺寸时按原始像素 | 仅 L1/L2 通用算法 | 没有设备证据；不能把 P1/P2 的结论外推到未知身份 | 至少一台未知接收端 + 一台其他品牌负例；正常基线不受影响 |
+
+明确**不进入 C4-4**：
+
+- `Mercedes-Benz / MB_E-P-4`（`1624×1278` + 同 UUID `displayPanels` `1728`）：`streamGeometry` 返回 `null`，画面和 HID 同时保持基线；继续使用手动 MB_E 预设，不把 1728 面板假设自动带给其他接收端。
+- WinPlay/DiPlay/MacPlay 等软件接收端：`displays[0]` 由主机配置或可自行缩放，缺少稳定面板画像；先按 C4-5 的软件端条件验证，不作为精确匹配。
+
+### C4-5 有条件启用候选与待验证清单
+
+当前**可启用范围为空**：实验默认关闭，不按任何接收端启用。以下只是按证据强度排序的验证顺序；“条件启用”指在取得同候选 L3 且完成成对回退后，单独评审是否对该画像打开，不是本轮决定。
+
+| 优先级 | 样本 / 画像 | 现有证据（C4-3 前） | 待验证条件 | 不能启用的原因 / 缺测 |
+| --- | --- | --- | --- | --- |
+| 1 | `RCV-OEM-CHERY-ARRIZO8-M1E` / `RCV-OEM-CHERY-TIGGO-320177`，`CHERY / Tiggo / 320.17.7`；P1/P2 两种 `displays[0]` | 艾瑞泽 8 历史 L3/L4（2026-10-31、11-26、12-10、12-11）；2026-11-28 同画像触摸偏移/裁切反例 | 同候选 C4-3 on/off：出画、比例、四角/中心/黑边触点、断开立即重连；关闭后视频+HID 成对回退 | 同候选 C4-3 未做；P1/P2 固件与实例未分开；历史 L3 不是本轮候选 |
+| 2 | `RCV-AM-CARLETTER-47582`（`mrkoo_v1.0.0.0518`、`srcvers=475.8.2`、`1200×1672`） | 2026-12-05 实车两轮画面/触控/日夜正常（L4，候选 `1543164`） | 补 `/info displays[0]` 的像素+物理尺寸、`viewAreas`/`displayPanels`、HID 逻辑范围；C4-3 A/B 与竖屏触点 | 没有 `displays[0]` 物理尺寸和 C4-3 记录；竖屏/后装不能套用奇瑞证据 |
+| 3 | `RCV-SW-WINPLAY-125` / `-124` | WinPlay 台架 L2/L3（2026-11-26 S1–S5；`201-r4b-*` 6/6 `L2_PASS`） | 固定 WinPlay 显示配置与固件后做 C4-3 A/B；确认软件端自缩放与 HID 范围 | 显示面由用户配置，无稳定面板画像；C4-3 可能把自报几何变成不必要的编码尺寸 |
+| 4 | `RCV-SW-DIPLAY-010` | DiPlay L3 台架 S1–S5（2026-11-26；wire `0.1.0`） | 固定平板分辨率/主机版本；记录 HID 描述符范围；C4-3 A/B 与重连 | 软件端可自缩放；当前 DiPlay 重连本身仍待验 |
+| 5 | `RCV-SW-MACPLAY-124` | 2026-11-26 冷启动通过、立即重连失败 | 先解决重连失败，再做 C4-3 | 重连反例；不能作为启用候选 |
+| — | `RCV-OEM-MERCEDES-MB-E-P4` | 多个单轮/失败报告（issue #62）；面板冲突 | 仅在冲突消除并有同候选 L3 后重评 | 当前 C4-3 必然回退到基线；保留手动预设 |
+| — | 未知/其他品牌（`RCV-UNKNOWN-*`、BMW、VW、SAIC 等） | 无 C4-3 证据 | 负例：确认默认关闭和成对回退 | 不能按身份启用；不追求“全覆盖”而绕过 L3 |
+
+每个候选项的 L3 必须同时回答下列问题，缺一项即不能启用：
+
+1. **出画**：同一候选在开/关两轮都出画；记录 `VIDEO: ✓ CarWith VideoConfig`、实际 SPS、`AIRPLAY: C4-3` 快照，以及 `carWithLayout` 登记值 → `CarWithVideoNegotiation.decide` → 实际 `0x18007` 请求尺寸的完整链路（P1 当前预期登记布局 `1920×720` 覆盖快照 `1922×720`）。
+2. **比例**：画面无横向/纵向裁切、拉伸或黑边异常；记录接收端实际显示尺寸与请求尺寸的差异。
+3. **关键触点**：四角、中心、视频边缘/黑边边界逐点命中；带 `viewAreas` 时黑边外触点应夹到视频边缘，不能落到源画布外。记录 `EVENT: 触摸坐标范围` 与 `EVENT: C4-3 触摸按同一流几何逆映射`。
+4. **重连**：断开后立即重连，画面与触控仍使用同一快照；旧 generation 事件不进入新轮。
+5. **失败回退**：缺几何/面板冲突/超预算或关闭开关时，视频与 HID 同时回到基线；不得只回退一侧。
+6. **成对回退**：A（关）→ B（开）→ C（关）同一设备同一构建，B→C 的画面尺寸、触点结果与 A 一致；保留三轮脱敏报告。
+
+### C4-6 记忆与旧规则收敛建议
+
+- **记忆**：本轮不新增按接收端的 C4-3 持久记忆，也不把 L3 结果自动提升为默认。若后续需要记忆，必须：
+  - 只用强实例作用域（本机绑定派生），键包含实例、固件/`srcvers`、`displays[0]` 原始像素、物理尺寸、`viewAreas`/`initialViewArea`、旋转、同 UUID `displayPanels` 是否一致、候选 SHA；
+  - 与视频和 HID 成对存储/失效，任一字段变化即失效；有 TTL、schema 升级失效、探测预算和手动重置；
+  - 关闭实验、选择手动“通用”或删除记忆后，视频与 HID 必须在下次重连一起回退；
+  - 不得仅凭一次 L3 或一个接收端报告跨固件/跨型号继承。
+- **旧规则收敛候选**（保留到有证据再动）：
+  1. `ReceiverCompatibility.carWithLayout` 对 `CHERY/Tiggo/320.17.7 + 1280×720 + 243×91mm` 请求 `1920×720`，C4-3 的同一画像算出 `1922×720`。两者相差 2 px，来源不同（登记布局 vs 通用非方像素修正）；`CarWithVideoNegotiation.decide` 当前让非 CANDIDATE 的登记布局覆盖快照输入，所以 P1 的实际请求仍是 `1920×720`；P2（`1920×720/292×109mm`）不命中该登记分支，实际请求保持 `1920×720`。启用 C4-3 前必须用 L3 比较车机实际采纳的 SPS，确定唯一真值；`StreamGeometryReleaseRollbackMatrixTest` 已固定“登记布局当前优先”的顺序，不能把 1922 写进登记表。
+  2. #62 `usePanelVideoGeometry` 与 C4-3：C4-3 遇到同 UUID 面板冲突直接放弃快照，因此两者不会同时生效；保留手动 MB_E 预设，不把 1728 假设自动泛化。
+  3. `AirPlayClient` 写入、`AttemptScreenPlanFactory` 消费的 `experimentalPanelGeometry` 与 `streamGeometry`：快照非空时旧面板实验被置空；需要 L3 确认实际 `VideoConfig` 只跟一个来源。
+  4. HID 描述符范围优先于 `/info`（P17）与 C4-3 逆映射：描述符缺失才走 `mapCarLifeTouch` 回退；不要为启用 C4-3 删除该回退。
+  5. 仪表盘 #186 继续使用实验前尺寸；C4-3 只作用于 CarPlay 投影。
+  6. `transcodeOnGeometryMismatch`/`transcodeOnAspectMismatch`/`transcodeFromStart` 与 C4-3 相互独立；本轮不合并、不移除。
+- **可删除/合并范围**：本轮为零。没有同候选 L3 前，删除任何旧回退或登记布局都会把“未验证”写成“已收敛”。
+
+### 证据矩阵（缺测显式标记）
+
+符号：`✓` 设备确认；`△` 仅链路/发送/单轮；`✗` 明确失败；`—` 未测或没有同候选证据。历史设备证据的候选 SHA 与 C4-3 本轮候选不同，不能当作本轮 on/off 对照。
+
+| 样本 / 固件 | 已记录 `/info` 与面板画像 | 历史候选 SHA / 证据（C4-3 前） | C4-3 关：出画/比例/触点/重连 | C4-3 开：出画/比例/触点/重连 | 关→开→关成对回退 | 失败回退（缺几何/冲突/超预算） | C4-4/5/6 判定与缺测 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `RCV-OEM-CHERY-ARRIZO8-M1E`（`M1E_...`，`320.17.7`） | P2 关联：M1E 样本 2026-10-31 记录视频 `1920×720`（非 `/info`）；2026-11-26 同协议画像报告 `/info=1920×720`、`292×109mm`（固件与 `displayPanels` 未记录） | `dev @ 9ac1b4c` / `main @ df4c81d`（2026-11-26 S1–S6 L3）；`783fd63`（0.1.3-test.4，单次 L3/L4）；`6417263`（0.1.3-rd，107 分钟 L3/L4）；`77742aa9`（0.1.9-debug，W3-A 3 场景 L3）；`0a88efaa`（0.1.8-debug，G2-L3 7/7） | —（历史 L3 未跑 C4-3；同候选未测） | —（未测） | —（未测） | —（L1/L2 预期：缺失/冲突→基线；无设备失败回退记录） | C4-4-P2 候选；C4-5 优先级 1；C4-6 与 `carWithLayout` 1920/1922 收敛待 L3 |
+| `RCV-OEM-CHERY-TIGGO-320177`（`320.17.7`，固件未记录） | P1：`1280×720`、`243×91mm`（2026-11-28/12-01 报告）；无 viewAreas/面板；车主称面板 1920×720 | `0.1.7-debug`（2026-11-28，两轮 L4 待验：默认完整但触摸错，1920×720 右侧裁切）；`0.1.7` release（2026-12-01，五次 `/info` 同画像，缺音画/触控对照） | —（未测；历史反例不是 C4-3 对照） | —（未测） | —（未测） | —（L1/L2 预期：快照→编码 1922×720；无设备记录） | C4-4-P1 候选；C4-5 优先级 1；必须先补固件与实例 |
+| `RCV-AM-CARLETTER-47582`（`mrkoo_v1.0.0.0518`，`475.8.2`） | 竖屏 `1200×1672`；`/info` 物理尺寸、viewAreas、HID 范围未记录 | `1543164`（2026-12-05 两轮 L4：画面/触控/日夜正常，音频无声为独立问题） | —（未测） | —（未测） | —（未测） | —（缺物理尺寸与描述符，暂不能构造快照） | C4-5 优先级 2；后装竖屏缺项 |
+| `RCV-SW-WINPLAY-125` / `-124` | 用户在 WinPlay 侧配置（台架曾用 `1920×1080`、`3000×2000`）；无稳定物理尺寸 | `dev @ 9ac1b4c` / `main @ df4c81d`（2026-11-26 S1–S5 L3 台架）；`201-r4b-*` 6/6 L2 | —（未测 C4-3） | —（未测） | —（未测） | —（L1/L2 预期：缺物理尺寸→原始像素；无设备记录） | C4-5 优先级 3；软件端自缩放，非精确匹配 |
+| `RCV-SW-DIPLAY-010` | 平板主机配置；HID 描述符与显示可不同 | `main @ df4c81d` / `dev @ 9ac1b4c`（2026-11-26 S1–S5 L3 台架，重连未验） | —（未测） | —（未测） | —（未测） | —（未测） | C4-5 优先级 4；重连本身待验 |
+| `RCV-SW-MACPLAY-124` | macOS `26.6.2`；无物理尺寸记录 | `main @ df4c81d`（2026-11-26 冷启动通过，立即重连失败） | —（未测） | —（未测） | —（未测） | —（未测） | 不进入 C4-5；先修重连 |
+| `RCV-OEM-MERCEDES-MB-E-P4` | `displays[0]=1624×1278`；同 UUID `displayPanels` `1728` | `0168e99`（test.7 单轮画面/触控）、`2ce09bb`（test.8 黑屏）等；均为 issue #62 实验 | —（未测） | —（未测） | —（未测） | L1/L2：同 UUID 面板冲突→`null`，视频+HID 成对基线 | 不进入 C4-4；保留手动 MB_E 预设；需冲突消除后的 L3 |
+| 未知 / 其他品牌（如 `RCV-UNKNOWN-HEADUNIT1`、BMW、VW、SAIC） | 未知；只有部分 `displays`/HID 记录 | 无 C4-3 证据 | —（未测） | —（未测） | —（未测） | L1/L2：无合法几何→基线；未知身份不启用 | 负例；C4-5 的通用回退要求至少一台未知 + 一台他牌 L3 |
+
+历史证据的手机/系统/源版本沿用对应 `EV-*` 行，不在此表重复推断：
+
+- `RCV-OEM-CHERY-ARRIZO8-M1E`：Xiaomi 17 Pro Max / Android 17 / HyperOS `OS4.0.4.0.XPBCNXM` / CarWith `4.0.20-20260923` / CarLife `8.8.5`（`EV-CHERY-M1E-20261031`）；2026-12-10 的 G2-L3 记录 Xiaomi 17 Pro Max / CarWith `4.0.23-20261016`；2026-12-11 W3-A 的索引只记录候选与 APK，手机/源未在该行重复。
+- `RCV-OEM-CHERY-TIGGO-320177`：Xiaomi 2210132C / Android 16 / CarWith `4.0.21-20260929` / CarLife `8.8.5`（`EV-CHERY-TIGGO-20261128`）；2026-12-01 报告为 Xiaomi `2410DPN6CC` / Android 17 / CarWith `4.0.23-20261016` / CarLife `8.8.5`。
+- `RCV-AM-CARLETTER-47582`：Xiaomi 18 Pro Max / Android 17 / HyperOS `4.0.31.0` / CarWith `4.0.23-20261016` / CarLife `8.8.5`（`EV-CARLETTER-20261205`）。
+- `RCV-SW-WINPLAY-125` / `-124`：Xiaomi（型号脱敏）/ Android 17 / HyperOS `V816` / CarWith `4.0.23-20261016` / CarLife `8.8.5`（`EV-WINPLAY125-20261126`）；1.2.4 轮的手机/系统未记录。
+- `RCV-SW-DIPLAY-010`：Xiaomi（型号脱敏）/ Android 17 / HyperOS `V816` / CarWith `4.0.23-20261016` / CarLife `8.8.5`；DiPlay 主机版本未记录（`EV-DIPLAY-20261126`）。
+- `RCV-SW-MACPLAY-124`：Xiaomi（型号脱敏）/ Android 17 / HyperOS `V816` / CarWith `4.0.23-20261016` / CarLife `8.8.5`；macOS `26.6.2`（`EV-MACPLAY-20261126`）。
+- `RCV-OEM-MERCEDES-MB-E-P4`：Xiaomi 24031PN0DC / Android 17 / CarWith `4.0.23-20261016` / CarLife `8.8.5`（`EV-MBEP4-20261201`）；更早轮次见对应 `EV-MBEP4-*`。
+- 未知/其他品牌：以各自 `EV-*` 或报告级记录为准；没有记录就不补推断。
+
+C4-3 本轮的候选 SHA 只到 `dev @ 7c1b9600` / C4-3 合入 `97489a84`，没有任何设备 APK；矩阵中的 `—` 不是“未发现问题”，而是“没有同候选设备记录”。
+
+### 验证与边界
+
+- L0：本矩阵与上述缺测逐项复核；没有把历史 L3、台架或回放写成 C4-3 通过。
+- L1/L2：`StreamGeometryReleaseRollbackMatrixTest` 固定“默认关闭、无身份启用、成对回退、P1/P2 精确画像、MB_E 冲突回退、策略字段不因实验改变”；`StreamGeometryTouchReplayTest` 继续覆盖真实 `EventCommandRouter` 的视频/HID 同源回放；`DisplayGeometryTest`/`DisplaySurfaceReportTest` 覆盖纯函数和元数据拒绝边界。
+- L3（必须，尚未取得）：按 C4-5 的六项清单，在同一候选上对至少一个原厂画像（优先 P1/P2）完成关→开→关；另加一台未知或其他品牌负例。L3 通过前：不启用、不按端写入默认、不声明任何车型/品牌兼容。
+- L4：本轮没有社区实车新证据；历史 L4 只对各自候选 SHA 与固件有效。
+- 回滚：保持或写回 `compat_stream_geometry_experiment=false`（调试构建 ADB，见 `CompatibilityPrefs.streamGeometryExperiment`），强制停止并重启 App，下次连接即回到基线；手动“通用”预设同样强制关闭。没有按接收端的启用决定需要撤回，也没有 C4-3 记忆需要失效；若后续增加记忆，按 C4-6 的键与失效规则执行，并保留本轮证据历史。
+- 相关文件：`app/src/main/java/com/mcarplay/app/airplay/DisplayGeometry.kt`、`DisplaySurfaceReport.kt`、`AirPlayClient.kt`、`compat/ReceiverCompatibility.kt`、`compat/CompatibilityPrefs.kt`、`session/AttemptScreenPlanFactory.kt`、`session/EventCommandRouter.kt`；本任务未修改这些生产文件。

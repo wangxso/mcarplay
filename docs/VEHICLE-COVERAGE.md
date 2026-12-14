@@ -1,6 +1,6 @@
 # 车机适配覆盖表
 
-更新：2026-12-07。覆盖矩阵是筛选视图；逐接收端、固件、构建和场景的证据以本文
+更新：2026-12-14。覆盖矩阵是筛选视图；逐接收端、固件、构建和场景的证据以本文
 「接收端兼容证据知识库」为准。矩阵中的勾选不能反推知识库字段，知识库中的规则命中也不能反推设备通过。
 
 本表用于决定**先测哪些车机**，并记录每台车机走到了哪一步。它不是支持列表：只有按
@@ -16,6 +16,36 @@
 该表单同时用于**自愿 Beta**：参与者可审阅后再自愿提交，流程与分级见下节。
 
 ## 接收端兼容证据知识库
+
+### KB-2026-12-14 — C4-3 几何/HID 实验（#214）：仅 L1/L2，未做设备验收
+
+| 字段 | 内容 |
+| --- | --- |
+| 样本 ID | 候选画像：`RCV-OEM-CHERY-ARRIZO8-M1E`、`RCV-OEM-CHERY-TIGGO-320177`、`RCV-AM-CARLETTER-47582`、`RCV-SW-WINPLAY-125/124`、`RCV-SW-DIPLAY-010`、`RCV-SW-MACPLAY-124`、`RCV-OEM-MERCEDES-MB-E-P4`、未知样本；均未做 C4-3 |
+| 固件 / 画像 | 见下方矩阵；精确匹配候选为 `CHERY / Tiggo / 320.17.7` 的 P1（`1280×720/243×91mm`）与 P2（`1920×720/292×109mm`） |
+| 候选 | 文档/矩阵首个基线 `dev @ 7c1b9600`，2026-12-15 rebase 到 `dev @ 3a771853`；C4-3 前置合入 `97489a84`；本任务未生成设备候选 APK |
+| 场景 | C4-3 关→开→关：出画、比例、四角/中心/黑边关键触点、断开立即重连、失败回退 |
+| 结果 | 未测（`—`）。没有同候选设备报告；历史 L3/L4 未运行 C4-3 |
+| 层级 | L1/L2（JVM/replay 证据矩阵）；无 L3/L4 |
+| 状态 | 实验（未启用；默认关闭） |
+| 来源 | `docs/RECEIVER-COMPATIBILITY.md` 2026-12-14 节；`docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-14；`StreamGeometryReleaseRollbackMatrixTest.kt` |
+| 规则 | C4-4~6（能力驱动、非 G3）；`compat.stream-geometry`；旧规则收敛见 `RECEIVER-COMPATIBILITY.md` |
+| 有效期 | 2027-06-14；候选 SHA、固件、面板画像或 L3 结果变化即重评 |
+
+**缺测矩阵**（`—` = 未测；历史证据不能代替同候选 C4-3 对照）：
+
+| 样本 / 固件 | 面板画像 | C4-3 关 | C4-3 开 | 成对回退 | 判定 / 缺测 |
+| --- | --- | --- | --- | --- | --- |
+| `RCV-OEM-CHERY-ARRIZO8-M1E` | M1E 样本 2026-10-31 记录视频 `1920×720`（非 `/info`）；2026-11-26 同协议画像报告 `/info=1920×720`、`292×109mm`（固件与 `displayPanels` 未记录） | —（历史 L3 未跑 C4-3） | — | — | P2 候选；同候选 L3 未做 |
+| `RCV-OEM-CHERY-TIGGO-320177` | `1280×720`、`243×91mm`；无 viewAreas/面板；车主称面板 1920×720 | — | — | — | P1 候选；固件/实例未记录 |
+| `RCV-AM-CARLETTER-47582` | 竖屏 `1200×1672`；物理尺寸、viewAreas、HID 范围未记录 | — | — | — | 后装竖屏缺项 |
+| `RCV-SW-WINPLAY-125/124` | 用户配置；台架曾用 `1920×1080`、`3000×2000`；无稳定物理尺寸 | — | — | — | 软件端自缩放，非精确匹配 |
+| `RCV-SW-DIPLAY-010` | 平板主机配置；HID 描述符与显示可不同 | — | — | — | 重连本身待验 |
+| `RCV-SW-MACPLAY-124` | macOS `26.6.2`；无物理尺寸记录 | — | — | — | 立即重连失败，先修重连 |
+| `RCV-OEM-MERCEDES-MB-E-P4` | `1624×1278` + 同 UUID `displayPanels` `1728` | — | — | — | 面板冲突，C4-3 成对回退；保留手动预设 |
+| 未知 / 其他品牌 | 未知 | — | — | — | 负例未做；不能按身份启用 |
+
+本条目没有新增 `EV-*` 场景行，因为没有任何同候选 C4-3 设备操作；历史 `EV-*` 行只对各自候选 SHA 与固件有效。
 
 ### KB-2026-12-11 — 奇瑞艾瑞泽 8 / 77742aa9 / W3-A #207 3 场景 L3
 
@@ -162,6 +192,7 @@ C3-G 编号是 `docs/RECEIVER-COMPATIBILITY.md` 的稳定规则索引。CarLette
 | `C3G-A10`–`C3G-A16` | `RCV-OEM-CHERY-ARRIZO8-M1E`、`RCV-OEM-CHERY-TIGGO-320177` | CHERY 的断蓝牙、SETUP MAC、type-130、客户端头、HKP 顺序、32B MFi 与提示是多个独立副作用；2026-11-28 报告只支持身份/触摸反例，不支持把这些扩到所有奇瑞 | [Arrizo8ProtocolRegressionTest.kt](../app/src/test/java/com/mcarplay/app/airplay/Arrizo8ProtocolRegressionTest.kt)；[TouchReportsTest.kt](../app/src/test/java/com/mcarplay/app/input/TouchReportsTest.kt) 的 `touchRangeComesFromDescriptorNotAdvertisedDisplay`；[ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `onlyCheryReleasesBluetoothAfterSetup`、`arrizo8HintMatchesTheObservedCheryIdentity` | 逐字段回到自动基线；不能用一个“CHERY 修复”开关撤回全部行为 |
 | `C3G-A17` | `RCV-OEM-VW-PASSAT-VW4211`、`RCV-OEM-VW-ID7-VW4131` | 仅 `vw` + 四位数字型号在推流中收到 ctrl 邀请时重连；非 VW/未知身份只记日志；两份设备报告均未证明修复后通过 | [CtrlInviteGateTest.kt](../app/src/test/java/com/mcarplay/app/net/CtrlInviteGateTest.kt)；[StreamingInviteReconnectTest.kt](../app/src/test/java/com/mcarplay/app/net/StreamingInviteReconnectTest.kt)；[ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `onlyVolkswagenModelsReconnectOnStreamingInvites` | 关闭 `reconnectOnStreamingInvite`，恢复推流中只记录邀请 |
 | `C3G-A18` | 所有样本 | 只有本轮合法 `/info displays[0]` 几何才声明 `DISABLE_RESOLUTION_OPTION=1` 并精确请求；几何缺失回到 1920 长边基线 | [CarWithVideoNegotiationTest.kt](../app/src/test/java/com/mcarplay/app/carlife/CarWithVideoNegotiationTest.kt)；[ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `vehicleResolutionIsAutomaticForEveryReceiverExceptTheGenericPreset`；[VehiclePresetTest.kt](../app/src/test/java/com/mcarplay/app/compat/VehiclePresetTest.kt) 的 `genericPresetDisablesDetectedExceptions` | 手动 Generic 或关闭 `preferVehicleResolution`，回到固定长边请求 |
+| `C4-4~6`（`compat.stream-geometry`） | 所有样本；精确候选 P1/P2 | 同一份生效几何同时驱动屏幕协商与 HID 逆映射；默认关，手动 Generic 强制关；缺几何/同 UUID 面板冲突/超预算时成对回退；不按身份启用，也没有持久记忆 | [StreamGeometryReleaseRollbackMatrixTest.kt](../app/src/test/java/com/mcarplay/app/replay/StreamGeometryReleaseRollbackMatrixTest.kt)；[StreamGeometryTouchReplayTest.kt](../app/src/test/java/com/mcarplay/app/replay/StreamGeometryTouchReplayTest.kt)；[DisplayGeometryTest.kt](../app/src/test/java/com/mcarplay/app/airplay/DisplayGeometryTest.kt)；[DisplaySurfaceReportTest.kt](../app/src/test/java/com/mcarplay/app/airplay/DisplaySurfaceReportTest.kt) | 保持或写回 `compat_stream_geometry_experiment=false`，重启后视频与 HID 成对回退；不删除旧 HID/面板回退 |
 | `C3G-A19` | `RCV-OEM-BICV-EV3-MICA3A01` | 仅 `Bicv/GSE,EV3,SUV + 475.8.3 + MICA3A01` 自动 requestUI；其他身份初始主屏归车机时仍等待用户 | [ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `autoRequestCarplayUiIsLimitedToObservedBicvMicaReceiver`；[ModeArbiterTest.kt](../app/src/test/java/com/mcarplay/app/airplay/ModeArbiterTest.kt) | 关闭 `autoRequestCarplayUi`，保留用户点 CarPlay 图标路径 |
 | `C3G-A20/A21` | `RCV-OEM-SAIC-ROEWE-4900` | 仅 `SAIC/ROEWE/490.0` 首帧 Baseline 转码、交还主屏不重建；两轮画面/声音/触控通过，但 #150 重连反例待复测 | [TranscodePolicyTest.kt](../app/src/test/java/com/mcarplay/app/video/TranscodePolicyTest.kt)；[EncoderFormatPolicyTest.kt](../app/src/test/java/com/mcarplay/app/video/EncoderFormatPolicyTest.kt)；[ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `transcodeFromStartIsLimitedToObservedSaicRoewe490Receiver` | 关闭 `transcodeFromStart`/`NO_REBUILD`，回到透传和普通屏幕重建 |
 | `C3G-A24/A25` | `RCV-OEM-GAC-GS3`；`RCV-OEM-AUDI-3810` 作为跨身份运行状态 | 用户明确启动且初始主屏不归手机时按 G2 尝试取屏；蓝牙丢失只在视频运行/已完成网络交接/GS3 SETUP 窗口内保网；GS3 证据不足 | [ExplicitStartScreenClaimTest.kt](../app/src/test/java/com/mcarplay/app/airplay/ExplicitStartScreenClaimTest.kt)；[ScreenOwnershipTest.kt](../app/src/test/java/com/mcarplay/app/airplay/ScreenOwnershipTest.kt)；[ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt)；`gs3PresetUsesMarkerFirstAndKeepsNetworkSessionDuringSetupHandoff` | 关闭 `claimScreenOnExplicitStart` 或 GS3 交接窗口，恢复手动点图标/结束会话 |
