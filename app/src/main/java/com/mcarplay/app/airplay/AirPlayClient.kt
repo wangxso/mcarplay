@@ -18,6 +18,7 @@ import com.mcarplay.app.compat.PolicyFreezeBoundary
 import com.mcarplay.app.compat.PolicySettings
 import com.mcarplay.app.compat.ReceiverCapabilities
 import com.mcarplay.app.compat.ReceiverCompatibility
+import com.mcarplay.app.compat.ReceiverCompatibility.LocalVideoCapability
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.ReceiverProbePlan
 import com.mcarplay.app.compat.ResolvedPolicy
@@ -1692,6 +1693,9 @@ class AirPlayClient(
             } else {
                 null
             }
+        // 线级最终门控：视频发送器当前只有 AVC/H.264。即便策略字段被旧配置、记忆或未来预设误置为
+        // true，也不能把未实现的 HEVC 写进 SETUP；接收端按能力交集启用 HEVC 后会等待永不出现的流。
+        val offerHevc = sessionSetupHevcFeatureEnabled(policy.offerHevc)
         // 策略意图与发送端实现的交集：只有真正具备 type-103 缓冲音频发送端时才提议。
         // 本端当前只有 UDP type 100/102 实时音频（SENDER_IMPLEMENTS_BUFFERED_AUDIO=false），
         // 因此无论接收端策略如何，都不在初始 SETUP 声明一条永远发不出数据的通道。
@@ -1703,7 +1707,7 @@ class AirPlayClient(
                 encrypted = cipher != null,
                 macAddress = wifiMac?.mac ?: PLACEHOLDER_WIFI_MAC,
                 includeMainBuffered = offerMainBuffered,
-                includeHevc = policy.offerHevc,
+                includeHevc = offerHevc,
             )
         if (!offerMainBuffered) {
             log(
@@ -1712,8 +1716,14 @@ class AirPlayClient(
                     "type100/102 实时音频不受影响）",
             )
         }
-        if (!policy.offerHevc) {
-            log("AIRPLAY: 不提议 HEVC（本端视频编码器固定 H.264）")
+        if (!offerHevc) {
+            log(
+                if (policy.offerHevc) {
+                    "AIRPLAY: 不提议 HEVC（策略请求 HEVC，但本端视频发送器只有 H.264——已按本端能力撤回）"
+                } else {
+                    "AIRPLAY: 不提议 HEVC（本端视频编码器固定 H.264）"
+                },
+            )
         }
         log(
             "AIRPLAY: 初始 SETUP body=${body.size}B timingPort=${timingServer.port} " +
@@ -4599,6 +4609,17 @@ class AirPlayClient(
         return DeviceIdentity.cachedBluetoothMac()
             ?: DeviceIdentity.bluetoothMac(applicationContext)
     }
+
+    /**
+     * 线级 HEVC 门控的唯一实现：`runSetup` 与回放测试共用。
+     *
+     * 策略层已把 `offerHevc` 收敛为“接收端声明 ∩ 本端可发送”；这里再按本端实际编码能力兜底，
+     * 防止旧配置、兼容记忆或未来预设绕过策略层，把未实现的 HEVC 写进 SETUP。
+     */
+    internal fun sessionSetupHevcFeatureEnabled(
+        policyRequest: Boolean,
+        codecs: Set<ReceiverCompatibility.VideoCodec> = LocalVideoCapability.sendableCodecs,
+    ): Boolean = LocalVideoCapability.canOfferHevc(policyRequest, codecs)
 
     /**
      * 构造会话级 SETUP 报文体（拆出来是为了单测：deviceID 一旦退回写死假值，

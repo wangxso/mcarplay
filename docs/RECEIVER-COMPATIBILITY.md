@@ -271,7 +271,7 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 | C3G-A29 | `ReceiverCompatibility.kt` `classifyReceiverIdentity`/`receiverIdentityDecision` → AirPlay identity prompt; G3（UI提示） | 仅已知的 GWM/ORA ES11 + N220346.2 + 365.10.2 分类为 EXPECTED；OEM/OEM MODEL/0.0.1 + 365.10.2 分类 GENERIC；有确认记录时显示 generic warning，没有记录且 expected 时才记住 expected。缺字段/其他值为 OTHER。 | `ora03IdentityRecognizesOnlyTheObservedVehicleAndGenericSignatures`、`genericIdentityWarnsOnlyAfterConfirmationAndClearsOnNewEvidence`；`CARWITH-ENTRY-FINDINGS.md` 2026-11-17 ORA identity change records。 | 这只改变身份确认提示，不是连接兼容判定。软件固件更新会改变提示，不能仅凭提示身份改写策略。回滚清除该 warning/remember 行为。 |
 | C3G-A30 | `ReceiverCompatibility.kt` `rules` 与 `describe`; 待确认（诊断一致性，计入 32 条，不另计） | `rules` 固定标签是日志，不参与协议分支；Generic 在 `applyPreset` 清 25 个策略字段（`bluetoothRole`、`allowBluetoothRetireRetry` … `screenReturn`），`rules` 却只过滤 explicit-start、geo experiment、两条 Roewe 标签，并追加 `manual.generic`。**Generic 不清 `family`、`linkGeneration`、`arrizo8ConnectWindowHint`**：自动识别到的 CLASSIC_MIB3 家族/代际、以及 Chery Tiggo 320.17.7 的连接窗口提示仍会保留在诊断中。其他已覆写的 Chery/VW/WinPlay/DiPlay/BICV 标签、协议家族标签也可继续出现在诊断里。 | 根因是规则标签与覆写后的 Policy 字段没有保持同一真值，可能造成诊断误读。`VehiclePresetTest.genericPresetDisablesDetectedExceptions` 只断言 `releaseBluetoothAfterSetup`、`sendAppleClientHeaders`、`preferVehicleResolution`、`pinnedMfiChallengeLength` 和 `manual.generic` 五项，不覆盖其余 21 个字段；其余字段依据 `applyPreset` Generic 分支代码或各自测试，见 M 行。`VehiclePresetTest.mercedesMbEPresetRefusesOtherManufacturersButVehicleResolutionIsUniversal` 另断言 Generic 的 `usePanelVideoGeometry`、`offerHevc`、`repeatScreenModesDeclaration`、`skipScreenHidArming`；`ReceiverCompatibilityTest.arrizo8HintMatchesTheObservedCheryIdentity` 已断言 Generic 保留 `arrizo8ConnectWindowHint`。`family` 和 `linkGeneration` 仅由 `applyPreset` 未覆写该字段的代码支持，未发现直接断言。`policyDiagnosticsDoNotContainRawDeviceIdentity` 只验证不写身份原文。 | 修复建议单独让标签反映“已应用策略”，否则日志可能把已关闭规则显示为命中，阻碍现场因果判断；过度清理也会丢失原始能力事实。回滚保持当前 `rules` 作为画像标签并明确区分决策结果；保留上述三个非策略画像字段作为诊断事实，其中 `arrizo8ConnectWindowHint` 已有测试，`family`/`linkGeneration` 缺直接测试。 |
 | C3G-A31 | `ReceiverCompatibility.Policy.offerMainBufferedAudio` → `AirPlayClient.runSetup`; G0（已实施：发送端实现门控） | `Policy.offerMainBufferedAudio` 仍表达接收端策略意图；`runSetup` 以 `intent && SENDER_IMPLEMENTS_BUFFERED_AUDIO` 决定初始 SETUP 能力集。本端只有 UDP type 100/102 实时音频，实现事实为 `false`，因此所有身份（含自动与手动预设）都不提议 type-103；手动奔驰的意图仍为 `false`。语音/提示音与视频能力集不变。 | HyperCar 同车机成功日志 `mainBuffered_proposed=false`；mcarplay 无 type-103 发送端实作或成功回归。#164 §6 是能力声明与实现对齐的规划背景。L1/L2 由 `MainBufferedAudioOfferTest` 与 `MainBufferedAudioCapabilityReplayTest` 覆盖。 | 已从通用 SETUP 撤回未实现提议，并对未知身份、CHERY/VW/WinPlay/MIB3 和手动奔驰做了门控矩阵；自动策略的意图为 `true` 正是被能力门控压制的负例。type 100/102、仅视频与动态补启保持独立。L3 音频对照通过前不宣称设备通过。回滚/实验：仅当真正实现 type-103 后将 `SENDER_IMPLEMENTS_BUFFERED_AUDIO` 置为 `true`；策略层撤回可独立保留。 |
-| C3G-A32 | `ReceiverCompatibility.Policy.offerHevc` → `AirPlayClient.runSetup`; G0 候选（未实现能力） | 默认对所有自动身份提议 HEVC；本端视频编码固定 H.264；SAIC 490.0 自动规则及手动奔驰预设才撤回 HEVC。发生在初始 AirPlay SETUP。 | 现有 SAIC 透传白屏证据与转码报告见 A20；奔驰第三方成功轮的 H.264/HEVC 组合证据在 issue #62 记录，不能等同 mcarplay 端可输出 HEVC。 | 应与 A31 分开提交与回滚，避免将两个能力提议视作同一根因。建议核对 H.264-only 的实际实现后跨身份删除未实现提议；风险是接收端误选 HEVC 解码器。回滚是恢复 HEVC 提议位。 |
+| C3G-A32 | `ReceiverCompatibility.Policy.offerHevc` → `AirPlayClient.runSetup`; G0（#216/C3-4V 已收敛） | 默认对所有自动身份撤回 HEVC（#169 起默认 false）；#216 把“接收端声明 ∩ 本端可发送”固化为策略层硬约束，手动预设、兼容记忆和线级调用都不能覆盖。发生在初始 AirPlay SETUP。 | 本端三条发送路径（CarWith H.264 透传、Surface AVC 硬编、手机端 AVC 转码）均只输出 H.264；#216 的跨接收端矩阵、未知/已知接收端、三种声明状态和虚拟接收端 avcC 出流回放见下文 2026-12-13 C3-4V。 | 已按 G0 收敛：本端能力优先，不再依赖单接收端默认值；回滚为撤回 `LocalVideoCapability` 硬约束并恢复调用侧提议位。未来实现 HEVC 后仍须同时满足接收端声明。 |
 
 ### 手动车型预设：逐字段记账（56 条）
 
@@ -291,7 +291,7 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 | C3G-M10 | GENERIC `reconnectOnStreamingInvite`; G3 | 强制 false，推流中的 VW 邀请不再触发重连。RTSP ctrl invite。 | 仅由 `applyPreset` Generic 分支代码赋值；`genericPresetDisablesDetectedExceptions` 未断言本字段。`onlyVolkswagenModelsReconnectOnStreamingInvites` 覆盖自动 VW/他牌矩阵，不覆盖 Generic 覆写。 | 保留邀请日志；回滚自动值。 |
 | C3G-M11 | GENERIC `usePanelVideoGeometry`; G3 | 强制 false，不从奔驰实验 displayPanels 选面板几何，改用 displays[0]。SETUP 显示几何。 | `VehiclePresetTest.mercedesMbEPresetRefusesOtherManufacturersButVehicleResolutionIsUniversal` 的 Generic 段直接断言本字段为 false；`genericPresetDisablesDetectedExceptions` 未断言本字段。#62 对照章节称此根因尚未定谳。 | 不将第三方面板推断传给其他身份。回滚自动值。 |
 | C3G-M12 | GENERIC `preferVehicleResolution`; G1 回退出口 | 强制 false，禁用 0x18052 `DISABLE_RESOLUTION_OPTION=1` 精确尺寸策略。CarWith 协商。 | `VehiclePresetTest.genericPresetDisablesDetectedExceptions` 与 `ReceiverCompatibilityTest.vehicleResolutionIsAutomaticForEveryReceiverExceptTheGenericPreset` 都直接断言 Generic 为 false；`CarWithVideoNegotiationTest` 覆盖实际尺寸协商。 | 同时可能让 CarWith 回退固定尺寸；回滚 true/自动值。 |
-| C3G-M13 | GENERIC `offerHevc`; G0 候选开关 | 强制 true，回到未实现 HEVC 声明；初始 AirPlay SETUP。 | `VehiclePresetTest.mercedesMbEPresetRefusesOtherManufacturersButVehicleResolutionIsUniversal` 的 Generic 段直接断言本字段为 true；`genericPresetDisablesDetectedExceptions` 未断言本字段。A32 记录能力提议边界。 | 此字段使 Generic 不是“只发已实现能力”的开关；回滚保留当前基线或 A32 单独修正。 |
+| C3G-M13 | GENERIC `offerHevc`; G0 已收敛 | 当前基线不再强制 true：Generic 与其它自动/手动预设一样由本端能力收敛为 false（A32）。初始 AirPlay SETUP。 | `VehiclePresetTest.mercedesMbEPresetRefusesOtherManufacturersButVehicleResolutionIsUniversal` 的 Generic 段断言 false；#216 的跨预设矩阵直接断言所有 `VehiclePreset` 均为 false。A32 记录能力提议边界。 | 早期“强制 true”描述已过时；回滚保留本端硬约束，不恢复未实现的 HEVC 声明。 |
 | C3G-M14 | GENERIC `repeatScreenModesDeclaration`; G3 | 强制 false，关闭奔驰实验的屏幕 SETUP 前第二次资源声明。RTSP/ModeArbiter。 | `VehiclePresetTest.mercedesMbEPresetRefusesOtherManufacturersButVehicleResolutionIsUniversal` 的 Generic 段直接断言本字段为 false；`genericPresetDisablesDetectedExceptions` 未断言本字段。奔驰预设源自 HyperCar 顺序，不是 mcarplay 实车成功轮。 | 回滚自动值。 |
 | C3G-M15 | GENERIC `skipScreenHidArming`; G3 | 强制 false，恢复 `hidSetInputMode`。屏幕 SETUP 前。 | `VehiclePresetTest.mercedesMbEPresetRefusesOtherManufacturersButVehicleResolutionIsUniversal` 的 Generic 段直接断言本字段为 false；`genericPresetDisablesDetectedExceptions` 未断言本字段。奔驰第三方记录仅说明其路径不发命令且仍回传触摸。 | 外车触摸路径可能依赖 arming；回滚自动值。 |
 | C3G-M16 | GENERIC `rebuildScreenOnResourceReturn`; G3 | 强制 false，关闭手动奔驰中的屏幕挂起/重建实验。Mode return。 | `ReceiverCompatibilityTest` 与 `VehiclePresetTest` 断言 Generic/未知身份为 false；`ScreenOwnershipTest`、`AttemptMediaStartupTest` 与 `AttemptScreenPlanFactoryTest` 覆盖显式开启及 no-rebuild 门控。 | 回滚到自动值；该实验只应由已登记手动预设开启。 |
@@ -330,7 +330,7 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 | C3G-M49 | MERCEDES_MB_E `pinnedMfiChallengeLength=32`; G3 实验 | 手动奔驰允许时蓝牙/隧道都固定挑战 32B，不读写可学习长度。 | `mercedesMbEPresetTogglesVehicleResolutionAndTunnelMfi`、pinned memory tests；#62 两轮 test.4 是组合变更且无画面，不能单独证明该长度有效。 | 与 CHERY 32B 即使值相同，芯片/凭据路径不等于同根因。回滚 null 以恢复测量。 |
 | C3G-M50 | MERCEDES_MB_E `absoluteSessionUri`; 待确认/G3 实验 | 会话级 SETUP/屏幕/RECORD/TEARDOWN 使用同一个绝对 URI；只在奔驰预设覆盖。 | `ScreenStreamLifecycleTest.mercedesMbEPresetUsesOneAbsoluteSessionUriForSessionScopedRequests`；HyperCar 对照记录绝对 URI，mcarplay 未证实其必要性。 | 已知其他老固件相对 URI敏感；风险为该实验影响接收端会话路由。回滚相对 URI。 |
 | C3G-M51 | MERCEDES_MB_E `offerMainBufferedAudio=false`; G0 能力撤回意图 | SETUP 不提议 type-103。A31 的发送端门控已对所有身份撤回实际提议；该手动字段保留为“即使将来实现也先不提议”的策略意图。 | MBE preset test、HyperCar static logs；A31；`MainBufferedAudioOfferTest`。 | 独立保留可避免将来实现 type-103 后把奔驰重新带回未验证组合；回滚 `true` 只恢复意图，发送端能力为 `false` 时线上仍不提议。 |
-| C3G-M52 | MERCEDES_MB_E `offerHevc=false`; G0 候选能力撤回 | SETUP 不提议 HEVC，发送能力与固定 H.264 对齐。 | MBE preset test、#62 HyperCar H.264/HEVC 对照；A32。 | 独立评估，回滚 true。 |
+| C3G-M52 | MERCEDES_MB_E `offerHevc=false`; G0 已由 A32 覆盖 | SETUP 不提议 HEVC，发送能力与固定 H.264 对齐；该显式 false 赋值保留为预设回滚位，不再承担接收端专属语义。 | MBE preset test、#62 HyperCar H.264/HEVC 对照；A32 与 #216 的全局本端硬约束。规则标签 `manual.mercedes-mb-e.no-hevc` 继续作为诊断/回滚标记。 | 无需独立回滚到 true；本端实现并验证 HEVC 后由 A32 的能力交集统一放行。 |
 | C3G-M53 | MERCEDES_MB_E `repeatScreenModesDeclaration=true`; G3 实验 | 在屏幕 SETUP 前额外声明一次 modes；仅已放行的手动预设。 | HyperCar 0.1.0.588 时序记录；mcarplay 与该实验组合未证明因果。 | 需把第二次声明单独做协议回放/实车 A/B；回滚 false。 |
 | C3G-M54 | MERCEDES_MB_E `skipScreenHidArming=true`; G3 实验 | 屏幕 SETUP 前不发 hidSetInputMode，仍允许之后 hidSendReport。 | HyperCar 对照有触摸回传；本机没有奔驰修复后的 HID 实车验收。 | 不把第三方实现视作所有奔驰固件行为；回滚 false。 |
 | C3G-M55 | MERCEDES_MB_E `rebuildScreenOnResourceReturn=true`; G3 实验 | 主屏让出时挂起并 TEARDOWN 屏幕流、归还后重建；仅在手动奔驰预设开启，`changeModes` 的 bplist 应答也复用该门控。`ScreenOwnership`/`AttemptMediaStartup` 的 lifecycle decision。 | `AirPlayEventChannelReplyTest`、`ScreenStreamLifecycleTest` 与 ScreenOwnership tests；2026-12-06 MB_E-P-4 报告尚未实车复测。 | 资源归还后的重建可重复制造循环；回滚 false。 |
@@ -403,8 +403,8 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 1. 手动 Generic 关闭的是真实字段；其 `rules` 诊断标签只过滤少数规则，不是策略启停真值，且 `family`/`linkGeneration`/`arrizo8ConnectWindowHint` 仍保留。reviewer 检查日志时应同时看字段实际值和运行阶段，避免把标签残留当成规则仍在生效。该情况只对应 C3G-A30 一条记录，已计入 32 条自动记录，不另计“标签一致性发现”，也不顺手修改日志契约。
 2. #69 的两份同形 0x430x 清单具有互斥的现有反例：Audi MMI 3315 有 EA，需沿旧 Wi-Fi 请求拿 0x5703 凭据，跳过 0x5702 曾导致 AirPlay 服务不起来；上汽 AH4EM 无 EA 组件或 EA 消息，仍不据此判 NEW，只把 0x4300 提前至 0x5702 后的凭据窗口，并从 0x4301 接受 AP 信息。测试形状支持能力/时序区分，不证明新增设备兼容，也不把症状类似等同根因一致。
 3. #196 的 G2 “显式开始 + 初始主屏归属 + 模式约束”用于跨身份对照。Audi 3810 与 GS3 报告是现有行为观察；本轮代码的跨身份/未知身份与 negative tests 是协议测试，Audi 尚未在修复后实车复测。这个证据层级不能与 BICV 初始 permanent entity 的静态身份例外混为一谈。
-4. 下列内容应由协调者按单行为切片决定后续工作，台账不把组合实验直接变成实现任务：A31 mainBuffered 提议、A32 HEVC 提议、A17 VW streaming invite、A19 Bicv auto requestUI、A20 Roewe 首帧转码、A21 Roewe 不重建、A10 CHERY 蓝牙释放、A11–A15 CHERY SETUP/MFi 行为、A06/A07 WinPlay 交接与身份、A09 DiPlay retry、A22 geometry mismatch、A23 软件接收端宽高比排除、M43–M45 GS3 的 0x7F/marker/setup 窗口、M47–M56 Mercedes 十项独立手动策略、P03 MFi 首试 marker、P04/P05 记忆作用域、P10/P11 蓝牙候选发现和分类、P22 ctrl 邀请阈值、P23 MIB3 布防/订阅看门狗。每个 G0/G1/G2 切片仍需未知身份、其他品牌和正常负例；每个 G3 切片需身份/固件近似但不匹配负例及未知身份隔离。
-5. 当前证据不足项包括：Mercedes MB_E-P-4 mcarplay 修复后视频/声音/触控全链路复测；MICA3A01 auto requestUI 的实车复测；GS3 marker-first 与初始 SETUP 蓝牙交接复测；DiPlay/WinPlay 未核验后续固件；奇瑞 A10–A17 在其他车型/固件上的正反例；A17 型号正则的非 VW、未知和固件边界；P03 中各子串的冷启动长度覆盖；P22 的 20 s/3 s/2 s 阈值和其他车机迟到邀请；P23 的订阅缺失与其他 MIB3 固件；A30 的 Generic 标签与字段一致性测试；A31/A32 的跨品牌能力交集验证；未知 `0x4E0E` 服务声明反例。以上记录均不可写成设备已适配。
+4. 下列内容应由协调者按单行为切片决定后续工作，台账不把组合实验直接变成实现任务：A31 mainBuffered 提议、A17 VW streaming invite、A19 Bicv auto requestUI、A20 Roewe 首帧转码、A21 Roewe 不重建、A10 CHERY 蓝牙释放、A11–A15 CHERY SETUP/MFi 行为、A06/A07 WinPlay 交接与身份、A09 DiPlay retry、A22 geometry mismatch、A23 软件接收端宽高比排除、M43–M45 GS3 的 0x7F/marker/setup 窗口、M47–M56 Mercedes 十项独立手动策略、P03 MFi 首试 marker、P04/P05 记忆作用域、P10/P11 蓝牙候选发现和分类、P22 ctrl 邀请阈值、P23 MIB3 布防/订阅看门狗。A32 HEVC 提议已由 #216/C3-4V 单独收敛，不再留在待拆分列表。每个 G0/G1/G2 切片仍需未知身份、其他品牌和正常负例；每个 G3 切片需身份/固件近似但不匹配负例及未知身份隔离。
+5. 当前证据不足项包括：Mercedes MB_E-P-4 mcarplay 修复后视频/声音/触控全链路复测；MICA3A01 auto requestUI 的实车复测；GS3 marker-first 与初始 SETUP 蓝牙交接复测；DiPlay/WinPlay 未核验后续固件；奇瑞 A10–A17 在其他车型/固件上的正反例；A17 型号正则的非 VW、未知和固件边界；P03 中各子串的冷启动长度覆盖；P22 的 20 s/3 s/2 s 阈值和其他车机迟到邀请；P23 的订阅缺失与其他 MIB3 固件；A30 的 Generic 标签与字段一致性测试；A31 的跨品牌能力交集验证；A32 已由 #216/C3-4V 的跨接收端矩阵与虚拟接收端回放覆盖，但仍缺实车 L3；未知 `0x4E0E` 服务声明反例。以上记录均不可写成设备已适配。
 6. 本轮没有改代码、测试、协议顺序、日志契约、架构 allowlist 或 lint baseline。文档候选的回滚方式为仅反向还原本节及日期行；候选下游改动须按表中具体字段/谓词单独回滚，不能用合并式“车型修复”一次撤销多个无关行为。
 
 ## 2026-12-12：C3-1 统一解析器只读对照（#210）
@@ -507,6 +507,48 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 - 只有 JVM 证据，没有实车验收。L3 仍需：开关打开的 debug 构建在两台同型号同固件接收端上交替重连并各自取回结论；固件升级后旧结论失效；TTL 与手动重置；匿名接收端不写盘；蓝牙与隧道结论隔离；断链预算不会导致永久重试或错误拒绝。
 - `AirPlayClient` 现在用 `CompatibilityMemory.tunnelMfiExperiment(context)` 一次判定同时锁定开关与持久化 Context：关闭时 `mfiContext` 传 `null`，旧隧道 `MfiLengthMemory` 路径保持历史进程内语义；打开时才允许跨进程持久化。`sessionCancelled = { sessionStopping }` 区分宿主停止与普通链路失败。`compat_memory_tunnel_mfi` 在下次构造链路时被读取；L3 可通过调试构建的共享偏好注入开启（与 C2-2 相同），默认保持 `false`。
 - 回滚：把 `compat_memory_tunnel_mfi` 写回 `false`（或清掉运行时开关），下一次构造隧道链路即回到原 `MfiLengthMemory` 进程内读取；新 `compatibility_memory_v1` 数据可用 `resetAll` 清除，旧 `mfi_length_memory` 未改动。
+
+## 2026-12-13：C3-4V 按本端发送能力收敛 HEVC 提议（#216）
+
+### 分类与历史检查
+
+- 分类：**G0（公共能力声明缺陷）**。根因不是某个接收端选错解码器，而是发送端的 SETUP `features` 可能声明本端无法产出的格式；修复放在兼容策略层，不新增品牌、型号或固件谓词。
+- 已查关联历史：#169 已把 `offerHevc` 默认改为 false，并保留 `buildSessionSetupBody(includeHevc=true)` 的显式 opt-in；#62 为手动 `MERCEDES_MB_E` 预设单独撤回 HEVC（M52）；A32 记录“接收端单方能力声明可能让只按交集选解码器的接收端等待永不出现的流”；A31 的 `mainBuffered` 提议是独立行为，未在本切片合并。`ReceiverCompatibilityTest.hevcIsNotOfferedUntilTheVideoEncoderSupportsIt`、`SessionSetupBodyTest` 与 `VehiclePresetTest` 已覆盖既有默认值和手动预设的 false 结果。
+- 追溯到的既有值：pre-#169（`0168e993`，`offerHevc = !roewe490`）对非 Roewe 接收端无条件提议 HEVC；#169 起 `Policy.offerHevc` 默认 false，`VehiclePreset.GENERIC` 与 `MERCEDES_MB_E` 显式赋 false，自动身份与其它手动预设均沿用默认 false。CarWith 源始终是 H.264，`VideoSender` 外部源路径原样透传，Surface 路径创建 AVC 硬编码器，`CarWithTranscoder` 解码 H.264 后仍重编码为 AVC；仓库没有 HEVC 解码或编码实现。现有实车记录里 `/info` 的 `hevcInfo` 只在 SETUP 已提议 HEVC 后出现，不能作为提议前声明；因此接收端声明维度的生产输入保持未知，按交集保守处理。既有接收端规则（A32/M13/M52）只是把 false 写在不同层级，未表达“本端能力优先”的优先级。
+
+### 基准与实现边界
+
+- 实际实施基线为 `dev @ 19306681`（W4-A3 #215 / PR #272 已合入）。前置 C3-2（#213 / PR #271）merge commit 为 `450613f2`；任务拆分登记的 `f956ee6` 只用于拆分，不是本轮起点。
+- `ReceiverCompatibility` 新增本端能力模型：`VideoCodec`、`LocalVideoSendPath`（CarWith H.264 透传、Surface AVC 硬编、手机端 AVC 转码）与 `LocalVideoCapability`。`sendableCodecs` 由实际发送路径汇总，当前只有 `H264`；`offerHevc(receiverDeclaresHevc)` 表示“接收端声明 ∩ 本端可发送”，未知声明按交集保守处理。
+- `ReceiverCompatibility.resolve()` 在 `applyPreset()` 之后统一收敛 `offerHevc`，优先级高于接收端规则、手动预设与兼容记忆；既有预设里的 false 赋值保留为显式回滚位。`CompatibilityResolver` 把 `OFFER_HEVC` 的来源归因为 `LOCAL_HARD_CONSTRAINT`，并保留输入侧候选不标记为胜出，维持每字段恰好一条来源归因。
+- `AirPlayClient.runSetup()` 增加线级最终门控：即使 `Policy.offerHevc` 被旧配置、记忆或未来预设误置为 true，本端能力未实现 HEVC 时也不会把它传给 `buildSessionSetupBody`；序列化层原有的显式 opt-in 契约保持不变。
+- 未改编码器内部、握手、keepalive、媒体时序、H.264 尺寸/回退/HID 语义、架构 allowlist 或 lint baseline。
+
+### 接收端声明 × 本端能力交叉矩阵
+
+| 接收端声明 | 本端发送路径 | 本端可发送 | 当前提议 `hevc` | H.264 协商 |
+| --- | --- | --- | --- | --- |
+| HEVC | CarWith H.264 透传 | H.264 | false | 保留 |
+| HEVC | Surface AVC 硬编 | H.264 | false | 保留 |
+| HEVC | 手机端 AVC 转码 | H.264 | false | 保留 |
+| 仅 H.264 | 任一路径 | H.264 | false | 保留 |
+| 未知/未声明 | 任一路径 | H.264 | false | 保留 |
+
+矩阵按 4 类接收端身份（HEVC 声明、仅 H.264、未知、SAIC Roewe 490.0）× 三种发送路径展开为 12 组回放用例；未知接收端、WinPlay、DiPlay、MIB3、CHERY、SAIC 490.0 以及全部 `VehiclePreset` 另有策略层断言。接收端声明 HEVC 不会改变除 `offerHevc` 外的任何字段；未来本端实现 HEVC 后仍须接收端声明为 true，单独本端能力不会放宽交集。
+
+### 前后提议回放与虚拟接收端
+
+- 回放按仓库真实基线建模，而不是假设“旧行为只按接收端声明”：pre-#169（`0168e993`，`offerHevc = !roewe490`）对非 Roewe 接收端无条件提议 HEVC，与接收端声明无关；pre-#216（本分支起点）已恒为 false；本切片同样 false，但新增了本端能力硬约束与来源归因。
+- `VideoCapabilityFallbackReplayTest.historicalUnconditionalOfferIsWithdrawnByLocalCapability` 对 4 类接收端 × 3 条本端路径断言：pre-#169 仅 Roewe 490.0 撤回、其余无条件提议；pre-#216 与当前决策全部 false。`setupFeatureReplayKeepsH264AndDropsHevc` 直接比对 SETUP `features`：pre-#169 包含 `hevc`，pre-#216 与本切片一致且不含 `hevc`，其余 `h.264Level5.1`、`videoPlayback`、`viewAreas` 不变。
+- `VideoCapabilityFallbackReplayTest.virtualHevcDeclaringReceiverNegotiatesH264AndReceivesAvcFrames` 使用 `VirtualAirPlayRtspReceiver`：`/info` 单方声明 `hevcInfo`，SETUP 应答按双方交集启用能力；实际收到的 SETUP `features` 不含 `hevc`，随后主屏流仍发送 avcC VideoConfig 与 H.264 帧，证明回退路径真实走通。
+- `VideoOfferWireGateTest` 直接调用 `runSetup` 使用的同一门控 `AirPlayClient.sessionSetupHevcFeatureEnabled`，覆盖当前与未来能力路径；`ReceiverCompatibilityTest` 新增跨声明/跨预设矩阵、本端能力模型和 `LOCAL_HARD_CONSTRAINT` 归因断言。`SessionSetupBodyTest`、`VehiclePresetTest` 未改动。
+
+### 验证与边界
+
+- 门禁：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`。standard 单测 3102 个、remote 过滤单测 115 个，均 0 失败 / 0 跳过；Spotless、lint、standard debug APK 构建通过。
+- 只有 JVM 与虚拟接收端证据，没有实车 L3。当前基线的线上行为在默认路径上与此前一致（`offerHevc` 已为 false）；本切片改变的是“任何预设/声明/记忆都不能绕过本端能力”的结构性保证，因此不据此宣称任何车型支持或默认启用新能力。
+- L3 要求：在已登记接收端上确认 SETUP `features` 不含 `hevc`、H.264 出画/尺寸/触控与改动前一致；至少覆盖一个未知接收端和一个此前报告过 HEVC 声明的接收端。只有在真实 HEVC 发送实现并验证后才评估把 `HEVC` 加入 `LocalVideoCapability.sendableCodecs`，本切片不提供该默认开启。
+- 回滚：撤回 `LocalVideoCapability` 的硬约束与 `runSetup` 线级门控，恢复 `Policy.offerHevc` 的旧调用路径；各手动预设原有的 false 赋值和 `manual.mercedes-mb-e.no-hevc` 诊断标签未删除，可独立保留。
 
 ## 2026-12-13：C3-4A 按发送端实现门控 mainBuffered 音频提议（#217）
 
