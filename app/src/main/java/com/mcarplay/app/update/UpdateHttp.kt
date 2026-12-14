@@ -1,5 +1,6 @@
 package com.mcarplay.app.update
 
+import com.mcarplay.app.net.InternetRoute
 import java.io.Closeable
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -76,7 +77,9 @@ object GitHubHttp : UpdateTransport {
         repeat(6) {
             job.check()
             GitHubReleaseSource().requireTransportUrl(current)
-            val connection = URI(current).toURL().openConnection() as HttpURLConnection
+            // 投屏/入网路径会把进程默认网络绑到车机热点，热点可能没有外网；
+            // 显式选一个可用网络，避免更新请求跟着默认路由撞死。
+            val connection = InternetRoute.openConnection(URI(current).toURL()) as HttpURLConnection
             val cancellation = job.onCancel { connection.disconnect() }
             try {
                 connection.instanceFollowRedirects = false
@@ -124,7 +127,9 @@ private class GiteeHttpTransport(
         repeat(6) {
             job.check()
             GiteeReleaseSource().requireTransportUrl(current)
-            val connection = URI(current).toURL().openConnection() as HttpURLConnection
+            // 投屏/入网路径会把进程默认网络绑到车机热点，热点可能没有外网；
+            // 显式选一个可用网络，避免更新请求跟着默认路由撞死。
+            val connection = InternetRoute.openConnection(URI(current).toURL()) as HttpURLConnection
             val cancellation = job.onCancel { connection.disconnect() }
             try {
                 connection.instanceFollowRedirects = false
