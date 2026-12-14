@@ -1,0 +1,276 @@
+# P0-2 车机 Socket 租约与 VPN 诊断设计草案
+
+状态：**Draft**（2026-12-14）。默认关闭实验，尚未实施。
+关联：[`ARCHITECTURE-REFACTOR.md`](ARCHITECTURE-REFACTOR.md)、[`DIAGNOSTICS.md`](DIAGNOSTICS.md)、
+[`RECEIVER-COMPATIBILITY.md`](RECEIVER-COMPATIBILITY.md)。
+
+## 1. 问题
+
+当前车机会话只做**进程级** `bindProcessToNetwork`（`WifiCarPlayConnector`），生产源码没有显式
+`Network.bindSocket`。这带来三个盲区：
+
+1. **VPN / 分应用代理**：VPN 或企业代理可能劫持车机私网流量，或在绑定/连接时返回 `EPERM`；
+   目前没有可被 `tools/logbot` 识别的失败阶段，用户只能看到笼统的连接失败。
+2. **旧网络句柄**：入网切换、熄火、teardown 竞态期间，新建 Socket 可能仍指向旧 `Network`；
+   进程绑定更新后，已创建的 Socket 不会自动迁移。
+3. **可观测性**：支持报告只能记录 `ENONET` 或异常文本，无法区分「绑定失败」「DNS 失败」
+   「对端拒绝」和「VPN 拦截」。
+
+`DirtySessionRecovery` 已经用 `Network.socketFactory.createSocket()` 做过显式绑定，证明该机制在本
+仓库可用；本设计把它推广到主会话路径，但**默认关闭、先影子观察**。
+
+## 2. 目标与非目标
+
+### 目标
+
+- 为每个车机会话尝试提供一个 **Socket 租约**：只使用该轮已验证的 `Network` 创建/绑定
+  TCP/UDP Socket；租约跟随 attempt 生命周期关闭。
+- 在绑定失败时记录**稳定、可被 logbot 识别**的诊断（`EPERM`、VPN、网络不可达），每种失败每轮最多一次。
+- 不改变默认行为：实验关闭时完全走现有路径；实验开启但绑定失败时先回退未绑定 Socket（影子期）。
+- 为后续默认开启收集设备证据：视频/音频/触控稳定、teardown 无泄漏、VPN 场景可解释。
+
+### 非目标
+
+- 不替代进程级 `bindProcessToNetwork`：`NsdManager.registerService` 和 ctrl mDNS 仍依赖进程默认网络。
+- 不覆盖 `ServerSocket`：Android 的 `Network` 没有 `ServerSocket` 绑定重载，
+  `CarPlayCtrlAdvertiser` 的监听口继续依赖进程绑定。
+- 不覆盖 localhost CarWith/CarLife 通道、蓝牙 RFCOMM、USB NCM/lockdown、Wi-Fi Direct；
+  这些不是车机 Wi-Fi 数据面。
+- 不在本阶段新增正式用户可见的 Wi-Fi/网络设置；只增加默认关闭的实验开关和诊断。
+- 不尝试绕过 VPN；只记录事实并给出用户提示。
+
+## 3. 总体结构
+
+```
+SessionController
+  └─ AttemptInput.verifiedCurrentNetwork : Network?
+       └─ SocketLease（每轮一个，可选）
+            ├─ SocketProvider（Network-backed 或 legacy）
+            └─ SocketBindDiagnostics（每轮去重、稳定 token）
+
+AirPlayClient ── TimingServer
+              ├─ control / event / keepalive / side probe
+              ├─ EndpointCandidateProbe
+              ├─ AudioSender（data + sync UDP）
+              └─ VideoSender（data TCP）
+
+EndpointCandidateBindingGuard ── 直接暴露 bound Network 给 probe
+DirtySessionRecovery ─────────── 已使用 Network.socketFactory，保持
+```
+
+### 3.1 `SocketProvider` 与 `SocketLease`
+
+放在 `net/`（engine 包，不引用 `settings/`、`ui/`、`session/`）：
+
+```kotlin
+internal interface SocketProvider {
+    fun tcp(): Socket
+    fun udp(): DatagramSocket
+}
+
+internal class NetworkSocketProvider(private val network: Network) : SocketProvider {
+    override fun tcp(): Socket = network.socketFactory.createSocket()
+
+    override fun udp(): DatagramSocket =
+        DatagramSocket().also { socket ->
+            try {
+                network.bindSocket(socket)
+            } catch (error: Exception) {
+                socket.close()
+                throw error
+            }
+        }
+}
+
+internal class SocketLease(
+    private val provider: SocketProvider?,       // null = 实验关闭或没有已验证网络
+    private val log: (String) -> Unit,
+    private val vpnActive: () -> Boolean = { false },
+) : AutoCloseable {
+    fun tcp(): Socket
+    fun udp(): DatagramSocket
+    fun bind(socket: Socket): Boolean            // 供自行创建 Socket 的既有调用点
+    fun bind(socket: DatagramSocket): Boolean
+    override fun close()                          // 关闭本租约创建的 Socket（幂等）
+}
+```
+
+关键约束：
+
+- **TCP 绑定先于 connect**：`Network.socketFactory.createSocket()` 返回的 Socket 在创建时已绑定到
+  目标网络；如使用 `Socket()` + `Network.bindSocket`，必须在 `connect()` 之前调用。
+- **UDP 绑定先于 connect/send**：`DatagramSocket()` 构造后先 `Network.bindSocket`，再 `connect`
+  或 `send`。若目标 ROM 不允许对已 bind 的 `DatagramSocket` 调 `bindSocket`，退化为
+  `DatagramSocket(null)` → `bindSocket` → `bind(InetSocketAddress(0))`；这一点列入台架必测。
+- **租约跟踪 Socket**：`tcp()`/`udp()` 创建的 Socket 加入租约，`close()` 逆序关闭；调用方正常路径
+  仍自行关闭（幂等），租约只作为取消/异常路径的兜底。
+- **网络来源**：`AttemptInput.verifiedCurrentNetwork`（本轮已验证的车机网络）。为 null 时实验不启用，
+  绝不拿 `ConnectivityManager.activeNetwork`（可能是蜂窝/VPN）猜。
+- **一致性**：若候选竞速 guard 的绑定网络与 `verifiedCurrentNetwork` 不一致，本轮不启用租约，
+  记录一次 `NETWORK: socket lease skipped reason=network_mismatch`，避免 probe 与数据面使用不同接口。
+- **ServerSocket**：不在租约内；ctrl 监听口继续依赖进程绑定。
+
+### 3.2 生命周期与所有权
+
+- `SessionController` 在创建 attempt 时读取实验开关和 `verifiedCurrentNetwork`，创建一个
+  `SocketLease`，注入 `vpnActive`（`activeNetwork`/`boundNetworkForProcess` 的 `TRANSPORT_VPN` 快照），
+  交给 `attempt.scope.own(lease)` 作为取消兜底。
+- 同一轮内重建的 `AirPlayClient` 共享同一个租约；`AirPlayClient.close()` **不关闭**租约，
+  避免 replacement client 使用已关闭的租约。租约只由 attempt 收尾关闭。
+- `EndpointCandidateProbe` 使用 `EndpointCandidateBindingGuard` 暴露的绑定网络创建 probe Socket；
+  guard 的 `isCurrent()` 仍是发布胜者的前提。
+- `TimingServer`、`AudioSender`、`VideoSender` 接受可选 `SocketLease?`（默认 null），
+  默认 null 保持现有测试与 USB/有线路径不变。
+- 所有 Socket 创建路径在租约关闭后返回一个已关闭的 Socket 或抛 `SocketException`；
+  调用方按现有失败处理，不新增状态机。
+
+### 3.3 实验开关
+
+新增 `CompatibilityPrefs`：
+
+```kotlin
+private const val KEY_SOCKET_LEASE = "compat_socket_lease"
+const val SOCKET_LEASE_DEFAULT = false
+
+fun socketLeaseExperiment(context: Context): Boolean
+fun setSocketLeaseExperiment(context: Context, enabled: Boolean)
+```
+
+- 默认 `false`；阶段 A 只提供 `CompatibilityPrefs` 读写，UI 开关随首次接线（阶段 B）加入，
+  避免出现无效果的开关；文案标注「实验，默认关闭」。
+- 关闭时 `SocketLease` 的 provider 为 null，所有调用点行为与现在完全一致。
+- 开关按连接轮次生效；切换后下一轮 attempt 使用新值，不热切换当前会话。
+
+## 4. 调用点清单
+
+### 4.1 第一阶段（低风险，先接）
+
+| 文件 | Socket | 角色 | 绑定方式 |
+| --- | --- | --- | --- |
+| `TimingServer.kt` | UDP | NTP/timesync 监听 | `socketLease.udp()`；先绑定再 `bind` 端口 |
+| `AudioSender.kt` | UDP | 主音频 RTP | `socketLease.udp()` 后 `connect` |
+| `AudioSender.kt` | UDP | RTP↔NTP 同步包 | 同上 |
+| `AirPlayClient.kt` | UDP | keepAlive | `socketLease.udp()` 后 `send` |
+| `EndpointCandidateProbe.kt` | TCP | 身份探测 | 来自 guard 绑定网络的 `SocketFactory` |
+
+### 4.2 第二阶段（控制/视频）
+
+| 文件 | Socket | 角色 | 绑定方式 |
+| --- | --- | --- | --- |
+| `AirPlayClient.kt` | TCP | 控制通道 / `/info` 侧信道 / adopt | 绑定后 `connect` |
+| `AirPlayClient.kt` | TCP | 事件通道 | 绑定后 `connect` |
+| `VideoSender.kt` | TCP | 屏幕数据口 | 绑定后 `connect` |
+
+### 4.3 明确不改
+
+| 文件 | 原因 |
+| --- | --- |
+| `CarLifeChannels.kt` | localhost CarWith 端口，不属于车机 Wi-Fi 数据面 |
+| `CarWithDiscoveryResponder.kt` | 发现/Wi-Fi Direct 路径 |
+| `CarPlayCtrlAdvertiser.kt` | `ServerSocket` 没有 `Network.bindSocket` 重载；保留进程绑定 |
+| `BluetoothListenerLease.kt` | 蓝牙 RFCOMM |
+| `LockdownUsbServer.kt` | USB NCM/有线实验 |
+| `DirtySessionRecovery.kt` | 已使用 `Network.socketFactory.createSocket()` |
+| `AirPlayRecoveryTeardown.kt` | 由 `DirtySessionRecovery` 传入按网段匹配的 `Network.socketFactory`，已满足 |
+
+## 5. 诊断
+
+### 5.1 日志
+
+每轮租约最多记录：
+
+```
+NETWORK: socket lease active vpn=false
+NETWORK: socket lease bind_failed kind=tcp reason=eperm vpn=true
+NETWORK: socket lease bind_failed kind=udp reason=network_unreachable vpn=false
+```
+
+稳定 token：
+
+- `kind`: `tcp` | `udp`
+- `reason`: `eperm` | `security` | `network_unreachable` | `socket` | `other`
+- `vpn`: `true` | `false`（`activeNetwork` 或 `boundNetworkForProcess` 带 `TRANSPORT_VPN`）
+
+不记录原始异常消息、SSID、BSSID、IP 或接口名。成功行每轮只记一次；失败行每种 reason 每轮只记一次。
+`tools/logbot/rules.py` 增加 `socket_lease_bind_failed` 规则，给出 VPN/分应用代理提示；
+`LogContractTest` 登记新短语。
+
+### 5.2 DiagnosticCode
+
+阶段 1 **不新增** `DiagnosticCode`；现有 `WIFI_JOIN_FAILED` 继续作为终态码，日志提供细分。
+如果影子期证据表明绑定失败是独立、可行动的终态，再在阶段 2 评估
+`SOCKET_BIND_FAILED`（需同步 `DiagnosticText`、中英文字符串、`CODE_ADVICE`、`LogContractTest`）。
+
+### 5.3 失败策略
+
+- **影子期（阶段 1/2）**：绑定失败 → 记一次日志 → 回退到未绑定 Socket，继续现有连接流程。
+  实验不得让原本可连的会话失败。
+- **默认开启候选（阶段 3）**：绑定成功才使用绑定 Socket；`EPERM`/VPN 场景可选择失败关闭并
+  给出明确提示。是否 fail-closed 必须由设备证据决定，不在本设计预先承诺。
+- **实验关闭**：不创建租约，不记录新日志，`compare_diagnostics.py` 应无差异。
+
+## 6. 测试与证据
+
+### JVM
+
+- `SocketLeaseTest`：
+  - 实验关闭 / provider null → 使用 legacy Socket，不调用绑定；
+  - provider 正常 → TCP 使用 network-bound factory，UDP 先 bind 再 connect；
+  - `EPERM`/`SecurityException` → 分类为 `eperm`/`security`，只记一次，回退未绑定；
+  - `close()` 幂等，关闭后新建 Socket 不会泄漏。
+- `SocketBindDiagnosticsTest`：异常文本/类型 → 稳定 token；VPN 注入 → `vpn=true`。
+- `EndpointCandidateProbeTest`：guard 提供网络时 probe 使用绑定 factory；guard 失效时不发布胜者。
+- `AudioSenderTest` / `VideoSenderTest` / `TimingServerTest`：默认 null provider 保持原行为；
+  fake provider 断言被使用。
+- `LogContractTest`：新日志短语与 logbot 规则同步。
+- `ArchitectureRulesTest`：`net/` 不引用 `session/`、`settings/`、`ui/`。
+
+### 台架/实车矩阵（每个配置记录手机、HyperOS、CarWith、接收端与固件）
+
+1. 无 VPN：连接、视频、音频、触控 10 分钟；确认所有目标 Socket 使用租约。
+2. VPN 开启：mcarplay 直连 / 分应用代理两种配置；记录 `reason`/`vpn`，确认影子回退不破坏连接。
+3. 热点切换/熄火：旧 Socket 关闭，新轮使用新 Network；无 `ENONET`、无旧句柄。
+4. teardown/取消：socket 关闭、租约 `close()` 幂等、下一轮可正常连接。
+5. 负例：未知接收端、另一品牌、正常接收端；实验关闭时行为不变。
+6. ctrl 邀请：确认 `ServerSocket` 仍能收到车机邀请（进程绑定未受影响）。
+
+### 回归
+
+- 实验关闭：`tools/compare_diagnostics.py` 对比改造前后报告，时间线顺序与日志内容应无差异。
+- 实验开启：只允许新增 `NETWORK: socket lease ...` 行；不得改变既有阶段/错误码顺序。
+- `LogContractTest`、`tools/logbot` 测试、`spotlessCheck`、标准/remote JVM 测试、lint、assemble 全量通过。
+
+## 7. 分阶段实施
+
+| 阶段 | 内容 | 默认行为 |
+| --- | --- | --- |
+| A | `SocketLease`/`SocketProvider`/诊断 + 单元测试；实验开关；不接线 | 不变 |
+| B | 接 `TimingServer` + `AudioSender`（data/sync）+ keepAlive UDP | 实验关，不变 |
+| C | 接 `EndpointCandidateProbe` + `AirPlayClient` 控制/事件/侧信道 | 实验关，不变 |
+| D | 接 `VideoSender`；台架/实车矩阵；决定是否默认开启 | 实验关 → 候选默认开 |
+| E | 清理开关、更新 `docs/DIAGNOSTICS.md` 与 logbot 规则 | 默认开 |
+
+每个阶段独立 PR；A/B/C 可以先合入但保持默认关闭。D 的默认开启必须附带设备证据和回滚说明。
+
+## 8. 风险与待定
+
+1. **`DatagramSocket` 绑定时机**：部分 ROM 可能不允许对已 bind 的 UDP Socket 再 `bindSocket`；
+   需要台架验证 `DatagramSocket(null)` + 先绑网络再 bind 端口。
+2. **IPv6 link-local**：绑定网络不改变 `%iface` scope；现有 `InetSocketAddress` 构造保持不变，需实测。
+3. **VPN 语义**：部分 VPN 不允许 App 绕过；影子期只记录，默认开启时是否 fail-closed 需证据。
+4. **`ServerSocket`**：ctrl 监听口无法显式绑定；如果未来 Android 提供 API，再扩展租约。
+5. **`ScreenSenderPlan` 参数传递**：`VideoSender` 经 `StreamPipeline` 创建，需要把租约放进计划对象；
+   默认 null 保证旧测试与 USB 路径不变。
+6. **网络生命周期**：`verifiedCurrentNetwork` 在部分晚到邀请路径为 null；这些轮次不启用实验，
+   不用 `activeNetwork` 猜。
+7. **共享租约 vs. client 重建**：同一 attempt 的 replacement client 必须共享租约；租约只由 attempt
+   收尾关闭，避免重建期误关。
+
+## 9. 验收标准
+
+- 实验关闭：既有行为、日志、错误码、测试全部不变；`compare_diagnostics.py` 无差异。
+- 实验开启、无 VPN：车机控制/事件/视频/音频/时序 Socket 均显式绑定到本轮 Network；
+  10 分钟视频/音频/触控稳定。
+- 实验开启、VPN 拦截：每轮至少一条可被 logbot 识别的 `bind_failed` 诊断；影子回退不破坏连接。
+- 取消/teardown：租约关闭幂等，无 Socket 泄漏，下一轮可连接。
+- 设备证据覆盖未知接收端、另一品牌和正常接收端负例；未达到证据前不默认开启。
