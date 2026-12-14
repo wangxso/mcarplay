@@ -78,6 +78,7 @@ object Iap2MessageIds {
     // ---- ExternalAccessory 会话（链路 2 号会话承载 EA 数据；触摸 HID 高概率载体）----
     const val EA_OPEN_SESSION = 0xEA00 // 手机 → 配件（奥迪可收清单明确支持）
     const val EA_CLOSE_SESSION = 0xEA01 // 手机 → 配件
+    const val REQUEST_APP_LAUNCH = 0xEA02 // 配件 → 手机：请求启动指定 App（隧道实拍，见 VirtualIap2Link）
     const val EA_SESSION_STATUS = 0xEA03 // 配件 → 手机（奥迪发送清单明确声明）
 
     /** 显式目录，供日志名回归测试遍历全部已定义常量。 */
@@ -121,6 +122,7 @@ object Iap2MessageIds {
             START_CALL_STATE_UPDATES,
             EA_OPEN_SESSION,
             EA_CLOSE_SESSION,
+            REQUEST_APP_LAUNCH,
             EA_SESSION_STATUS,
         )
 
@@ -152,6 +154,7 @@ object Iap2MessageIds {
             MFI_AUTHENTICATION_SUCCEEDED -> "MfiAuthenticationSucceeded"
             EA_OPEN_SESSION -> "StartEASession"
             EA_CLOSE_SESSION -> "StopEASession"
+            REQUEST_APP_LAUNCH -> "RequestAppLaunch"
             EA_SESSION_STATUS -> "EASessionStatus"
             START_NOW_PLAYING_UPDATES -> "StartNowPlayingUpdates"
             NOW_PLAYING_UPDATE -> "NowPlayingUpdate"

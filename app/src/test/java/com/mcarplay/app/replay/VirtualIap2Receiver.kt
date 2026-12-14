@@ -143,7 +143,6 @@ class VirtualIap2Receiver(
         val wifiChannel: Int = 149,
         val wifiSecurity: Int = 2,
         val answerWifi5702: Boolean = true,
-        val wifiRequiresTransportIdentifier: Boolean = false,
         val sendStartSession4301: Boolean = true,
         val airPlayPort: Int = 7000,
         val airPlayIp: String = "192.168.50.1",
@@ -420,7 +419,7 @@ class VirtualIap2Receiver(
             }
 
             Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION -> {
-                if (config.answerWifi5702 && (!config.wifiRequiresTransportIdentifier || transportIdentifierCount > 0)) {
+                if (config.answerWifi5702) {
                     sendCsmLocked(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION, buildWifiConfig5703Body())
                 }
             }

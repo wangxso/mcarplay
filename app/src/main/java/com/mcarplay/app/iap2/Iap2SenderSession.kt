@@ -549,26 +549,16 @@ class Iap2SenderSession(
                 eaProtocols.isEmpty() &&
                 !declaresAnyEaMessage()
         val legacyWifiExchange = wifiGen != ReceiverProfile.WifiGen.NEW
-        // 能力谓词限定“纯旧协议 shape”：legacy Wi-Fi 交换，声明可收 0x5702、可发 0x5703
-        // 与可收 0x4E0E，且不声明 0x4300/0x4301 或 EA。这会改变 VW_PASSAT（声明收
-        // 0x4E0C/0x4E0D/0x4E0E/0x5702）这类 sparse-list/legacy 形态：新增 early 0x4E0E。
-        // 不影响 AUDI_3315（有 EA）和 SAIC_AH4EM/CT5/BMW（0x430x/NEW），也不影响 CHERY
-        // （0x4300 已声明）。用户报告长城 B06 属该形态，但本仓库无其 B06 能力清单记录。
-        // 该 shape 无 0x4301/handoff 阶段，早期这条就是本轮 0x4E0E；后续 0x4300/0x4301
-        // 路径会跳过，避免同轮重复。
-        val earlyTransportIdentifier =
-            legacyWifiExchange &&
-                accessoryDeclaresReceive(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER) == true &&
-                declaresReceiveWifi == true &&
-                declaresSendWifi == true &&
-                declaresReceiveCarPlayAvailability != true &&
-                declaresSendStartSession != true &&
-                eaProtocols.isEmpty() &&
-                !declaresAnyEaMessage()
-        if (earlyTransportIdentifier) {
-            sendTransportIdentifier(holdStopAndWaitSlot = true)
-            log("iap2 tx=0x4e0e 设备传输标识（纯旧协议车机声明可收，提前于 0x5702 发送）")
-        }
+        // 0x4E0E（设备传输标识）必须按参考实现的顺序发送：0x5702 → 0x5703 → 0x4300 →
+        // 0x4301 → 0x4E0E。PR #145 曾对「纯旧协议、声明收 0x4E0E/0x5702、可发 0x5703、
+        // 不声明 0x430x/EA」的 shape 在 0x5702 之前抢发 0x4E0E，依据是长城 B06 报告的
+        // 推断且从未实车确认。issue #281（dev 0.1.9）给出了反证：同形态接收端的 ACK
+        // 水位恰好停在 0x4E0C，抢发的 0x4E0E 与随后的 0x5702 都未被确认，14 秒后拆链；
+        // 同一接收端用不抢发 0x4E0E 的 CarMode 3.0 可以连接。CarMode/CarDeck 的
+        // Iap2SenderSession 也不在 0x5702 之前发这条消息，因此回退标准顺序，等
+        // 0x4300/0x4301 之后再发；若日后拿到 B06 确需提前发送的实车证据，再以
+        // 能力或本轮行为判据重新引入，并显式核对 EA02 等清单边界（0xEA02 是
+        // RequestAppLaunch，不属于 declaresAnyEaMessage 的 EA 会话判据）。
         if (!legacyWifiExchange) {
             log(
                 "iap2 车机画像判 NEW（BMW iD9 形态）——跳过 0x5702，AP 信息由 0x4301 提供" +
@@ -613,7 +603,6 @@ class Iap2SenderSession(
                 }
                 var startSessionWhileWaiting = startSessionPending()
                 if (wifiConfiguration == null && channel.isAlive && !startSessionWhileWaiting) {
-                    if (earlyTransportIdentifier) sendTransportIdentifier(holdStopAndWaitSlot = true, retry = true)
                     send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                     log("iap2 0x5702 重发一次（首次仅链路 ACK）")
                     // 分片等待并检查 ctrl 邀请：帕萨特 2025（2026-10-31 23:50）入网后 26 秒即发邀请，
@@ -834,13 +823,11 @@ class Iap2SenderSession(
             )
         }
 
-        // 真机顺序：0x4301 之后回 0x4E0E（传输标识确认）。
+        // 真机/参考实现顺序：0x4300 之后、0x4301 应答（或跳过等待）之后才回 0x4E0E。
         // Audi 实测：车机对该消息**接受但从不 ACK**（其余包毫秒级 ACK）——必须发后不管，
         // 否则重传看门狗在 +20s 把整条蓝牙链路杀掉（EA 会话/触摸载体随之丢失）。
-        if (!earlyTransportIdentifier) {
-            sendBeforeHandoff(endpoint.hasCompleteWifiCredentials) {
-                sendTransportIdentifier()
-            }
+        sendBeforeHandoff(endpoint.hasCompleteWifiCredentials) {
+            sendTransportIdentifier()
         }
         log("iap2 0x4e0d/0x4e0e/0x4300 —— Phase 1 完成：拿到热点凭据与（可能的）AirPlay 端点")
 
@@ -1181,15 +1168,12 @@ class Iap2SenderSession(
         )
     }
 
-    private fun sendTransportIdentifier(
-        holdStopAndWaitSlot: Boolean = false,
-        retry: Boolean = false,
-    ) {
+    private fun sendTransportIdentifier(retry: Boolean = false) {
         val id = Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER
         val declared = transportIdentifierDeclared
         val queued =
             notifications.sendTransportIdentifier(declared, retry) {
-                sendFireAndForget(id, Iap2Csm.string(0, bluetoothMac), holdStopAndWaitSlot)
+                sendFireAndForget(id, Iap2Csm.string(0, bluetoothMac))
             }
         if (queued && retry) log("iap2 tx=0x4e0e 本轮一次补发已入队")
         if (!queued && !retry && declared == false) log("iap2 0x4e0e 已跳过（车机接收清单未列出）")
@@ -1373,7 +1357,6 @@ class Iap2SenderSession(
     private fun sendFireAndForget(
         messageId: Int,
         body: ByteArray,
-        holdStopAndWaitSlot: Boolean = false,
     ) {
         val frame = Iap2Csm.encode(messageId, body)
         val limit = channel.peerMaxControlPayload() ?: (frame.size - 1).coerceAtLeast(1)
@@ -1384,7 +1367,6 @@ class Iap2SenderSession(
                 !channel.sendControl(
                     frame.copyOfRange(offset, end),
                     awaitAck = false,
-                    holdStopAndWaitSlot = holdStopAndWaitSlot,
                 )
             ) {
                 throw IOException(sendFailureText(messageId))

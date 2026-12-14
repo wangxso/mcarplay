@@ -34,8 +34,12 @@ class Iap2NotificationReplayTest {
         assertTrue(replay.txControlFrames.all { it.frame.sessionId == 1 })
     }
 
+    /**
+     * 通知策略的重试额度与链路层停等槽位配合。会话层已按 issue #281 回退在 0x5702
+     * 之前抢发 0x4E0E；此用例只锁定通知层“整轮一次补发”和链路原语的宽限释放。
+     */
     @Test
-    fun duplicateIdentifierTriggersShareOneRetryAndEachEarlyCopyHoldsItsSlotFor500ms() {
+    fun duplicateIdentifierTriggersShareOneRetryAndEachHeldCopyReleasesItsSlotAfter500ms() {
         val replay = stopAndWaitLink()
         val notifications = Iap2Notifications(idempotent = true)
         val identifier = Iap2Csm.encode(0x4E0E, Iap2Csm.string(0, "02:11:22:33:44:55"))
