@@ -9,6 +9,17 @@ import java.security.MessageDigest
 
 /** 协议事实 → 可解释策略。接收端例外只在这里登记；本轮状态通过参数传入，不跨会话缓存。 */
 object ReceiverCompatibility {
+    /**
+     * 本端 AirPlay 音频发送端实际实现的能力：只有 UDP 实时音频
+     * （type 100 MainAudio / 102 MainHighAudio），没有 type 103 `mainBuffered` 缓冲音频发送器。
+     *
+     * 会话 SETUP 的能力声明必须与发送端实现一致：接收端按「车机能力 ∩ 提议」启用通道，
+     * 提议一个本端永远发不出数据的流会让它等一条不存在的通路。只有真正实现并完成 L3
+     * 音频对照后才可改为 `true`；`AirPlayClient` 用它门控 [Policy.offerMainBufferedAudio]
+     * 的实际提议，避免策略层与发送端实现两处声明漂移。
+     */
+    internal const val SENDER_IMPLEMENTS_BUFFERED_AUDIO = false
+
     enum class Family { GENERIC, WINPLAY, DIPLAY, CLASSIC_MIB3, CARLETTER }
 
     /** 本端视频输出编码。SETUP 只能提议本端真正能发出的格式。 */
@@ -159,6 +170,15 @@ object ReceiverCompatibility {
          */
         val usePanelVideoGeometry: Boolean = false,
         /**
+         * 实验开关（默认关，C4-3）：同一份流 generation 的生效显示几何同时驱动屏幕协商与 HID 逆映射。
+         *
+         * 打开时仅在 `/info displays[0]` 给出可用几何、且 `displayPanels` 没有同 UUID 视频表面冲突时生效；
+         * 生效几何会替换 [Policy] 消费方使用的显示尺寸，触控也按同一快照（显示 → 有效视区 → 旋转 → CarWith
+         * 源画布）逆映射。无有效元数据或关闭开关时两侧都走现行几何。回滚必须同时恢复画面和触控，
+         * 因此它们是同一个开关，而不是两个独立设置。手动「通用」预设强制关闭。
+         */
+        val useStreamGeometry: Boolean = false,
+        /**
          * 出画协商策略：声明 `DISABLE_RESOLUTION_OPTION=1` 时，CarWith 的 `0x18007` 宽高按车机
          * `/info displays[0]` 几何生效，而不是被映射回 CarWith 自己的分辨率档位。
          *
@@ -180,12 +200,14 @@ object ReceiverCompatibility {
          */
         val absoluteSessionUri: Boolean = false,
         /**
-         * 会话 SETUP 是否提议 `mainBuffered`（AirPlay type 103 缓冲音频）。
+         * 会话 SETUP 是否**希望**提议 `mainBuffered`（AirPlay type 103 缓冲音频）。
          *
-         * 本端只实现 type 100/101 的 UDP 音频；提议未实现的能力会让接收端启用后
-         * 等不到对应通道。HyperCar 0.1.0.588 在同车机成功轮明确记录
-         * `mainBuffered_proposed=false`，其 SETUP 报文也比 mcarplay 少这一项。
-         * 仅手动 `MERCEDES_MB_E` 关闭，其它接收端保持原能力集。
+         * 这只是接收端策略意图；实际 SETUP 能力集还要经发送端实现能力门控
+         * （[SENDER_IMPLEMENTS_BUFFERED_AUDIO]）。本端只有 type 100/102 的 UDP 实时音频，
+         * 因此当前不会实际提议 type 103，设为 `true` 也不会在初始 SETUP 声明该通道。
+         * HyperCar 0.1.0.588 在同车机成功轮也明确记录 `mainBuffered_proposed=false`。
+         * 手动 `MERCEDES_MB_E` 继续表达“即使将来实现也先不提议”；其它接收端保留原策略值，
+         * 由发送端能力统一门控，避免把一条本端永远发不出数据的通道声明出去。
          */
         val offerMainBufferedAudio: Boolean = true,
         /**
@@ -299,6 +321,7 @@ object ReceiverCompatibility {
          * 都不会改变默认提议；接入新证据后也必须先通过 [LocalVideoCapability] 的能力交集。
          */
         receiverDeclaresHevc: Boolean? = null,
+        streamGeometryExperiment: Boolean = CompatibilityPrefs.streamGeometryExperimentRuntime,
     ): Policy {
         val policy =
             applyPreset(
@@ -308,6 +331,7 @@ object ReceiverCompatibility {
                     receiverInstance,
                     cheryDisableBluetooth,
                     transcodeOnGeometryMismatch,
+                    streamGeometryExperiment,
                 ),
                 preset,
                 signals,
@@ -438,6 +462,7 @@ object ReceiverCompatibility {
                     preferLegacyMfi20First = false,
                     reconnectOnStreamingInvite = false,
                     usePanelVideoGeometry = false,
+                    useStreamGeometry = false,
                     preferVehicleResolution = false,
                     // 显式回滚位；resolve() 末尾由本端发送能力统一收敛（C3-4V）。
                     offerHevc = false,
@@ -458,6 +483,7 @@ object ReceiverCompatibility {
                         policy.rules.filterNot {
                             it == "behavior.explicit-start-screen-claim" ||
                                 it == "compat.transcode-on-geometry-mismatch" ||
+                                it == "compat.stream-geometry" ||
                                 it == "saic.roewe.490.0.transcode-from-start" ||
                                 it == "saic.roewe.490.0.no-screen-rebuild" ||
                                 it.startsWith("carletter.")
@@ -648,6 +674,7 @@ object ReceiverCompatibility {
         receiverInstance: String?,
         cheryDisableBluetooth: Boolean,
         transcodeOnGeometryMismatch: Boolean = false,
+        streamGeometryExperiment: Boolean = false,
     ): Policy {
         val profile = ReceiverProfile.classify(signals)
         val generation = ReceiverProfile.linkGenerationOf(signals)
@@ -733,6 +760,7 @@ object ReceiverCompatibility {
                 if (bmwMgu44) add("bmw.mgu-44.claim-screen-when-video-ready")
                 if (bmwMgu44) add("bmw.mgu-44.reuse-wifi-configuration")
                 if (transcodeOnGeometryMismatch) add("compat.transcode-on-geometry-mismatch")
+                if (streamGeometryExperiment) add("compat.stream-geometry")
             }
         return Policy(
             family = family,
@@ -763,6 +791,7 @@ object ReceiverCompatibility {
             autoRequestCarplayUi = bicvGseEv3,
             transcodeFromStart = roewe490,
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
+            useStreamGeometry = streamGeometryExperiment,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
             transcodeOnAspectMismatch = !winPlay && !diPlay,
             rebuildScreenOnResourceReturn = false,
@@ -816,7 +845,8 @@ object ReceiverCompatibility {
     fun describe(policy: Policy): String =
         "COMPAT: family=${policy.family} pairing=${policy.pairingMode} bluetooth=${policy.bluetoothRole} " +
             "link=${policy.linkGeneration} btRetireRetry=${policy.allowBluetoothRetireRetry} " +
-            "vehicleResolution=${policy.preferVehicleResolution} rules=${policy.rules.joinToString(",") }"
+            "vehicleResolution=${policy.preferVehicleResolution} streamGeometry=${policy.useStreamGeometry} " +
+            "rules=${policy.rules.joinToString(",") }"
 
     private fun memoryKey(
         signals: ReceiverProfile.Signals,

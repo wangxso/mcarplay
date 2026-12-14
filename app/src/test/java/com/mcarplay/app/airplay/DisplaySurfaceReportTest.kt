@@ -471,4 +471,219 @@ class DisplaySurfaceReportTest {
         val nullLine = DisplaySurfaceReport.describeShadowDiff(null, legacyWidth = 1280, legacyHeight = 720)
         assertEquals("legacy=1280x720 shadow=缺 diff=missing_display", nullLine)
     }
+
+    // ---- C4-3: 同一份生效几何快照 ----
+
+    @Test
+    fun c43StreamGeometryCarriesEncodedCanvasViewAreaAndRotation() {
+        val display =
+            mapOf(
+                "uuid" to displayUuid,
+                "widthPixels" to 1920L,
+                "heightPixels" to 720L,
+                "widthPhysical" to 290L,
+                "heightPhysical" to 110L,
+                "viewAreas" to
+                    listOf(
+                        mapOf("originXPixels" to 0L, "originYPixels" to 0L, "widthPixels" to 1920L, "heightPixels" to 720L),
+                        mapOf("originXPixels" to 160L, "originYPixels" to 0L, "widthPixels" to 1600L, "heightPixels" to 720L),
+                    ),
+                "initialViewArea" to 1L,
+            )
+        val geometry = DisplaySurfaceReport.streamGeometry(display, null, displayUuid)!!
+        assertEquals(1920, geometry.displayWidth)
+        assertEquals(720, geometry.displayHeight)
+        assertEquals(1920, geometry.encodedWidth)
+        assertEquals(728, geometry.encodedHeight)
+        assertEquals(160, geometry.activeViewArea?.originX)
+        assertEquals(1600, geometry.activeViewArea?.width)
+        assertEquals(0, geometry.rotationDegrees)
+        assertFalse(geometry.usedFallback)
+
+        val line = DisplaySurfaceReport.describeStreamGeometry(geometry)
+        assertTrue(line, line.contains("display=1920x720 encoded=1920x728"))
+        assertTrue(line, line.contains("viewArea=1600x720@(160,0)"))
+        assertFalse("Raw display UUID must not leak: $line", line.contains(displayUuid))
+        assertEquals(line, DiagnosticRedactor().redact(line))
+        assertEquals("缺", DisplaySurfaceReport.describeStreamGeometry(null))
+
+        val rotated =
+            DisplaySurfaceReport.streamGeometry(
+                display = display - "widthPhysical" - "heightPhysical" - "viewAreas" - "initialViewArea" + ("rotation" to 90L),
+                panels = null,
+                displayUuid = displayUuid,
+            )!!
+        assertEquals(720, rotated.encodedWidth)
+        assertEquals(1920, rotated.encodedHeight)
+        assertEquals(90, rotated.rotationDegrees)
+        assertTrue(rotated.usedFallback)
+    }
+
+    @Test
+    fun c43StreamGeometryRefusesConflictingOrInvalidMetadata() {
+        // 同一 UUID 的 displayPanels 视频表面与 displays[0] 不一致：视频实际落在哪块表面无法确定，
+        // 画面和触控必须成对切换，因此放弃实验并保持现行几何。
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(display, listOf(panel), displayUuid))
+        // 几何一致的表面不构成冲突。
+        assertTrue(
+            DisplaySurfaceReport.streamGeometry(display, listOf(panel + ("heightPixels" to 1278L)), displayUuid) != null,
+        )
+        // 不同 UUID 的面板是别的屏幕，不影响本屏。
+        val otherPanel = panel + ("initialVideoStreams" to listOf(mapOf("uuid" to "11111111-2222-3333-4444-555555555555")))
+        assertTrue(DisplaySurfaceReport.streamGeometry(display, listOf(otherPanel), displayUuid) != null)
+
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(null, null, displayUuid))
+        assertEquals(
+            null,
+            DisplaySurfaceReport.streamGeometry(display + ("widthPixels" to 0L), null, displayUuid),
+        )
+        assertEquals(
+            null,
+            DisplaySurfaceReport.streamGeometry(display + ("widthPixels" to 1.5), null, displayUuid),
+        )
+        assertEquals(
+            null,
+            DisplaySurfaceReport.streamGeometry(display + ("widthPixels" to Long.MAX_VALUE), null, displayUuid),
+        )
+        assertEquals(
+            null,
+            DisplaySurfaceReport.streamGeometry(display + ("heightPixels" to 100_000L), null, displayUuid),
+        )
+    }
+
+    @Test
+    fun c43EffectiveStreamSizeFallsBackToLegacyWhenGeometryIsMissing() {
+        val geometry =
+            DisplaySurfaceReport.streamGeometry(
+                display =
+                    mapOf(
+                        "widthPixels" to 1280L,
+                        "heightPixels" to 720L,
+                        "widthPhysical" to 154L,
+                        "heightPhysical" to 86L,
+                    ),
+                panels = null,
+                displayUuid = null,
+            )!!
+        assertEquals(1280 to 720, DisplaySurfaceReport.effectiveStreamSize(1280, 720, geometry))
+        assertEquals(1920 to 1080, DisplaySurfaceReport.effectiveStreamSize(1920, 1080, null))
+    }
+
+    @Test
+    fun c43StreamGeometryRejectsEncodedCanvasBeyondTheCarWithBudget() {
+        // correction pushes 4096×2000 past the exact-request single-side limit (4096).
+        val wide =
+            mapOf(
+                "widthPixels" to 4096L,
+                "heightPixels" to 2000L,
+                "widthPhysical" to 500L,
+                "heightPhysical" to 240L,
+            )
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(wide, null, displayUuid))
+
+        // Extreme physical aspect would request ~500000×2000; raw pixels alone are in budget.
+        val extremeAspect =
+            mapOf(
+                "widthPixels" to 2L,
+                "heightPixels" to 2000L,
+                "widthPhysical" to 500L,
+                "heightPhysical" to 2L,
+            )
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(extremeAspect, null, displayUuid))
+
+        // A corrected canvas still inside the budget is accepted.
+        val valid =
+            mapOf(
+                "widthPixels" to 1920L,
+                "heightPixels" to 720L,
+                "widthPhysical" to 290L,
+                "heightPhysical" to 110L,
+            )
+        val geometry = DisplaySurfaceReport.streamGeometry(valid, null, displayUuid)!!
+        assertEquals(1920 to 728, geometry.encodedWidth to geometry.encodedHeight)
+    }
+
+    @Test
+    fun c43ViewAreaMustStayInsideThePreRotationDisplayFrame() {
+        val outOfBounds =
+            mapOf(
+                "widthPixels" to 1280L,
+                "heightPixels" to 720L,
+                "viewAreas" to
+                    listOf(
+                        mapOf("originXPixels" to 1000L, "originYPixels" to 0L, "widthPixels" to 500L, "heightPixels" to 720L),
+                    ),
+            )
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(outOfBounds, null, displayUuid))
+
+        val negativeClamped =
+            mapOf(
+                "widthPixels" to 1280L,
+                "heightPixels" to 720L,
+                "viewAreas" to
+                    listOf(
+                        mapOf("originXPixels" to -10L, "originYPixels" to 0L, "widthPixels" to 1280L, "heightPixels" to 720L),
+                    ),
+            )
+        val geometry = DisplaySurfaceReport.streamGeometry(negativeClamped, null, displayUuid)!!
+        assertEquals(0, geometry.activeViewArea?.originX)
+        assertEquals(1280, geometry.activeViewArea?.width)
+    }
+
+    @Test
+    fun c43InitialViewAreaRejectsFractionalAndOverflowingIndices() {
+        val areas =
+            listOf(
+                mapOf("originXPixels" to 0L, "originYPixels" to 0L, "widthPixels" to 900L, "heightPixels" to 720L),
+                mapOf("originXPixels" to 160L, "originYPixels" to 0L, "widthPixels" to 1600L, "heightPixels" to 720L),
+            )
+
+        fun geometryFor(index: Any?): DisplayGeometry.StreamGeometry? =
+            DisplaySurfaceReport.streamGeometry(
+                mapOf(
+                    "widthPixels" to 1920L,
+                    "heightPixels" to 720L,
+                    "viewAreas" to areas,
+                    "initialViewArea" to index,
+                ),
+                null,
+                displayUuid,
+            )
+
+        assertEquals(1600, geometryFor(1L)!!.activeViewArea?.width)
+        // 4294967296L must not truncate to 0; 1.9 must not truncate to 1.
+        assertEquals(900, geometryFor(4294967296L)!!.activeViewArea?.width)
+        assertEquals(900, geometryFor(1.9)!!.activeViewArea?.width)
+    }
+
+    @Test
+    fun c43EverySameUuidVideoSurfaceMustAgreeWithDisplaysZero() {
+        val matching =
+            mapOf(
+                "widthPixels" to 2288L,
+                "heightPixels" to 1278L,
+                "initialVideoStreams" to listOf(mapOf("uuid" to displayUuid)),
+            )
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(display, listOf(matching, panel), displayUuid))
+
+        // A same-UUID surface without usable geometry is ambiguous, not silently skipped.
+        val missingGeometry =
+            mapOf("initialVideoStreams" to listOf(mapOf("uuid" to displayUuid)))
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(display, listOf(missingGeometry), displayUuid))
+
+        // A mixed stream list naming this display and another one is ambiguous too.
+        val mixed =
+            mapOf(
+                "widthPixels" to 2288L,
+                "heightPixels" to 1278L,
+                "initialVideoStreams" to
+                    listOf(
+                        mapOf("uuid" to displayUuid),
+                        mapOf("uuid" to "11111111-2222-3333-4444-555555555555"),
+                    ),
+            )
+        assertEquals(null, DisplaySurfaceReport.streamGeometry(display, listOf(mixed), displayUuid))
+
+        assertTrue(DisplaySurfaceReport.streamGeometry(display, listOf(matching), displayUuid) != null)
+    }
 }

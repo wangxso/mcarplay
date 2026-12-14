@@ -3,6 +3,7 @@ package com.mcarplay.app.session
 import android.view.KeyEvent
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayNightMode
+import com.mcarplay.app.airplay.DisplayGeometry
 import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.carlife.mapCarLifeTouch
 import com.mcarplay.app.input.CalibratedAction
@@ -201,24 +202,32 @@ internal class EventCommandRouter(
                     // 触摸坐标不一定覆盖 displays[0]：部分车机对外声明 1280×720 视频面，
                     // 数字化仪却按物理 1920×720 面板报绝对值。优先使用描述符逻辑范围。
                     val hidRange = descriptor?.let { touchDescriptor(uuid, it).range }
+                    // 无 HID 描述符范围时的回退几何必须是实验前的 displays[0]，不能跟着
+                    // C4-3 的编码画布走：setup.displayWidth/Height 在实验开启时已被替换。
+                    val fallbackDisplayWidth = setup.legacyDisplayWidth
+                    val fallbackDisplayHeight = setup.legacyDisplayHeight
                     val sourceRange =
                         hidRange
                             ?: TouchReports.CoordinateRange(
                                 minX = 0,
-                                maxX = (setup.displayWidth - 1).coerceAtLeast(1),
+                                maxX = (fallbackDisplayWidth - 1).coerceAtLeast(1),
                                 minY = 0,
-                                maxY = (setup.displayHeight - 1).coerceAtLeast(1),
+                                maxY = (fallbackDisplayHeight - 1).coerceAtLeast(1),
                             )
                     val normalizedContacts = TouchReports.signedContacts(contacts, sourceRange)
+                    val streamGeometry = setup.streamGeometry
                     if (target != null && loggedTouchRangeUuids.add(uuid.orEmpty())) {
                         output.appendLog(
                             "EVENT: 触摸坐标范围 ${sourceRange.describe()}" +
                                 if (hidRange != null) {
-                                    "（HID 描述符；显示 ${setup.displayWidth}x${setup.displayHeight}）"
+                                    "（HID 描述符；显示 ${fallbackDisplayWidth}x$fallbackDisplayHeight）"
                                 } else {
-                                    "（无可用描述符，按 displays[0] 回退）"
+                                    "（无可用描述符，按 displays[0] 回退 ${fallbackDisplayWidth}x$fallbackDisplayHeight）"
                                 },
                         )
+                        if (streamGeometry != null && hidRange != null) {
+                            output.appendLog("EVENT: C4-3 触摸按同一流几何逆映射 → ${streamGeometry.describe()}")
+                        }
                     }
                     if (counters.touchLogCount <= 30 || counters.touchLogCount % 50 == 0) {
                         output.appendLog(
@@ -233,14 +242,32 @@ internal class EventCommandRouter(
                         val contact =
                             normalizedContacts.firstOrNull { it.slot == 0 }
                                 ?: normalizedContacts.first()
+                        val targetWidth = target.videoWidth
+                        val targetHeight = target.videoHeight
+                        // C4-3：屏幕协商与 HID 输入使用同一份流 generation 快照。无快照、
+                        // 无 HID 描述符范围或快照不可用时，退回现行 mapCarLifeTouch 几何。
+                        val geometryPoint =
+                            if (streamGeometry != null && hidRange != null) {
+                                DisplayGeometry.mapHidToSource(
+                                    touchX = contact.xPixels,
+                                    touchY = contact.yPixels,
+                                    hidRange = hidRange,
+                                    geometry = streamGeometry,
+                                    sourceWidth = targetWidth,
+                                    sourceHeight = targetHeight,
+                                )
+                            } else {
+                                null
+                            }
                         val point =
-                            mapCarLifeTouch(
-                                x = contact.xPixels,
-                                y = contact.yPixels,
-                                source = sourceRange,
-                                targetWidth = target.videoWidth,
-                                targetHeight = target.videoHeight,
-                            )
+                            geometryPoint
+                                ?: mapCarLifeTouch(
+                                    x = contact.xPixels,
+                                    y = contact.yPixels,
+                                    source = sourceRange,
+                                    targetWidth = targetWidth,
+                                    targetHeight = targetHeight,
+                                )
                         if (point != null) {
                             if (target.sendTouch(point.first, point.second, contact.down)) {
                                 output.onTouchSent()

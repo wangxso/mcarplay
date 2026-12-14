@@ -63,6 +63,16 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
+ * 实际是否在会话 SETUP 提议 `mainBuffered`：接收端策略意图 ∩ 本端发送端实现能力。
+ *
+ * 策略层保留各接收端的原始意图（如手动奔驰始终撤回）；发送端能力是全局事实，
+ * 二者分开表达。当前 [ReceiverCompatibility.SENDER_IMPLEMENTS_BUFFERED_AUDIO] 为
+ * `false`，因此任何接收端都不会收到未实现的 type-103 通道声明。
+ */
+internal fun effectiveMainBufferedAudioOffer(policy: ReceiverCompatibility.Policy): Boolean =
+    policy.offerMainBufferedAudio && ReceiverCompatibility.SENDER_IMPLEMENTS_BUFFERED_AUDIO
+
+/**
  * MBUX 绝对会话 URI（HyperCar 0.1.0.588 同车机成功轮的请求形状）。
  *
  * 只改 SETUP `/setup`、屏幕 SETUP `/`、RECORD `/`、TEARDOWN `/` 四类请求；
@@ -1686,17 +1696,25 @@ class AirPlayClient(
         // 线级最终门控：视频发送器当前只有 AVC/H.264。即便策略字段被旧配置、记忆或未来预设误置为
         // true，也不能把未实现的 HEVC 写进 SETUP；接收端按能力交集启用 HEVC 后会等待永不出现的流。
         val offerHevc = sessionSetupHevcFeatureEnabled(policy.offerHevc)
+        // 策略意图与发送端实现的交集：只有真正具备 type-103 缓冲音频发送端时才提议。
+        // 本端当前只有 UDP type 100/102 实时音频（SENDER_IMPLEMENTS_BUFFERED_AUDIO=false），
+        // 因此无论接收端策略如何，都不在初始 SETUP 声明一条永远发不出数据的通道。
+        val offerMainBuffered = effectiveMainBufferedAudioOffer(policy)
         val body =
             buildSessionSetupBody(
                 deviceId,
                 timingServer.port,
                 encrypted = cipher != null,
                 macAddress = wifiMac?.mac ?: PLACEHOLDER_WIFI_MAC,
-                includeMainBuffered = policy.offerMainBufferedAudio,
+                includeMainBuffered = offerMainBuffered,
                 includeHevc = offerHevc,
             )
-        if (!policy.offerMainBufferedAudio) {
-            log("AIRPLAY: 不提议 mainBuffered（本端仅实现 UDP type100/101 音频，未实现 type103 缓冲音频）")
+        if (!offerMainBuffered) {
+            log(
+                "AIRPLAY: 不提议 mainBuffered（策略意图=${policy.offerMainBufferedAudio}，" +
+                    "发送端实现=${ReceiverCompatibility.SENDER_IMPLEMENTS_BUFFERED_AUDIO}；" +
+                    "type100/102 实时音频不受影响）",
+            )
         }
         if (!offerHevc) {
             log(
@@ -1792,15 +1810,38 @@ class AirPlayClient(
                     ?: display?.get("displayUUID"),
             )
         val panelGeometry =
-            if (compat.usePanelVideoGeometry) {
+            if (compat.usePanelVideoGeometry && !compat.useStreamGeometry) {
                 DisplaySurfaceReport.panelVideoGeometry(displayUuidRaw, infoMap?.get("displayPanels") as? List<*>)
+            } else {
+                null
+            }
+        val infoPanels = infoMap?.get("displayPanels") as? List<*>
+        // C4-3（默认关）：同一份流 generation 的生效几何同时驱动屏幕协商与 HID 逆映射。
+        // 几何缺失、面板表面冲突或自报值超出编码预算时返回 null，从而两侧都保持现行基线。
+        val streamGeometry =
+            if (compat.useStreamGeometry) {
+                DisplaySurfaceReport
+                    .streamGeometry(display, infoPanels, displayUuidRaw)
+                    .also { geometry ->
+                        log(
+                            if (geometry != null) {
+                                "AIRPLAY: C4-3 同一流几何实验启用 → ${DisplaySurfaceReport.describeStreamGeometry(geometry)}"
+                            } else {
+                                "AIRPLAY: C4-3 同一流几何实验已开，但 /info 几何缺失或表面冲突——画面与触控保持现行几何"
+                            },
+                        )
+                    }
             } else {
                 null
             }
         val infoDisplayWidth = (display?.get("widthPixels") as? Long)?.toInt()
         val infoDisplayHeight = (display?.get("heightPixels") as? Long)?.toInt()
+        val legacyDisplayWidth = panelGeometry?.width ?: infoDisplayWidth ?: 1080
+        val legacyDisplayHeight = panelGeometry?.height ?: infoDisplayHeight ?: 2320
+        val (effectiveDisplayWidth, effectiveDisplayHeight) =
+            DisplaySurfaceReport.effectiveStreamSize(legacyDisplayWidth, legacyDisplayHeight, streamGeometry)
         val displayFromInfo = infoDisplayWidth != null && infoDisplayWidth >= 2 && infoDisplayHeight != null && infoDisplayHeight >= 2
-        if (compat.usePanelVideoGeometry) {
+        if (compat.usePanelVideoGeometry && !compat.useStreamGeometry) {
             log(
                 if (panelGeometry != null) {
                     "AIRPLAY: 实验开关按 displayPanels 协商显示几何 ${panelGeometry.text}" +
@@ -1908,8 +1949,12 @@ class AirPlayClient(
                 timingPort = portOf(root["timingPort"]),
                 keepAlivePort = root["keepAlivePort"]?.let(::portOf)?.takeIf { it != 0 },
                 enabledFeatures = enabledFeatures,
-                displayWidth = panelGeometry?.width ?: infoDisplayWidth ?: 1080,
-                displayHeight = panelGeometry?.height ?: infoDisplayHeight ?: 2320,
+                displayWidth = effectiveDisplayWidth,
+                displayHeight = effectiveDisplayHeight,
+                // C4-3: 实验只切换 CarPlay 投影；仪表盘 DPI/投影分辨率（#186）继续读 legacy 值。
+                legacyDisplayWidth = legacyDisplayWidth,
+                legacyDisplayHeight = legacyDisplayHeight,
+                streamGeometry = streamGeometry,
                 displayFromInfo = displayFromInfo,
                 // /info displays[0] 的显示屏 UUID（真实 iPhone 会把它回填进屏幕流 SETUP；
                 // 键名以小写 "uuid" 为准，大写 "UUID" 兜底）
@@ -1919,7 +1964,8 @@ class AirPlayClient(
                 hidDescriptors = parsedHidDescriptors,
                 // 奥迪 MMI 3315 声明 true：屏幕流 keepAlive 用 opcode=5 带 bplist 统计体
                 keepAliveSendStatsAsBody = (infoRoot?.get("keepAliveSendStatsAsBody") as? Boolean) == true,
-                experimentalPanelGeometry = panelGeometry?.let { it.width!! to it.height!! },
+                // 同一连接只使用一条实验通路：C4-3 生效时不叠加旧的 #62 面板实验。
+                experimentalPanelGeometry = if (streamGeometry != null) null else panelGeometry?.let { it.width!! to it.height!! },
                 nightMode = infoNightMode,
                 carWithLayout =
                     ReceiverCompatibility.carWithLayout(
@@ -2106,6 +2152,21 @@ class AirPlayClient(
         /** 主显示屏参数（/info displays[0]，跟随接收端当前屏幕方向）。 */
         val displayWidth: Int,
         val displayHeight: Int,
+        /**
+         * C4-3 生效几何快照（默认 null = 实验关闭或元数据不可用）。
+         *
+         * 非 null 时屏幕协商使用 [DisplayGeometry.StreamGeometry.encodedWidth] /
+         * [DisplayGeometry.StreamGeometry.encodedHeight]，HID 输入按同一快照逆映射到 CarWith
+         * 源画布。旧 generation 的事件仍由既有的 stale client 守卫拒绝，触摸释放沿用 CarLife
+         * 会话的原有结束路径。
+         */
+        val streamGeometry: DisplayGeometry.StreamGeometry? = null,
+        /**
+         * 实验关闭时的显示几何。仪表盘 DPI 与投影分辨率（#186）和设备无 HID 范围回退继续使用
+         * 该值，避免 C4-3 改变仪表盘路径。
+         */
+        val legacyDisplayWidth: Int = displayWidth,
+        val legacyDisplayHeight: Int = displayHeight,
         val displayUuid: String?,
         val maxFps: Int,
         /** 宽高是否来自本轮 `/info` 的 displays[0]，而不是手机端兜底值。 */
@@ -4571,7 +4632,12 @@ class AirPlayClient(
         encrypted: Boolean = true,
         /** 本机 Wi-Fi 地址；取不到时沿用 catplay 的占位值。 */
         macAddress: String = PLACEHOLDER_WIFI_MAC,
-        /** false = 不提议 `mainBuffered`：本端没有 type 103 缓冲音频发送端。 */
+        /**
+         * false = 不提议 `mainBuffered`：本端没有 type 103 缓冲音频发送端。
+         *
+         * 会话路径传入的是 `Policy.offerMainBufferedAudio && SENDER_IMPLEMENTS_BUFFERED_AUDIO`
+         * 的交集；这里的默认值只服务直接构造报文的测试/诊断调用，保持历史行为。
+         */
         includeMainBuffered: Boolean = true,
         /** false = 不提议 `hevc`：本端只发送 H.264；默认关闭，避免能力声明与编码器不一致。 */
         includeHevc: Boolean = false,
