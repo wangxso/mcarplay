@@ -9,6 +9,17 @@ import java.security.MessageDigest
 
 /** 协议事实 → 可解释策略。接收端例外只在这里登记；本轮状态通过参数传入，不跨会话缓存。 */
 object ReceiverCompatibility {
+    /**
+     * 本端 AirPlay 音频发送端实际实现的能力：只有 UDP 实时音频
+     * （type 100 MainAudio / 102 MainHighAudio），没有 type 103 `mainBuffered` 缓冲音频发送器。
+     *
+     * 会话 SETUP 的能力声明必须与发送端实现一致：接收端按「车机能力 ∩ 提议」启用通道，
+     * 提议一个本端永远发不出数据的流会让它等一条不存在的通路。只有真正实现并完成 L3
+     * 音频对照后才可改为 `true`；`AirPlayClient` 用它门控 [Policy.offerMainBufferedAudio]
+     * 的实际提议，避免策略层与发送端实现两处声明漂移。
+     */
+    internal const val SENDER_IMPLEMENTS_BUFFERED_AUDIO = false
+
     enum class Family { GENERIC, WINPLAY, DIPLAY, CLASSIC_MIB3, CARLETTER }
 
     enum class PairingMode { ADVERTISED_PLAIN, PAIR_AND_ENCRYPT, PROBE }
@@ -132,12 +143,14 @@ object ReceiverCompatibility {
          */
         val absoluteSessionUri: Boolean = false,
         /**
-         * 会话 SETUP 是否提议 `mainBuffered`（AirPlay type 103 缓冲音频）。
+         * 会话 SETUP 是否**希望**提议 `mainBuffered`（AirPlay type 103 缓冲音频）。
          *
-         * 本端只实现 type 100/101 的 UDP 音频；提议未实现的能力会让接收端启用后
-         * 等不到对应通道。HyperCar 0.1.0.588 在同车机成功轮明确记录
-         * `mainBuffered_proposed=false`，其 SETUP 报文也比 mcarplay 少这一项。
-         * 仅手动 `MERCEDES_MB_E` 关闭，其它接收端保持原能力集。
+         * 这只是接收端策略意图；实际 SETUP 能力集还要经发送端实现能力门控
+         * （[SENDER_IMPLEMENTS_BUFFERED_AUDIO]）。本端只有 type 100/102 的 UDP 实时音频，
+         * 因此当前不会实际提议 type 103，设为 `true` 也不会在初始 SETUP 声明该通道。
+         * HyperCar 0.1.0.588 在同车机成功轮也明确记录 `mainBuffered_proposed=false`。
+         * 手动 `MERCEDES_MB_E` 继续表达“即使将来实现也先不提议”；其它接收端保留原策略值，
+         * 由发送端能力统一门控，避免把一条本端永远发不出数据的通道声明出去。
          */
         val offerMainBufferedAudio: Boolean = true,
         /**

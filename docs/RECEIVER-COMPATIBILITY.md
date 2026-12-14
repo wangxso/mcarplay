@@ -127,7 +127,7 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 
 ## 媒体能力与记忆
 
-- **音频**：继续从 `/info` 的 `(type, audioType, audioOutputFormats)` 生成 AAC-LC/PCM 候选，按各自采样率与延迟协商。没有清单时保留协议基线探测；明确空清单、只有不支持的编码或只有通话档位时仅推视频，不强塞 PCM 媒体流。
+- **音频**：继续从 `/info` 的 `(type, audioType, audioOutputFormats)` 生成 AAC-LC/PCM 候选，按各自采样率与延迟协商。没有清单时保留协议基线探测；明确空清单、只有不支持的编码或只有通话档位时仅推视频，不强塞 PCM 媒体流。会话 SETUP 的 `mainBuffered`（type 103）提议由发送端实现门控：本端只有 UDP type 100/102 实时音频时一律不提议，避免接收端启用一条本端发不出数据的通道；该门控不影响上述候选、动态补启或视频能力集（见 A31）。
 - **视频**：当前输入固定为 CarWith H.264，首帧由 IDR、SPS/PPS 门控，实际尺寸来自 SPS。接收端窗口、请求尺寸与实际视频尺寸分开记录；本层不能承诺接收端任意分辨率、HEVC 或高帧率。取得合法 `/info displays[0]` 几何时，若源画面比车机流宽超过 10%，首个源帧会自动切换手机端转码（如 1920×720 → 1280×720）；比例接近的 1920×1140 → 1280×720 仍先尝试透传。自动宽高比转码受 `ReceiverCompatibility.Policy` 门控：手动「通用」预设关闭，WinPlay/DiPlay 等软件接收端也排除（它们可自行缩放画面）。
 - **CarWith 尺寸协商**：自动判定对所有接收端开启 `preferVehicleResolution`；是否真正在 `0x18052` 追加 `DISABLE_RESOLUTION_OPTION=1` 由 `carlife/CarWithVideoNegotiation` 按本轮 `/info displays[0]` 的合法几何统一决定（手机端兜底的 1080×2320 不算车机几何，不会触发）。取得合法几何时按车机尺寸精确请求，长边可超过默认 1920 上限（如 2560×1200），但仍受维度/像素安全边界约束；几何缺失或非法时回退 1920 长边请求且不声明该 key。手动「通用」（`GENERIC`）预设显式关闭该策略，作为回退出口。实际是否按车机尺寸编码仍以 `0x10008`/SPS 为准。
 - **宽屏源画布**按手动预设、已登记的显示策略、物理比例推导的顺序判断。奇瑞 #149 仍按精确设备与几何匹配请求
@@ -270,7 +270,7 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 | C3G-A28 | `ReceiverCompatibility.kt` `prefersOra03DirectDiscovery` → `SessionController`/`CtrlInviteGate`; G3 | 仅 AUTO；蓝牙厂商 gwm/model `ora es11`，`sendIds`（车机声明“会发送”）含 0x5703、不含 0x4301，`receiveIds`（车机声明“可接收”）含 0x5702；mDNS 同时报 model `ora es11`、fv `n220346.2`、srcvers `365.10.2`。按代码语义：0x5703 是车机发来的热点凭据，0x4301 是车机发来的 Wi-Fi 配置，0x5702 是本机向车机请求凭据。因此这里不是“收到/没收到”0x5703 或 0x4301，而是车机**声明会发 0x5703、未声明会发 0x4301**；观察到的实际收包不参与该谓词。任一清单为 `null`（能力信息缺失）、`sendIds` 缺 0x5703 或含 0x4301、`receiveIds` 缺 0x5702 时条件整体为 false，直接回通用邀请等待，不会把“清单缺失”当成“车机没发”。只改变 CarPlay ctrl 邀请等待/直连发现窗口，不改凭据内容。 | `ora03DirectDiscoveryRequiresMatchingBluetoothAndMdnsEvidenceInAutoMode` 覆盖目标及 manufacturer/model/`sendIds` 加入 0x4301/`receiveIds` 为空/mDNS 三项/preset 负例；`CtrlInviteGateTest.oraDirectPathGivesLateInvitePriorityBeforeFirstFallback` 固定 ORA 直连窗口；2026-11-17 ORA 03 报告见 `CARWITH-ENTRY-FINDINGS.md`。 | 两种身份来源必须同时吻合，缺任何一项回到通用邀请等待；“未声明 0x4301”不等于确认车机不会发，也不等于其他 GWM/ORA 固件同形。其他车机迟到邀请是潜在相似行为但不证明相同根因。回滚为通用 ctrl 邀请门控。 |
 | C3G-A29 | `ReceiverCompatibility.kt` `classifyReceiverIdentity`/`receiverIdentityDecision` → AirPlay identity prompt; G3（UI提示） | 仅已知的 GWM/ORA ES11 + N220346.2 + 365.10.2 分类为 EXPECTED；OEM/OEM MODEL/0.0.1 + 365.10.2 分类 GENERIC；有确认记录时显示 generic warning，没有记录且 expected 时才记住 expected。缺字段/其他值为 OTHER。 | `ora03IdentityRecognizesOnlyTheObservedVehicleAndGenericSignatures`、`genericIdentityWarnsOnlyAfterConfirmationAndClearsOnNewEvidence`；`CARWITH-ENTRY-FINDINGS.md` 2026-11-17 ORA identity change records。 | 这只改变身份确认提示，不是连接兼容判定。软件固件更新会改变提示，不能仅凭提示身份改写策略。回滚清除该 warning/remember 行为。 |
 | C3G-A30 | `ReceiverCompatibility.kt` `rules` 与 `describe`; 待确认（诊断一致性，计入 32 条，不另计） | `rules` 固定标签是日志，不参与协议分支；Generic 在 `applyPreset` 清 25 个策略字段（`bluetoothRole`、`allowBluetoothRetireRetry` … `screenReturn`），`rules` 却只过滤 explicit-start、geo experiment、两条 Roewe 标签，并追加 `manual.generic`。**Generic 不清 `family`、`linkGeneration`、`arrizo8ConnectWindowHint`**：自动识别到的 CLASSIC_MIB3 家族/代际、以及 Chery Tiggo 320.17.7 的连接窗口提示仍会保留在诊断中。其他已覆写的 Chery/VW/WinPlay/DiPlay/BICV 标签、协议家族标签也可继续出现在诊断里。 | 根因是规则标签与覆写后的 Policy 字段没有保持同一真值，可能造成诊断误读。`VehiclePresetTest.genericPresetDisablesDetectedExceptions` 只断言 `releaseBluetoothAfterSetup`、`sendAppleClientHeaders`、`preferVehicleResolution`、`pinnedMfiChallengeLength` 和 `manual.generic` 五项，不覆盖其余 21 个字段；其余字段依据 `applyPreset` Generic 分支代码或各自测试，见 M 行。`VehiclePresetTest.mercedesMbEPresetRefusesOtherManufacturersButVehicleResolutionIsUniversal` 另断言 Generic 的 `usePanelVideoGeometry`、`offerHevc`、`repeatScreenModesDeclaration`、`skipScreenHidArming`；`ReceiverCompatibilityTest.arrizo8HintMatchesTheObservedCheryIdentity` 已断言 Generic 保留 `arrizo8ConnectWindowHint`。`family` 和 `linkGeneration` 仅由 `applyPreset` 未覆写该字段的代码支持，未发现直接断言。`policyDiagnosticsDoNotContainRawDeviceIdentity` 只验证不写身份原文。 | 修复建议单独让标签反映“已应用策略”，否则日志可能把已关闭规则显示为命中，阻碍现场因果判断；过度清理也会丢失原始能力事实。回滚保持当前 `rules` 作为画像标签并明确区分决策结果；保留上述三个非策略画像字段作为诊断事实，其中 `arrizo8ConnectWindowHint` 已有测试，`family`/`linkGeneration` 缺直接测试。 |
-| C3G-A31 | `ReceiverCompatibility.Policy.offerMainBufferedAudio` → `AirPlayClient.runSetup`; G0 候选（未实现能力） | 所有自动接收端默认在会话 SETUP 提议 type-103 mainBuffered；本端只实现 UDP type 100/101。只有手动奔驰覆盖为 false。发生在初始 AirPlay SETUP 能力集合。 | HyperCar 同车机成功日志 `mainBuffered_proposed=false` 是现有静态/第三方证据；当前无跨接收端 mcarplay 收发 type-103 的实作或成功回归。#164 §6 是撤回默认提议的规划背景。 | 建议单行为评估从通用 SETUP 移除未实现的 type-103 提议，并做接收端能力交集、音频负例和已知接收端回归；不能假设每个接收端都忽略未实现声明。若音频回归变差，可恢复提议位。 |
+| C3G-A31 | `ReceiverCompatibility.Policy.offerMainBufferedAudio` → `AirPlayClient.runSetup`; G0（已实施：发送端实现门控） | `Policy.offerMainBufferedAudio` 仍表达接收端策略意图；`runSetup` 以 `intent && SENDER_IMPLEMENTS_BUFFERED_AUDIO` 决定初始 SETUP 能力集。本端只有 UDP type 100/102 实时音频，实现事实为 `false`，因此所有身份（含自动与手动预设）都不提议 type-103；手动奔驰的意图仍为 `false`。语音/提示音与视频能力集不变。 | HyperCar 同车机成功日志 `mainBuffered_proposed=false`；mcarplay 无 type-103 发送端实作或成功回归。#164 §6 是能力声明与实现对齐的规划背景。L1/L2 由 `MainBufferedAudioOfferTest` 与 `MainBufferedAudioCapabilityReplayTest` 覆盖。 | 已从通用 SETUP 撤回未实现提议，并对未知身份、CHERY/VW/WinPlay/MIB3 和手动奔驰做了门控矩阵；自动策略的意图为 `true` 正是被能力门控压制的负例。type 100/102、仅视频与动态补启保持独立。L3 音频对照通过前不宣称设备通过。回滚/实验：仅当真正实现 type-103 后将 `SENDER_IMPLEMENTS_BUFFERED_AUDIO` 置为 `true`；策略层撤回可独立保留。 |
 | C3G-A32 | `ReceiverCompatibility.Policy.offerHevc` → `AirPlayClient.runSetup`; G0 候选（未实现能力） | 默认对所有自动身份提议 HEVC；本端视频编码固定 H.264；SAIC 490.0 自动规则及手动奔驰预设才撤回 HEVC。发生在初始 AirPlay SETUP。 | 现有 SAIC 透传白屏证据与转码报告见 A20；奔驰第三方成功轮的 H.264/HEVC 组合证据在 issue #62 记录，不能等同 mcarplay 端可输出 HEVC。 | 应与 A31 分开提交与回滚，避免将两个能力提议视作同一根因。建议核对 H.264-only 的实际实现后跨身份删除未实现提议；风险是接收端误选 HEVC 解码器。回滚是恢复 HEVC 提议位。 |
 
 ### 手动车型预设：逐字段记账（56 条）
@@ -329,7 +329,7 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 | C3G-M48 | MERCEDES_MB_E `preferVehicleResolution=true`; G1 | 手动奔驰被守卫放行后显式开合法 displays[0] 几何协商；自动策略本来已 true。 | `mercedesMbEPresetTogglesVehicleResolutionAndTunnelMfi`、`ReceiverCompatibilityTest.vehicleResolutionIsAutomaticForEveryReceiverExceptTheGenericPreset`。 | 常规 AUTO 下不产生额外作用。回滚为自动值；不得解读为奔驰实车验证。 |
 | C3G-M49 | MERCEDES_MB_E `pinnedMfiChallengeLength=32`; G3 实验 | 手动奔驰允许时蓝牙/隧道都固定挑战 32B，不读写可学习长度。 | `mercedesMbEPresetTogglesVehicleResolutionAndTunnelMfi`、pinned memory tests；#62 两轮 test.4 是组合变更且无画面，不能单独证明该长度有效。 | 与 CHERY 32B 即使值相同，芯片/凭据路径不等于同根因。回滚 null 以恢复测量。 |
 | C3G-M50 | MERCEDES_MB_E `absoluteSessionUri`; 待确认/G3 实验 | 会话级 SETUP/屏幕/RECORD/TEARDOWN 使用同一个绝对 URI；只在奔驰预设覆盖。 | `ScreenStreamLifecycleTest.mercedesMbEPresetUsesOneAbsoluteSessionUriForSessionScopedRequests`；HyperCar 对照记录绝对 URI，mcarplay 未证实其必要性。 | 已知其他老固件相对 URI敏感；风险为该实验影响接收端会话路由。回滚相对 URI。 |
-| C3G-M51 | MERCEDES_MB_E `offerMainBufferedAudio=false`; G0 候选能力撤回 | SETUP 不提议 type-103，不能发端点之外的该音频流。 | MBE preset test、HyperCar static logs；A31。 | 独立评估，回滚 true。 |
+| C3G-M51 | MERCEDES_MB_E `offerMainBufferedAudio=false`; G0 能力撤回意图 | SETUP 不提议 type-103。A31 的发送端门控已对所有身份撤回实际提议；该手动字段保留为“即使将来实现也先不提议”的策略意图。 | MBE preset test、HyperCar static logs；A31；`MainBufferedAudioOfferTest`。 | 独立保留可避免将来实现 type-103 后把奔驰重新带回未验证组合；回滚 `true` 只恢复意图，发送端能力为 `false` 时线上仍不提议。 |
 | C3G-M52 | MERCEDES_MB_E `offerHevc=false`; G0 候选能力撤回 | SETUP 不提议 HEVC，发送能力与固定 H.264 对齐。 | MBE preset test、#62 HyperCar H.264/HEVC 对照；A32。 | 独立评估，回滚 true。 |
 | C3G-M53 | MERCEDES_MB_E `repeatScreenModesDeclaration=true`; G3 实验 | 在屏幕 SETUP 前额外声明一次 modes；仅已放行的手动预设。 | HyperCar 0.1.0.588 时序记录；mcarplay 与该实验组合未证明因果。 | 需把第二次声明单独做协议回放/实车 A/B；回滚 false。 |
 | C3G-M54 | MERCEDES_MB_E `skipScreenHidArming=true`; G3 实验 | 屏幕 SETUP 前不发 hidSetInputMode，仍允许之后 hidSendReport。 | HyperCar 对照有触摸回传；本机没有奔驰修复后的 HID 实车验收。 | 不把第三方实现视作所有奔驰固件行为；回滚 false。 |
@@ -507,3 +507,32 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 - 只有 JVM 证据，没有实车验收。L3 仍需：开关打开的 debug 构建在两台同型号同固件接收端上交替重连并各自取回结论；固件升级后旧结论失效；TTL 与手动重置；匿名接收端不写盘；蓝牙与隧道结论隔离；断链预算不会导致永久重试或错误拒绝。
 - `AirPlayClient` 现在用 `CompatibilityMemory.tunnelMfiExperiment(context)` 一次判定同时锁定开关与持久化 Context：关闭时 `mfiContext` 传 `null`，旧隧道 `MfiLengthMemory` 路径保持历史进程内语义；打开时才允许跨进程持久化。`sessionCancelled = { sessionStopping }` 区分宿主停止与普通链路失败。`compat_memory_tunnel_mfi` 在下次构造链路时被读取；L3 可通过调试构建的共享偏好注入开启（与 C2-2 相同），默认保持 `false`。
 - 回滚：把 `compat_memory_tunnel_mfi` 写回 `false`（或清掉运行时开关），下一次构造隧道链路即回到原 `MfiLengthMemory` 进程内读取；新 `compatibility_memory_v1` 数据可用 `resetAll` 清除，旧 `mfi_length_memory` 未改动。
+
+## 2026-12-13：C3-4A 按发送端实现门控 mainBuffered 音频提议（#217）
+
+### 分类与历史检查
+
+- 分类：**G0（公共实现缺陷：声明未实现能力）**。门控依据发送端实现事实，而不是接收端品牌、型号或固件；未知身份、其他品牌和已登记画像使用同一规则。
+- 已查关联历史：#164 §6（能力声明与实现对齐）、#190 目标架构、#213/PR #271（策略边界冻结）、#215/PR #272（稳定实例记忆）、C3G-A31/A32/M51、`docs/CARPLAY-REVIEW-2026-11-01.md` 的能力声明审计、`CARWITH-ENTRY-FINDINGS.md` 的 MB_E-P HyperCar 轮（`mainBuffered_proposed=false`）、`SessionSetupBodyTest`、`AudioChannelStarterSourceContractTest` 与既有 AAC/PCM 协商用例。未发现“必须按接收端身份撤回”的既有修复；相同症状（接收端等不到缓冲音频）的根因在发送端缺实现，因此不新增身份例外。
+- 与 A32/HEVC 分开：HEVC 由视频编码器实现决定；本切片不修改视频、编码器、握手、keepalive 或媒体时序，只撤回音频能力提议。
+
+### 基准与实际范围
+
+- 实际实施基线：`dev @ 19306681`。前置 C3-2 #213 / PR #271 合入 `450613f2`，W4-A3 #215 / PR #272 合入 `19306681`，均已核对为祖先；任务拆分登记的 `f956ee6` 只用于拆分，不是本轮起点。
+- 生产改动：`compat/ReceiverCompatibility.kt` 增加发送端实现事实 `SENDER_IMPLEMENTS_BUFFERED_AUDIO=false`，并澄清 `offerMainBufferedAudio` 只是接收端策略意图；`airplay/AirPlayClient.kt` 的 `runSetup` 以 `intent && implementation` 决定初始 SETUP 能力集，日志同时打印策略意图、发送端实现与最终结果，避免只读决策追踪时把意图误当成线上提议。`buildSessionSetupBody` 保持可独立构造能力集，供测试、诊断与实现 type-103 后的回滚实验使用。
+- 策略矩阵保持原值：未知/其他品牌/已登记画像的 `offerMainBufferedAudio` 仍为 `true`，手动奔驰仍为 `false`；改动只发生在线上提议。可观察行为变化 1 项：初始 SETUP 的 `features` 不再包含 `mainBuffered`。
+
+### 追踪与回放矩阵
+
+- `offerMainBufferedAudio` 只被 `AirPlayClient.runSetup` 消费。type 100（MainAudio/PCM）与 type 102（MainHighAudio/AAC-LC）候选仍由 `audioCandidates` 从 `/info audioFormats` 生成；`AudioChannelStarter` 的连接、动态补启、claim 归还重试和音乐/导航音频桥均不读取该字段。
+- 三类音频能力样本分别验证：有可用 media PCM/AAC → type 100/102；`audioFormats` 缺席 → 协议基线 type 100；显式空清单 → 仅视频（用户兜底开关仍可动态补启 type 100）。
+- L1/L2 覆盖：
+  - `MainBufferedAudioOfferTest`：门控矩阵（未知、CHERY、VW、WinPlay、MIB3、手动奔驰；自动策略意图为 `true` 但实际提议被压制）、SETUP 能力集保留其它项、type 100/102 候选、空清单仅视频、缺席基线。
+  - `MainBufferedAudioCapabilityReplayTest`：真实 RTSP 报文断言初始 SETUP 无 `mainBuffered` 且其余能力保留；能力样本分别建立 type 100（并实际收到 RTP）/基线/仅视频；显式空清单后动态补启仍回到 type 100；线上不出现 type-103 流 SETUP。
+- 既有回归：`SessionSetupBodyTest` 继续覆盖报文构造器的独立撤回/恢复；`AudioChannelStarterSourceContractTest` 固定候选与动态补启接线；`VehiclePresetTest`、`CompatibilityResolver*` 继续断言策略矩阵与冻结快照未变。
+
+### 验证与边界
+
+- 门禁：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`。standard 单测 3101 个、remote 过滤单测 115 个，均 0 失败 / 0 跳过；Spotless、lint、standard debug APK 构建通过。
+- 只有 JVM/L1/L2 证据；**L3 待做**：在当前已验证接收端上对照有/无 `mainBuffered` 提议的带音频冷启动、音乐与导航提示、仅视频和动态补启，并记录同一候选的协议顺序与音画结果。L3 通过前不宣称任何车型音频通过，也不把本门控写成设备验证结论。
+- 回滚/实验：`SENDER_IMPLEMENTS_BUFFERED_AUDIO` 是唯一实际提议门控，改为 `true` 即恢复旧的“按策略提议”行为（仅应在真正实现 type-103 的构建中使用）；策略层的手动奔驰撤回独立保留。撤回本切片不影响其它音频兼容规则。
