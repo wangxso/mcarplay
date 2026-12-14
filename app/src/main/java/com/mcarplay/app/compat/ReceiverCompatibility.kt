@@ -9,7 +9,75 @@ import java.security.MessageDigest
 
 /** 协议事实 → 可解释策略。接收端例外只在这里登记；本轮状态通过参数传入，不跨会话缓存。 */
 object ReceiverCompatibility {
+    /**
+     * 本端 AirPlay 音频发送端实际实现的能力：只有 UDP 实时音频
+     * （type 100 MainAudio / 102 MainHighAudio），没有 type 103 `mainBuffered` 缓冲音频发送器。
+     *
+     * 会话 SETUP 的能力声明必须与发送端实现一致：接收端按「车机能力 ∩ 提议」启用通道，
+     * 提议一个本端永远发不出数据的流会让它等一条不存在的通路。只有真正实现并完成 L3
+     * 音频对照后才可改为 `true`；`AirPlayClient` 用它门控 [Policy.offerMainBufferedAudio]
+     * 的实际提议，避免策略层与发送端实现两处声明漂移。
+     */
+    internal const val SENDER_IMPLEMENTS_BUFFERED_AUDIO = false
+
     enum class Family { GENERIC, WINPLAY, DIPLAY, CLASSIC_MIB3, CARLETTER }
+
+    /** 本端视频输出编码。SETUP 只能提议本端真正能发出的格式。 */
+    enum class VideoCodec { H264, HEVC }
+
+    /**
+     * 本端实际实现的视频发送路径。三条路径的最终码流格式都由编码器固定，不能按接收端能力临时更换：
+     * CarWith 源是 H.264，透传保持 H.264；Surface 硬编码和手机端转码也都只创建 AVC 编码器。
+     */
+    enum class LocalVideoSendPath(
+        val outputCodec: VideoCodec,
+    ) {
+        /** CarWith H.264 原样透传（`VideoSender` 外部源路径）。 */
+        CARWITH_H264_PASSTHROUGH(VideoCodec.H264),
+
+        /** 本机 MediaCodec AVC 硬编码（`VideoSender` Surface 输入路径）。 */
+        HARDWARE_AVC_ENCODE(VideoCodec.H264),
+
+        /** 手机端解码 CarWith H.264 → GL 缩放 → AVC 重编码（`CarWithTranscoder`）。 */
+        SOFTWARE_AVC_TRANSCODE(VideoCodec.H264),
+    }
+
+    /**
+     * 本端真实发送能力（架构优先级最高的“本端能力与安全约束”）。
+     *
+     * 当前所有路径只输出 AVC/H.264；HEVC 既没有解码也没有编码实现。因此接收端即使声明 HEVC
+     * 解码能力，本端也不能把它写进 SETUP `features`——否则只按能力交集选择解码器的接收端会等
+     * 一条永远不会来的 HEVC 流。等真正实现并验证 HEVC 输出后，才允许把 [VideoCodec.HEVC] 加入
+     * [sendableCodecs]；在此之前该约束不受接收端规则、手动预设或兼容记忆影响。
+     *
+     * TODO(#216-followup)：新增 HEVC 发送路径时，必须同时把提议前的接收端声明接入
+     * [resolve] 的 `receiverDeclaresHevc`。只翻转本端能力仍会因声明未知而保守返回 false。
+     */
+    object LocalVideoCapability {
+        val sendablePaths: Set<LocalVideoSendPath> = LocalVideoSendPath.entries.toSet()
+
+        /** 本端所有发送路径实际能产出的编码格式。 */
+        val sendableCodecs: Set<VideoCodec> = sendablePaths.map { it.outputCodec }.toSet()
+
+        val supportsHevc: Boolean get() = VideoCodec.HEVC in sendableCodecs
+
+        /** 线级最终门控：即使策略字段被误置为 true，能力未实现时也不能写入 SETUP。 */
+        fun canOfferHevc(
+            requested: Boolean,
+            codecs: Set<VideoCodec> = sendableCodecs,
+        ): Boolean = requested && VideoCodec.HEVC in codecs
+
+        /**
+         * 提议 HEVC 的必要条件是“接收端声明 ∩ 本端可发送”。
+         *
+         * `receiverDeclaresHevc = null` 表示本轮未取得可靠的接收端视频能力声明；能力未知按交集
+         * 保守处理，不猜测支持。当前本端能力已先一步否决，因此该参数不会改变默认提议结果。
+         */
+        fun offerHevc(
+            receiverDeclaresHevc: Boolean?,
+            codecs: Set<VideoCodec> = sendableCodecs,
+        ): Boolean = VideoCodec.HEVC in codecs && receiverDeclaresHevc == true
+    }
 
     enum class PairingMode { ADVERTISED_PLAIN, PAIR_AND_ENCRYPT, PROBE }
 
@@ -102,6 +170,15 @@ object ReceiverCompatibility {
          */
         val usePanelVideoGeometry: Boolean = false,
         /**
+         * 实验开关（默认关，C4-3）：同一份流 generation 的生效显示几何同时驱动屏幕协商与 HID 逆映射。
+         *
+         * 打开时仅在 `/info displays[0]` 给出可用几何、且 `displayPanels` 没有同 UUID 视频表面冲突时生效；
+         * 生效几何会替换 [Policy] 消费方使用的显示尺寸，触控也按同一快照（显示 → 有效视区 → 旋转 → CarWith
+         * 源画布）逆映射。无有效元数据或关闭开关时两侧都走现行几何。回滚必须同时恢复画面和触控，
+         * 因此它们是同一个开关，而不是两个独立设置。手动「通用」预设强制关闭。
+         */
+        val useStreamGeometry: Boolean = false,
+        /**
          * 出画协商策略：声明 `DISABLE_RESOLUTION_OPTION=1` 时，CarWith 的 `0x18007` 宽高按车机
          * `/info displays[0]` 几何生效，而不是被映射回 CarWith 自己的分辨率档位。
          *
@@ -123,18 +200,22 @@ object ReceiverCompatibility {
          */
         val absoluteSessionUri: Boolean = false,
         /**
-         * 会话 SETUP 是否提议 `mainBuffered`（AirPlay type 103 缓冲音频）。
+         * 会话 SETUP 是否**希望**提议 `mainBuffered`（AirPlay type 103 缓冲音频）。
          *
-         * 本端只实现 type 100/101 的 UDP 音频；提议未实现的能力会让接收端启用后
-         * 等不到对应通道。HyperCar 0.1.0.588 在同车机成功轮明确记录
-         * `mainBuffered_proposed=false`，其 SETUP 报文也比 mcarplay 少这一项。
-         * 仅手动 `MERCEDES_MB_E` 关闭，其它接收端保持原能力集。
+         * 这只是接收端策略意图；实际 SETUP 能力集还要经发送端实现能力门控
+         * （[SENDER_IMPLEMENTS_BUFFERED_AUDIO]）。本端只有 type 100/102 的 UDP 实时音频，
+         * 因此当前不会实际提议 type 103，设为 `true` 也不会在初始 SETUP 声明该通道。
+         * HyperCar 0.1.0.588 在同车机成功轮也明确记录 `mainBuffered_proposed=false`。
+         * 手动 `MERCEDES_MB_E` 继续表达“即使将来实现也先不提议”；其它接收端保留原策略值，
+         * 由发送端能力统一门控，避免把一条本端永远发不出数据的通道声明出去。
          */
         val offerMainBufferedAudio: Boolean = true,
         /**
-         * 会话 SETUP 是否提议 `hevc`。本端视频编码器固定输出 H.264，默认必须关闭；
-         * 只有实际实现并验证 HEVC 输出后才能显式打开。按 iPhone 能力清单提议未实现的
-         * HEVC，会让只按能力集选解码器的接收端等待一条永远不会来的 HEVC 流。
+         * 会话 SETUP 是否提议 `hevc`。
+         *
+         * 该字段由 [LocalVideoCapability] 在 [resolve] 末尾统一收敛，表示“接收端声明 ∩ 本端可发送”：
+         * 本端视频发送路径固定输出 H.264，因此默认（也是当前唯一可能的）结果是 false，手动预设
+         * 也不能覆盖本端硬约束。只有实际实现并验证 HEVC 输出后才可能为 true。
          */
         val offerHevc: Boolean = false,
         /**
@@ -232,6 +313,15 @@ object ReceiverCompatibility {
         preset: VehiclePreset = VehiclePresetRuntime.current,
         cheryDisableBluetooth: Boolean = CompatibilityPrefs.cheryDisableBluetoothRuntime,
         transcodeOnGeometryMismatch: Boolean = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+        /**
+         * 本轮接收端是否声明 HEVC 解码能力；null = 未声明/未知，按交集保守处理。
+         *
+         * 当前调用方没有可靠的提议前声明来源：现有实车记录里 `/info` 的 `hevcInfo` 只在 SETUP 已提议
+         * HEVC 后出现，不能反过来作为提议前的输入，因此保持 null。本端能力尚未实现 HEVC，两种取值
+         * 都不会改变默认提议；接入新证据后也必须先通过 [LocalVideoCapability] 的能力交集。
+         */
+        receiverDeclaresHevc: Boolean? = null,
+        streamGeometryExperiment: Boolean = CompatibilityPrefs.streamGeometryExperimentRuntime,
     ): Policy {
         val policy =
             applyPreset(
@@ -241,6 +331,7 @@ object ReceiverCompatibility {
                     receiverInstance,
                     cheryDisableBluetooth,
                     transcodeOnGeometryMismatch,
+                    streamGeometryExperiment,
                 ),
                 preset,
                 signals,
@@ -251,6 +342,9 @@ object ReceiverCompatibility {
         val standaloneMfi = !unifiedMfi && features and AirPlayFeatures.MFI_SAP != 0L
         return policy.copy(
             authSetupBeforeSession = !unifiedMfi && (standaloneMfi || policy.iphoneAuthSequence),
+            // 本端硬约束（优先级高于接收端规则、手动预设与兼容记忆）：视频发送路径只有 AVC/H.264。
+            // applyPreset 里的既有 false 赋值保留为各预设的显式回滚位，但最终真值由本端能力收敛。
+            offerHevc = LocalVideoCapability.offerHevc(receiverDeclaresHevc),
             rules = if (standaloneMfi) policy.rules + "protocol.mfi-sap-auth-setup" else policy.rules,
         )
     }
@@ -368,7 +462,9 @@ object ReceiverCompatibility {
                     preferLegacyMfi20First = false,
                     reconnectOnStreamingInvite = false,
                     usePanelVideoGeometry = false,
+                    useStreamGeometry = false,
                     preferVehicleResolution = false,
+                    // 显式回滚位；resolve() 末尾由本端发送能力统一收敛（C3-4V）。
                     offerHevc = false,
                     repeatScreenModesDeclaration = false,
                     skipScreenHidArming = false,
@@ -387,6 +483,7 @@ object ReceiverCompatibility {
                         policy.rules.filterNot {
                             it == "behavior.explicit-start-screen-claim" ||
                                 it == "compat.transcode-on-geometry-mismatch" ||
+                                it == "compat.stream-geometry" ||
                                 it == "saic.roewe.490.0.transcode-from-start" ||
                                 it == "saic.roewe.490.0.no-screen-rebuild" ||
                                 it.startsWith("carletter.")
@@ -460,6 +557,7 @@ object ReceiverCompatibility {
                         pinnedMfiChallengeLength = 32,
                         absoluteSessionUri = true,
                         offerMainBufferedAudio = false,
+                        // 保留手动预设的显式回滚位；HEVC 撤回已由 A32 的本端硬约束统一覆盖。
                         offerHevc = false,
                         repeatScreenModesDeclaration = true,
                         skipScreenHidArming = true,
@@ -576,6 +674,7 @@ object ReceiverCompatibility {
         receiverInstance: String?,
         cheryDisableBluetooth: Boolean,
         transcodeOnGeometryMismatch: Boolean = false,
+        streamGeometryExperiment: Boolean = false,
     ): Policy {
         val profile = ReceiverProfile.classify(signals)
         val generation = ReceiverProfile.linkGenerationOf(signals)
@@ -661,6 +760,7 @@ object ReceiverCompatibility {
                 if (bmwMgu44) add("bmw.mgu-44.claim-screen-when-video-ready")
                 if (bmwMgu44) add("bmw.mgu-44.reuse-wifi-configuration")
                 if (transcodeOnGeometryMismatch) add("compat.transcode-on-geometry-mismatch")
+                if (streamGeometryExperiment) add("compat.stream-geometry")
             }
         return Policy(
             family = family,
@@ -691,6 +791,7 @@ object ReceiverCompatibility {
             autoRequestCarplayUi = bicvGseEv3,
             transcodeFromStart = roewe490,
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
+            useStreamGeometry = streamGeometryExperiment,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
             transcodeOnAspectMismatch = !winPlay && !diPlay,
             rebuildScreenOnResourceReturn = false,
@@ -744,7 +845,8 @@ object ReceiverCompatibility {
     fun describe(policy: Policy): String =
         "COMPAT: family=${policy.family} pairing=${policy.pairingMode} bluetooth=${policy.bluetoothRole} " +
             "link=${policy.linkGeneration} btRetireRetry=${policy.allowBluetoothRetireRetry} " +
-            "vehicleResolution=${policy.preferVehicleResolution} rules=${policy.rules.joinToString(",") }"
+            "vehicleResolution=${policy.preferVehicleResolution} streamGeometry=${policy.useStreamGeometry} " +
+            "rules=${policy.rules.joinToString(",") }"
 
     private fun memoryKey(
         signals: ReceiverProfile.Signals,
