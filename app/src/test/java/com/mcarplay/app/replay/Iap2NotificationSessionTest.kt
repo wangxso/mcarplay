@@ -44,36 +44,41 @@ class Iap2NotificationSessionTest {
         }
     }
 
+    /**
+     * issue #281：纯旧协议 shape 不得在 `0x5702` 之前抢发 `0x4E0E`。参考实现的顺序是
+     * `0x5702 → 0x5703 → 0x4300 → 0x4E0E`；末尾这条仍按发后不管发送，对端不 ACK
+     * 也不会触发重传或拆链。
+     */
     @Test
-    fun missingLegacyCredentialsRecoverLostIdentifierBeforeTheExistingWifiRetry() {
-        withRound(legacyConfig().copy(dropFirstTransportIdentifier = true)) { peer, _ ->
+    fun legacyWifiExchangeSendsTransportIdentifierAfterAvailability() {
+        withRound(legacyStopAndWait(sendStartSession4301 = false)) { peer, _ ->
             val messages = peer.wireMessages()
             val otherGreetings = listOf(0x4E0A, 0x4E09, 0x4E0B, 0x4E0C)
-            val request = listOf(0x4E0E, 0x5702)
             assertEquals(
-                listOf(0xAA05, 0x4E0D) + otherGreetings + request + otherGreetings + request + listOf(0x5703, 0x4300),
+                listOf(0xAA05, 0x4E0D) + otherGreetings + listOf(0x5702, 0x5703, 0x4300, 0x4E0E),
                 messages.dropWhile { it.id != 0xAA05 }.map { it.id },
             )
-            val update = messages.single { it.id == 0x4E0D }
-            assertEquals("0005000001", update.frame.body.toHexString())
-            val identifiers = messages.filter { it.id == 0x4E0E }
-            val wifiRequests = messages.filter { it.id == 0x5702 }
-            for ((identifier, request) in identifiers.zip(wifiRequests)) {
-                assertEquals(IDENTIFIER_BODY, identifier.frame.body.toHexString())
-                // The link's 500 ms grace separates each pair on the wire. Allow for reader/pacer scheduling.
-                assertTrue("Unacked identifier and Wi-Fi request shared a burst", request.timeMs - identifier.timeMs >= 350)
-            }
-            assertEquals("Only the recovery copy reached the accessory", 1, peer.transportIdentifierCount)
+            assertEquals("整轮只发一次 0x4E0E", 1, messages.count { it.id == 0x4E0E })
+            assertEquals(
+                IDENTIFIER_BODY,
+                messages
+                    .single { it.id == 0x4E0E }
+                    .frame.body
+                    .toHexString(),
+            )
+            assertEquals(1, peer.transportIdentifierCount)
         }
     }
 
+    /** 0x4E0E 不回 ACK 时不得重复发送（发后不管语义，见 [Iap2SenderSession.sendFireAndForget]）。 */
     @Test
-    fun missingAckAloneDoesNotRepeatAnEarlyIdentifier() {
-        withRound(legacyConfig()) { peer, _ ->
+    fun missingAckForHandoffIdentifierDoesNotRepeatIt() {
+        withRound(legacyStopAndWait(sendStartSession4301 = true)) { peer, _ ->
             assertEquals(
-                listOf(0x4E0E, 0x5702, 0x5703, 0x4300),
-                peer.wireMessages().dropWhile { it.id != 0x4E0E }.map { it.id },
+                listOf(0x5702, 0x5703, 0x4300, 0x4301, 0x4E0E),
+                peer.wireMessages().dropWhile { it.id != 0x5702 }.map { it.id },
             )
+            assertEquals("整轮只发一次 0x4E0E", 1, peer.wireMessages().count { it.id == 0x4E0E })
         }
     }
 
@@ -115,15 +120,56 @@ class Iap2NotificationSessionTest {
         }
     }
 
-    private fun legacyConfig(): VirtualIap2Receiver.Config {
+    /**
+     * issue #281 的确切故障 shape：清单声明收 `0x5702`/`0x4E0E`、发 `0x5703`，但本轮始终
+     * 不回 `0x5703`。旧实现在 `0x5702` 之前抢发 `0x4E0E`；修复后第一条 Wi-Fi 消息必须是
+     * `0x5702`，且 `0x4E0E` 只在最后一次 `0x5702`（及 `0x4300`）之后出现一次。
+     *
+     * 用已知热点让会话越过“无凭据”分支，从而在超时后仍能观察到末尾的 `0x4E0E`。
+     */
+    @Test
+    fun issue281ShapeWithout5703NeverSendsIdentifierBeforeWifiRequest() {
+        val config =
+            VirtualIap2Receiver.Config(
+                sendIds = intArrayOf(0xEA02, 0xAA06, 0x5000, 0x5002, 0x5003, 0x5700, 0x5703),
+                receiveIds = intArrayOf(0x4E09, 0x4E0A, 0x4E0B, 0x4E0C, 0x4E0D, 0x4E0E, 0x5001, 0x5701, 0x5702),
+                answerWifi5702 = false,
+                sendStartSession4301 = false,
+            )
+        VirtualIap2Receiver(config).use { peer ->
+            Iap2LinkChannel(peer.stream, name = "notification-issue281", role = Iap2LinkChannel.Role.RESPONDER).use { channel ->
+                val session =
+                    Iap2SenderSession(
+                        channel,
+                        log = {},
+                        bluetoothMac = "02:11:22:33:44:55",
+                        knownCarSsid = { config.wifiSsid },
+                    )
+                peer.startHandshake()
+                val endpoint = session.run(timeoutMillis = 4_000)
+                assertEquals(WifiCredentialSource.KNOWN_SSID, endpoint.wifiCredentialSource)
+
+                val ids = peer.wireMessages().map { it.id }
+                val firstWifi = ids.indexOf(0x5702)
+                assertTrue("必须发出 0x5702", firstWifi >= 0)
+                assertTrue("0x5702 之前不得出现 0x4E0E", ids.take(firstWifi).none { it == 0x4E0E })
+                assertEquals("整轮只发一次 0x4E0E", 1, ids.count { it == 0x4E0E })
+                assertTrue(
+                    "0x4E0E 必须在最后一次 0x5702 之后",
+                    ids.lastIndexOf(0x4E0E) > ids.lastIndexOf(0x5702),
+                )
+            }
+        }
+    }
+
+    private fun legacyStopAndWait(sendStartSession4301: Boolean): VirtualIap2Receiver.Config {
         val config = VirtualIap2Receiver.Config()
         return config.copy(
             syncPayload = config.syncPayload.copy(maxOutgoing = 1, maxLength = 1024, maxRetransmissions = 0),
-            sendIds = intArrayOf(0x5703),
+            sendIds = if (sendStartSession4301) intArrayOf(0x5703, 0x4301) else intArrayOf(0x5703),
             receiveIds = intArrayOf(0x5702, 0x4E0E),
             ackMode = VirtualIap2Receiver.AckMode.SKIP_4E0E,
-            wifiRequiresTransportIdentifier = true,
-            sendStartSession4301 = false,
+            sendStartSession4301 = sendStartSession4301,
         )
     }
 

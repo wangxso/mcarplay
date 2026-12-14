@@ -44,8 +44,15 @@ class Iap2SynTruthTableReplayTest {
             sessions = sessions,
         )
 
+    /**
+     * 链路层停等槽位原语：发后不管帧可临时占用停等槽，让后继可靠帧等到 ACK 或
+     * 500ms 宽限再发；占用者不重传、到期不杀链。
+     *
+     * 注：iAP2 会话层已按 issue #281 回退「0x5702 之前抢发 0x4E0E」的时序，这里
+     * 只锁定链路层原语，不再代表会话行为。
+     */
     @Test
-    fun b06StopAndWaitWithEarly4e0eHolds5702UntilAckOr500msGrace() {
+    fun stopAndWaitHoldSlotReleasesQueuedControlAfterAckOr500msGrace() {
         val replay = BidirectionalIap2Replay(Iap2LinkEngine())
         val b06Sync = syncPayload(maxOutgoing = 1, maxLength = 1024, maxRetransmissions = 4)
         replay.startBluetoothResponder()

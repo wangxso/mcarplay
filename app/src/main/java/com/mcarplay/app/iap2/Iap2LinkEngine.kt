@@ -411,6 +411,7 @@ class Iap2LinkEngine(
      * （0x4E0E 传输标识）。[holdStopAndWaitSlot]=true 是例外：停等链路上仍保留
      * 一个不重传的未确认槽，避免它和下一条可靠帧合并成同一个 RFCOMM burst；
      * 超时后释放该槽，但**不会因它未被 ACK 杀掉链路**。
+     * 会话层已按 issue #281 回退提前 0x4E0E；该原语保留给回放/后续实验。
      * [onSent] 只在首次输出时记录序号，重传沿用原序号。
      */
     fun sendControl(

@@ -613,8 +613,8 @@ class Iap2LinkEngineTest {
     }
 
     /**
-     * 停等链路的 0x4E0E 顺序屏障：legacy-only 提前路径保留一个不重传的 ACK 槽。
-     * 若 500ms 宽限内 ACK 到达，0x5702 由该 ACK 放行且不合并 burst；0x4E0E 不重传。
+     * 停等链路的发后不管占槽原语：一个不重传的 ACK 槽可把后继可靠帧挡到 ACK 或
+     * 500ms 宽限之后。当前生产会话已不再抢发 0x4E0E（issue #281），这里只锁定链路原语。
      */
     @Test
     fun stopAndWaitSlotHoldsFireAndForgetUntilAckThenReleasesWithoutRetransmit() {
