@@ -102,6 +102,15 @@ object ReceiverCompatibility {
          */
         val usePanelVideoGeometry: Boolean = false,
         /**
+         * 实验开关（默认关，C4-3）：同一份流 generation 的生效显示几何同时驱动屏幕协商与 HID 逆映射。
+         *
+         * 打开时仅在 `/info displays[0]` 给出可用几何、且 `displayPanels` 没有同 UUID 视频表面冲突时生效；
+         * 生效几何会替换 [Policy] 消费方使用的显示尺寸，触控也按同一快照（显示 → 有效视区 → 旋转 → CarWith
+         * 源画布）逆映射。无有效元数据或关闭开关时两侧都走现行几何。回滚必须同时恢复画面和触控，
+         * 因此它们是同一个开关，而不是两个独立设置。手动「通用」预设强制关闭。
+         */
+        val useStreamGeometry: Boolean = false,
+        /**
          * 出画协商策略：声明 `DISABLE_RESOLUTION_OPTION=1` 时，CarWith 的 `0x18007` 宽高按车机
          * `/info displays[0]` 几何生效，而不是被映射回 CarWith 自己的分辨率档位。
          *
@@ -232,6 +241,7 @@ object ReceiverCompatibility {
         preset: VehiclePreset = VehiclePresetRuntime.current,
         cheryDisableBluetooth: Boolean = CompatibilityPrefs.cheryDisableBluetoothRuntime,
         transcodeOnGeometryMismatch: Boolean = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+        streamGeometryExperiment: Boolean = CompatibilityPrefs.streamGeometryExperimentRuntime,
     ): Policy {
         val policy =
             applyPreset(
@@ -241,6 +251,7 @@ object ReceiverCompatibility {
                     receiverInstance,
                     cheryDisableBluetooth,
                     transcodeOnGeometryMismatch,
+                    streamGeometryExperiment,
                 ),
                 preset,
                 signals,
@@ -368,6 +379,7 @@ object ReceiverCompatibility {
                     preferLegacyMfi20First = false,
                     reconnectOnStreamingInvite = false,
                     usePanelVideoGeometry = false,
+                    useStreamGeometry = false,
                     preferVehicleResolution = false,
                     offerHevc = false,
                     repeatScreenModesDeclaration = false,
@@ -387,6 +399,7 @@ object ReceiverCompatibility {
                         policy.rules.filterNot {
                             it == "behavior.explicit-start-screen-claim" ||
                                 it == "compat.transcode-on-geometry-mismatch" ||
+                                it == "compat.stream-geometry" ||
                                 it == "saic.roewe.490.0.transcode-from-start" ||
                                 it == "saic.roewe.490.0.no-screen-rebuild" ||
                                 it.startsWith("carletter.")
@@ -576,6 +589,7 @@ object ReceiverCompatibility {
         receiverInstance: String?,
         cheryDisableBluetooth: Boolean,
         transcodeOnGeometryMismatch: Boolean = false,
+        streamGeometryExperiment: Boolean = false,
     ): Policy {
         val profile = ReceiverProfile.classify(signals)
         val generation = ReceiverProfile.linkGenerationOf(signals)
@@ -661,6 +675,7 @@ object ReceiverCompatibility {
                 if (bmwMgu44) add("bmw.mgu-44.claim-screen-when-video-ready")
                 if (bmwMgu44) add("bmw.mgu-44.reuse-wifi-configuration")
                 if (transcodeOnGeometryMismatch) add("compat.transcode-on-geometry-mismatch")
+                if (streamGeometryExperiment) add("compat.stream-geometry")
             }
         return Policy(
             family = family,
@@ -691,6 +706,7 @@ object ReceiverCompatibility {
             autoRequestCarplayUi = bicvGseEv3,
             transcodeFromStart = roewe490,
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
+            useStreamGeometry = streamGeometryExperiment,
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
             transcodeOnAspectMismatch = !winPlay && !diPlay,
             rebuildScreenOnResourceReturn = false,
@@ -744,7 +760,8 @@ object ReceiverCompatibility {
     fun describe(policy: Policy): String =
         "COMPAT: family=${policy.family} pairing=${policy.pairingMode} bluetooth=${policy.bluetoothRole} " +
             "link=${policy.linkGeneration} btRetireRetry=${policy.allowBluetoothRetireRetry} " +
-            "vehicleResolution=${policy.preferVehicleResolution} rules=${policy.rules.joinToString(",") }"
+            "vehicleResolution=${policy.preferVehicleResolution} streamGeometry=${policy.useStreamGeometry} " +
+            "rules=${policy.rules.joinToString(",") }"
 
     private fun memoryKey(
         signals: ReceiverProfile.Signals,
