@@ -83,6 +83,8 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 ## 实施记录（倒序）
 
+- **12 月 14 日 C3/C4 架构列车与 Wi-Fi 回归修复合入（test.4）：** W4-A2 #213（协议边界冻结 `ResolvedPolicy`）、W4-A3 #215（稳定实例兼容记忆，`compat_memory_tunnel_mfi` 默认关闭）、W4-A4 #216（HEVC 提议按本端 H.264 能力收敛）、W4-A5 #217（mainBuffered 发送端实现门控）、W4-B1 #211（默认关闭的流几何/HID 实验）以及 Wi-Fi #273（Android 13+ 权限模型、无精确位置时 specifier 回退、suggestion 超时转手动）已合入 dev。A2 行为中性；A3/B1 默认关闭；A4/A5 的线上提议与既有默认一致。验证：standard 3,137、过滤 remote 115、Python 124；各切片的 L3 仍未做。
+
 - **12 月 13 日 Wi-Fi 入网修复（#265/#266）：** 手机流量优先且已连其他 validated Wi-Fi 时，系统不会采纳 untrusted 的持久 MAC 建议，入网 3×12s 超时。新增 Shizuku 读取当前 SSID、用户确认后 `cmd wifi connect-network` 强制切到车机热点并绑定，会话末清理自建网络；无 Shizuku 时弹出专门提示，引导到 WLAN 设置手动断开/加入。持久 MAC 建议与 `WifiNetworkSpecifier` 均按隐藏 SSID 提交。真车验证：Chery 车机在确认后成功切网；无 Shizuku 路径为 UI 引导，待更多设备验证。验证：standard JVM 3,052、过滤 remote 115、Python 123。
 - **12 月 13 日 Gitee 发布迁移到 Gitee Go（#264）：** GitHub 签名工作流只发布 GitHub；`.workflow/release-pipeline.yml` 在 Gitee Go 下载签名资产、校验 SHA-256、从 CHANGELOG 生成说明并用 `release@gitee` 创建/更新 Gitee Release。GitHub runner 到 Gitee 上传 17.6MB APK 超过 30 分钟任务上限，故不再由 GitHub Actions 发布 Gitee。
 

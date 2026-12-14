@@ -3,6 +3,31 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.9-test.4] - 2026-12-14
+
+> Test prerelease for the C3/C4 architecture train and the Android 13+ Wi-Fi regression fix. Most policy changes are
+> behavior-neutral or default-off; real-vehicle L3 validation is still pending.
+
+### English
+- **Wi-Fi regression fix (Android 13+):** `NEARBY_WIFI_DEVICES` remains the essential connection permission. Precise location is now optional and only enables persistent-MAC `WifiNetworkSuggestion`; without it the app skips suggestion mode and uses the `WifiNetworkSpecifier` path that worked in v0.1.9-test.1. An accepted-but-timed-out suggestion now falls through to the manual/specifier flow instead of a bare 12-second failure, and the no-Shizuku manual switch works in both internet modes.
+- **Frozen compatibility policy (C3-2):** resolves and freezes an immutable `ResolvedPolicy` at iAP2 identification, verified endpoint update and AirPlay `/info`; consumers read the snapshot, while the legacy entry remains for rollback. Observable behavior is unchanged.
+- **Instance-scoped compatibility memory (C3-3, default off):** explicit namespace for strong receiver identity + firmware + channel + policy item, 30-day TTL, schema/firmware invalidation, probe budget, manual reset and Bluetooth/tunnel isolation. The first slice is tunnel MFi behind `compat_memory_tunnel_mfi` (default off).
+- **HEVC offer constrained to local capability (C3-4V):** all local video paths emit H.264 only, so the SETUP `features` no longer offers `hevc` regardless of receiver declaration or preset; H.264 negotiation, geometry and touch are unchanged.
+- **No unimplemented mainBuffered offer (C3-4A):** the app has no type-103 sender, so the initial SETUP no longer advertises `mainBuffered`; type 100/102 audio, video-only, dynamic audio enable, music and navigation prompts remain.
+- **Stream geometry + HID experiment (C4-3, default off):** one effective `DisplayGeometry` snapshot can drive both screen negotiation and HID inverse mapping, switched as a pair; default off, and missing/ambiguous metadata stays on the baseline. Dashboard DPI and projection resolution are unchanged.
+- **Validation:** standard JVM 3,137/3,137, filtered remote 115/115 and Python tools 124/124; `spotlessCheck`, debug/release lint and assemble passed. L3 is still pending for the Wi-Fi fix, HEVC/mainBuffered wire changes, instance memory and the geometry/HID experiment.
+
+### 简体中文
+- **Android 13+ Wi-Fi 回归修复：** `NEARBY_WIFI_DEVICES` 仍是连接必需权限；精确位置改为可选增强，只用于持久 MAC 的 `WifiNetworkSuggestion`。没有精确位置时应用跳过 suggestion，回退到 v0.1.9-test.1 可用的 `WifiNetworkSpecifier` 路径。suggestion 被接受但 12 秒未关联时转入 specifier/手动流程，不再直接失败；无 Shizuku 的手动切换在两种上网模式下都可用。
+- **冻结兼容策略（C3-2）：** 在 iAP2 识别、已核验端点更新和 AirPlay `/info` 边界解析并冻结不可变 `ResolvedPolicy`；消费者读取快照，旧入口保留用于回滚。可观察行为不变。
+- **稳定实例级兼容记忆（C3-3，默认关闭）：** 显式命名空间 = 强身份 + 固件 + 通道 + 策略项；30 天 TTL、schema/固件失效、探测预算、手动重置、蓝牙/隧道隔离。首个切片为隧道 MFi，开关 `compat_memory_tunnel_mfi` 默认关闭。
+- **HEVC 提议按本端能力收敛（C3-4V）：** 本端所有视频路径只输出 H.264，因此 SETUP `features` 不再提议 `hevc`，不受接收端声明或预设影响；H.264 协商、几何和触控不变。
+- **不再提议未实现的 mainBuffered（C3-4A）：** 本端没有 type-103 发送端，初始 SETUP 不再声明 `mainBuffered`；type 100/102 音频、仅视频、动态补启、音乐和导航提示保持不变。
+- **流几何 + HID 实验（C4-3，默认关闭）：** 同一份生效 `DisplayGeometry` 快照可同时驱动屏幕协商与 HID 逆映射，并按一对切换；默认关闭，缺失/歧义元数据保持基线。仪表盘 DPI 与投影分辨率不变。
+- **验证：** standard JVM 3,137/3,137，过滤后的 remote 115/115，Python 工具 124/124；`spotlessCheck`、debug/release lint 与 assemble 均通过。Wi-Fi 修复、HEVC/mainBuffered 线上提议、实例记忆和几何/HID 实验的 L3 仍未做。
+
+完整变更： [v0.1.9-test.3...v0.1.9-test.4](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.3...v0.1.9-test.4)
+
 ## [v0.1.9-test.3] - 2026-12-13
 
 > Test prerelease for the Wi-Fi join fixes and the Gitee Go publishing move. It adds a confirmed switch to the car hotspot when another Wi-Fi is connected, hidden-SSID suggestions, and manual guidance for users without Shizuku.
