@@ -23,6 +23,7 @@ object CompatibilityPrefs {
     private const val KEY_ENDPOINT_CANDIDATE_RACE = "compat_endpoint_candidate_race"
     private const val KEY_CREDENTIAL_IDENTITY = "compat_credential_identity"
     private const val KEY_STREAM_GEOMETRY_EXPERIMENT = "compat_stream_geometry_experiment"
+    private const val KEY_SOCKET_LEASE = "compat_socket_lease"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
     const val ENDPOINT_CANDIDATE_RACE_DEFAULT = false
@@ -32,6 +33,7 @@ object CompatibilityPrefs {
     const val TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT = false
     const val CREDENTIAL_IDENTITY_DEFAULT = false
     const val STREAM_GEOMETRY_EXPERIMENT_DEFAULT = false
+    const val SOCKET_LEASE_DEFAULT = false
 
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 在无 Context 调用处读取；启动与设置变更时同步。 */
     @Volatile
@@ -128,6 +130,28 @@ object CompatibilityPrefs {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENDPOINT_CANDIDATE_RACE, enabled)
+            .apply()
+    }
+
+    /**
+     * 实验（默认关）：主会话的车机 Socket 使用本轮已核验 `Network` 的显式租约，
+     * 并在绑定失败时记录 VPN/EPERM 诊断。关闭时保持进程级 `bindProcessToNetwork` 路径。
+     *
+     * 阶段 A 只提供开关与租约接口，尚未接线；回滚方式是保持或写回本开关为 `false`。
+     */
+    fun socketLeaseExperiment(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SOCKET_LEASE, SOCKET_LEASE_DEFAULT)
+
+    fun setSocketLeaseExperiment(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SOCKET_LEASE, enabled)
             .apply()
     }
 
