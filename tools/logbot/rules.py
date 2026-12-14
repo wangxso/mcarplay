@@ -156,6 +156,17 @@ LOG_PATTERNS = [
         "在系统 WLAN 检查该热点，可手动忘记后重试，或改用「优先使用车机网络」再连接。",
     ),
     LogPattern(
+        "wifi_local_only_failure",
+        "warn",
+        re.compile(
+            r"WiFi: 应用专属网络失败阶段=(association|authentication|ip_provisioning|not_found|no_response|unknown)"
+        ),
+        "应用专属网络（WifiNetworkSpecifier）在关联、鉴权或地址分配阶段失败。",
+        "看「失败阶段=」：not_found=热点不在范围或 SSID/信道不匹配；authentication=密码或安全类型不符；"
+        "association=接入被拒；ip_provisioning=DHCP/地址分配失败；no_response=AP 无响应；unknown=系统未给出原因。"
+        "先核对系统 WLAN 与接收端热点，再重试。",
+    ),
+    LogPattern(
         "video_eof",
         "warn",
         re.compile(r"VIDEO: 车机关闭了屏幕数据口"),

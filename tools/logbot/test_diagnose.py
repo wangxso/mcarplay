@@ -80,6 +80,12 @@ class DiagnoseTest(unittest.TestCase):
         self.assertIn("持久 MAC", advice)
         self.assertIn("精确位置", advice)
 
+    def test_local_only_failure_stage_is_explained(self):
+        log = "[10:00:00.000] WiFi: 应用专属网络失败阶段=authentication"
+        d = diagnose(report(log=log))
+        finding = next(f for f in d.findings if "应用专属网络" in f.title)
+        self.assertIn("authentication", finding.advice)
+
     def test_carlife_loopback_refusal_is_not_a_receiver_refusal(self):
         log = "[10:00:00.000] CARLIFE: 连接尝试 1 未完成：failed to connect (port 7240): ECONNREFUSED (Connection refused)"
         found = titles(diagnose(report(log=log)))

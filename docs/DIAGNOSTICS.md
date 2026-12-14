@@ -494,6 +494,10 @@ means the private join failed while another system Wi-Fi network was present who
 SSID could not be confirmed (for example without location permission); neither
 establishes that the system connection caused the failure. The application
 does not forget saved Wi-Fi or adopt that system connection from this failure prompt.
+On Android 14+, a failed local-only `WifiNetworkSpecifier` request also logs
+`WiFi: 应用专属网络失败阶段=<association|authentication|ip_provisioning|not_found|no_response|unknown>`.
+The value records the platform's failure stage for diagnostics only; retry, fallback
+and prompt behavior are unchanged.
 While mcarplay is outside `onStart`..`onStop`, the visible-dialog sink is unregistered
 so background automatic reconnects cannot leave a prompt waiting indefinitely; an
 interactive prompt in that state is treated as cancelled. Foregrounding during a

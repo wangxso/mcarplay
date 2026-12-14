@@ -15,12 +15,14 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.net.wifi.WifiNetworkSuggestion
 import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import androidx.annotation.WorkerThread
 import com.mcarplay.app.net.CarWifiLink.JoinResult
 import com.mcarplay.app.net.CarWifiLink.SystemWifiState
 import com.mcarplay.app.util.Bg
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -36,6 +38,18 @@ internal data class LiveWifiIdentity(
 internal interface CarWifiLiveIdentityProbe {
     fun currentWifiLinkIdentity(): LiveWifiIdentity?
 }
+
+/** Android 14+ 应用专属网络失败阶段；未知或新增原因不猜，统一返回 unknown。 */
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+internal fun localOnlyFailureStage(reason: Int): String =
+    when (reason) {
+        WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_ASSOCIATION -> "association"
+        WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_AUTHENTICATION -> "authentication"
+        WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_IP_PROVISIONING -> "ip_provisioning"
+        WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_NOT_FOUND -> "not_found"
+        WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_NO_RESPONSE -> "no_response"
+        else -> "unknown"
+    }
 
 /**
  * 用车机热点承载 CarPlay 流量。
@@ -77,6 +91,9 @@ internal class WifiCarPlayConnector(
         )
 
     override val currentNetwork: Network? get() = binding.current()
+
+    private val localOnlyFailureExecutor = Executor { command -> command.run() }
+    private val localOnlyFailureRegistrationFailureLogged = AtomicBoolean(false)
 
     private fun isWifiNetwork(network: Network): Boolean =
         runCatching {
@@ -704,6 +721,46 @@ internal class WifiCarPlayConnector(
         )
     }
 
+    /**
+     * Android 14+ 的应用专属网络失败监听只用于诊断：把笼统的 `onUnavailable` 细分为
+     * 关联/鉴权/地址分配等阶段。注册失败每进程只记一次，不改变入网决策或重试窗口。
+     */
+    private fun observeLocalOnlyFailures(target: WifiNetworkSpecifier?): AutoCloseable? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+        return observeLocalOnlyFailuresApi34(target)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun observeLocalOnlyFailuresApi34(target: WifiNetworkSpecifier?): AutoCloseable? {
+        val manager = wifiManager ?: return null
+        val loggedReasons = ConcurrentHashMap.newKeySet<Int>()
+        val listener =
+            object : WifiManager.LocalOnlyConnectionFailureListener {
+                override fun onConnectionFailed(
+                    specifier: WifiNetworkSpecifier,
+                    reason: Int,
+                ) {
+                    if (target != null && specifier != target) return
+                    if (loggedReasons.add(reason)) {
+                        log("WiFi: 应用专属网络失败阶段=${localOnlyFailureStage(reason)}")
+                    }
+                }
+            }
+        return try {
+            manager.addLocalOnlyConnectionFailureListener(localOnlyFailureExecutor, listener)
+            object : AutoCloseable {
+                override fun close() {
+                    runCatching { manager.removeLocalOnlyConnectionFailureListener(listener) }
+                }
+            }
+        } catch (error: Exception) {
+            if (localOnlyFailureRegistrationFailureLogged.compareAndSet(false, true)) {
+                log("WiFi: 无法注册应用专属网络失败监听（${error.javaClass.simpleName}）")
+            }
+            null
+        }
+    }
+
     /** 发起一次 requestNetwork 并等待到窗口结束/成功/取消；调用方负责 release。 */
     private fun requestAndAwait(
         ssid: String,
@@ -758,39 +815,45 @@ internal class WifiCarPlayConnector(
         }
         val requestedAt = SystemClock.uptimeMillis()
         requestedAtMs.set(requestedAt)
-        val accepted =
-            try {
-                connectivityManager.requestNetwork(request, newCallback)
-                if (!binding.isCurrent(newCallback)) {
-                    runCatching { connectivityManager.unregisterNetworkCallback(newCallback) }
+        val targetSpecifier = request.networkSpecifier as? WifiNetworkSpecifier
+        val failureObservation = observeLocalOnlyFailures(targetSpecifier)
+        try {
+            val accepted =
+                try {
+                    connectivityManager.requestNetwork(request, newCallback)
+                    if (!binding.isCurrent(newCallback)) {
+                        runCatching { connectivityManager.unregisterNetworkCallback(newCallback) }
+                        return null
+                    }
+                    true
+                } catch (error: Exception) {
+                    log("WiFi: 发起应用专属网络请求失败（${error.message}）——可能需要位置权限或系统不支持")
+                    false
+                }
+            if (!accepted) return null
+            val deadline = requestedAt + timeoutMillis
+            val holdDeadline = requestedAt + maxOf(timeoutMillis, holdLimitMillis)
+            var holdLogged = false
+            while (true) {
+                val now = SystemClock.uptimeMillis()
+                val holding = userChoicePending?.invoke(requestedAt) == true
+                if (!shouldKeepWaiting(now, deadline, holdDeadline, holding)) break
+                if (holding && now >= deadline && !holdLogged) {
+                    holdLogged = true
+                    log("WiFi: Activity 生命周期提示系统选择框可能正在等待用户——继续等待，不撤回重发（未确认弹窗实际可见）")
+                }
+                if (isCancelled()) return null
+                try {
+                    if (awaitLatch(latch, 200L)) break
+                } catch (_: InterruptedException) {
                     return null
                 }
-                true
-            } catch (error: Exception) {
-                log("WiFi: 发起应用专属网络请求失败（${error.message}）——可能需要位置权限或系统不支持")
-                false
+                if (isCancelled()) return null
             }
-        if (!accepted) return null
-        val deadline = requestedAt + timeoutMillis
-        val holdDeadline = requestedAt + maxOf(timeoutMillis, holdLimitMillis)
-        var holdLogged = false
-        while (true) {
-            val now = SystemClock.uptimeMillis()
-            val holding = userChoicePending?.invoke(requestedAt) == true
-            if (!shouldKeepWaiting(now, deadline, holdDeadline, holding)) break
-            if (holding && now >= deadline && !holdLogged) {
-                holdLogged = true
-                log("WiFi: Activity 生命周期提示系统选择框可能正在等待用户——继续等待，不撤回重发（未确认弹窗实际可见）")
-            }
-            if (isCancelled()) return null
-            try {
-                if (awaitLatch(latch, 200L)) break
-            } catch (_: InterruptedException) {
-                return null
-            }
-            if (isCancelled()) return null
+            return result.get()?.takeIf { it == currentNetwork }
+        } finally {
+            failureObservation?.close()
         }
-        return result.get()?.takeIf { it == currentNetwork }
     }
 
     /** specifier 与其选点方式；[bandApplied] 为 true 时请求可能因设备不支持 band 被拒。 */
