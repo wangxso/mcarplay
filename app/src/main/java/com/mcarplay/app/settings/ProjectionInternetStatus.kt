@@ -19,12 +19,32 @@ internal data class ProjectionInternetStatus(
     enum class Transport { NONE, CELLULAR, WIFI, ETHERNET, VPN, OTHER }
 
     val preferenceMatches: Boolean?
-        get() = carIsDefault?.let { it == (preference == InternetNetwork.CAR) }
+        get() =
+            when (preference) {
+                InternetNetwork.AUTO ->
+                    when {
+                        validated -> true
+                        carIsDefault == true -> false
+                        else -> null
+                    }
+
+                InternetNetwork.PHONE,
+                InternetNetwork.CAR,
+                -> carIsDefault?.let { it == (preference == InternetNetwork.CAR) }
+            }
 
     @get:StringRes
     val hint: Int?
         get() =
             when (preference) {
+                InternetNetwork.AUTO ->
+                    when {
+                        carIsDefault == true && !validated -> R.string.main_internet_auto_car_default_offline
+                        validated -> null
+                        transport == Transport.CELLULAR -> R.string.main_internet_cellular_offline
+                        else -> R.string.main_internet_default_offline
+                    }
+
                 InternetNetwork.PHONE ->
                     when {
                         carIsDefault == true && !validated -> R.string.main_internet_car_default_offline
@@ -33,6 +53,7 @@ internal data class ProjectionInternetStatus(
                         transport == Transport.CELLULAR -> R.string.main_internet_cellular_offline
                         else -> R.string.main_internet_default_offline
                     }
+
                 InternetNetwork.CAR ->
                     when {
                         carIsDefault == true && validated -> null

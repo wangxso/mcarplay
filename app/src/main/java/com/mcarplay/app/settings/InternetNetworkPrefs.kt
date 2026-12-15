@@ -6,6 +6,8 @@ import android.content.Context
 enum class InternetNetwork(
     val storageValue: String,
 ) {
+    /** Resolve from Shizuku readiness: phone-priority when ready, Android default WLAN rules otherwise. */
+    AUTO("auto"),
     PHONE("phone"),
     CAR("car"),
 }
@@ -13,13 +15,14 @@ enum class InternetNetwork(
 /**
  * Internet routing preference for the next connection.
  *
- * `PHONE` (default) requests app-private Wi-Fi. Android independently chooses
- * the default Internet network for other apps. `CAR` keeps the system-level Wi-Fi join, so Android may use the car
- * hotspot as its default network. It cannot change routing of an
- * already-established session, hence "next connection".
+ * `AUTO` (default) resolves at connection time: with Shizuku ready it prefers phone
+ * cellular data (app-private/local-only join), and without Shizuku it follows Android's
+ * default WLAN rules so an existing validated Wi-Fi or trusted suggestion can be reused.
+ * `PHONE` and `CAR` are explicit user choices and stay locked even if Shizuku stops.
+ * Existing persisted `"phone"` / `"car"` values keep their exact meaning.
  */
 object InternetNetworkPrefs {
-    val DEFAULT = InternetNetwork.PHONE
+    val DEFAULT = InternetNetwork.AUTO
 
     private const val PREFS_NAME = "settings"
     private const val KEY_NETWORK = "internet_network"
@@ -47,26 +50,43 @@ object InternetNetworkPrefs {
 
 /** Pure join-path policy, kept separate from Android APIs so it is unit-testable. */
 object InternetNetworkPolicy {
-    /** The silent system-level join is available only in car mode with Shizuku. */
+    /** Resolve AUTO against the current Shizuku readiness; explicit choices never flip. */
+    fun effective(
+        network: InternetNetwork,
+        shizukuReady: Boolean,
+    ): InternetNetwork =
+        when (network) {
+            InternetNetwork.AUTO -> if (shizukuReady) InternetNetwork.PHONE else InternetNetwork.CAR
+            InternetNetwork.PHONE -> InternetNetwork.PHONE
+            InternetNetwork.CAR -> InternetNetwork.CAR
+        }
+
+    /** The silent system-level join is available only in resolved car mode with Shizuku. */
     fun useSystemWifi(
         network: InternetNetwork,
         shizukuReady: Boolean,
-    ): Boolean = network == InternetNetwork.CAR && shizukuReady
+    ): Boolean = effective(network, shizukuReady) == InternetNetwork.CAR && shizukuReady
 
-    /** Phone mode must not bind or adopt an existing system Wi-Fi network. */
-    fun allowExistingSystemWifi(network: InternetNetwork): Boolean = network == InternetNetwork.CAR
+    /** Resolved car mode (including AUTO without Shizuku) may adopt an existing system Wi-Fi. */
+    fun allowExistingSystemWifi(
+        network: InternetNetwork,
+        shizukuReady: Boolean,
+    ): Boolean = effective(network, shizukuReady) == InternetNetwork.CAR
 
-    /** Phone mode must not use connect-network fallbacks that save the hotspot system-wide. */
-    fun allowSystemFallback(network: InternetNetwork): Boolean = network == InternetNetwork.CAR
+    /** Only resolved car mode with Shizuku may use connect-network fallbacks that save the hotspot. */
+    fun allowSystemFallback(
+        network: InternetNetwork,
+        shizukuReady: Boolean,
+    ): Boolean = effective(network, shizukuReady) == InternetNetwork.CAR && shizukuReady
 
     /**
-     * Experimental Shizuku temporary join (default off): only phone-cellular-priority mode
+     * Experimental Shizuku temporary join (default off): resolved phone-priority mode
      * with Shizuku ready may create and bind an owned `allowAutojoin=false` configuration.
-     * Car mode never uses this path and remains unchanged.
+     * This applies to both AUTO (with Shizuku) and explicit PHONE; car mode never uses it.
      */
     fun useTemporarySilentWifi(
         network: InternetNetwork,
         shizukuReady: Boolean,
         experimentEnabled: Boolean,
-    ): Boolean = network == InternetNetwork.PHONE && shizukuReady && experimentEnabled
+    ): Boolean = effective(network, shizukuReady) == InternetNetwork.PHONE && shizukuReady && experimentEnabled
 }

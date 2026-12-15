@@ -120,6 +120,11 @@ class DashboardCenterWidgetsTest {
         assertEquals("phone_vpn", pickWeatherNetwork(InternetNetwork.PHONE, listOf(carOnlineWifi, phoneVpnDefault)))
         assertEquals("car_wifi", pickWeatherNetwork(InternetNetwork.PHONE, listOf(carOnlineWifi)))
         assertNull(pickWeatherNetwork(InternetNetwork.PHONE, listOf(carOfflineWifi.copy(hasInternet = false))))
+
+        // AUTO 兜底选择也优先可用外网的非绑定网络，离线车机热点不会被选中。
+        assertEquals(phoneCell.token, pickWeatherNetwork(InternetNetwork.AUTO, listOf(carOfflineWifi, phoneCell)))
+        assertEquals(phoneCell.token, pickWeatherNetwork(InternetNetwork.AUTO, listOf(carOnlineWifi, phoneCell)))
+        assertNull(pickWeatherNetwork(InternetNetwork.AUTO, listOf(carOfflineWifi.copy(hasInternet = false))))
     }
 
     @Test

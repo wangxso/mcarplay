@@ -527,7 +527,9 @@ class CarWifiJoinerTest {
                     recordBind(ssid, verifiedNetwork, isCancelled, requiredCurrent, keepAlive = false)
                 },
                 useTemporarySilentWifi = { preference, shizukuReady ->
-                    temporaryExperimentEnabled && preference == CarWifiInternetPreference.PHONE && shizukuReady
+                    temporaryExperimentEnabled &&
+                        defaultEffectivePreference(preference, shizukuReady) == CarWifiInternetPreference.PHONE &&
+                        shizukuReady
                 },
                 temporaryWifiJoin = { ssid, passphrase, securityType, channel ->
                     val call = Trace.TemporaryJoin(ssid, securityType, channel)
@@ -1837,6 +1839,14 @@ class CarWifiJoinerTest {
     @Test
     fun p3_productionAdapterWiringIsPinnedToInternetNetworkPolicy() {
         val bodies = carWifiJoinerAdapterBodies()
+        val effective = bodies.getValue("effectivePreference")
+        assertEquals(
+            "AUTO 解析必须精确映射到 InternetNetworkPolicy.effective",
+            1,
+            Regex("""InternetNetworkPolicy\.effective\(preference\.toInternetNetwork\(\), shizukuReady\)""")
+                .findAll(effective)
+                .count(),
+        )
         val useSystem = bodies.getValue("useSystemWifi")
         assertEquals(
             "系统 Wi-Fi 首选项必须透传原名 Shizuku 就绪判定",
@@ -1846,8 +1856,10 @@ class CarWifiJoinerTest {
                 .count(),
         )
         listOf(
-            "allowExistingSystemWifi" to "InternetNetworkPolicy.allowExistingSystemWifi(preference.toInternetNetwork())",
-            "allowSystemFallback" to "InternetNetworkPolicy.allowSystemFallback(preference.toInternetNetwork())",
+            "allowExistingSystemWifi" to
+                "InternetNetworkPolicy.allowExistingSystemWifi(preference.toInternetNetwork(), shizukuReady)",
+            "allowSystemFallback" to
+                "InternetNetworkPolicy.allowSystemFallback(preference.toInternetNetwork(), shizukuReady)",
         ).forEach { (adapter, expected) ->
             assertEquals(
                 "$adapter 必须精确映射到 InternetNetworkPolicy",
@@ -1888,6 +1900,7 @@ class CarWifiJoinerTest {
         val wiring = code.substring(property, end)
         val adapters =
             listOf(
+                "effectivePreference",
                 "useSystemWifi",
                 "allowExistingSystemWifi",
                 "allowSystemFallback",
@@ -4689,5 +4702,105 @@ class CarWifiJoinerTest {
                 .keepAlive,
         )
         assertEquals(net, h.link.currentNetwork)
+    }
+
+    @Test
+    fun autoWithoutShizukuUsesTrustedSuggestionAndAllowsExistingSystemWifi() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-auto")
+
+        // AUTO + 无 Shizuku：解析为系统默认规则，提交 trusted（localOnly=false）建议。
+        val suggested = Harness()
+        suggested.preference = CarWifiInternetPreference.AUTO
+        suggested.shellReady = false
+        suggested.link.suggestResult = true
+        suggested.verifiedNetworkBySsid[wifi.ssid] = net
+        suggested.link.verifiedBySsid[wifi.ssid] = net
+        var joinedSuggestion = false
+        suggested.joiner.autoJoinCarWifi(wifi) { joinedSuggestion = it }
+        assertTrue(joinedSuggestion)
+        assertEquals(listOf(false), suggested.link.suggestedLocalOnly)
+        assertTrue(suggested.logs.contains("NETWORK: 互联网优先=自动（无 Shizuku→系统默认规则）"))
+        assertTrue(suggested.temporaryJoinCalls.isEmpty())
+
+        // AUTO + 无 Shizuku：允许直接复用系统已经连接的同一局域网 Wi-Fi。
+        val existing = Harness()
+        existing.preference = CarWifiInternetPreference.AUTO
+        existing.shellReady = false
+        existing.link.apiSsid = wifi.ssid
+        existing.link.suggestResult = false
+        existing.link.verifiedBySsid[wifi.ssid] = net
+        existing.verifiedNetworkBySsid[wifi.ssid] = net
+        val joinedExisting = existing.joiner.joinCarWifi(wifi, shellReady = false)
+        assertEquals(CarWifiLink.JoinResult.Joined(net), joinedExisting)
+        assertTrue(existing.logs.any { it.contains("系统已连接同一局域网") })
+        assertTrue(existing.logs.contains("NETWORK: 互联网优先=自动（无 Shizuku→系统默认规则）"))
+        assertTrue(existing.temporaryJoinCalls.isEmpty())
+    }
+
+    @Test
+    fun autoWithShizukuAndExperimentOnUsesTemporarySilentWifiJoin() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-auto-temp")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.AUTO
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(91)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertTrue(joined)
+        assertEquals(1, h.temporaryJoinCalls.size)
+        assertTrue(
+            h.trace
+                .filterIsInstance<Trace.BindVerifiedAndRegister>()
+                .single()
+                .keepAlive,
+        )
+        assertTrue(h.logs.contains("NETWORK: 互联网优先=自动（Shizuku 就绪→手机流量优先）"))
+        assertTrue(h.logs.any { it.contains("[临时静默] 已创建临时 Wi-Fi 配置（netId=91") })
+        assertTrue(h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().isEmpty())
+    }
+
+    @Test
+    fun explicitPhoneWithoutShizukuStillEnforcesPhoneOnlyPolicy() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-phone-only")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        h.link.suggestResult = true
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        h.link.verifiedBySsid[wifi.ssid] = net
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertTrue(joined)
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(h.logs.contains("NETWORK: 互联网优先=手机流量（车机热点仅绑定本进程）"))
+        assertTrue(h.temporaryJoinCalls.isEmpty())
+
+        // 明确 PHONE 且无 Shizuku 时不得启用 allowExistingSystemWifi 捷径。
+        val noAdopt = Harness()
+        noAdopt.preference = CarWifiInternetPreference.PHONE
+        noAdopt.shellReady = false
+        noAdopt.link.apiSsid = wifi.ssid
+        noAdopt.link.suggestResult = false
+        noAdopt.link.nextJoinResult = CarWifiLink.JoinResult.Unavailable
+        noAdopt.link.verifiedBySsid[wifi.ssid] = net
+        noAdopt.verifiedNetworkBySsid[wifi.ssid] = net
+        assertEquals(
+            CarWifiLink.JoinResult.Unavailable,
+            noAdopt.joiner.joinCarWifi(wifi, shellReady = false),
+        )
+        assertTrue(noAdopt.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
     }
 }

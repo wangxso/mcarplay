@@ -1,0 +1,63 @@
+package com.mcarplay.app.architecture
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class InternetNetworkUiContractTest {
+    private val repo = SourceTree.repoRoot
+    private val activity by lazy { SourceTree.mainKotlinFiles.getValue("MainActivity.kt").readText() }
+    private val layout by lazy { File(repo, "app/src/main/res/layout/activity_main.xml").readText() }
+    private val zh by lazy { File(repo, "app/src/main/res/values/strings_main.xml").readText() }
+    private val en by lazy { File(repo, "app/src/main/res/values-en/strings_main.xml").readText() }
+
+    @Test
+    fun internetNetworkUsesThreeStatePickerInsteadOfTwoStateSwitch() {
+        assertTrue(layout.contains("""android:id="@+id/rowInternetNetwork""""))
+        assertTrue(layout.contains("""android:id="@+id/networkPrefDesc""""))
+        assertFalse("旧 2-state 开关必须移除", layout.contains("switchCarNetwork"))
+        assertFalse(activity.contains("switchCarNetwork"))
+        assertTrue(activity.contains("showInternetNetworkPicker()"))
+        assertTrue(activity.contains("updateInternetNetworkRow()"))
+        assertTrue(activity.contains("InternetNetwork.AUTO -> R.string.main_internet_network_auto"))
+        assertTrue(activity.contains("InternetNetwork.PHONE -> R.string.main_internet_network_phone"))
+        assertTrue(activity.contains("InternetNetwork.CAR -> R.string.main_internet_network_car"))
+    }
+
+    @Test
+    fun threeStateLabelsAndDescriptionsExistInBothLanguages() {
+        val keys =
+            listOf(
+                "main_internet_network_auto",
+                "main_internet_network_auto_desc",
+                "main_internet_network_phone",
+                "main_internet_network_phone_desc",
+                "main_internet_network_car",
+                "main_internet_network_car_desc",
+                "main_internet_network_needs_shizuku",
+            )
+        keys.forEach { key ->
+            assertTrue("中文缺少 $key", string(zh, key).isNotBlank())
+            assertTrue("English missing $key", string(en, key).isNotBlank())
+        }
+        assertTrue(string(zh, "main_internet_network_auto").contains("自动"))
+        assertTrue(string(en, "main_internet_network_auto").contains("Automatic"))
+        assertTrue(string(zh, "main_internet_network_phone").contains("手机流量"))
+        assertTrue(string(en, "main_internet_network_phone").contains("phone data"))
+        assertTrue(string(zh, "main_internet_network_car").contains("车机"))
+        assertTrue(string(en, "main_internet_network_car").contains("car Wi-Fi"))
+        assertTrue(string(zh, "main_internet_network_auto_desc").contains("Shizuku"))
+        assertTrue(string(en, "main_internet_network_auto_desc").contains("Shizuku"))
+    }
+
+    private fun string(
+        xml: String,
+        key: String,
+    ): String =
+        Regex("""<string name="$key">(.*?)</string>""", RegexOption.DOT_MATCHES_ALL)
+            .find(xml)
+            ?.groupValues
+            ?.get(1)
+            ?: error("missing string resource $key")
+}

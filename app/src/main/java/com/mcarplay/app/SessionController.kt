@@ -3262,14 +3262,17 @@ object SessionController {
                     CarWifiShellResult(result.exitCode, result.output)
                 },
             readPreference = { preferredInternetNetwork().toCarWifiPreference() },
+            effectivePreference = { preference, shizukuReady ->
+                InternetNetworkPolicy.effective(preference.toInternetNetwork(), shizukuReady).toCarWifiPreference()
+            },
             useSystemWifi = { preference, shizukuReady ->
                 InternetNetworkPolicy.useSystemWifi(preference.toInternetNetwork(), shizukuReady)
             },
-            allowExistingSystemWifi = { preference ->
-                InternetNetworkPolicy.allowExistingSystemWifi(preference.toInternetNetwork())
+            allowExistingSystemWifi = { preference, shizukuReady ->
+                InternetNetworkPolicy.allowExistingSystemWifi(preference.toInternetNetwork(), shizukuReady)
             },
-            allowSystemFallback = { preference ->
-                InternetNetworkPolicy.allowSystemFallback(preference.toInternetNetwork())
+            allowSystemFallback = { preference, shizukuReady ->
+                InternetNetworkPolicy.allowSystemFallback(preference.toInternetNetwork(), shizukuReady)
             },
             bindVerifiedAndRegister = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
                 bindCarWifiAndRegister(
@@ -3327,12 +3330,14 @@ object SessionController {
 
     private fun InternetNetwork.toCarWifiPreference(): CarWifiInternetPreference =
         when (this) {
+            InternetNetwork.AUTO -> CarWifiInternetPreference.AUTO
             InternetNetwork.PHONE -> CarWifiInternetPreference.PHONE
             InternetNetwork.CAR -> CarWifiInternetPreference.CAR
         }
 
     private fun CarWifiInternetPreference.toInternetNetwork(): InternetNetwork =
         when (this) {
+            CarWifiInternetPreference.AUTO -> InternetNetwork.AUTO
             CarWifiInternetPreference.PHONE -> InternetNetwork.PHONE
             CarWifiInternetPreference.CAR -> InternetNetwork.CAR
         }
@@ -3448,11 +3453,13 @@ object SessionController {
     ): Boolean {
         val keepAliveRequested =
             keepAlive ||
-                (
-                    preferredInternetNetwork() == InternetNetwork.PHONE &&
-                        CompatibilityPrefs.temporaryWifiJoinRuntime &&
-                        shellWifiReady()
-                )
+                if (CompatibilityPrefs.temporaryWifiJoinRuntime) {
+                    val shizukuReady = shellWifiReady()
+                    shizukuReady &&
+                        InternetNetworkPolicy.effective(preferredInternetNetwork(), shizukuReady) == InternetNetwork.PHONE
+                } else {
+                    false
+                }
         val bound =
             wifiHandoffGuard.bind(
                 isCancelled = isCancelled,

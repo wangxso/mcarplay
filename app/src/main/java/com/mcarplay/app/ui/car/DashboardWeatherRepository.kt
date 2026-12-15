@@ -15,7 +15,9 @@ import android.os.CancellationSignal
 import androidx.core.content.ContextCompat
 import com.mcarplay.app.R
 import com.mcarplay.app.settings.InternetNetwork
+import com.mcarplay.app.settings.InternetNetworkPolicy
 import com.mcarplay.app.settings.InternetNetworkPrefs
+import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.util.Bg
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -81,6 +83,14 @@ internal fun <T> pickWeatherNetwork(
     if (internet.isEmpty()) return null
     val picked =
         when (preference) {
+            InternetNetwork.AUTO ->
+                internet.firstOrNull { !it.isBoundProjectionWifi && it.isSystemDefault && it.isValidated }
+                    ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isCellular && it.isValidated }
+                    ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isValidated }
+                    ?: internet.firstOrNull { it.isSystemDefault && it.isValidated }
+                    ?: internet.firstOrNull { it.isValidated }
+                    ?: internet.firstOrNull { !it.isBoundProjectionWifi }
+
             InternetNetwork.PHONE ->
                 internet.firstOrNull { !it.isBoundProjectionWifi && it.isSystemDefault && it.isValidated }
                     ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isCellular && it.isValidated }
@@ -339,7 +349,10 @@ internal class DashboardWeatherRepository(
         }.getOrNull()
 
     private fun selectWeatherNetwork(): Network? {
-        val preference = runCatching { InternetNetworkPrefs.get(appContext) }.getOrDefault(InternetNetworkPrefs.DEFAULT)
+        val stored = runCatching { InternetNetworkPrefs.get(appContext) }.getOrDefault(InternetNetworkPrefs.DEFAULT)
+        val shizukuReady =
+            runCatching { ShizukuGate.state(appContext) == ShizukuGate.State.READY }.getOrDefault(false)
+        val preference = InternetNetworkPolicy.effective(stored, shizukuReady)
         val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
         val active =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
