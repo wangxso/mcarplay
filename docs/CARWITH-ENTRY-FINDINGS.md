@@ -57,6 +57,16 @@
   的新 APK 尚未在设备上安装，因此这里证明根因和手动恢复路径，不把新构建标记为已实机验收。声音与触控未单独
   确认。
 
+## 2026-12-14：C4-3 几何/HID 同源快照实验证据矩阵（#214，仅 L1/L2，未上车）
+
+- **任务与基线：** #214 [C4-4~6] 几何灰度证据与按端回退验收；首个实施基线 `dev @ 7c1b9600`，2026-12-15 rebase 到 `dev @ 3a771853` 后复核源码与开关名未变。前置 C4-3 #211 / PR #275 合入 `97489a84`，TI-8 #206 / PR #220 合入 `472843a3`；任务拆分基线 `f956ee6` 只用于拆分，不是本轮候选。
+- **本轮范围：** 只新增证据/矩阵文档和 `app/src/test/java/com/mcarplay/app/replay/StreamGeometryReleaseRollbackMatrixTest.kt`；`observable_behavior_changes=0`。C4-3 仍默认关闭，未按任何接收端启用，不新增生产代码、默认值或 lint baseline 变更。
+- **C4-3 源码边界：** 关闭时 `streamGeometry=null`，画面与 HID 走既有基线；开启时仅在本轮 `/info displays[0]` 合法、没有同 UUID 的 `displayPanels` 冲突、视区在显示帧内且编码画布在 CarWith 预算内时生成同一快照；缺几何/冲突/超预算时视频和 HID 成对回退。开关在策略冻结/重连时生效，手动“通用”强制关闭。
+- **精确匹配候选（未启用）：** P1 `CHERY / Tiggo / 320.17.7`、`displays[0]=1280×720/243×91mm` → 算法编码 `1922×720`，与真 iPhone 同布局创建的 `1922×720` 虚拟屏及 `_carEndpoint_convertNonSquarePixelRectToSquarePixelRect` 对照；P2 同画像 `1920×720/292×109mm` → `1920×720`。两者都缺同候选 C4-3 L3，且同画像在不同报告出现两种 `displays[0]`，不能按身份合并。P1 的登记布局 `carWithLayout` 仍覆盖快照输入，实际 `0x18007` 当前是 `1920×720`。
+- **不进入候选：** `MB_E-P-4` 的 `displays[0]=1624×1278` 与同 UUID `displayPanels=1728` 冲突，C4-3 返回 `null`，保留手动 MB_E 预设；WinPlay/DiPlay/MacPlay 等软件端显示面可配置或可自缩放，先按 C4-5 条件验证。
+- **证据矩阵：** 逐接收端的 C4-3 关/开出画、比例、关键触点、重连、成对回退均标为未测（`—`）；WinPlay 台架 L2/L3、DiPlay L3 台架、奇瑞艾瑞泽 8 历史 L3/L4 只能作为 C4-3 前证据，不能当成本轮对照。缺测项、候选 SHA、历史证据和 L3 清单见 [RECEIVER-COMPATIBILITY.md](RECEIVER-COMPATIBILITY.md) 的 2026-12-14 节与 [VEHICLE-COVERAGE.md](VEHICLE-COVERAGE.md) 的 `KB-2026-12-14`。
+- **验证：** 仅 L0 证据/矩阵复核与 L1/L2 JVM 测试；没有实车或台架 C4-3 复测。L3 通过前不得启用、不得声明任何车型/品牌支持。回滚是保持/写回 `compat_stream_geometry_experiment=false` 并重启；没有按端启用决定，也没有 C4-3 记忆需要失效。
+
 ## 2026-12-11：W3-A #207 R4b-2 3 场景 L3（77742aa9）
 
 - **候选/构建：** `77742aa9`（dev `4de41315` + R4b-2 权威切换）；standard `com.mcarplay.app` `0.1.9-debug`（versionCode 1090000），APK SHA-256 `78f386c097199be5f11071e8285287100ba8690cf968bde51018066db59ec53b`；Chery Arrizo 8。
