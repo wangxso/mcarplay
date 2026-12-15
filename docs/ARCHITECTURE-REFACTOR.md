@@ -1,6 +1,6 @@
 # 会话编排与通用兼容架构
 
-架构分析基线：`origin/dev` @ `162a06f4`（2026-12-14），应用版本 `v0.1.9`。
+架构分析基线：`origin/dev` @ `cdbbc225`（2026-12-15），应用版本 `v0.1.9`。
 
 状态：**Active**。Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。
 Phase S1（#205）、R4b-1 shadow（#201/#243）与 C2 UDP 2s（#244）已在候选 `0a88efaa` 上完成
@@ -15,6 +15,12 @@ G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPla
 车机热点 + 无 Shizuku 时手动引导），同样不改变 R/C 轨状态机契约。2026-12-14 W4-A2/A3/A4/A5/B1（冻结
 `ResolvedPolicy`、稳定实例记忆、HEVC/mainBuffered 门控、默认关闭的几何/HID 实验）与 Wi-Fi 权限回归 #273
 已合入；A2 行为中性，A3/B1 默认关闭，均不改变 R/C 轨状态机契约。
+2026-12-15：`v0.1.9-test.4` 由 `f347fe21` 发布（含 W4 列车与 #273），并在 WinPlay L2 台架上完成
+离线 8/8、vehicle suite strict 与冷启动 live 媒体链路验证（视频首帧、1,944 帧 0 丢帧、音频、RTSP、
+pair-setup/pair-verify）；随后 #279（更新 HTTP 绕开投屏 Wi-Fi）、#282（Android 14+ local-only Wi-Fi
+诊断）、#283（撤销 0x5702 前抢发的 0x4E0E，G0）与 #285（`SocketLease` Stage A，默认关闭、不接线）
+合入 `dev`。以上均不改变 R/C 轨状态机契约；`SocketLease` 阶段 B–E、C2-2/C2-3 同候选 L3、C4-4~6（#214）
+与 #287（手机流量优先下连续 12s 锁内等待）仍待推进。
 
 长期目标：构建一个面向 Android 的**高兼容、可自适应、可持续演进的通用无线 CarPlay
 发射端**，而不仅仅是 CarWith 转 CarPlay 工具。本文负责 R 轨道的架构契约、C 轨道的目标
@@ -26,10 +32,11 @@ G2-L3：奇瑞艾瑞泽 8 实车 ①/②/③/⑤/⑦ 通过，④/⑥ 由 WinPla
 
 | 项 | 当前值 |
 | --- | --- |
-| R 轨道 | Phase 0–3c、4a-1a、4a-1b、4a-2a/2b 与 R4b-1/2 已合入 `dev`（PR #162 / #167 / #194 / #243 / #249） |
-| Phase 4b/4c | R4b-1 shadow、R4b-2（#207）与 R4c（#209）UI/Remote Bridge `SessionSnapshot` 迁移均已合入 PR #243 / #249 / #253；`SessionStateHolder` 与 `SessionSnapshot` 是当前权威 |
+| R 轨道 | Phase 0–3c、4a-1a/1b/2a/2b、R4b-1/2 与 R4c 已合入 `dev`（PR #162 / #167 / #194 / #243 / #249 / #253）；遗留 `SessionShadow` 双跑代码与公开可变字段收口（R4d）未清理 |
+| Phase 4b/4c | R4b-1 shadow、R4b-2（#207）与 R4c（#209）UI/Remote Bridge `SessionSnapshot` 迁移均已合入 PR #243 / #249 / #253；`SessionStateHolder` 与 `SessionSnapshot` 是当前权威。`currentClient`/`currentSharedSecret`/`currentAudioHost`/`audioPreferCompat`/`connectCancelled` 仍为公开 `var` |
 | 生命周期安全网 | `ActiveSessionMarkerStore`、`DirtySessionRecovery` 与 `GracefulTeardownCoordinator` 已在 PR #256 合入；不读写 `SessionStateHolder` 或改变快照契约 |
-| C 轨道 | C0 zero-retry 审计与 C1-1 SYN 真值表为 P0；C2–C4 待拆 |
+| C 轨道 | C0/C1-1..5、C2-1..3、C3-G/C3-1..4、C4-0..3 已合入（C2-2/C2-3/C3-3/C4-3 实验默认关闭）；待收口：C2-2/C2-3 同候选 L3（#203/#204 仍 OPEN）、C4-4~6 #214（PR #277 冲突）、#208 TI-9、#212 AT-1 |
+| 发布与台架 | `v0.1.9-test.4`（`f347fe21`）完成 WinPlay L2 离线 8/8、vehicle suite strict、test:bench 48 pass/0 fail/3 skipped 与冷启动 live 媒体链路验证；#279/#282/#283/#285 已在 test.4 后合入 `dev`；Gitee Go 自动 tag 流水线 #286/#288/#289 已合入，#287 待修 |
 | 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
 
 ### 0.1 长期目标架构
@@ -1019,6 +1026,11 @@ CarWith：<版本>    小米 CarLife：<版本>
 `AUDIO_PROFILE_PROBE_MS` 20 秒（2026-10-19，拆链发生在起流后 6.5 秒）、`WIFI_BIND_WAIT_S` 15 秒。
 
 ## 修订记录
+
+**2026-12-15 台账对齐（test.4 L2 与后 test.4 加固）**：
+
+- 同步 `origin/dev @ cdbbc225`：补记 test.4 L2 结果（离线 8/8、vehicle suite strict、test:bench 48/0/3、冷启动 live 视频 1,944 帧 0 丢帧与音频/RTSP/配对证据）。
+- 记录 test.4 后合入的 #279、#282、#283、#285 及 Gitee Go 流水线 #286/#288/#289；修正 §0 陈旧的 C 轨道状态行，并标注 R4d 清理项与 #287 未决问题。
 
 **2026-12-12 R4c 基线与有线实验源码边界修订**：
 
