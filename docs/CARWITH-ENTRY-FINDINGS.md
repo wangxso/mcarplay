@@ -1,5 +1,22 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-15：Shizuku 临时静默 Wi-Fi 实验与三态 `AUTO` 互联网偏好 WinPlay 台架证据（仅软件接收端，未实车）
+
+- **环境与构建：** Xiaomi `2509FPN0BC`（Xiaomi 17 Pro Max），Android 17，HyperOS `OS4.0.8.0.XPBCNXM`；接收端为 Windows 台架 `WinPlay 1.3.0` + Windows 移动热点（本地留档于台架证据目录 `REPORT-20261215.md` 与 `REPORT-20261215-offline.md`，原始日志不入库）。两轮测试分别使用 `com.mcarplay.app.rd` `0.1.9-rd-debug`：
+  - 首轮（`b96e03c4`，APK SHA-256 `ec4e40f520b2ffb5595369769788d2b8478171e01c4b09c623845ed5b082ba6d`）：Windows 移动热点带外网，覆盖场景 A/B/C。
+  - 次轮（`a93c6a16`，APK SHA-256 `f96c55849090554ba3cf8bcdc72142f3700474b37e3887f306b8224d86fb7547`）：在手机侧通过可逆 `wlan0 OUTPUT` `iptables` 模拟无外网热点（放行热点子网与组播/广播、拒绝其余出站，DNS 探测确认 `ECONNREFUSED`，蜂窝不受影响），覆盖断外网场景 T1/T2/T3。
+  - **执行前提备注：** 该 HyperOS 4.0 构建上 shell UID 的 Shizuku `UserService` 启动失败，本次台架测试实际运行在 **root UID（`uid=0`）Shizuku** 下。
+- **首轮（有外网热点）结果：**
+  - **场景 A（Shizuku 就绪 + `AUTO` + `compat_temporary_wifi_join=true`）：** `CarInputServiceImpl` 在 Android 17 上经 `WifiManager` `@SystemApi` 反射一次创建临时配置 `netId=46`（0 系统弹窗 `NetworkRequestDialogActivity=0`，无 HyperOS 弹窗）；注册保活请求后稳定浸泡 95.3s / 会话 107s（2,890 帧 `1280×720@30fps`）；会话末通过 Shizuku 精确 `forget(netId=46)`，`cmd wifi list-networks` 无残留。因 Windows 热点本身有外网，系统将其验证为 `validated=true` 并切为默认网（符合有外网热点预期）。首次尝试暴露了一个真实缺陷：本应用先前提交的持久 MAC `WifiNetworkSuggestion`（`netId=42`）出现在 `getPrivilegedConfiguredNetworks()` 中，被误判为「用户预存配置」而跳过了临时创建；已在 `a93c6a16` 中通过临时入网前清理本应用同 SSID 建议并区分 `fromWifiNetworkSuggestion`/`fromWifiNetworkSpecifier` 修复。
+  - **场景 B（无 Shizuku + `AUTO`）：** 准确解析为系统默认规则，0 弹窗经持久 MAC 建议入网出画；断开后系统配置保留（无 Shizuku 的预期边界）。
+  - **场景 C（无 Shizuku + 显式 `PHONE`）：** 准确锁定手机流量优先，会话期间默认网保持蜂窝（17.9s 出画，`NetworkRequestDialogActivity=0`）；关闭定位权限时准确回退应用专属网络并弹出系统确认框。另观察到一个既有建议路径现象：有外网热点上经 `WifiNetworkSuggestion` 断开会话后热点仍保持关联并将默认网切至 Wi-Fi。
+- **次轮（断外网模拟热点，commit `a93c6a16`）结果：**
+  - **T2（自建 Suggestion 冲突复测，PASS）：** 日志确认 `WiFi: 已清除本应用为目标热点提交的 1 条持久 MAC 网络建议（不触碰其它应用）`，随后成功创建全新 `netId=74`（0 次误命中用户预存分支），推流 15.1s 并于会话末干净 `forget(netId=74)`，未影响其它应用或用户预存配置。
+  - **T1（断外网 + root-UID Shizuku + `AUTO` + 临时静默，部分失败/重要发现）：** 创建 `netId=71`、0 弹窗、保活请求注册、95.3s 浸泡（2,458→2,608 帧不掉线）与会话末 `forget(netId=71)` 均通过；**但尽管 `NetworkMonitor` 的 DNS 探测已返回 `ECONNREFUSED`，HyperOS 仍输出 `"<hotspot>" is created by 0, bail out.` 并强行标记 `validation passed`（`validated=true, default=true`）**，导致 root-UID 创建的系统配置在断外网下仍把默认网从蜂窝抢到了 Wi-Fi。该 OEM 行为证实 `compat_temporary_wifi_join` 必须保持**默认关闭**，尚不可在 root Shizuku / HyperOS 下宣称“断外网必保蜂窝默认网”。
+  - **T3（断外网 + 无 Shizuku + `AUTO`→系统默认规则，失败/重要发现）：** 手机经系统建议关联后，系统正确保持 `validated=false` 且蜂窝 `102 CELLULAR` 为默认网，**但 HyperOS 弹出模态框 `com.android.settings/.wifi.WifiAssistantDialog`（`PROMPT_UNVALIDATED`：“当前 WLAN 无法联网 / 使用数据流量上网 / 保持连接 / 切换 WLAN”）**，应用在关联后约 0.2s 触发 12s 建议超时未能进入推流，并遗留 `netId=73`。
+- **代码复审与后续提交：** 独立 Codex 二轮交叉复审（`4d356624`）返回 `APPROVE`（P0×0 / P1×0 / P2×0），修复了会话起始冻结 `AUTO`、临时路径频段校验、重连前句柄快照、保活代际 token、新增 `netId` 差集与立即清理 `stillOwned` 复核、WEP 跳过及反射/AIDL 契约测试（standard 3,222/3,222、filtered remote 115/115 通过）。
+- **证据边界：** 以上均为 WinPlay 1.3.0 软件接收端台架结果，**不代表任何实车兼容**；`4d356624` 的最新构建尚未重跑台架；shell-UID（非 root）Shizuku 在此 HyperOS 4.0 固件上 UserService 失败的原因，以及无 Shizuku 下 `DEFAULT` 应保持 `AUTO` 还是维持 `PHONE`，需结合实车与非 root 机型进一步验证后决策。
+
 ## 2026-12-14：issue #281 纯旧协议接收端在 0x5702 后拆链（0.1.9，修复未实车复测）
 
 - **环境与来源：** Xiaomi 23049RAD8C（Redmi Note 12 Turbo），Android 13 SDK=33（build `TKQ1.221114.001
