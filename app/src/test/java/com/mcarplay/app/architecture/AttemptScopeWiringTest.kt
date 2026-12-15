@@ -191,38 +191,6 @@ class AttemptScopeWiringTest {
     }
 
     @Test
-    fun receiverIdentityWarningStaysWithTheCurrentConnection() {
-        requireOrder(
-            functionBody(controllerCode, "fun startConnection("),
-            "attemptRegistry.supersedeAll()",
-            "genericReceiverIdentityWarningPeer = null",
-        )
-        requireOrder(
-            functionBody(controllerCode, "fun disconnect("),
-            "connectCancelled = true",
-            "genericReceiverIdentityWarningPeer = null",
-        )
-        requireOrder(
-            endpointBody,
-            "val attempt = connectionSession.activateAttempt(",
-            "genericReceiverIdentityWarningPeer = null",
-            "updateGenericReceiverIdentityWarning(",
-        )
-        requireOrder(
-            functionBody(controllerCode, "private fun updateGenericReceiverIdentityWarning("),
-            "!realScope.isActive",
-            "attemptRegistry.activeScope() !== realScope",
-            "genericReceiverIdentityWarningPeer = peerAddress",
-        )
-        val activity = KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("MainActivity.kt").readText()).code
-        requireOrder(
-            functionBody(activity, "private fun tickHero("),
-            "s != HeroState.IDLE && SessionController.hasGenericReceiverIdentityWarning(selected?.address)",
-            "receiverIdentityWarningShown = showReceiverIdentityWarning",
-        )
-    }
-
-    @Test
     fun controllerHasSevenCurrentAndTwentyThreeActiveChecks() {
         val combined = controllerCode + "\n" + runnerCode + "\n" + planFactoryCode + "\n" + mediaStartupCode
         val current = Regex("""(?<![A-Za-z0-9_.])scope\.isCurrent\b""").findAll(combined).count()

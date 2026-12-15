@@ -123,11 +123,6 @@ internal interface AttemptLifecyclePort {
 
     fun setBtSessionActive(active: Boolean)
 
-    fun updateIdentityWarning(
-        attempt: Attempt,
-        client: AirPlayClient,
-    )
-
     fun scheduleInviteRetry(attempt: Attempt): Boolean
 
     fun setupRejected(
@@ -437,7 +432,6 @@ internal class AttemptRunner(
             clients.close(client)
             return null
         }
-        lifecycle.updateIdentityWarning(attempt, client)
         if (setup != null && client.controlChannelClosed) {
             output.log(
                 "AIRPLAY: 车机在初始 SETUP 后立即关闭控制通道（多为未等到新鲜 ctrl 邀请就连入）" +

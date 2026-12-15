@@ -35,7 +35,6 @@ class Phase4a1bSourceContractTest {
             "val attempt = connectionSession.activateAttempt(",
             "AttemptInput(",
             "realScope,",
-            "genericReceiverIdentityWarningPeer = null",
             "ConnectionDiagnostics.timeline.note(",
         )
         assertEquals(
