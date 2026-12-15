@@ -111,7 +111,7 @@ class Phase4a1bSourceContractTest {
     fun currentClientRemainsTheSingleLiveSlot() {
         requireOrder(
             controller,
-            "@Volatile var currentClient: AirPlayClient? = null",
+            "@Volatile private var currentClient: AirPlayClient? = null",
             "override var current: AirPlayClient?",
             "get() = currentClient",
             "currentClient = value",

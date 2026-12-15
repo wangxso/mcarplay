@@ -54,18 +54,18 @@ class CarPlayServiceGracefulStopTest {
             try {
                 assertTrue(client.reconnect())
                 assertTrue(client.record())
-                SessionController.currentClient = client
+                SessionController.setCurrentClientForTest(client)
 
                 val service = attachedService()
                 val result = service.onStartCommand(gracefulStopIntent(), 0, 7)
 
                 assertEquals(Service.START_NOT_STICKY, result)
-                assertNull(SessionController.currentClient)
+                assertNull(SessionController.currentClientForTest())
                 assertFalse(SessionController.isDisconnecting())
                 assertEquals(listOf("RECORD", "TEARDOWN", "TEARDOWN"), received.get(5, TimeUnit.SECONDS))
             } finally {
-                SessionController.currentClient = null
-                SessionController.connectCancelled = false
+                SessionController.setCurrentClientForTest(null)
+                SessionController.setConnectCancelledForTest(false)
                 client.close()
                 executor.shutdownNow()
             }
@@ -91,15 +91,15 @@ class CarPlayServiceGracefulStopTest {
             try {
                 assertTrue(client.reconnect())
                 assertTrue(client.record())
-                SessionController.currentClient = client
+                SessionController.setCurrentClientForTest(client)
 
                 attachedService().onDestroy()
 
                 assertFalse(client.sessionActive)
                 assertEquals(listOf("RECORD", "TEARDOWN", "TEARDOWN"), received.get(5, TimeUnit.SECONDS))
             } finally {
-                SessionController.currentClient = null
-                SessionController.connectCancelled = false
+                SessionController.setCurrentClientForTest(null)
+                SessionController.setConnectCancelledForTest(false)
                 client.close()
                 executor.shutdownNow()
             }
