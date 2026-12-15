@@ -898,10 +898,10 @@ class ReceiverCompatibilityIntegrationTest {
                 .apply { isAccessible = true }
                 .get(SessionController) as AtomicBoolean
         val previousStarting = starting.getAndSet(true)
-        val previousClient = SessionController.currentClient
-        val previousCancelled = SessionController.connectCancelled
-        SessionController.currentClient = client
-        SessionController.connectCancelled = false
+        val previousClient = SessionController.currentClientForTest()
+        val previousCancelled = SessionController.connectCancelledForTest()
+        SessionController.setCurrentClientForTest(client)
+        SessionController.setConnectCancelledForTest(false)
         try {
             val intent =
                 object : Intent() {
@@ -910,15 +910,15 @@ class ReceiverCompatibilityIntegrationTest {
             assertEquals(Service.START_STICKY, CarPlayService().onStartCommand(intent, 0, 1))
             SessionController.onSenderLinkClosed()
             assertTrue(starting.get())
-            assertFalse(SessionController.connectCancelled)
+            assertFalse(SessionController.connectCancelledForTest())
             client.close()
             SessionController.onSenderLinkClosed()
             assertFalse(starting.get())
-            assertTrue(SessionController.connectCancelled)
+            assertTrue(SessionController.connectCancelledForTest())
         } finally {
             client.close()
-            SessionController.currentClient = previousClient
-            SessionController.connectCancelled = previousCancelled
+            SessionController.setCurrentClientForTest(previousClient)
+            SessionController.setConnectCancelledForTest(previousCancelled)
             starting.set(previousStarting)
         }
     }
@@ -935,11 +935,11 @@ class ReceiverCompatibilityIntegrationTest {
                     .apply { isAccessible = true }
                     .get(SessionController) as AtomicBoolean
             val previousStarting = starting.getAndSet(true)
-            val previousClient = SessionController.currentClient
-            val previousCancelled = SessionController.connectCancelled
+            val previousClient = SessionController.currentClientForTest()
+            val previousCancelled = SessionController.connectCancelledForTest()
             val previousPreset = com.mcarplay.app.compat.VehiclePresetRuntime.current
-            SessionController.currentClient = client
-            SessionController.connectCancelled = false
+            SessionController.setCurrentClientForTest(client)
+            SessionController.setConnectCancelledForTest(false)
             com.mcarplay.app.compat.VehiclePresetRuntime.current =
                 com.mcarplay.app.compat.VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW
             try {
@@ -949,7 +949,7 @@ class ReceiverCompatibilityIntegrationTest {
                     }
                 assertEquals(Service.START_STICKY, CarPlayService().onStartCommand(intent, 0, 1))
                 SessionController.onSenderLinkClosed()
-                assertFalse(SessionController.connectCancelled)
+                assertFalse(SessionController.connectCancelledForTest())
                 assertTrue("GS3 交接期间仍须占住会话互斥，避免新端点拆掉待 RECORD 的 AirPlay 会话", starting.get())
                 assertTrue("只处理 ACL 广播时也不能放行并发端点", handoffOwnsObservation(client))
 
@@ -959,8 +959,8 @@ class ReceiverCompatibilityIntegrationTest {
                 assertTrue(handoffOwnsObservation(client))
             } finally {
                 com.mcarplay.app.compat.VehiclePresetRuntime.current = previousPreset
-                SessionController.currentClient = previousClient
-                SessionController.connectCancelled = previousCancelled
+                SessionController.setCurrentClientForTest(previousClient)
+                SessionController.setConnectCancelledForTest(previousCancelled)
                 starting.set(previousStarting)
                 client.close()
             }

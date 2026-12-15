@@ -860,11 +860,17 @@ object SessionController {
         )
 
     @Volatile
-    var currentClient: AirPlayClient? = null
+    private var currentClient: AirPlayClient? = null
         set(value) {
             field = value
             publishSessionSnapshot()
         }
+
+    internal fun currentClientForTest(): AirPlayClient? = currentClient
+
+    internal fun setCurrentClientForTest(client: AirPlayClient?) {
+        currentClient = client
+    }
 
     private val currentClientSlot =
         object : CurrentClientSlot {
@@ -1271,10 +1277,10 @@ object SessionController {
 
     /** 当前会话的共享密钥与接收端地址：投影授权晚于连接时，动态补启音频用。 */
     @Volatile
-    var currentSharedSecret: ByteArray? = null
+    private var currentSharedSecret: ByteArray? = null
 
     @Volatile
-    var currentAudioHost: String? = null
+    private var currentAudioHost: String? = null
 
     /** 本次会话是否在车机侧播放声音（由「启动连接」弹窗选择）。 */
     @Volatile
@@ -1295,7 +1301,12 @@ object SessionController {
      * 走默认档会「上线几秒后整车机拆链」。
      */
     @Volatile
-    var audioPreferCompat: Boolean = false
+    private var audioPreferCompat: Boolean = false
+
+    /** 兼容档已停用；保留显式入口供启动连接路径清零。 */
+    internal fun setAudioPreferCompat(enabled: Boolean) {
+        audioPreferCompat = enabled
+    }
 
     /** Active bridge from CarWith's native media/TTS channels into CarPlay. */
     @Volatile
@@ -1510,7 +1521,13 @@ object SessionController {
 
     /** 用户取消连接：配对线程在关键检查点看到后中止（mDNS/配对等待无法中途打断，粒度秒级）。 */
     @Volatile
-    var connectCancelled: Boolean = false
+    private var connectCancelled: Boolean = false
+
+    internal fun connectCancelledForTest(): Boolean = connectCancelled
+
+    internal fun setConnectCancelledForTest(cancelled: Boolean) {
+        connectCancelled = cancelled
+    }
 
     /**
      * 当前连接阶段的一句话提示（英雄卡副标题用，详细过程看日志）。
