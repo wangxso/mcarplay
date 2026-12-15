@@ -10,10 +10,11 @@
 #   2. Add a Gitee Go environment variable MCARPLAY_GITEE_TOKEN (mark it sensitive)
 #      with the Gitee personal access token's `projects` scope. Gitee reserves the
 #      GITEE_ prefix, so the helper's GITEE_TOKEN is mapped from this variable below.
-#   3. Create a pipeline from this file and set these variables at run time:
-#        TAG          release tag, e.g. v0.1.9-test.3
-#        BASE_VERSION appVersionName, e.g. 0.1.9 (the APK is mcarplay-<base>.apk)
-#   4. Run the pipeline after the GitHub release is published.
+#   3. Create a pipeline from this file. No per-run variables are required: the
+#      pipeline reads the newest GitHub release tag from the releases atom feed and
+#      derives appVersionName from it. TAG and BASE_VERSION remain optional overrides.
+#   4. Trigger the pipeline (push/schedule/manual). It exits early when the newest
+#      GitHub release already has every asset on Gitee.
 #
 # The Gitee mirror must contain the release commit; the helper waits up to 10 minutes.
 version: '1.0'
@@ -33,9 +34,13 @@ stages:
         pythonVersion: '3.9'
         commands:
           - set -e
+          - test -n "$MCARPLAY_GITEE_TOKEN" || (echo "MCARPLAY_GITEE_TOKEN is empty; add it in Gitee Go variables" && exit 1)
+          - 'TAG="${TAG:-$(python3 tools/publish_gitee_release.py --latest-tag)}"'
           - test -n "$TAG"
+          - 'BASE_VERSION="${BASE_VERSION:-$(printf "%s" "$TAG" | sed -E "s/^v([0-9]+\.[0-9]+\.[0-9]+)(-test\.[0-9]+)?$/\1/")}"'
           - test -n "$BASE_VERSION"
-          - test -n "$MCARPLAY_GITEE_TOKEN"
+          - echo "Release tag: $TAG (base version $BASE_VERSION)"
+          - 'if GITEE_TOKEN="$MCARPLAY_GITEE_TOKEN" python3 tools/publish_gitee_release.py --tag "$TAG" --check-published; then echo "Gitee release $TAG already complete; skipping"; exit 0; fi'
           - python3 --version
           - mkdir -p dist
           - curl -fL --retry 3 --connect-timeout 20 -o "dist/mcarplay-${BASE_VERSION}.apk" "https://github.com/wangxso/mcarplay/releases/download/${TAG}/mcarplay-${BASE_VERSION}.apk"

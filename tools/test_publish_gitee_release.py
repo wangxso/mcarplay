@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import io
 import tempfile
@@ -6,7 +7,15 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import ANY, patch
 
-from publish_gitee_release import GiteeApi, GiteePublishError, GiteeReleasePublisher, release_files
+from publish_gitee_release import (
+    GiteeApi,
+    GiteePublishError,
+    GiteeReleasePublisher,
+    latest_release_tag,
+    main,
+    release_asset_names,
+    release_files,
+)
 
 
 class FakeApi:
@@ -420,6 +429,68 @@ class PublishGiteeReleaseTest(unittest.TestCase):
         self.assertIn("access_token=test-secret", requests[0].full_url)
         self.assertNotIn("test-secret", requests[1].full_url)
         self.assertIn(b"access_token=test-secret", requests[1].data)
+
+
+class LatestReleaseTagTest(unittest.TestCase):
+    def test_uses_newest_app_release_tag_from_atom_feed(self):
+        feed = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<feed xmlns="http://www.w3.org/2005/Atom">'
+            b'<entry><link rel="alternate" href="https://github.com/wangxso/mcarplay/releases/tag/v0.1.9-test.5"/></entry>'
+            b'<entry><link rel="alternate" href="https://github.com/wangxso/mcarplay/releases/tag/v0.1.9-test.4"/></entry>'
+            b"</feed>"
+        )
+        opener = FakeDownloadOpener([FakeDownloadResponse(body=feed)])
+        self.assertEqual(latest_release_tag(opener), "v0.1.9-test.5")
+        self.assertEqual(opener.requests, ["https://github.com/wangxso/mcarplay/releases.atom"])
+
+    def test_ignores_non_release_links_and_fails_without_a_tag(self):
+        feed = (
+            b'<feed xmlns="http://www.w3.org/2005/Atom">'
+            b'<entry><link rel="alternate" href="https://github.com/wangxso/mcarplay/releases/tag/not-a-release"/></entry>'
+            b"</feed>"
+        )
+        opener = FakeDownloadOpener([FakeDownloadResponse(body=feed)])
+        with self.assertRaisesRegex(GiteePublishError, "no app release tag"):
+            latest_release_tag(opener)
+
+    def test_rejects_invalid_feed(self):
+        opener = FakeDownloadOpener([FakeDownloadResponse(body=b"not xml")])
+        with self.assertRaisesRegex(GiteePublishError, "invalid"):
+            latest_release_tag(opener)
+
+
+class PublishedCheckTest(unittest.TestCase):
+    def test_check_published_requires_every_asset_on_gitee(self):
+        names = release_asset_names("v0.1.9-test.4")
+        self.assertEqual(names, ["mcarplay-0.1.9.apk", "SHA256SUMS.txt", "signing-certificate.txt"])
+        complete = FakeApi(existing=True, attachments=[{"id": index, "name": name} for index, name in enumerate(names, 1)])
+        self.assertTrue(GiteeReleasePublisher(complete, sleeper=lambda _: None).is_published("v0.1.9-test.4"))
+        partial = FakeApi(existing=True, attachments=[{"id": 1, "name": names[0]}])
+        self.assertFalse(GiteeReleasePublisher(partial, sleeper=lambda _: None).is_published("v0.1.9-test.4"))
+        missing = FakeApi(existing=False, tag_lookup_none=True)
+        self.assertFalse(GiteeReleasePublisher(missing, sleeper=lambda _: None).is_published("v0.1.9-test.4"))
+
+    def test_rejects_invalid_tag_for_asset_names(self):
+        with self.assertRaisesRegex(GiteePublishError, "Release tag"):
+            release_asset_names("latest")
+
+    def test_main_latest_tag_prints_tag_without_token(self):
+        output = io.StringIO()
+        with patch("publish_gitee_release.latest_release_tag", return_value="v0.1.9-test.4"):
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(main(["--latest-tag"]), 0)
+        self.assertEqual(output.getvalue().strip(), "v0.1.9-test.4")
+
+    def test_main_check_published_exit_codes(self):
+        output = io.StringIO()
+        with patch.dict("os.environ", {"GITEE_TOKEN": "test-secret"}):
+            with patch("publish_gitee_release.GiteeReleasePublisher.is_published", return_value=True):
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(main(["--tag", "v0.1.9-test.4", "--check-published"]), 0)
+            with patch("publish_gitee_release.GiteeReleasePublisher.is_published", return_value=False):
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(main(["--tag", "v0.1.9-test.4", "--check-published"]), 1)
 
 
 if __name__ == "__main__":
