@@ -87,7 +87,7 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 - **12 月 15 日 v0.1.9-test.4 L2 台架与后 test.4 加固合入：**
   - L2（候选 `f347fe21`，WinPlay 台架）：8/8 离线场景 `L2_PASS`，vehicle suite strict 通过（15 个 profile），`test:bench` 51 项中 48 pass、0 fail、3 skipped；冷启动 live 在先 force-stop + `forget-network` 后由手机自行入网并出画：视频首帧 `elapsedMs=4672`，soak 结束 1,944 帧 / 14.5 MB、`droppedFrames=0`、`recoveries=0`，音频首包解密、RTSP、pair-setup M4/M6、pair-verify 全部通过，`status.json` 为 `timedOut=false`、`failedSteps=[]`、`assertionFailures=[]`。无位置权限对照（撤销 FINE/COARSE）回退到 `WifiNetworkSpecifier`，Android 17 弹出系统「连接到设备」确认框，未人工点击时接收端 47.65s 后按设计报网络交接超时；验证结束后权限已恢复。
   - test.4 后合入 `dev`：#279（更新 HTTP 绕开投屏 Wi-Fi）、#282（Android 14+ local-only Wi-Fi 失败诊断）、#283（撤销 `0x5702` 前抢发的 `0x4E0E`，G0）、#285（`SocketLease` Stage A，默认关闭、不接线）；`SocketLease` 阶段 B–E、#287（手机流量优先连续 12s 锁内等待）待推进。
-  - Gitee Go 发布流水线：#286（自动取最新 GitHub release tag + `--check-published`）、#288（显式 `if` 写法）、#289（修复含 `: ` 的 echo 行被 YAML 解析为 map）；#290（`${VAR}` 变量语法与 Gitee tag 回退）在审。`v0.1.9-test.4` 的 Gitee release 尚未发布。
+  - Gitee Go 发布流水线：#286（自动取最新 GitHub release tag + `--check-published`）、#288（显式 `if` 写法）、#289（修复含 `: ` 的 echo 行被 YAML 解析为 map）；#290（`${VAR}` 变量语法与 Gitee tag 回退，`3a771853`）已合入。`v0.1.9-test.4` 的 Gitee release 尚未发布。
 
 - **12 月 14 日 C3/C4 架构列车与 Wi-Fi 回归修复合入（test.4）：** W4-A2 #213（协议边界冻结 `ResolvedPolicy`）、W4-A3 #215（稳定实例兼容记忆，`compat_memory_tunnel_mfi` 默认关闭）、W4-A4 #216（HEVC 提议按本端 H.264 能力收敛）、W4-A5 #217（mainBuffered 发送端实现门控）、W4-B1 #211（默认关闭的流几何/HID 实验）以及 Wi-Fi #273（Android 13+ 权限模型、无精确位置时 specifier 回退、suggestion 超时转手动）已合入 dev。A2 行为中性；A3/B1 默认关闭；A4/A5 的线上提议与既有默认一致。验证：standard 3,137、过滤 remote 115、Python 124；各切片的 L3 仍未做。
 

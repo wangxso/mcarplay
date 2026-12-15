@@ -1,6 +1,6 @@
 # P0-2 车机 Socket 租约与 VPN 诊断设计草案
 
-状态：**Draft**（2026-12-14）。默认关闭实验，尚未实施。
+状态：**Stage A 已合入**（#285，`544becb0`，默认关闭、尚未接线）；阶段 B–E 由跟踪 Issue #292 推进。
 关联：[`ARCHITECTURE-REFACTOR.md`](ARCHITECTURE-REFACTOR.md)、[`DIAGNOSTICS.md`](DIAGNOSTICS.md)、
 [`RECEIVER-COMPATIBILITY.md`](RECEIVER-COMPATIBILITY.md)。
 

@@ -1,6 +1,6 @@
 # 会话编排与通用兼容架构
 
-架构分析基线：`origin/dev` @ `cdbbc225`（2026-12-15），应用版本 `v0.1.9`。
+架构分析基线：`origin/dev` @ `3a771853`（2026-12-15），应用版本 `v0.1.9`。
 
 状态：**Active**。Phase 0–3c、4a-1a、4a-1b、4a-2a 与 4a-2b 已合入 `dev`（PR #162 / #167 / #194）。
 Phase S1（#205）、R4b-1 shadow（#201/#243）与 C2 UDP 2s（#244）已在候选 `0a88efaa` 上完成
@@ -36,7 +36,7 @@ pair-setup/pair-verify）；随后 #279（更新 HTTP 绕开投屏 Wi-Fi）、#2
 | Phase 4b/4c | R4b-1 shadow、R4b-2（#207）与 R4c（#209）UI/Remote Bridge `SessionSnapshot` 迁移均已合入 PR #243 / #249 / #253；`SessionStateHolder` 与 `SessionSnapshot` 是当前权威。`currentClient`/`currentSharedSecret`/`currentAudioHost`/`audioPreferCompat`/`connectCancelled` 仍为公开 `var` |
 | 生命周期安全网 | `ActiveSessionMarkerStore`、`DirtySessionRecovery` 与 `GracefulTeardownCoordinator` 已在 PR #256 合入；不读写 `SessionStateHolder` 或改变快照契约 |
 | C 轨道 | C0/C1-1..5、C2-1..3、C3-G/C3-1..4、C4-0..3 已合入（C2-2/C2-3/C3-3/C4-3 实验默认关闭）；待收口：C2-2/C2-3 同候选 L3（#203/#204 仍 OPEN）、C4-4~6 #214（PR #277 冲突）、#208 TI-9、#212 AT-1 |
-| 发布与台架 | `v0.1.9-test.4`（`f347fe21`）完成 WinPlay L2 离线 8/8、vehicle suite strict、test:bench 48 pass/0 fail/3 skipped 与冷启动 live 媒体链路验证；#279/#282/#283/#285 已在 test.4 后合入 `dev`；Gitee Go 自动 tag 流水线 #286/#288/#289 已合入，#287 待修 |
+| 发布与台架 | `v0.1.9-test.4`（`f347fe21`）完成 WinPlay L2 离线 8/8、vehicle suite strict、test:bench 48 pass/0 fail/3 skipped 与冷启动 live 媒体链路验证；#279/#282/#283/#285 已在 test.4 后合入 `dev`；Gitee Go 自动 tag 流水线 #286/#288/#289/#290 已合入，#287 待修 |
 | 核心原则 | R 与 C 不共享 PR；行为变更单独验证、可回滚；实车证据独立 |
 
 ### 0.1 长期目标架构
@@ -926,8 +926,10 @@ python3 tools/compare_diagnostics.py 基准报告.txt 候选报告.txt
 
 ## 7. 与发布的关系
 
-- 当前发布基线是 `v0.1.7`，架构分析基线是 `dev` @ `ef12e3b2`。Phase 0–3c 与 4a-1a 已合入 `dev`。
-  PR #167 已同步 `dev` @ `36ee246`，4a-1b 与 4a-2a 已实现，待 T1 台架验收和合入 `dev`。
+- 当前稳定发布基线是 `v0.1.8`，最新预发布是 `v0.1.9-test.4`（`f347fe21`），架构分析基线是
+  `origin/dev` @ `3a771853`。Phase 0–3c、4a-1a/1b/2a/2b、R4b-1/2、R4c、S1、C2-2/C2-3（默认关闭）、
+  C3-1..4 与 C4-0..3（C3-3/C4-3 默认关闭）已合入 `dev`；G2-L3 已通过，C2-2/C2-3 同候选 L3、C4-4~6、
+  R4d 清理与 Wave 5 收尾仍待完成。
 - R 轨道每个行为保持 PR 至少过 T1；每个 Phase 结束跑 T2 并更新本文和
   `IMPLEMENTATION_PLAN.md`。不能仅凭 JVM/Remote/Python 通过视为完成。
 - C 轨道每个行为变更 PR 独立开子 issue，以最新 `dev` 为基准，写明可观察行为、回滚和
