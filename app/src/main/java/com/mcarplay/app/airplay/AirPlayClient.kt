@@ -3210,8 +3210,8 @@ class AirPlayClient(
      *  2. 每个 `audioType` 档位按自己的 `audioOutputFormats` 位图匹配 PCM 格式
      *     （48k 立体声 bit15 优先，其次 44.1k 立体声 bit11）；
      *  3. 排序：默认 `media` 档优先（真 iPhone 媒体音频通路，奥迪实测唯一能出声的档）；
-     *     [preferCompat]=true 时反过来把非 media（compatibility 等）排前面——
-     *     部分车机 media 档只声明 44.1k 且其音频通路只吃 48k，只能用兼容档；
+     *     [preferCompat]=true 时跳过 AAC、只保留 PCM，并按 48k 优先于 44.1k、同采样率
+     *     media 优先于 compatibility 排序；若声明中没有可用 PCM 档则回退协议基线 PCM 48k；
      *  4. 延迟取该 (type, audioType) 在 audioLatencies 的 outputLatencyMicros，
      *     取不到用 [AUDIO_LATENCY_FALLBACK_MS]。
      * 拿不到 /info 或未声明 audioFormats 时回退协议基线（media + PCM48k + 250ms）。
@@ -3312,12 +3312,29 @@ class AirPlayClient(
                 else -> 3
             }
         }
-        // 「兼容档」= 强制走 PCM 旧通路（跳过 AAC）：AAC-LC 在某些车机上会被 SETUP 直接
-        // 拒掉，留一个人工入口，免得自动候选每次都先撞一次墙。
+        // 「强制 PCM」= 跳过 AAC，只走 type=100 PCM：PCM 必须 48k 排在 44.1k 前；
+        // 同采样率时 media 优先、compatibility 其次（保留兼容档语义但不牺牲 48k 优先）。
+        val forcePcmPriority = { type: String ->
+            when (type) {
+                AUDIO_TYPE_MEDIA -> 0
+                "compatibility" -> 1
+                else -> 2
+            }
+        }
         val ordered =
-            (if (preferCompat) emptyList() else aac.distinctBy { it.key }) +
-                pcm.sortedBy { priority(it.audioType) }
+            if (preferCompat) {
+                pcm.sortedWith(
+                    compareByDescending<AudioProfile> { it.sampleRate }
+                        .thenBy { forcePcmPriority(it.audioType) },
+                )
+            } else {
+                aac.distinctBy { it.key } + pcm.sortedBy { priority(it.audioType) }
+            }
         if (ordered.isEmpty()) {
+            if (preferCompat) {
+                log("AIRPLAY: 强制 PCM 未找到已声明的可用 PCM 档（共 ${declared.size} 档）→ 按协议基线 PCM 48k 尝试")
+                return baseline
+            }
             log(
                 "AIRPLAY: 车机未声明可用的 AAC-LC / PCM 立体声格式（共 ${declared.size} 档）→ " +
                     if (allowBaseline) "用户开启兜底，按协议基线尝试" else "仅推视频，不尝试未声明的格式",

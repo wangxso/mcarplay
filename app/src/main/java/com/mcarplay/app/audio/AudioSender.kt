@@ -473,19 +473,22 @@ class AudioSender(
                     continue
                 }
                 ExternalAudioPacer.Step.Send -> {
-                    if (gapFrames > 0) {
+                    val gapFrameCount = gapFrames
+                    val resumedAfterGap = gapFrameCount > 0
+                    if (resumedAfterGap) {
                         gapCount++
-                        if (gapCount <= 5 || gapCount % 50 == 0L) {
-                            log(
-                                "AUDIO: 外部 PCM 断流约 ${gapFrames * samplesPerPacket * 1000 / sampleRate}ms，" +
-                                    "已补 $gapFrames 帧静音保持时间轴连续（第 $gapCount 次）${statsSuffix()}",
-                            )
-                        }
                         gapFrames = 0
                     }
                     externalPending = 0
                     clippedSamples += PcmSilenceFader.countClippedSamples(frame)
                     fader.processReal(frame)
+                    // 统计放在恢复帧处理之后，日志才能带上本次淡入/恢复帧的削波与边界跳变。
+                    if (resumedAfterGap && (gapCount <= 5 || gapCount % 50 == 0L)) {
+                        log(
+                            "AUDIO: 外部 PCM 断流约 ${gapFrameCount * samplesPerPacket * 1000 / sampleRate}ms，" +
+                                "已补 $gapFrameCount 帧静音保持时间轴连续（第 $gapCount 次）${statsSuffix()}",
+                        )
+                    }
                     if (!sendExternalFrame(frame, real = true, sendGate)) return
                 }
                 ExternalAudioPacer.Step.Fill -> {
@@ -661,7 +664,7 @@ class AudioSender(
                                     is SyncSendPolicy.Outcome.DegradedRecovered ->
                                         log(
                                             "AUDIO: 同步包端口 $host:$controlPort 恢复响应" +
-                                                "（低频重试 ${outcome.retries} 次后，退出降级）",
+                                                "（渐进退避重试 ${outcome.retries} 次后，退出降级）",
                                         )
                                     is SyncSendPolicy.Outcome.DegradedConfirm -> delayMillis = SYNC_INTERVAL_MILLIS
                                     else -> Unit
@@ -674,16 +677,17 @@ class AudioSender(
                                             log("AUDIO: 同步包发送失败，宽限期内重试 - ${error.message}")
                                         }
                                     }
-                                    SyncSendPolicy.Outcome.EnteredDegraded -> {
+                                    is SyncSendPolicy.Outcome.EnteredDegraded -> {
                                         log(
                                             "AUDIO: 同步包目标端口 $host:$controlPort 持续被接收端拒绝/未监听" +
                                                 "（${error.message ?: error.javaClass.simpleName}）——" +
-                                                "转入低频重试（每 ${policy.retryIntervalMillis / 1000}s），音频流不受影响",
+                                                "转入渐进退避重试（${policy.initialRetryIntervalMillis / 1000}s 起，" +
+                                                "最长每 ${policy.maxRetryIntervalMillis / 1000}s），音频流不受影响",
                                         )
-                                        delayMillis = policy.retryIntervalMillis
+                                        delayMillis = outcome.delayMillis
                                     }
                                     is SyncSendPolicy.Outcome.RetryDegraded -> {
-                                        delayMillis = policy.retryIntervalMillis
+                                        delayMillis = outcome.delayMillis
                                     }
                                     SyncSendPolicy.Outcome.GiveUp -> throw error
                                     else -> Unit

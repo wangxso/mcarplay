@@ -45,7 +45,8 @@ private fun isPortRefused(error: Throwable): Boolean {
  *  - 短暂网络错误（[SyncFailureKind.TRANSIENT]）：保持原宽限期重试；恢复时仍返回
  *    [Outcome.TransientRecovered]（日志保留「同步包发送已恢复（丢 N 个）」）。
  *  - 端口拒绝（[SyncFailureKind.PORT_REFUSED]）：进入 [State.DEGRADED]，只由
- *    [Outcome.EnteredDegraded] 通知调用方记录一次清晰诊断；之后只按低频重试间隔探测。
+ *    [Outcome.EnteredDegraded] 通知调用方记录一次清晰诊断；重试间隔按
+ *    1s → 2s → 5s → 10s → 30s 渐进退避，稳定拒绝后封顶 30s。
  *    由于 UDP `send` 成功并不代表接收端真的收到（ICMP 会在下次 send 才上报），降级期间
  *    需要连续 [degradedConfirmations] 次成功探测才退出降级，避免单次假成功导致日志刷屏。
  *
@@ -53,9 +54,17 @@ private fun isPortRefused(error: Throwable): Boolean {
  */
 internal class SyncSendPolicy(
     private val graceMillis: Long = DEFAULT_GRACE_MILLIS,
-    val retryIntervalMillis: Long = DEFAULT_DEGRADED_RETRY_MILLIS,
+    private val retryDelaysMillis: List<Long> = DEFAULT_RETRY_DELAYS_MILLIS,
     private val degradedConfirmations: Int = DEFAULT_DEGRADED_CONFIRMATIONS,
 ) {
+    init {
+        require(graceMillis >= 0L) { "graceMillis must not be negative" }
+        require(retryDelaysMillis.isNotEmpty() && retryDelaysMillis.all { it > 0L }) {
+            "retryDelaysMillis must be a non-empty list of positive delays"
+        }
+        require(degradedConfirmations >= 1) { "degradedConfirmations must be positive" }
+    }
+
     enum class State { NORMAL, TRANSIENT_FAILING, DEGRADED }
 
     sealed interface Outcome {
@@ -80,12 +89,15 @@ internal class SyncSendPolicy(
         /** 宽限期耗尽，调用方应停止同步包发送。 */
         data object GiveUp : Outcome
 
-        /** 首次判定为 controlPort 被拒绝：调用方记录一次降级诊断。 */
-        data object EnteredDegraded : Outcome
+        /** 首次判定为 controlPort 被拒绝：调用方记录一次降级诊断，并按 delayMillis 退避。 */
+        data class EnteredDegraded(
+            val delayMillis: Long,
+        ) : Outcome
 
-        /** 降级中的低频重试失败，保持静默。 */
+        /** 降级中的退避重试失败，保持静默；delayMillis 为下一次重试间隔。 */
         data class RetryDegraded(
             val retries: Long,
+            val delayMillis: Long,
         ) : Outcome
 
         /** 降级中收到一次成功探测，等待下一次确认。 */
@@ -99,6 +111,14 @@ internal class SyncSendPolicy(
 
     var degradedRetries: Long = 0L
         private set
+
+    /** 首次进入降级后的重试间隔（默认 1s）。 */
+    val initialRetryIntervalMillis: Long
+        get() = retryDelaysMillis.first()
+
+    /** 渐进退避封顶后的重试间隔（默认 30s）。 */
+    val maxRetryIntervalMillis: Long
+        get() = retryDelaysMillis.last()
 
     private var failingSince = 0L
     private var dropped = 0
@@ -167,7 +187,7 @@ internal class SyncSendPolicy(
             State.DEGRADED -> {
                 degradedSuccesses = 0
                 degradedRetries++
-                Outcome.RetryDegraded(degradedRetries)
+                Outcome.RetryDegraded(degradedRetries, retryDelayFor(degradedRetries))
             }
         }
     }
@@ -176,7 +196,12 @@ internal class SyncSendPolicy(
         state = State.DEGRADED
         degradedRetries = 0
         degradedSuccesses = 0
-        return Outcome.EnteredDegraded
+        return Outcome.EnteredDegraded(retryDelaysMillis.first())
+    }
+
+    private fun retryDelayFor(retries: Long): Long {
+        val index = minOf(retries, (retryDelaysMillis.size - 1).toLong()).toInt()
+        return retryDelaysMillis[index]
     }
 
     private fun resetTransient() {
@@ -188,8 +213,8 @@ internal class SyncSendPolicy(
         /** 与旧 [UdpSendGate] 相同：短暂网络错误宽限 3 秒。 */
         const val DEFAULT_GRACE_MILLIS = 3_000L
 
-        /** 端口拒绝后的低频探测间隔（30 秒，落在 30–60 秒建议区间内）。 */
-        const val DEFAULT_DEGRADED_RETRY_MILLIS = 30_000L
+        /** 端口拒绝后的渐进退避间隔：1s → 2s → 5s → 10s → 30s 封顶。 */
+        val DEFAULT_RETRY_DELAYS_MILLIS = listOf(1_000L, 2_000L, 5_000L, 10_000L, 30_000L)
 
         /** UDP 单次成功不代表接收端收到；连续两次探测成功才退出降级。 */
         const val DEFAULT_DEGRADED_CONFIRMATIONS = 2
