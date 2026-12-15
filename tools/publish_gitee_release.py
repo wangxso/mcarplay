@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -23,6 +24,7 @@ OWNER = "wangxs12"
 GITHUB_OWNER = "wangxso"
 REPOSITORY = "mcarplay"
 API_ROOT = f"https://gitee.com/api/v5/repos/{OWNER}/{REPOSITORY}"
+GITEE_REPO_URL = f"https://gitee.com/{OWNER}/{REPOSITORY}"
 GITHUB_RELEASES_ATOM = f"https://github.com/{GITHUB_OWNER}/{REPOSITORY}/releases.atom"
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
 MAX_APK_BYTES = 100_000_000
@@ -211,13 +213,22 @@ class GiteeApi:
         return digest.hexdigest(), size
 
 
-def latest_release_tag(opener: Callable[..., Any] | None = None) -> str:
-    """Return the newest GitHub release tag that matches the app release format.
+def _release_tag_key(match: re.Match[str]) -> tuple[int, int, int, int, int]:
+    major, minor, patch = (int(match.group(index)) for index in (1, 2, 3))
+    if match.group(4) is None:
+        return (major, minor, patch, 1, 0)
+    return (major, minor, patch, 0, int(match.group(4)))
 
-    The releases atom feed lists published releases (including prereleases) newest
-    first and does not need a GitHub token, so the Gitee Go pipeline can derive the
-    tag without any per-run configuration.
-    """
+
+def select_latest_release_tag(tags: list[str]) -> str:
+    """Pick the highest vX.Y.Z / vX.Y.Z-test.N tag; a release beats its test builds."""
+    matches = [match for match in (RELEASE_TAG.fullmatch(tag) for tag in tags) if match]
+    if not matches:
+        raise GiteePublishError("no app release tag found")
+    return max(matches, key=_release_tag_key).group(0)
+
+
+def _github_latest_release_tag(opener: Callable[..., Any] | None = None) -> str:
     safe_opener = opener or urllib.request.urlopen
     request = urllib.request.Request(
         GITHUB_RELEASES_ATOM,
@@ -226,8 +237,12 @@ def latest_release_tag(opener: Callable[..., Any] | None = None) -> str:
     try:
         with safe_opener(request, timeout=API_TIMEOUT_SECONDS) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise GiteePublishError("GitHub releases feed could not be read") from None
+    except urllib.error.HTTPError as error:
+        raise GiteePublishError(f"GitHub releases feed returned HTTP {error.code}") from None
+    except urllib.error.URLError as error:
+        raise GiteePublishError(f"GitHub releases feed could not be read: {error.reason}") from None
+    except (TimeoutError, OSError) as error:
+        raise GiteePublishError(f"GitHub releases feed could not be read: {error}") from None
     if len(body) > MAX_RESPONSE_BYTES:
         raise GiteePublishError("GitHub releases feed is oversized")
     try:
@@ -244,6 +259,44 @@ def latest_release_tag(opener: Callable[..., Any] | None = None) -> str:
         if RELEASE_TAG.fullmatch(tag):
             return tag
     raise GiteePublishError("GitHub releases feed has no app release tag")
+
+
+def gitee_latest_release_tag(git_runner: Callable[..., Any] | None = None) -> str:
+    """Fallback for networks that cannot reach GitHub: pick the newest mirrored Gitee tag."""
+    runner = git_runner or subprocess.run
+    try:
+        result = runner(
+            ["git", "ls-remote", "--tags", GITEE_REPO_URL],
+            capture_output=True,
+            text=True,
+            timeout=API_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GiteePublishError(f"Gitee tags could not be listed: {error}") from None
+    if result.returncode != 0:
+        raise GiteePublishError("Gitee tags could not be listed")
+    tags = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].startswith("refs/tags/"):
+            tags.append(parts[1].removeprefix("refs/tags/"))
+    return select_latest_release_tag(tags)
+
+
+def latest_release_tag(opener: Callable[..., Any] | None = None, git_runner: Callable[..., Any] | None = None) -> str:
+    """Return the newest app release tag, falling back to the Gitee tag mirror.
+
+    The GitHub releases atom feed lists published releases (including prereleases)
+    newest first without a token. Some CI runners cannot reach GitHub, so when that
+    feed fails the highest mirrored Gitee tag is used instead.
+    """
+    try:
+        return _github_latest_release_tag(opener)
+    except GiteePublishError as github_error:
+        try:
+            return gitee_latest_release_tag(git_runner)
+        except GiteePublishError as gitee_error:
+            raise GiteePublishError(f"{github_error}; Gitee fallback failed: {gitee_error}") from None
 
 
 def release_asset_names(tag: str) -> list[str]:

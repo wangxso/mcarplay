@@ -11,10 +11,12 @@ from publish_gitee_release import (
     GiteeApi,
     GiteePublishError,
     GiteeReleasePublisher,
+    gitee_latest_release_tag,
     latest_release_tag,
     main,
     release_asset_names,
     release_files,
+    select_latest_release_tag,
 )
 
 
@@ -431,7 +433,51 @@ class PublishGiteeReleaseTest(unittest.TestCase):
         self.assertIn(b"access_token=test-secret", requests[1].data)
 
 
+class FakeGitResult:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+
+
+def fake_git_runner(stdout="", returncode=0):
+    def run(args, **kwargs):
+        return FakeGitResult(stdout, returncode)
+
+    return run
+
+
 class LatestReleaseTagTest(unittest.TestCase):
+    def test_select_latest_release_tag_orders_versions_and_prefers_release(self):
+        self.assertEqual(select_latest_release_tag(["v0.1.8", "v0.1.9-test.4", "v0.1.9"]), "v0.1.9")
+        self.assertEqual(select_latest_release_tag(["v0.1.9-test.9", "v0.1.9-test.10"]), "v0.1.9-test.10")
+        self.assertEqual(select_latest_release_tag(["v0.1.9", "v0.2.0-test.1"]), "v0.2.0-test.1")
+        with self.assertRaisesRegex(GiteePublishError, "no app release tag"):
+            select_latest_release_tag(["latest", "v1.2"])
+
+    def test_falls_back_to_gitee_tags_when_github_is_unreachable(self):
+        def unreachable(request, timeout):
+            raise urllib.error.URLError("timed out")
+
+        stdout = (
+            "aaa\trefs/tags/v0.1.9-test.3\n"
+            "bbb\trefs/tags/v0.1.9-test.4\n"
+            "ccc\trefs/tags/v0.1.9-test.4^{}\n"
+        )
+        self.assertEqual(latest_release_tag(unreachable, fake_git_runner(stdout)), "v0.1.9-test.4")
+
+    def test_gitee_fallback_rejects_failed_git_and_empty_tags(self):
+        with self.assertRaisesRegex(GiteePublishError, "could not be listed"):
+            gitee_latest_release_tag(fake_git_runner("", returncode=128))
+        with self.assertRaisesRegex(GiteePublishError, "no app release tag"):
+            gitee_latest_release_tag(fake_git_runner(""))
+
+    def test_reports_both_sources_when_every_lookup_fails(self):
+        def unreachable(request, timeout):
+            raise urllib.error.URLError("timed out")
+
+        with self.assertRaisesRegex(GiteePublishError, "GitHub releases feed could not be read: timed out; Gitee fallback failed"):
+            latest_release_tag(unreachable, fake_git_runner(""))
+
     def test_uses_newest_app_release_tag_from_atom_feed(self):
         feed = (
             b'<?xml version="1.0" encoding="UTF-8"?>'
@@ -452,12 +498,12 @@ class LatestReleaseTagTest(unittest.TestCase):
         )
         opener = FakeDownloadOpener([FakeDownloadResponse(body=feed)])
         with self.assertRaisesRegex(GiteePublishError, "no app release tag"):
-            latest_release_tag(opener)
+            latest_release_tag(opener, fake_git_runner(""))
 
     def test_rejects_invalid_feed(self):
         opener = FakeDownloadOpener([FakeDownloadResponse(body=b"not xml")])
         with self.assertRaisesRegex(GiteePublishError, "invalid"):
-            latest_release_tag(opener)
+            latest_release_tag(opener, fake_git_runner(""))
 
 
 class PublishedCheckTest(unittest.TestCase):
