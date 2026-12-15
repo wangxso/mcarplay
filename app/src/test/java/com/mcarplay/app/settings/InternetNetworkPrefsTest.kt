@@ -7,15 +7,15 @@ import org.junit.Test
 
 class InternetNetworkPrefsTest {
     @Test
-    fun missingOrUnknownValueDefaultsToAuto() {
-        assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.DEFAULT)
-        assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.parse(null))
-        assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.parse(""))
-        assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.parse("unexpected"))
+    fun missingOrUnknownValueDefaultsToPhone() {
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.DEFAULT)
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse(null))
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse(""))
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse("unexpected"))
     }
 
     @Test
-    fun parsesStoredValuesIncludingLegacyPhoneAndCar() {
+    fun parsesStoredValuesIncludingExplicitAutoAndLegacyPhoneAndCar() {
         assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.parse("auto"))
         assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse("phone"))
         assertEquals(InternetNetwork.CAR, InternetNetworkPrefs.parse("car"))

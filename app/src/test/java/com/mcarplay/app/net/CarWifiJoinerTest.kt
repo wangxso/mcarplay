@@ -16,6 +16,8 @@ import com.mcarplay.app.iap2.WifiHandoffAction
 import com.mcarplay.app.iap2.WifiNetworkIdentityDigest
 import com.mcarplay.app.iap2.rememberEndpoint
 import com.mcarplay.app.iap2.wifiNetworkIdentity
+import com.mcarplay.app.settings.InternetNetwork
+import com.mcarplay.app.settings.InternetNetworkPrefs
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -5097,5 +5099,16 @@ class CarWifiJoinerTest {
         assertTrue(h.temporaryForgetCalls.isEmpty())
         assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") })
         assertTrue(h.logs.any { it.contains("立即清理前复核发现 netId 已被用户编辑/复用或不存在——跳过 forget") })
+    }
+
+    @Test
+    fun internetNetworkDefaultRemainsPhoneWhileAutoStaysExplicitOption() {
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.DEFAULT)
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse(null))
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse(""))
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse("unexpected"))
+        assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.parse("auto"))
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse("phone"))
+        assertEquals(InternetNetwork.CAR, InternetNetworkPrefs.parse("car"))
     }
 }

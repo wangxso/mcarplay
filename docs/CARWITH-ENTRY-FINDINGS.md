@@ -16,6 +16,7 @@
   - **T3（断外网 + 无 Shizuku + `AUTO`→系统默认规则，失败/重要发现）：** 手机经系统建议关联后，系统正确保持 `validated=false` 且蜂窝 `102 CELLULAR` 为默认网，**但 HyperOS 弹出模态框 `com.android.settings/.wifi.WifiAssistantDialog`（`PROMPT_UNVALIDATED`：“当前 WLAN 无法联网 / 使用数据流量上网 / 保持连接 / 切换 WLAN”）**，应用在关联后约 0.2s 触发 12s 建议超时未能进入推流，并遗留 `netId=73`。
 - **代码复审与后续提交：** 独立 Codex 二轮交叉复审（`4d356624`）返回 `APPROVE`（P0×0 / P1×0 / P2×0），修复了会话起始冻结 `AUTO`、临时路径频段校验、重连前句柄快照、保活代际 token、新增 `netId` 差集与立即清理 `stillOwned` 复核、WEP 跳过及反射/AIDL 契约测试（standard 3,222/3,222、filtered remote 115/115 通过）。
 - **证据边界：** 以上均为 WinPlay 1.3.0 软件接收端台架结果，**不代表任何实车兼容**；`4d356624` 的最新构建尚未重跑台架；shell-UID（非 root）Shizuku 在此 HyperOS 4.0 固件上 UserService 失败的原因，以及无 Shizuku 下 `DEFAULT` 应保持 `AUTO` 还是维持 `PHONE`，需结合实车与非 root 机型进一步验证后决策。
+- **PR #298 默认值决策（2026-12-16）：** 结合 T3 无 Shizuku 断外网热点触发 HyperOS `WifiAssistantDialog` 与 12s 建议超时，`InternetNetworkPrefs.DEFAULT` 在本 PR 保持 `PHONE`（恢复未设置偏好的零回归行为）；三态 `AUTO` 与 `PHONE`/`CAR` 选项、会话起始解析冻结、`ProjectionInternetStatus` AUTO 提示和 MainActivity 三态选择器均保留，用户仍可显式选择 `AUTO`，待非 root 与实车离线热点证据再决定是否调整默认值。
 
 ## 2026-12-14：issue #281 纯旧协议接收端在 0x5702 后拆链（0.1.9，修复未实车复测）
 

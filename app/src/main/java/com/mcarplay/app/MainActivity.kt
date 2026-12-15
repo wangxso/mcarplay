@@ -1589,7 +1589,7 @@ class MainActivity : AppCompatActivity() {
             log("MODE: 上车自动播放音乐 ${if (checked) "开启" else "关闭"}")
         }
 
-        // ---- 互联网网络：自动（推荐）/ 始终手机流量优先 / 始终系统 WLAN（下次连接生效）----
+        // ---- 互联网网络：自动（按 Shizuku 切换）/ 始终手机流量优先（默认）/ 始终系统 WLAN（下次连接生效）----
         findViewById<View>(R.id.rowInternetNetwork).setOnClickListener { showInternetNetworkPicker() }
         updateInternetNetworkRow()
 

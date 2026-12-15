@@ -902,7 +902,7 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- 互联网网络：自动（推荐）/ 始终手机流量优先 / 始终系统 WLAN（车机网络，下次连接生效） -->
+            <!-- 互联网网络：自动（按 Shizuku 切换）/ 始终手机流量优先（默认）/ 始终系统 WLAN（车机网络，下次连接生效） -->
             <LinearLayout
                 android:id="@+id/rowInternetNetwork"
                 android:layout_width="match_parent"

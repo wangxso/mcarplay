@@ -15,14 +15,16 @@ enum class InternetNetwork(
 /**
  * Internet routing preference for the next connection.
  *
- * `AUTO` (default) resolves at connection time: with Shizuku ready it prefers phone
- * cellular data (app-private/local-only join), and without Shizuku it follows Android's
- * default WLAN rules so an existing validated Wi-Fi or trusted suggestion can be reused.
- * `PHONE` and `CAR` are explicit user choices and stay locked even if Shizuku stops.
- * Existing persisted `"phone"` / `"car"` values keep their exact meaning.
+ * `PHONE` (default) keeps the pre-3-state zero-regression behavior: car Wi-Fi is used only
+ * for projection and other apps keep the system default network (usually cellular).
+ * `AUTO` is an explicit opt-in that resolves once at session start from Shizuku readiness:
+ * with Shizuku ready it prefers phone cellular data (app-private/local-only join), and
+ * without Shizuku it follows Android's default WLAN rules so an existing validated Wi-Fi or
+ * trusted suggestion can be reused. `PHONE` and `CAR` are explicit choices and stay locked
+ * even if Shizuku stops. Existing persisted `"phone"` / `"car"` values keep their exact meaning.
  */
 object InternetNetworkPrefs {
-    val DEFAULT = InternetNetwork.AUTO
+    val DEFAULT = InternetNetwork.PHONE
 
     private const val PREFS_NAME = "settings"
     private const val KEY_NETWORK = "internet_network"

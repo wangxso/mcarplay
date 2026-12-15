@@ -35,13 +35,13 @@ class InternetNetworkPrefsStorageTest {
         assertEquals("car", settings().getString(KEY_NETWORK, null))
 
         settings().edit().putString(KEY_NETWORK, "unknown-old-value").commit()
-        assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.get(context))
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.get(context))
         assertEquals("unknown-old-value", settings().getString(KEY_NETWORK, null))
     }
 
     @Test
-    fun unsetResolvesToAutoAndExplicitSetStoresStorageValue() {
-        assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.get(context))
+    fun unsetResolvesToPhoneAndExplicitSetStoresStorageValue() {
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.get(context))
 
         InternetNetworkPrefs.set(context, InternetNetwork.AUTO)
         assertEquals("auto", settings().getString(KEY_NETWORK, null))
