@@ -6,6 +6,8 @@ import com.mcarplay.app.airplay.ControlCipher
 import com.mcarplay.app.airplay.ControllerIdentity
 import com.mcarplay.app.airplay.RtspFramer
 import com.mcarplay.app.airplay.Tlv8
+import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.iap2.ReceiverProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -133,7 +135,12 @@ class DirtySessionRecoveryTest {
     }
 
     @Test
-    fun recoversEncryptedSessionWithPairVerifyAndTeardownOnce() {
+    fun recoversEncryptedSessionWithPairVerifyAndTeardownOnce() = encryptedRecovery(deferred = false)
+
+    @Test
+    fun reconnectAfterSwipeVerifiesSavedKeyAndTearsDownOnceOnBoundSocket() = encryptedRecovery(deferred = true)
+
+    private fun encryptedRecovery(deferred: Boolean) {
         val controllerKeys = AirPlayCrypto.ed25519Generate()
         val controllerIdentity = ControllerIdentity("ctrl-id", controllerKeys.privateKey, controllerKeys.publicKey)
         val receiverKeys = AirPlayCrypto.ed25519Generate()
@@ -299,7 +306,7 @@ class DirtySessionRecoveryTest {
                         object : DirtySessionRecoveryPorts {
                             override fun isSessionBusy(): Boolean = false
 
-                            override fun findReachableSocketFactory(host: String): (() -> Socket) = { Socket() }
+                            override fun findReachableSocketFactory(host: String): (() -> Socket)? = if (deferred) null else ({ Socket() })
 
                             override fun runRecoveryTeardown(
                                 record: ActiveSessionRecord,
@@ -330,7 +337,7 @@ class DirtySessionRecoveryTest {
                                 name: String,
                                 task: () -> Unit,
                             ) {
-                                executor.execute(task)
+                                if (deferred) task() else executor.execute(task)
                             }
 
                             override fun log(message: String) {
@@ -345,6 +352,20 @@ class DirtySessionRecoveryTest {
             // Repeated call in same or new instance must be a no-op.
             assertFalse(recovery.inspectAndRecoverOnce())
 
+            if (deferred) {
+                assertTrue(logs.any { it.contains("待同一车机入网后核验") })
+                recovery.cancel()
+                repeat(2) {
+                    recovery.recoverBeforePairing(
+                        RealAttemptScope("bound", null),
+                        endpoint(host = "127.0.0.1", port = server.localPort),
+                        "aa:bb:cc:dd:ee:ff",
+                        { Socket() },
+                        { true },
+                    )
+                }
+                assertEquals(1, logs.count { it.contains("延迟 TEARDOWN 已确认") })
+            }
             assertTrue(teardownDone.await(5, TimeUnit.SECONDS))
             serverFuture.get(5, TimeUnit.SECONDS)
             assertEquals(listOf("POST /pair-verify", "POST /pair-verify", "TEARDOWN /"), receivedMethods)
@@ -490,5 +511,200 @@ class DirtySessionRecoveryTest {
         assertEquals(0, teardownCalls.get())
         assertNull(store.consumeIfDirty())
         assertTrue(logs.any { it.contains("跳过后台恢复 TEARDOWN") })
+    }
+
+    private companion object {
+        fun endpoint(
+            host: String = "192.168.1.1",
+            port: Int = 7000,
+            peer: String? = null,
+            signals: ReceiverProfile.Signals = ReceiverProfile.Signals(),
+        ) = Iap2SenderSession.CarPlayEndpoint(
+            ssid = "test",
+            passphrase = "",
+            channel = 0,
+            securityType = 0,
+            airPlayPort = port,
+            deviceIdentifier = null,
+            publicKey = null,
+            sourceVersion = null,
+            ipAddresses = listOf(host),
+            receiverSignals = signals,
+            peerAddress = peer,
+        )
+    }
+
+    private class Fixture(
+        peer: String? = null,
+        encrypted: Boolean = true,
+        key: String? = Base64.getEncoder().encodeToString(ByteArray(32)),
+        timeout: Long = 2500,
+    ) : DirtySessionRecoveryPorts {
+        val store = ActiveSessionMarkerStore(InMemoryBacking())
+        val recovery = DirtySessionRecovery(store, this, recoveryBudgetMs = timeout)
+        val scope = RealAttemptScope("bound", null)
+        val logs = mutableListOf<String>()
+        var calls = 0
+        var reachable = false
+        var queued: (() -> Unit)? = null
+        var onOpen: (Socket) -> Unit = {}
+
+        init {
+            store.markActive(
+                peerBtAddress = peer,
+                receiverHost = "192.168.1.1",
+                receiverPort = 7000,
+                pairingId = "test",
+                receiverPublicKeyBase64 = key,
+                controlEncrypted = encrypted,
+            )
+        }
+
+        override fun isSessionBusy() = false
+
+        override fun findReachableSocketFactory(host: String): (() -> Socket)? = if (reachable) ({ Socket() }) else null
+
+        override fun runRecoveryTeardown(
+            record: ActiveSessionRecord,
+            socketFactory: () -> Socket,
+            isCancelled: () -> Boolean,
+            onSocketOpen: (Socket) -> Unit,
+            onSocketClose: (Socket) -> Unit,
+        ): Boolean {
+            calls++
+            socketFactory().use {
+                onSocketOpen(it)
+                onOpen(it)
+                onSocketClose(it)
+            }
+            return !isCancelled()
+        }
+
+        override fun runBackground(
+            name: String,
+            task: () -> Unit,
+        ) {
+            queued = task
+        }
+
+        override fun log(message: String) {
+            logs += message
+        }
+
+        fun join(
+            target: Iap2SenderSession.CarPlayEndpoint = endpoint(),
+            bound: Boolean = true,
+        ) = recovery.recoverBeforePairing(scope, target, null, { Socket() }, { bound })
+    }
+
+    @Test
+    fun unknownAndOtherReceiversCanRecoverWhenConnectWinsTheStartupRace() {
+        val receivers =
+            listOf(
+                endpoint(),
+                endpoint(peer = "12:34:56:78:90:AB", signals = ReceiverProfile.Signals(manufacturer = "BMW", model = "MGU-44")),
+                endpoint(peer = "12:34:56:78:90:CD", signals = ReceiverProfile.Signals(manufacturer = "GWM", model = "ORA ES11")),
+            )
+        for (receiver in receivers) {
+            val f = Fixture(receiver.peerAddress)
+            f.recovery.cancel()
+            assertFalse(f.recovery.inspectAndRecoverOnce())
+            f.join(receiver)
+            f.join(receiver)
+            assertEquals(1, f.calls)
+            assertNull(f.store.consumeIfDirty())
+        }
+    }
+
+    @Test
+    fun backgroundAndBoundAttemptCannotBothOwnRecovery() {
+        for (backgroundFirst in listOf(true, false)) {
+            val f = Fixture()
+            f.reachable = true
+            assertTrue(f.recovery.inspectAndRecoverOnce())
+            if (backgroundFirst) f.queued!!.invoke()
+            f.recovery.cancel()
+            f.join()
+            if (!backgroundFirst) f.queued!!.invoke()
+            assertEquals(1, f.calls)
+        }
+    }
+
+    @Test
+    fun noRecoveryForCleanMismatchedUntrustedOrInactiveAttempts() {
+        val cases =
+            listOf(
+                Fixture().apply {
+                    store.clear()
+                    join()
+                },
+                Fixture(peer = "car-A").apply { join(endpoint(peer = "car-B")) },
+                Fixture().apply { join(endpoint(host = "192.168.1.2")) },
+                Fixture().apply { join(endpoint(port = 7001)) },
+                Fixture().apply { join(endpoint().copy(portIsFallback = true)) },
+                Fixture(encrypted = false).apply { join() },
+                Fixture(key = null).apply { join() },
+                Fixture(key = "invalid!").apply { join() },
+                Fixture().apply {
+                    scope.supersede()
+                    join()
+                },
+                Fixture().apply { join(bound = false) },
+                Fixture().apply {
+                    recovery.inspectAndRecoverOnce()
+                    recovery.discardPending()
+                    join()
+                },
+            )
+        cases.forEach { assertEquals(0, it.calls) }
+    }
+
+    @Test
+    fun confirmedNewSessionCannotBeConsumedAsRecoveryTarget() {
+        val f = Fixture()
+        f.recovery.cancel()
+        f.recovery.discardPending()
+        f.store.markActive(
+            peerBtAddress = null,
+            receiverHost = "192.168.1.1",
+            receiverPort = 7000,
+            pairingId = "new-session",
+            receiverPublicKeyBase64 = Base64.getEncoder().encodeToString(ByteArray(32)),
+        )
+        f.join()
+        assertEquals(0, f.calls)
+        assertEquals("new-session", f.store.peek()?.pairingId)
+    }
+
+    @Test
+    fun cancellationClosesOnlyOldSocketAndDoesNotRetry() {
+        val f = Fixture()
+        f.onOpen = {
+            f.scope.supersede()
+            assertTrue(it.isClosed)
+        }
+        f.join()
+        assertEquals(1, f.calls)
+        assertTrue(f.logs.none { it.contains("已确认") })
+    }
+
+    @Test
+    fun watchdogClosesStalledRecoveryAndFailureDoesNotBlockNextPairing() {
+        val f = Fixture(timeout = 100)
+        f.onOpen = {
+            val start = System.nanoTime()
+            while (!it.isClosed && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3)) Thread.sleep(10)
+            assertTrue(it.isClosed)
+        }
+        f.join()
+        f.join()
+        assertEquals(1, f.calls)
+        assertTrue(f.logs.any { it.contains("延迟 TEARDOWN 超时") })
+        val broken = Fixture()
+        broken.onOpen = { throw java.io.IOException("receiver unavailable") }
+        broken.join()
+        broken.join()
+        assertEquals(1, broken.calls)
+        assertTrue(broken.logs.any { it.contains("继续正常配对") })
     }
 }

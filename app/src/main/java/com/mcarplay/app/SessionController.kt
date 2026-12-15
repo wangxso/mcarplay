@@ -1179,6 +1179,7 @@ object SessionController {
         client: AirPlayClient,
     ) {
         val info = client.activeSessionInfo()
+        dirtyRecovery(context).discardPending()
         val store = markerStore(context) ?: return
         synchronized(activeSessionMarkerLock) {
             store.markActive(
@@ -5587,7 +5588,23 @@ object SessionController {
                             attempt: Attempt,
                             endpoint: Iap2SenderSession.CarPlayEndpoint,
                             onMilestone: (ConnectionMilestone, String) -> Unit,
-                        ): AirPlayClient = createAttemptClient(attempt, endpoint, onMilestone, usb)
+                        ): AirPlayClient {
+                            if (usb == null) {
+                                wifiConnector?.currentNetwork?.let { network ->
+                                    dirtyRecovery(attempt.input.context).recoverBeforePairing(
+                                        scope = attempt.scope,
+                                        endpoint = endpoint,
+                                        fallbackPeer = attempt.input.peerAddress,
+                                        socketFactory = { network.socketFactory.createSocket() },
+                                        stillBound = {
+                                            currentClient == null && wifiConnector?.currentNetwork == network &&
+                                                !connectionSession.handoffCancelled(attempt)
+                                        },
+                                    )
+                                }
+                            }
+                            return createAttemptClient(attempt, endpoint, onMilestone, usb)
+                        }
 
                         override fun runPairing(client: AirPlayClient): PairVerifyClient.ControlKeys? = client.runPairing()
 
