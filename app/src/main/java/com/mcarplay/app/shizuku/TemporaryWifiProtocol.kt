@@ -155,6 +155,16 @@ internal object TemporaryWifiProtocol {
         )
     }
 
+    /** addNetworkPrivileged 前记录全部非 suggestion 配置的 netId（含用户配置/specifier），用于证明新建归属。 */
+    fun preExistingNonSuggestionNetIds(candidates: List<ExistingWifiConfigCandidate>): Set<Int> =
+        candidates.filter { !it.fromWifiNetworkSuggestion }.mapNotNull { it.netId }.toSet()
+
+    /** 只有非负且不与此前已有非 suggestion netId 冲突的返回 id 才可登记为本应用新建拥有。 */
+    fun isNewlyCreatedOwnedNetId(
+        netId: Int,
+        preExistingNonSuggestionNetIds: Set<Int>,
+    ): Boolean = netId >= 0 && netId !in preExistingNonSuggestionNetIds
+
     private fun joinReason(parts: List<String>): String = sanitizeReason(parts.drop(1).joinToString("_"))
 
     private fun sanitizeReason(reason: String): String =

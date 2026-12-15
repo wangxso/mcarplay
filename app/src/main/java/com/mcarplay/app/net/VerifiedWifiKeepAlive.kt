@@ -11,18 +11,25 @@ import android.net.NetworkRequest
  * `requestNetwork(TRANSPORT_WIFI)` 让它保持被请求状态；**回调刻意不接触绑定句柄**，
  * 既不调用 `bindProcessToNetwork`，也不改写 `WifiBindPlan` 的单一已核验句柄。
  *
- * 生命周期：由 [acquire] 注册，`release()` 或下一次成功/失败绑定前释放。
+ * 生命周期：每次 [acquire] 返回唯一 token；[release] 仅在 token 仍对应当前保活时释放，
+ * 防止旧绑定迟到的 `onLost` 误释放新绑定的保活；[releaseAll] 供 `releaseBinding()` 使用。
  */
 internal class VerifiedWifiKeepAlive(
     private val requestNetwork: (NetworkRequest, ConnectivityManager.NetworkCallback) -> Unit,
     private val unregisterNetworkCallback: (ConnectivityManager.NetworkCallback) -> Unit,
     private val log: (String) -> Unit,
 ) {
-    private var active: ConnectivityManager.NetworkCallback? = null
+    private data class Active(
+        val token: Long,
+        val callback: ConnectivityManager.NetworkCallback,
+    )
+
+    private var active: Active? = null
+    private var generation: Long = NO_TOKEN
 
     @Synchronized
-    fun acquire(request: NetworkRequest) {
-        releaseLocked()
+    fun acquire(request: NetworkRequest): Long {
+        releaseAllLocked()
         // 只保留请求存在；不对网络句柄做任何读写，避免覆盖已核验的绑定目标。
         val callback =
             object : ConnectivityManager.NetworkCallback() {
@@ -30,25 +37,42 @@ internal class VerifiedWifiKeepAlive(
 
                 override fun onLost(network: android.net.Network) = Unit
             }
-        try {
+        val token = ++generation
+        return try {
             requestNetwork(request, callback)
-            active = callback
+            active = Active(token, callback)
             log("WiFi: 已注册已核验网络保活请求（TRANSPORT_WIFI 无 INTERNET，避免未验证热点 30s 后被系统回收）")
+            token
         } catch (t: Throwable) {
             log("WiFi: 启用已核验网络保活请求失败（${t.javaClass.simpleName}）")
+            NO_TOKEN
         }
     }
 
     @Synchronized
-    fun release() = releaseLocked()
+    fun release(token: Long) {
+        if (token == NO_TOKEN) return
+        val current = active ?: return
+        if (current.token != token) return
+        active = null
+        runCatching { unregisterNetworkCallback(current.callback) }
+        log("WiFi: 已释放已核验网络保活请求")
+    }
+
+    @Synchronized
+    fun releaseAll() = releaseAllLocked()
 
     @Synchronized
     fun isActive(): Boolean = active != null
 
-    private fun releaseLocked() {
-        val callback = active ?: return
+    private fun releaseAllLocked() {
+        val current = active ?: return
         active = null
-        runCatching { unregisterNetworkCallback(callback) }
+        runCatching { unregisterNetworkCallback(current.callback) }
         log("WiFi: 已释放已核验网络保活请求")
+    }
+
+    companion object {
+        const val NO_TOKEN = 0L
     }
 }

@@ -19,13 +19,10 @@ import android.view.Surface
 import android.view.SurfaceControl
 import com.mcarplay.app.audio.NavigationPlaybackState
 import java.lang.reflect.Method
-import java.lang.reflect.Proxy
 import java.util.BitSet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Shizuku UserService 实现：运行在常驻 shell 进程（uid 2000），
@@ -46,6 +43,7 @@ class CarInputServiceImpl(
 ) : ICarInput.Stub() {
     private val navigationAudio = ShellNavigationAudio(context)
     private val temporaryWifiLock = Any()
+    private val temporaryWifiReflection = TemporaryWifiReflectiveGateway(log = { message -> fileLog(message) })
 
     override fun openNavigationAudio(
         sampleRate: Int,
@@ -925,7 +923,7 @@ class CarInputServiceImpl(
         val wifiManager =
             shellWifiManager() ?: return TemporaryWifiProtocol.encodeUnavailable("shell_wifi_manager_unavailable")
         val configured =
-            readConfiguredNetworks(wifiManager)
+            temporaryWifiReflection.readPrivilegedConfiguredNetworks(wifiManager)
                 ?: run {
                     fileLog("temporary wifi: getPrivilegedConfiguredNetworks unavailable")
                     return TemporaryWifiProtocol.encodeUnavailable("configured_networks_unavailable")
@@ -942,6 +940,7 @@ class CarInputServiceImpl(
                     fromWifiNetworkSpecifier = readFieldValue(config, "fromWifiNetworkSpecifier") as? Boolean ?: false,
                 )
             }
+        val preExistingNonSuggestionNetIds = TemporaryWifiProtocol.preExistingNonSuggestionNetIds(candidates)
         val decision = TemporaryWifiProtocol.classifyExistingWifiConfigs(ssid, candidates)
         if (decision.ignoredSuggestionBacked > 0 || decision.ignoredSpecifierBacked > 0) {
             fileLog(
@@ -964,7 +963,7 @@ class CarInputServiceImpl(
                     "allowAutojoin=$allowAutojoin (left unchanged, not owned)",
             )
             val existingConfig = configured.getOrNull(existing.slotIndex)
-            val connected = connectTemporaryNetwork(wifiManager, netId, existingConfig)
+            val connected = temporaryWifiReflection.connectNetwork(wifiManager, netId, existingConfig)
             if (!connected.ok) {
                 fileLog("temporary wifi: existing connect failed netId=$netId reason=${connected.reason}")
                 return TemporaryWifiProtocol.encodeFailed("connect_${connected.reason}")
@@ -977,22 +976,29 @@ class CarInputServiceImpl(
         val allowAutojoinFieldSet = writeFieldValue(config, "allowAutojoin", false)
         val noInternetFieldSet = writeFieldValue(config, "noInternetAccessExpected", false)
         val netId =
-            addTemporaryNetwork(wifiManager, config)
+            temporaryWifiReflection.addNetwork(wifiManager, config, android.os.Process.myUid())
                 ?: return TemporaryWifiProtocol.encodeUnavailable("add_network_failed")
-        val allowAutojoinMethodOk = setAllowAutojoin(wifiManager, netId, false)
+        if (!TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(netId, preExistingNonSuggestionNetIds)) {
+            fileLog(
+                "temporary wifi: addNetworkPrivileged returned pre-existing non-suggestion netId=$netId " +
+                    "— refusing ownership (not forgotten)",
+            )
+            return TemporaryWifiProtocol.encodeUnavailable("existing_net_id_collision")
+        }
+        val allowAutojoinMethodOk = temporaryWifiReflection.setAllowAutojoin(wifiManager, netId, false)
         if (!allowAutojoinFieldSet && !allowAutojoinMethodOk) {
             fileLog("temporary wifi: allowAutojoin could not be disabled netId=$netId")
             forgetTemporaryNetworkBestEffort(wifiManager, netId)
             return TemporaryWifiProtocol.encodeUnavailable("allow_autojoin_unavailable")
         }
-        val connected = connectTemporaryNetwork(wifiManager, netId, config)
+        val connected = temporaryWifiReflection.connectNetwork(wifiManager, netId, config)
         if (!connected.ok) {
             fileLog("temporary wifi: connect failed netId=$netId reason=${connected.reason}")
             forgetTemporaryNetworkBestEffort(wifiManager, netId)
             return TemporaryWifiProtocol.encodeFailed("connect_${connected.reason}")
         }
         // connect 可能触发框架重新读取/规范化配置，成功后再显式关一次自动回连。
-        setAllowAutojoin(wifiManager, netId, false)
+        temporaryWifiReflection.setAllowAutojoin(wifiManager, netId, false)
         fileLog(
             "temporary wifi: created netId=$netId channel=$channel hiddenSSID=true " +
                 "noInternetAccessExpected=false(field=$noInternetFieldSet) allowAutojoin=false" +
@@ -1009,7 +1015,7 @@ class CarInputServiceImpl(
             synchronized(temporaryWifiLock) {
                 if (netId < 0) return TemporaryWifiProtocol.FORGET_UNAVAILABLE
                 val wifiManager = shellWifiManager() ?: return TemporaryWifiProtocol.FORGET_UNAVAILABLE
-                if (forgetTemporaryNetwork(wifiManager, netId)) {
+                if (temporaryWifiReflection.forgetNetwork(wifiManager, netId)) {
                     TemporaryWifiProtocol.FORGET_OK
                 } else {
                     TemporaryWifiProtocol.FORGET_UNAVAILABLE
@@ -1088,11 +1094,15 @@ class CarInputServiceImpl(
                     .getInt(null)
             }.getOrDefault(0)
         val method =
-            methodsNamed(config, "setMacRandomizationSetting")
-                .firstOrNull { it.parameterTypes.size == 1 && isIntType(it.parameterTypes[0]) }
+            runCatching { config.javaClass.getMethod("setMacRandomizationSetting", Integer.TYPE) }.getOrNull()
+                ?: runCatching {
+                    config.javaClass.getDeclaredMethod("setMacRandomizationSetting", Integer.TYPE).apply {
+                        isAccessible = true
+                    }
+                }.getOrNull()
         if (method != null) {
             try {
-                invokeReflective(config, method, constant)
+                method.invoke(config, constant)
                 return
             } catch (t: Throwable) {
                 fileLog("temporary wifi: setMacRandomizationSetting failed: ${t.javaClass.simpleName}")
@@ -1116,25 +1126,6 @@ class CarInputServiceImpl(
         }.getOrNull()
     }
 
-    private fun readConfiguredNetworks(wifiManager: Any): List<Any>? {
-        val method =
-            methodsNamed(wifiManager, "getPrivilegedConfiguredNetworks")
-                .firstOrNull { it.parameterTypes.isEmpty() }
-                ?: return null
-        val result =
-            try {
-                invokeReflective(wifiManager, method)
-            } catch (t: Throwable) {
-                fileLog("temporary wifi: getPrivilegedConfiguredNetworks failed: ${t.javaClass.simpleName}")
-                return null
-            }
-        return when (result) {
-            is List<*> -> result.filterNotNull()
-            is Array<*> -> result.filterNotNull()
-            else -> null
-        }
-    }
-
     private fun readConfigSsid(config: Any): String? {
         (readFieldValue(config, "SSID") as? String)?.let { return it }
         readFieldValue(config, "wifiSsid")?.let { value ->
@@ -1143,242 +1134,13 @@ class CarInputServiceImpl(
         return runCatching { config.javaClass.getMethod("getSSID").invoke(config) as? String }.getOrNull()
     }
 
-    private fun addTemporaryNetwork(
-        wifiManager: Any,
-        config: WifiConfiguration,
-    ): Int? {
-        for (method in methodsNamed(wifiManager, "addNetworkPrivileged")) {
-            val params = method.parameterTypes
-            val args: Array<Any?> =
-                when {
-                    params.size == 1 -> arrayOf(config)
-                    params.size == 2 && isIntType(params[1]) -> arrayOf(config, android.os.Process.myUid())
-                    else -> continue
-                }
-            val result =
-                try {
-                    invokeReflective(wifiManager, method, *args)
-                } catch (t: Throwable) {
-                    fileLog("temporary wifi: addNetworkPrivileged(${params.size}) failed: ${t.javaClass.simpleName}")
-                    continue
-                }
-            val netId = parseAddNetworkResult(result)
-            if (netId != null && netId >= 0) {
-                fileLog("temporary wifi: addNetworkPrivileged ok netId=$netId arity=${params.size}")
-                return netId
-            }
-        }
-        val update = methodsNamed(wifiManager, "updateNetwork").firstOrNull { it.parameterTypes.size == 1 } ?: return null
-        val updated =
-            try {
-                invokeReflective(wifiManager, update, config) as? Int
-            } catch (t: Throwable) {
-                fileLog("temporary wifi: updateNetwork failed: ${t.javaClass.simpleName}")
-                null
-            }
-        if (updated != null && updated >= 0) {
-            fileLog("temporary wifi: updateNetwork ok netId=$updated")
-            return updated
-        }
-        return null
-    }
-
-    private fun parseAddNetworkResult(result: Any?): Int? {
-        if (result == null) return null
-        if (result is Number) return result.toInt()
-        val status = (readFieldValue(result, "statusCode") as? Number)?.toInt()
-        if (status != null && status != 0) {
-            fileLog("temporary wifi: addNetworkPrivileged status=$status")
-            return null
-        }
-        return (readFieldValue(result, "networkId") as? Number)?.toInt()
-    }
-
-    private fun setAllowAutojoin(
-        wifiManager: Any,
-        netId: Int,
-        allow: Boolean,
-    ): Boolean {
-        val method =
-            methodsNamed(wifiManager, "allowAutojoin").firstOrNull {
-                it.parameterTypes.size == 2 &&
-                    isIntType(it.parameterTypes[0]) &&
-                    isBooleanType(it.parameterTypes[1])
-            } ?: return false
-        return try {
-            val result = invokeReflective(wifiManager, method, netId, allow)
-            when (result) {
-                is Boolean -> result
-                is Number -> result.toInt() != 0
-                else -> true
-            }
-        } catch (t: Throwable) {
-            fileLog("temporary wifi: allowAutojoin failed netId=$netId err=${t.javaClass.simpleName}")
-            false
-        }
-    }
-
     private fun forgetTemporaryNetworkBestEffort(
         wifiManager: Any,
         netId: Int,
     ) {
-        if (!forgetTemporaryNetwork(wifiManager, netId)) {
+        if (!temporaryWifiReflection.forgetNetwork(wifiManager, netId)) {
             fileLog("temporary wifi: cleanup after failed connect skipped netId=$netId")
         }
-    }
-
-    private fun forgetTemporaryNetwork(
-        wifiManager: Any,
-        netId: Int,
-    ): Boolean {
-        val listenerClass = actionListenerClass() ?: return false
-        val method =
-            methodsNamed(wifiManager, "forget").firstOrNull {
-                it.parameterTypes.size == 2 &&
-                    isIntType(it.parameterTypes[0]) &&
-                    listenerClass.isAssignableFrom(it.parameterTypes[1])
-            } ?: return false
-        val latch = CountDownLatch(1)
-        val success = AtomicBoolean(false)
-        val listener =
-            newActionListener(
-                onSuccess = {
-                    success.set(true)
-                    latch.countDown()
-                },
-                onFailure = { latch.countDown() },
-            ) ?: return false
-        return try {
-            invokeReflective(wifiManager, method, netId, listener)
-            val completed = latch.await(FORGET_CALLBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            val ok = completed && success.get()
-            fileLog("temporary wifi: forget netId=$netId ok=$ok completed=$completed")
-            ok
-        } catch (t: Throwable) {
-            fileLog("temporary wifi: forget netId=$netId err=${t.javaClass.simpleName}")
-            false
-        }
-    }
-
-    private data class ReflectiveConnectResult(
-        val ok: Boolean,
-        val reason: String,
-    )
-
-    private fun connectTemporaryNetwork(
-        wifiManager: Any,
-        netId: Int,
-        config: Any?,
-    ): ReflectiveConnectResult {
-        val listenerClass = actionListenerClass() ?: return ReflectiveConnectResult(false, "listener_unavailable")
-        val candidates =
-            methodsNamed(wifiManager, "connect").filter {
-                it.parameterTypes.size == 2 && listenerClass.isAssignableFrom(it.parameterTypes[1])
-            }
-        val intConnect = candidates.firstOrNull { isIntType(it.parameterTypes[0]) }
-        val configConnect =
-            config?.let { target ->
-                candidates.firstOrNull { it.parameterTypes[0].isAssignableFrom(target.javaClass) }
-            }
-        val selected: Pair<Method, Any> =
-            when {
-                intConnect != null -> intConnect to netId
-                configConnect != null -> configConnect to config!!
-                else -> return ReflectiveConnectResult(false, "connect_method_unavailable")
-            }
-        val latch = CountDownLatch(1)
-        val success = AtomicBoolean(false)
-        val failureReason = AtomicInteger(-1)
-        val listener =
-            newActionListener(
-                onSuccess = {
-                    success.set(true)
-                    latch.countDown()
-                },
-                onFailure = { reason ->
-                    failureReason.set(reason)
-                    latch.countDown()
-                },
-            ) ?: return ReflectiveConnectResult(false, "listener_unavailable")
-        try {
-            invokeReflective(wifiManager, selected.first, selected.second, listener)
-        } catch (t: Throwable) {
-            fileLog("temporary wifi: connect invoke failed netId=$netId err=${t.javaClass.simpleName}")
-            return ReflectiveConnectResult(false, "connect_invoke_failed")
-        }
-        val completed =
-            try {
-                latch.await(CONNECT_CALLBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                false
-            }
-        return when {
-            completed && success.get() -> ReflectiveConnectResult(true, "success")
-            completed -> ReflectiveConnectResult(false, "rejected_${failureReason.get()}")
-            else -> {
-                fileLog("temporary wifi: connect pending netId=$netId")
-                ReflectiveConnectResult(true, "pending")
-            }
-        }
-    }
-
-    @SuppressLint("PrivateApi")
-    private fun actionListenerClass(): Class<*>? = runCatching { Class.forName("android.net.wifi.WifiManager\$ActionListener") }.getOrNull()
-
-    private fun newActionListener(
-        onSuccess: () -> Unit,
-        onFailure: (Int) -> Unit,
-    ): Any? {
-        val iface = actionListenerClass() ?: return null
-        val handler =
-            java.lang.reflect.InvocationHandler { proxy, method, args ->
-                when (method.name) {
-                    "onSuccess" -> {
-                        onSuccess()
-                        null
-                    }
-
-                    "onFailure" -> {
-                        onFailure((args?.firstOrNull() as? Number)?.toInt() ?: -1)
-                        null
-                    }
-
-                    "toString" -> "mcarplay-wifi-action-listener"
-                    "hashCode" -> System.identityHashCode(proxy)
-                    "equals" -> proxy === args?.firstOrNull()
-                    else -> null
-                }
-            }
-        val loader = iface.classLoader ?: CarInputServiceImpl::class.java.classLoader
-        return runCatching {
-            Proxy.newProxyInstance(loader, arrayOf(iface), handler)
-        }.onFailure { fileLog("temporary wifi: ActionListener proxy failed: ${it.javaClass.simpleName}") }.getOrNull()
-    }
-
-    private fun methodsNamed(
-        receiver: Any,
-        name: String,
-    ): List<Method> {
-        val cls = receiver.javaClass
-        val seen = LinkedHashMap<String, Method>()
-        val publicMethods = runCatching { cls.methods.toList() }.getOrElse { emptyList() }
-        val declaredMethods = runCatching { cls.declaredMethods.toList() }.getOrElse { emptyList() }
-        (publicMethods + declaredMethods).forEach { method ->
-            if (method.name == name) {
-                seen.putIfAbsent(method.toString(), method)
-            }
-        }
-        return seen.values.toList()
-    }
-
-    private fun invokeReflective(
-        receiver: Any,
-        method: Method,
-        vararg args: Any?,
-    ): Any? {
-        runCatching { method.isAccessible = true }
-        return method.invoke(receiver, *args)
     }
 
     private fun readFieldValue(
@@ -1417,10 +1179,6 @@ class CarInputServiceImpl(
         }
         return false
     }
-
-    private fun isIntType(type: Class<*>): Boolean = type == Integer.TYPE || type == Integer::class.java
-
-    private fun isBooleanType(type: Class<*>): Boolean = type == java.lang.Boolean.TYPE || type == java.lang.Boolean::class.java
 
     @SuppressLint("MissingPermission")
     private fun withBluetoothProfileProxy(
@@ -1519,9 +1277,6 @@ class CarInputServiceImpl(
         private const val BT_POLICY_OK = 0
         private const val BT_POLICY_UNAVAILABLE = -1
         private const val BT_POLICY_PERMISSION_DENIED = -2
-
-        private const val CONNECT_CALLBACK_TIMEOUT_MS = 6_000L
-        private const val FORGET_CALLBACK_TIMEOUT_MS = 5_000L
 
         /** SurfaceControl 显示电源模式（@hide；AOSP 定义 OFF=0 / NORMAL=2，反射失败时兜底用）。 */
     }

@@ -38,7 +38,8 @@ class VerifiedWifiKeepAliveTest {
             )
         assertFalse(keepAlive.isActive())
 
-        keepAlive.acquire(request)
+        val firstToken = keepAlive.acquire(request)
+        assertTrue(firstToken != VerifiedWifiKeepAlive.NO_TOKEN)
         assertTrue(keepAlive.isActive())
         assertEquals(1, registered.size)
         assertTrue(unregistered.isEmpty())
@@ -49,20 +50,33 @@ class VerifiedWifiKeepAliveTest {
         )
 
         val first = registered.single()
-        keepAlive.acquire(request)
+        val secondToken = keepAlive.acquire(request)
+        assertTrue(secondToken != firstToken && secondToken != VerifiedWifiKeepAlive.NO_TOKEN)
         assertEquals(listOf(first), unregistered)
         assertEquals(2, registered.size)
         assertTrue(keepAlive.isActive())
 
+        // 旧 token（例如上一轮绑定迟到的 onLost）不得释放当前新绑定保活。
+        keepAlive.release(firstToken)
+        assertTrue(keepAlive.isActive())
+        assertEquals(listOf(first), unregistered)
+
         val second = registered.last()
-        keepAlive.release()
+        keepAlive.release(secondToken)
         assertFalse(keepAlive.isActive())
         assertEquals(listOf(first, second), unregistered)
 
         // release 幂等，不重复 unregister。
-        keepAlive.release()
+        keepAlive.release(secondToken)
         assertEquals(2, unregistered.size)
         assertTrue(logs.any { it.contains("保活请求") })
+
+        val thirdToken = keepAlive.acquire(request)
+        assertTrue(keepAlive.isActive())
+        keepAlive.releaseAll()
+        assertFalse(keepAlive.isActive())
+        assertEquals(registered.last(), unregistered.last())
+        assertTrue(thirdToken != VerifiedWifiKeepAlive.NO_TOKEN)
     }
 
     @Test
@@ -74,9 +88,11 @@ class VerifiedWifiKeepAliveTest {
                 unregisterNetworkCallback = { error("不应注销未注册的回调") },
                 log = { logs += it },
             )
-        keepAlive.acquire(request)
+        val token = keepAlive.acquire(request)
+        assertEquals(VerifiedWifiKeepAlive.NO_TOKEN, token)
         assertFalse(keepAlive.isActive())
         assertTrue(logs.any { it.contains("启用已核验网络保活请求失败") })
-        keepAlive.release()
+        keepAlive.release(token)
+        keepAlive.releaseAll()
     }
 }

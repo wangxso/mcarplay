@@ -114,6 +114,27 @@ class WifiNetworkObservationTest {
     }
 
     @Test
+    fun staleOnLostFromOlderBindingCannotReleaseNewKeepAlive() {
+        val first = connectivity.addWifi(101, "Car hotspot 1", trusted = true)
+        val second = connectivity.addWifi(102, "Car hotspot 2", trusted = true)
+
+        assertTrue(connector.bindVerifiedNetwork(first, "Car hotspot 1", keepAlive = true))
+        val firstPassive = connectivity.registeredPassiveCallbacks.single()
+        assertEquals(1, connectivity.activeCallbacks.size)
+
+        assertTrue(connector.bindVerifiedNetwork(second, "Car hotspot 2", keepAlive = true))
+        val secondKeepAlive = connectivity.activeCallbacks.single()
+        assertEquals(second, connector.currentNetwork)
+
+        // 模拟旧绑定的被动回调在下一轮绑定后才迟到：不得注销新绑定的保活请求。
+        firstPassive.onLost(first)
+        assertEquals(1, connectivity.activeCallbacks.size)
+        assertTrue(secondKeepAlive in connectivity.activeCallbacks)
+        assertEquals(second, connector.currentNetwork)
+        assertEquals(second, manager.boundNetworkForProcess)
+    }
+
+    @Test
     fun untrustedBoundHotspotIsReadableAndOnlyItsLossUnbindsIt() {
         val other = connectivity.addWifi(101, "System Wi-Fi", trusted = true)
         val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
@@ -164,6 +185,7 @@ class WifiNetworkObservationTest {
         val requests = mutableListOf<NetworkRequest>()
         val activeRequests = mutableListOf<NetworkRequest>()
         val activeCallbacks = mutableSetOf<ConnectivityManager.NetworkCallback>()
+        val registeredPassiveCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
         private val networks = linkedMapOf<Network, NetworkCapabilities>()
         private val listeners = mutableMapOf<ConnectivityManager.NetworkCallback, NetworkRequest>()
 
@@ -176,6 +198,7 @@ class WifiNetworkObservationTest {
             callback: ConnectivityManager.NetworkCallback,
         ) {
             requests += request
+            registeredPassiveCallbacks += callback
             listeners[callback] = request
             networks.forEach { (network, capabilities) ->
                 if (request.canBeSatisfiedBy(capabilities)) callback.onCapabilitiesChanged(network, capabilities)

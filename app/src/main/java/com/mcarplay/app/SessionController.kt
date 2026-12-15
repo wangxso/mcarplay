@@ -2380,8 +2380,9 @@ object SessionController {
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
         if (!alreadyRunning) {
             val selectedSource = VideoSourcePrefs.get(context)
+            val shizukuReadyAtSessionStart = ShizukuGate.state(context) == ShizukuGate.State.READY
             if (selectedSource == VideoSource.DASHBOARD) {
-                if (ShizukuGate.state(context) != ShizukuGate.State.READY) {
+                if (!shizukuReadyAtSessionStart) {
                     appendLog("DASHBOARD: Shizuku 尚未就绪")
                     ui.hint { t(R.string.car_dashboard_unavailable) }
                     return false
@@ -2389,7 +2390,11 @@ object SessionController {
                 CarInputClient.ensure(context)
             }
             sessionVideoSource = selectedSource
-            sessionInternetNetwork = InternetNetworkPrefs.get(context)
+            val rawInternetNetwork = InternetNetworkPrefs.get(context)
+            sessionInternetNetwork = rawInternetNetwork
+            // AUTO 只在会话开始时按 Shizuku 就绪快照冻结一次；会话中途 binder 断开/启动不改变策略模式。
+            sessionEffectiveInternetNetwork =
+                InternetNetworkPolicy.effective(rawInternetNetwork, shizukuReadyAtSessionStart)
             // 新一轮从已知对端起步；手动连接不沿用上一台车机的地址，避免失败记到别人头上。
             val selected = TargetDevicePrefs.get(context)?.address
             activePeerAddress = if (automatic) automaticPeerAddress ?: selected else selected
@@ -3262,9 +3267,7 @@ object SessionController {
                     CarWifiShellResult(result.exitCode, result.output)
                 },
             readPreference = { preferredInternetNetwork().toCarWifiPreference() },
-            effectivePreference = { preference, shizukuReady ->
-                InternetNetworkPolicy.effective(preference.toInternetNetwork(), shizukuReady).toCarWifiPreference()
-            },
+            effectivePreference = { _ -> preferredEffectiveInternetNetwork().toCarWifiPreference() },
             useSystemWifi = { preference, shizukuReady ->
                 InternetNetworkPolicy.useSystemWifi(preference.toInternetNetwork(), shizukuReady)
             },
@@ -3370,8 +3373,19 @@ object SessionController {
     @Volatile
     private var sessionInternetNetwork: InternetNetwork? = null
 
+    /** 会话开始时冻结的 AUTO 解析结果（PHONE/CAR）；原始选择保留在 [sessionInternetNetwork] 供日志/状态文案。 */
+    @Volatile
+    private var sessionEffectiveInternetNetwork: InternetNetwork? = null
+
     private fun preferredInternetNetwork(): InternetNetwork =
         sessionInternetNetwork ?: appContext?.let(InternetNetworkPrefs::get) ?: InternetNetworkPrefs.DEFAULT
+
+    private fun preferredEffectiveInternetNetwork(): InternetNetwork =
+        sessionEffectiveInternetNetwork
+            ?: when (val raw = preferredInternetNetwork()) {
+                InternetNetwork.AUTO -> InternetNetworkPolicy.effective(raw, shellWifiReady())
+                else -> raw
+            }
 
     internal fun projectionInternetStatus(context: Context): ProjectionInternetStatus =
         ProjectionInternetStatus.read(context, preferredInternetNetwork(), wifiConnector?.currentNetwork, boundCarSsid)
@@ -3454,9 +3468,7 @@ object SessionController {
         val keepAliveRequested =
             keepAlive ||
                 if (CompatibilityPrefs.temporaryWifiJoinRuntime) {
-                    val shizukuReady = shellWifiReady()
-                    shizukuReady &&
-                        InternetNetworkPolicy.effective(preferredInternetNetwork(), shizukuReady) == InternetNetwork.PHONE
+                    preferredEffectiveInternetNetwork() == InternetNetwork.PHONE && shellWifiReady()
                 } else {
                     false
                 }

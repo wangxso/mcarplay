@@ -139,4 +139,39 @@ class TemporaryWifiProtocolTest {
         val different = TemporaryWifiProtocol.classifyExistingWifiConfigs("Other Hotspot", listOf(manual))
         assertNull(different.userSaved)
     }
+
+    @Test
+    fun preExistingNonSuggestionNetIdCollisionIsNeverOwned() {
+        val suggestion =
+            ExistingWifiConfigCandidate(
+                slotIndex = 0,
+                ssid = "\"Car Hotspot\"",
+                netId = 42,
+                fromWifiNetworkSuggestion = true,
+            )
+        val manual =
+            ExistingWifiConfigCandidate(
+                slotIndex = 1,
+                ssid = "\"Other\"",
+                netId = 7,
+            )
+        val specifier =
+            ExistingWifiConfigCandidate(
+                slotIndex = 2,
+                ssid = "\"Car Hotspot\"",
+                netId = 8,
+                fromWifiNetworkSpecifier = true,
+            )
+        val candidates = listOf(suggestion, manual, specifier)
+        val preExisting = TemporaryWifiProtocol.preExistingNonSuggestionNetIds(candidates)
+        assertEquals(setOf(7, 8), preExisting)
+        assertTrue(
+            "addNetworkPrivileged 返回已有非 suggestion netId 时不得登记为新建拥有",
+            !TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(7, preExisting),
+        )
+        assertTrue(!TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(8, preExisting))
+        assertTrue(TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(9, preExisting))
+        assertTrue(TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(42, preExisting))
+        assertTrue(!TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(-1, preExisting))
+    }
 }

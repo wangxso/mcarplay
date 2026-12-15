@@ -1149,11 +1149,14 @@ internal class WifiCarPlayConnector(
         val request = wifiRequest(requireTrusted = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
 
         releaseBinding()
+        val keepAliveToken = AtomicLong(VerifiedWifiKeepAlive.NO_TOKEN)
+        val lostBeforeKeepAlive = AtomicBoolean(false)
         val callback =
             object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onLost(lost: Network) {
                     if (binding.lost(this, lost)) {
-                        verifiedKeepAlive.release()
+                        lostBeforeKeepAlive.set(true)
+                        verifiedKeepAlive.release(keepAliveToken.get())
                         log("WiFi: 已绑定的网络已断开（$lost）")
                         ssidHint?.let { onNetworkLost?.invoke(it) }
                     }
@@ -1182,14 +1185,21 @@ internal class WifiCarPlayConnector(
             return false
         }
         if (registered && keepAlive) {
-            verifiedKeepAlive.acquire(request)
+            val token = verifiedKeepAlive.acquire(request)
+            keepAliveToken.set(token)
+            // 与旧绑定竞态：acquire 期间若绑定已被替换或网络已失联，立即释放刚获得的保活 token。
+            if (!binding.isCurrent(callback) || lostBeforeKeepAlive.get() || binding.current() == null) {
+                verifiedKeepAlive.release(token)
+                runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+                return false
+            }
         }
         log("WiFi: 已按已核验 Network 绑定 $network（SSID 已知=${!ssidHint.isNullOrBlank()} keepAlive=$keepAlive）")
         return true
     }
 
     private fun releaseBinding() {
-        verifiedKeepAlive.release()
+        verifiedKeepAlive.releaseAll()
         binding.replaceRequest(null)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
