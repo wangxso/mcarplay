@@ -18,6 +18,8 @@
     <string name="lay_plain_fallback_desc">默认关。配对失败（403 除外）但已连上接收端时，再试一次不加密的明文会话。仅当接收端始终卡在配对且确认它只支持明文时打开；下次连接起效。</string>
     <string name="lay_audio_fallback">兼容兜底：音频格式未声明时仍尝试</string>
     <string name="lay_audio_fallback_desc">默认关。接收端没有声明可用的媒体音频格式时，仍按默认 PCM 48k 尝试出声。仅当车机能播声音却总是只推视频时打开；可能出现无声或断开，下次连接起效。</string>
+    <string name="lay_audio_force_pcm">兼容兜底：强制 PCM（跳过 AAC）</string>
+    <string name="lay_audio_force_pcm_desc">默认关。开启后创建音频流时跳过 AAC-LC，只按 PCM（type=100，48k 优先）尝试，用于 A/B 排查接收端 AAC 解码路径是否导致卡顿或爆音；可能出现无声或断开，下次连接起效。</string>
     <string name="lay_chery_disable_bt">奇瑞：连接后请车机关蓝牙</string>
     <string name="lay_chery_disable_bt_desc">默认关。仅对奇瑞车机生效：会话建立后发送 disableBluetooth，模拟 iPhone 在连接期间关闭车机蓝牙。直接熄火下车时车机可能来不及恢复蓝牙，导致下次上车蓝牙处于关闭状态；平时建议保持关闭，仅排查蓝牙冲突时打开，下次连接起效。</string>
     <string name="lay_transcode_mismatch">实验：源画面尺寸不符时直接转码</string>

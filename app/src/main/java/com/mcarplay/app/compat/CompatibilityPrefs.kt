@@ -12,6 +12,7 @@ object CompatibilityPrefs {
     private const val KEY_PLAIN_FALLBACK = "compat_plain_fallback"
     private const val KEY_VEHICLE_PRESET = "compat_vehicle_preset"
     private const val KEY_AUDIO_BASELINE = "compat_audio_baseline"
+    private const val KEY_AUDIO_FORCE_PCM = "compat_audio_force_pcm"
 
     // 历史持久化键：中性化只改 Kotlin API，不改字符串，老安装的选择继续生效。
     private const val KEY_SCREEN_RETURN = "compat_passat_return_strategy"
@@ -29,6 +30,7 @@ object CompatibilityPrefs {
     const val ENDPOINT_CANDIDATE_RACE_DEFAULT = false
     const val PLAIN_FALLBACK_DEFAULT = false
     const val AUDIO_BASELINE_DEFAULT = false
+    const val AUDIO_FORCE_PCM_DEFAULT = false
     const val CHERY_DISABLE_BLUETOOTH_DEFAULT = false
     const val TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT = false
     const val CREDENTIAL_IDENTITY_DEFAULT = false
@@ -216,6 +218,28 @@ object CompatibilityPrefs {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUDIO_BASELINE, enabled)
+            .apply()
+    }
+
+    /**
+     * 实验（默认关）：创建音频流时跳过 AAC-LC，只按 PCM（type=100，48k 优先）尝试。
+     *
+     * 用于 A/B 验证接收端 AAC 解码路径是否导致卡顿/爆音；用户显式开关，不按接收端身份分派。
+     * 回滚方式是关闭本开关；关闭时候选顺序与默认行为不变。
+     */
+    fun audioForcePcm(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUDIO_FORCE_PCM, AUDIO_FORCE_PCM_DEFAULT)
+
+    fun setAudioForcePcm(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUDIO_FORCE_PCM, enabled)
             .apply()
     }
 

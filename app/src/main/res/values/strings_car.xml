@@ -10,6 +10,8 @@
     <string name="sf_plain_off">已关闭：配对失败不再尝试明文</string>
     <string name="sf_audio_fallback_on">已开启：音频格式未声明时仍尝试（下次连接起效）</string>
     <string name="sf_audio_fallback_off">已关闭：未声明音频格式时只推视频</string>
+    <string name="sf_audio_force_pcm_on">已开启：强制 PCM（跳过 AAC，下次连接起效）</string>
+    <string name="sf_audio_force_pcm_off">已关闭：音频优先 AAC-LC（下次连接起效）</string>
     <string name="sf_chery_disable_bt_on">已开启：奇瑞连接后请车机关蓝牙（下次连接起效）</string>
     <string name="sf_chery_disable_bt_off">已关闭：奇瑞连接期间保持车机蓝牙开启（下次连接起效）</string>
     <string name="sf_transcode_mismatch_on">已开启：尺寸不符时直接手机端转码（下次连接起效）</string>

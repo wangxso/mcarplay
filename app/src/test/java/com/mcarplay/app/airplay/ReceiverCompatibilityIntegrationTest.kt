@@ -1195,6 +1195,48 @@ class ReceiverCompatibilityIntegrationTest {
     }
 
     @Test
+    fun preferCompatSkipsAacForUnknownAndOtherReceiverIdentitiesWithoutChangingDefault() {
+        val formats =
+            listOf(
+                format(102, "media", 1L shl 23),
+                format(100, "media", (1L shl 15) or (1L shl 11)),
+            )
+        val identities =
+            listOf(
+                "unknown" to ReceiverProfile.Signals(),
+                "chery" to ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo"),
+                "bmw" to ReceiverProfile.Signals(manufacturer = "BMW Group", model = "MGU-44"),
+            )
+        identities.forEach { (label, signals) ->
+            val client = AirPlayClient(endpoint().copy(receiverSignals = signals), log = {})
+            try {
+                setInfo(client, formats)
+                val normal = client.audioCandidates()
+                assertEquals("$label 默认候选仍应包含 AAC", AudioCodec.AAC_LC, normal.first().codec)
+                assertTrue("$label 默认候选应同时包含 PCM", normal.any { it.codec == AudioCodec.PCM })
+
+                val pcmOnly = client.audioCandidates(preferCompat = true)
+                assertTrue("$label preferCompat 必须跳过 AAC", pcmOnly.isNotEmpty() && pcmOnly.none { it.codec == AudioCodec.AAC_LC })
+                assertTrue("$label 只允许 type=100", pcmOnly.all { it.streamType == 100L && it.codec == AudioCodec.PCM })
+                assertEquals("$label PCM 48k 优先", 48_000, pcmOnly.first().sampleRate)
+                assertEquals(listOf(48_000, 44_100), pcmOnly.map { it.sampleRate })
+            } finally {
+                client.close()
+            }
+        }
+
+        // 只声明 AAC 的接收端：强制 PCM 不臆造未声明的 PCM 档；显式空/无 PCM 时保持空候选。
+        val aacOnly = AirPlayClient(endpoint(), log = {})
+        try {
+            setInfo(aacOnly, listOf(format(102, "media", 1L shl 23)))
+            assertEquals(listOf(AudioCodec.AAC_LC), aacOnly.audioCandidates().map { it.codec })
+            assertTrue("强制 PCM 不得回落到 AAC", aacOnly.audioCandidates(preferCompat = true).isEmpty())
+        } finally {
+            aacOnly.close()
+        }
+    }
+
+    @Test
     fun audioBaselineSwitchRestoresLegacyFallback() {
         val client = AirPlayClient(endpoint(), log = {})
         setInfo(client, emptyList())

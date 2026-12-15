@@ -3658,7 +3658,7 @@ object SessionController {
                     override val secret get() = currentSharedSecret
                     override val host get() = currentAudioHost
                     override val enabled get() = audioEnabledForSession
-                    override val preferCompat get() = audioPreferCompat
+                    override val preferCompat get() = audioPreferCompat || appContext?.let(CompatibilityPrefs::audioForcePcm) == true
                     override var sender: AudioSender?
                         get() = audioSender
                         set(value) {
