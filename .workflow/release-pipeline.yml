@@ -34,22 +34,22 @@ stages:
         pythonVersion: '3.9'
         commands:
           - set -e
-          - test -n "$MCARPLAY_GITEE_TOKEN" || (echo "MCARPLAY_GITEE_TOKEN is empty; add it in Gitee Go variables" && exit 1)
+          - 'test -n "${MCARPLAY_GITEE_TOKEN}" || (echo "MCARPLAY_GITEE_TOKEN is empty; add it in Gitee Go variables" && exit 1)'
           - 'if [ -z "$TAG" ]; then TAG=$(python3 tools/publish_gitee_release.py --latest-tag); fi'
           - test -n "$TAG"
           - 'if [ -z "$BASE_VERSION" ]; then BASE_VERSION=$(printf "%s" "$TAG" | sed -E "s/^v([0-9]+\.[0-9]+\.[0-9]+)(-test\.[0-9]+)?$/\1/"); fi'
           - test -n "$BASE_VERSION"
           - 'echo "Release tag: $TAG (base version $BASE_VERSION)"'
-          - 'if GITEE_TOKEN="$MCARPLAY_GITEE_TOKEN" python3 tools/publish_gitee_release.py --tag "$TAG" --check-published; then echo "Gitee release $TAG already complete; skipping"; exit 0; fi'
+          - 'if GITEE_TOKEN="${MCARPLAY_GITEE_TOKEN}" python3 tools/publish_gitee_release.py --tag "$TAG" --check-published; then echo "Gitee release $TAG already complete; skipping"; exit 0; fi'
           - python3 --version
           - mkdir -p dist
-          - curl -fL --retry 3 --connect-timeout 20 -o "dist/mcarplay-${BASE_VERSION}.apk" "https://github.com/wangxso/mcarplay/releases/download/${TAG}/mcarplay-${BASE_VERSION}.apk"
-          - curl -fL --retry 3 --connect-timeout 20 -o "dist/SHA256SUMS.txt" "https://github.com/wangxso/mcarplay/releases/download/${TAG}/SHA256SUMS.txt"
-          - curl -fL --retry 3 --connect-timeout 20 -o "dist/signing-certificate.txt" "https://github.com/wangxso/mcarplay/releases/download/${TAG}/signing-certificate.txt"
+          - curl -fL --retry 3 --connect-timeout 20 -o "dist/mcarplay-$BASE_VERSION.apk" "https://github.com/wangxso/mcarplay/releases/download/$TAG/mcarplay-$BASE_VERSION.apk"
+          - curl -fL --retry 3 --connect-timeout 20 -o "dist/SHA256SUMS.txt" "https://github.com/wangxso/mcarplay/releases/download/$TAG/SHA256SUMS.txt"
+          - curl -fL --retry 3 --connect-timeout 20 -o "dist/signing-certificate.txt" "https://github.com/wangxso/mcarplay/releases/download/$TAG/signing-certificate.txt"
           - (cd dist && sha256sum -c SHA256SUMS.txt)
           - python3 tools/release_notes.py --tag "$TAG" --output dist/release-notes.md
           - ls -l dist
-          - COMMIT=$(curl -fsSL "https://api.github.com/repos/wangxso/mcarplay/commits/${TAG}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' || true); if [ -z "$COMMIT" ]; then COMMIT=$(git rev-parse "$TAG" 2>/dev/null || true); fi; test -n "$COMMIT"; GITEE_TOKEN="$MCARPLAY_GITEE_TOKEN" python3 tools/publish_gitee_release.py --tag "$TAG" --commit "$COMMIT" --notes-file dist/release-notes.md --artifact-dir dist
+          - COMMIT=$(curl -fsSL "https://api.github.com/repos/wangxso/mcarplay/commits/$TAG" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' || true); if [ -z "$COMMIT" ]; then COMMIT=$(git rev-parse "$TAG" 2>/dev/null || true); fi; test -n "$COMMIT"; GITEE_TOKEN="${MCARPLAY_GITEE_TOKEN}" python3 tools/publish_gitee_release.py --tag "$TAG" --commit "$COMMIT" --notes-file dist/release-notes.md --artifact-dir dist
         notify: []
         strategy:
           retry: '0'
