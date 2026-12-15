@@ -1,8 +1,12 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,6 +32,11 @@ import kotlin.concurrent.withLock
  * 按 G2 行为规则构造，不依赖接收端品牌/型号/固件；这些 JVM 用例不是实车验收证据。
  */
 class CarWifiJoinerJoinRoundTest {
+    @After
+    fun resetCredentialIdentityExperiment() {
+        CompatibilityPrefs.credentialIdentityRuntime = false
+    }
+
     private data class WifiId(
         val id: String,
     ) {
@@ -102,6 +111,10 @@ class CarWifiJoinerJoinRoundTest {
         var onAskChoice: ((CarWifiDialogPrompt, () -> Boolean) -> Boolean?)? = null
         val asks = AtomicInteger(0)
         val reannounceCount = AtomicInteger(0)
+        val preferenceReads = AtomicInteger(0)
+        val pendingBackgrounds = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, () -> Unit>>()
+
+        @Volatile var deferBackground = false
         var shellReady = true
         var preference = CarWifiInternetPreference.PHONE
 
@@ -128,7 +141,10 @@ class CarWifiJoinerJoinRoundTest {
                 matchesToken = { _, _, _ -> false },
                 shellReady = { shellReady },
                 shell = shell,
-                readPreference = { preference },
+                readPreference = {
+                    preferenceReads.incrementAndGet()
+                    preference
+                },
                 bindVerifiedAndRegister = { ssid, verifiedNetwork, _, _ ->
                     if (verifiedNetwork != null) {
                         link.currentNetwork = verifiedNetwork
@@ -140,7 +156,13 @@ class CarWifiJoinerJoinRoundTest {
                 },
                 verifiedNetworkFor = { ssid -> link.verified[ssid] },
                 reannounce = { _, _, _ -> reannounceCount.incrementAndGet() },
-                background = { _, block -> block() },
+                background = { name, block ->
+                    if (deferBackground) {
+                        pendingBackgrounds.add(name to block)
+                    } else {
+                        block()
+                    }
+                },
                 uptimeMillis = { clock.get() },
                 sleep = { millis -> sleeper.sleep(millis) },
                 openWlanSettings = {},
@@ -164,6 +186,9 @@ class CarWifiJoinerJoinRoundTest {
 
         @Volatile
         var suggestEnabled: Boolean = true
+
+        @Volatile
+        var existingWifi: Boolean = false
 
         val suggestCount = AtomicInteger(0)
         val releaseCount = AtomicInteger(0)
@@ -193,7 +218,7 @@ class CarWifiJoinerJoinRoundTest {
 
         override fun currentWifiSsid(): String? = onCurrentWifiSsid?.invoke()
 
-        override fun hasExistingWifi(): Boolean = false
+        override fun hasExistingWifi(): Boolean = existingWifi
 
         override fun singleWifiNetwork(): WifiId? = null
 
@@ -263,14 +288,25 @@ class CarWifiJoinerJoinRoundTest {
         @Volatile
         var connectTargetSsid: String? = null
 
+        @Volatile
+        var listNetworksOutput: String = "Network Id      SSID      Security type\n"
+
+        @Volatile
+        var onConnectNetwork: (() -> Unit)? = null
+
+        @Volatile
+        var onStatus: (() -> Unit)? = null
+
         val connectCount = AtomicInteger(0)
+        val setWifiEnabledCount = AtomicInteger(0)
 
         override fun exec(
             command: String,
             timeoutMs: Long,
         ): CarWifiShellResult =
             when {
-                command == "cmd wifi status" ->
+                command == "cmd wifi status" -> {
+                    onStatus?.invoke()
                     CarWifiShellResult(
                         0,
                         if (!enabled) {
@@ -281,10 +317,12 @@ class CarWifiJoinerJoinRoundTest {
                             "Wifi is enabled\nWifi is not connected"
                         },
                     )
+                }
 
-                command == "cmd wifi list-networks" -> CarWifiShellResult(0, "Network Id      SSID      Security type\n")
+                command == "cmd wifi list-networks" -> CarWifiShellResult(0, listNetworksOutput)
                 command == "cmd wifi start-scan" -> CarWifiShellResult(0, "")
                 command == "cmd wifi set-wifi-enabled enabled" -> {
+                    setWifiEnabledCount.incrementAndGet()
                     enabled = true
                     CarWifiShellResult(0, "")
                 }
@@ -292,6 +330,7 @@ class CarWifiJoinerJoinRoundTest {
                 command.startsWith("cmd wifi connect-network ") -> {
                     connectCount.incrementAndGet()
                     connectTargetSsid?.let { statusSsid = it }
+                    onConnectNetwork?.invoke()
                     CarWifiShellResult(0, "")
                 }
 
@@ -601,6 +640,187 @@ class CarWifiJoinerJoinRoundTest {
         assertNull(rig.state.boundCarSsid)
         assertFalse(rig.phases.contains("sc_bound_existing"))
         assertFalse(rig.logs.any { it.contains("系统已连接同一局域网") })
+    }
+
+    private fun handoffRequest(
+        rig: Rig,
+        source: CarWifiHandoffSource,
+        ssid: String,
+        results: MutableList<Boolean>,
+        handoffCancelled: () -> Boolean = { false },
+        freshInvite: () -> Boolean = { false },
+    ): CarWifiHandoffRequest<WifiId> =
+        CarWifiHandoffRequest(
+            sourceLabel = "endpoint",
+            source = source,
+            ssid = ssid,
+            accessoryWifi = null,
+            cachedWifi = null,
+            verifiedCurrentNetwork = null,
+            requireCurrentBinding = false,
+            pendingEndpoint = null,
+            targetCurrent = { true },
+            scopeActive = { true },
+            retryCancelled = { false },
+            handoffCancelled = handoffCancelled,
+            freshInvite = freshInvite,
+            continueWithNetwork = { results += it },
+            releaseHandoff = {},
+            clearCachedCredentials = {},
+            sleep = { ms -> rig.sleeper.sleep(ms) },
+        )
+
+    @Test
+    fun deepFallbackCanceledDuringSuccessfulConnectStillRegistersCleanup() {
+        val rig = Rig()
+        val wifi = rig.wifi()
+        rig.preference = CarWifiInternetPreference.PHONE
+        rig.link.suggestEnabled = false
+        val connectStarted = CountDownLatch(1)
+        val releaseConnect = CountDownLatch(1)
+        rig.shell.onConnectNetwork = {
+            connectStarted.countDown()
+            releaseConnect.await(2, TimeUnit.SECONDS)
+        }
+        val result = AtomicReference<WifiId?>()
+        val oldDone = CountDownLatch(1)
+        Thread {
+            result.set(rig.joiner.specifierDeepFallback(wifi, isCancelled = { false }))
+            oldDone.countDown()
+        }.start()
+        assertTrue("deep fallback 未执行 connect-network", connectStarted.await(2, TimeUnit.SECONDS))
+
+        val newerDone = CountDownLatch(1)
+        Thread {
+            rig.joiner.autoJoinCarWifi(wifi, allowSpecifier = false, onResult = { newerDone.countDown() })
+        }.start()
+        assertTrue(newerDone.await(2, TimeUnit.SECONDS))
+        releaseConnect.countDown()
+
+        assertTrue(oldDone.await(2, TimeUnit.SECONDS))
+        assertNull(result.get())
+        assertEquals(
+            "connect-network 已成功后即使被抢占也必须登记会话末清理",
+            wifi.ssid,
+            rig.state.shellFallbackCleanupSsid,
+        )
+        assertTrue(rig.logs.any { it.contains("connect-network 已执行（新存系统网络，已登记会话末自动清除）") })
+        assertEquals("被抢占后不应继续轮询成功", 0, rig.sleeper.entryCount())
+    }
+
+    @Test
+    fun silentJoinCanceledDuringSuccessfulConnectStillRegistersIdentityOwnership() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val rig = Rig()
+        val wifi = rig.wifi().copy(observation = ReceiverObservation("car-a", 1, 1))
+        val connectStarted = CountDownLatch(1)
+        val releaseConnect = CountDownLatch(1)
+        rig.shell.onConnectNetwork = {
+            connectStarted.countDown()
+            releaseConnect.await(2, TimeUnit.SECONDS)
+            rig.shell.listNetworksOutput =
+                "Network Id      SSID      Security type\n" +
+                "7               ${wifi.ssid}   wpa2-psk\n"
+        }
+        val oldResult = AtomicReference<CarWifiLink.JoinResult<WifiId>?>()
+        val oldDone = CountDownLatch(1)
+        Thread {
+            oldResult.set(rig.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a", isCancelled = { false }))
+            oldDone.countDown()
+        }.start()
+        assertTrue("静默入网未执行 connect-network", connectStarted.await(2, TimeUnit.SECONDS))
+
+        val promptDone = CountDownLatch(1)
+        Thread {
+            rig.joiner.promptSpecifierFailed(wifi, shellReady = true, isCancelled = { false })
+            promptDone.countDown()
+        }.start()
+        assertTrue(promptDone.await(2, TimeUnit.SECONDS))
+        rig.shell.listNetworksOutput =
+            "Network Id      SSID      Security type\n" +
+            "7               ${wifi.ssid}   wpa2-psk\n"
+        releaseConnect.countDown()
+
+        assertTrue(oldDone.await(2, TimeUnit.SECONDS))
+        assertEquals(CarWifiLink.JoinResult.Unavailable, oldResult.get())
+        assertTrue(
+            "connect-network 成功后的身份所有权登记不得因抢占丢失",
+            rig.logs.any { it.contains("WIFI: [身份] 已登记 1 个 App 自建 Wi-Fi 配置") },
+        )
+    }
+
+    @Test
+    fun deferredAskHandoffBackgroundReusesDispatchRoundAndDoesNotCancelNewerJoin() {
+        fun runCase(
+            expectedBackground: String,
+            configure: (Rig) -> Unit,
+        ) {
+            val rig = Rig()
+            val wifi = rig.wifi()
+            configure(rig)
+            val results = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+            rig.deferBackground = true
+            assertTrue(
+                rig.joiner.dispatchHandoff(
+                    handoffRequest(rig, CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, results),
+                ),
+            )
+            val queued = rig.pendingBackgrounds.poll()
+            assertNotNull("ASK 动作未提交后台任务", queued)
+            assertEquals(expectedBackground, queued!!.first)
+            rig.deferBackground = false
+
+            rig.preference = CarWifiInternetPreference.PHONE
+            rig.link.suggestEnabled = true
+            val newerJoined = AtomicReference<Boolean?>()
+            val newerDone = CountDownLatch(1)
+            Thread {
+                rig.joiner.autoJoinCarWifi(wifi, onResult = {
+                    newerJoined.set(it)
+                    newerDone.countDown()
+                })
+            }.start()
+            assertTrue("新轮次未进入建议等待", rig.sleeper.awaitEntryCount(1, 2_000))
+
+            val bgDone = CountDownLatch(1)
+            Thread {
+                try {
+                    queued.second()
+                } finally {
+                    bgDone.countDown()
+                }
+            }.start()
+            assertTrue(bgDone.await(2, TimeUnit.SECONDS))
+            assertEquals("旧 ASK 后台任务不得弹窗", 0, rig.asks.get())
+            assertTrue("旧 ASK 后台任务应以失败结束", results.contains(false))
+            assertFalse(
+                "旧 ASK 后台任务不得用新建 generation 取消新轮次",
+                newerDone.await(150, TimeUnit.MILLISECONDS),
+            )
+
+            rig.link.verified[wifi.ssid] = WifiId("car-net")
+            rig.sleeper.releaseAllAndStopBlocking()
+            assertTrue("新轮次应继续完成入网", newerDone.await(2, TimeUnit.SECONDS))
+            assertEquals(true, newerJoined.get())
+        }
+
+        runCase("wifi-confirm-current") { rig ->
+            rig.shell.statusSsid = null
+            rig.link.existingWifi = true
+        }
+        runCase("wifi-manual-known") { rig ->
+            rig.link.onCurrentWifiSsid = { "Office-WiFi" }
+        }
+    }
+
+    @Test
+    fun ensureWifiEnabledSilentlyDoesNotMutateAfterCancelDuringStatusQuery() {
+        val rig = Rig()
+        rig.shell.enabled = false
+        var cancelled = false
+        rig.shell.onStatus = { cancelled = true }
+        assertFalse(rig.joiner.ensureWifiEnabledSilently(isCancelled = { cancelled }))
+        assertEquals("取消后不得执行 set-wifi-enabled", 0, rig.shell.setWifiEnabledCount.get())
     }
 
     @Test

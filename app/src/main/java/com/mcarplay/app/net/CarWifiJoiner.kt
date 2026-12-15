@@ -966,11 +966,12 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 val beforeBound = if (requireRejoinProof) existing else null
                 val beforeVerified = if (requireRejoinProof) verifiedNetworkFor(wifi.ssid) else null
                 val ownedBefore = prepareOwnedNetworkForJoin(wifi, targetBinding, cancelled, endpointFingerprint)
-                if (identityRotationEnabled() && cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
+                if (cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 // 命令把连接投给 WifiService 就返回，exit=0 不代表已连上 —— 必须轮询 SSID
                 val persistentMacCommand =
                     WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType, macRandomization = "none")
                         ?: return@asJoinRound CarWifiLink.JoinResult.Unavailable
+                if (cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 val result = shell.exec(persistentMacCommand, 20_000L)
                 if (!result.ok) {
                     appendLog(
@@ -979,13 +980,15 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     )
                     return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 }
+                // 命令已成功把车机热点写入系统配置：即使此时轮次被取消，也必须完成所有权登记。
                 recordCreatedNetworks(
                     wifi,
                     targetBinding,
                     before = ownedBefore,
-                    isCancelled = cancelled,
+                    isCancelled = { false },
                     endpointFingerprint = endpointFingerprint,
                 )
+                if (cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 if (!waitForCarSsid(wifi.ssid, CAR_WIFI_JOIN_WAIT_MS, sleepFn, cancelled)) {
                     return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 }
@@ -1059,13 +1062,17 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ): Boolean =
         asJoinRound(callerCancelled = isCancelled) { round ->
             val cancelled = { isCancelled() || round.isCancelled }
+            if (cancelled()) return@asJoinRound false
             if (!shellWifiDisabled()) return@asJoinRound true
+            if (cancelled()) return@asJoinRound false
             appendLog("WIFI: WLAN 未开启——经 Shizuku 打开（cmd wifi set-wifi-enabled enabled，免手动）")
+            if (cancelled()) return@asJoinRound false
             val result = shell.exec("cmd wifi set-wifi-enabled enabled", 8_000L)
             if (!result.ok) {
                 appendLog("WIFI: 打开 WLAN 失败（exit=${result.exitCode} ${result.output.take(60)}）")
                 return@asJoinRound false
             }
+            if (cancelled()) return@asJoinRound false
             val deadline = uptimeMillis() + WIFI_ENABLE_WAIT_MS
             while (uptimeMillis() < deadline && !cancelled()) {
                 if (!shellWifiDisabled()) return@asJoinRound true
@@ -1358,11 +1365,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 appendLog("WIFI: connect-network 失败（${r.output.take(80)}）")
                 return null
             }
-            if (cancelled()) return null
+            // 命令已成功保存热点：取消只能阻止后续动作，不能丢失清理/所有权登记。
             recordCreatedNetworks(
                 wifi,
                 before = ownedBefore,
-                isCancelled = cancelled,
+                isCancelled = { false },
                 sessionEndCleanup = true,
                 endpointFingerprint = endpointFingerprint,
             )
@@ -1378,6 +1385,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     appendLog("WIFI: connect-network 已执行（新存系统网络，已登记会话末自动清除）")
                 }
             }
+            if (cancelled()) return null
             // 轮询切网完成（断旧网/关联/DHCP，实测 2-10s）
             repeat(30) {
                 if (isCancelled()) return null
@@ -2118,7 +2126,6 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     }
             if (roundCancelled()) return
             val result = shell.exec(command, 10_000L)
-            if (roundCancelled()) return
             if (!result.ok) {
                 ui.phase(t(R.string.sc_auto_join_failed, wifi.ssid))
                 appendLog(
@@ -2127,10 +2134,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 )
                 return
             }
+            // shell 成功已产生系统网络副作用：即使随后被取消也要登记本进程所有权。
             synchronized(wifiBindLock) {
-                if (roundCancelled()) return
-                recordCreatedNetworks(wifi, targetBinding, before = ownedBefore, isCancelled = roundCancelled)
+                recordCreatedNetworks(wifi, targetBinding, before = ownedBefore, isCancelled = { false })
             }
+            if (roundCancelled()) return
             ui.phase(t(R.string.sc_joining_may_revert, wifi.ssid))
             appendLog("WIFI: connect-network 已发起（自动保存网络，等待切换…）")
             // 系统切换是异步的（断开当前网/扫描/关联/DHCP，2-10 秒）：轮询 SSID 确认。
@@ -2375,31 +2383,37 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 }
 
                 WifiHandoffAction.ASK_CONFIRM_CURRENT -> {
+                    val round = roundForEntry(request.handoffCancelled)
                     background("wifi-confirm-current") {
-                        confirmCurrentWifiThenContinue(
-                            rawSsid = targetSsid,
-                            source = request.sourceLabel,
-                            pendingEndpoint = request.pendingEndpoint,
-                            isCancelled = request.handoffCancelled,
-                            sleepFn = sleepFn,
-                            awaitLatchFn = awaitLatchFn,
-                            onResult = continueWithNetwork,
-                        )
+                        withJoinRound(round) {
+                            confirmCurrentWifiThenContinue(
+                                rawSsid = targetSsid,
+                                source = request.sourceLabel,
+                                pendingEndpoint = request.pendingEndpoint,
+                                isCancelled = request.handoffCancelled,
+                                sleepFn = sleepFn,
+                                awaitLatchFn = awaitLatchFn,
+                                onResult = continueWithNetwork,
+                            )
+                        }
                     }
                     true
                 }
 
                 WifiHandoffAction.ASK_JOIN_KNOWN -> {
+                    val round = roundForEntry(request.handoffCancelled)
                     background("wifi-manual-known") {
-                        joinKnownWifiManually(
-                            ssid = targetSsid,
-                            source = request.sourceLabel,
-                            pendingEndpoint = request.pendingEndpoint,
-                            isCancelled = request.handoffCancelled,
-                            sleepFn = sleepFn,
-                            awaitLatchFn = awaitLatchFn,
-                            onResult = continueWithNetwork,
-                        )
+                        withJoinRound(round) {
+                            joinKnownWifiManually(
+                                ssid = targetSsid,
+                                source = request.sourceLabel,
+                                pendingEndpoint = request.pendingEndpoint,
+                                isCancelled = request.handoffCancelled,
+                                sleepFn = sleepFn,
+                                awaitLatchFn = awaitLatchFn,
+                                onResult = continueWithNetwork,
+                            )
+                        }
                     }
                     true
                 }
