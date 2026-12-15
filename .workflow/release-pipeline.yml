@@ -35,9 +35,9 @@ stages:
         commands:
           - set -e
           - test -n "$MCARPLAY_GITEE_TOKEN" || (echo "MCARPLAY_GITEE_TOKEN is empty; add it in Gitee Go variables" && exit 1)
-          - 'TAG="${TAG:-$(python3 tools/publish_gitee_release.py --latest-tag)}"'
+          - 'if [ -z "$TAG" ]; then TAG=$(python3 tools/publish_gitee_release.py --latest-tag); fi'
           - test -n "$TAG"
-          - 'BASE_VERSION="${BASE_VERSION:-$(printf "%s" "$TAG" | sed -E "s/^v([0-9]+\.[0-9]+\.[0-9]+)(-test\.[0-9]+)?$/\1/")}"'
+          - 'if [ -z "$BASE_VERSION" ]; then BASE_VERSION=$(printf "%s" "$TAG" | sed -E "s/^v([0-9]+\.[0-9]+\.[0-9]+)(-test\.[0-9]+)?$/\1/"); fi'
           - test -n "$BASE_VERSION"
           - echo "Release tag: $TAG (base version $BASE_VERSION)"
           - 'if GITEE_TOKEN="$MCARPLAY_GITEE_TOKEN" python3 tools/publish_gitee_release.py --tag "$TAG" --check-published; then echo "Gitee release $TAG already complete; skipping"; exit 0; fi'
