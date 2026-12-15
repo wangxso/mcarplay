@@ -153,6 +153,31 @@
   2. `StreamPipeline` + `ScreenOwnership` + `AttemptMediaStartup` / `AttemptScreenPlanFactory`：手动 `MERCEDES_MB_E` 预设启用该 iOS 实验，且主屏确实发生让出（`screenNeedsRebuild=true`）、`modesChanged` 已应答后，在控制器锁内摘除 `sender` / `output`（避免 `onEnded` 误触发整轮断开）、停止屏幕发送端并调用 `teardownScreenStream()` 发 `TEARDOWN type=110`，保留控制、事件、音频与 CarWith 会话等待车机发 `requestUI` / 归还主屏后重建；重建路径仍调用 `record()`，但 `AirPlayClient` 对同一会话的 RECORD 去重，不会重发会话级 `RECORD`。其它接收端默认保持原行为，`saic.roewe.490.0` 与 `ScreenReturnStrategy.NO_REBUILD` 始终禁用。
 - **验证边界：** 仅通过本地 JVM 单元测试与 CI 门禁（`AirPlayEventChannelReplyTest`、`ScreenOwnershipTest`、`StreamPipelineScreenTest` 及全套架构契约测试），**尚未在真实 `MB_E-P-4` 车机上复测**「按主页键回桌面 → 再点 CarPlay 重进」的完整链路。
 
+## 2026-12-15：XT5 无线 CarWith 复测记录
+
+2022 款 XT5，General Motors / myCadillac，srcvers 320.17.3，1280×768。小米手机 2509FPN0BC，Android 17，CarWith 4.0.23-20261016，CarLife 8.8.5。HyperOS 版本和车机固件号未单独核实。原车接 iPhone 时触摸和滑动正常。
+
+### 现象和方法
+
+- 无线接入和断线重连：在收到对应的 Wi-Fi 能力清单与配置后恢复设备状态，减少不必要的会话等待；收到重复探测时仅在断网窗口内释放旧连接。
+- 点击无反应、退回主页：车机主动探测和主屏就绪都满足后再回应。手机已持有主屏时保持画面归属，在握手完成后只初始化唯一识别的触摸屏，兼容嵌套 HID 报告。
+- 点击响应慢、QQ 音乐断续：从已协商的媒体候选中优先试用 48 kHz PCM，保留回退；控制起播缓冲、分段写入视频大帧，避免短时空播被记成有效音频。
+- 仪表提示“索引中操作无法执行”：对声明支持的接收端返回空目录描述，只在收到匹配的订阅时回应索引完成；按订阅更新曲目与真实队列位置，处理相邻切歌，过滤重复或过期请求。不导出手机曲库。
+- 语音提示麦克风异常：向 CarWith 声明 VOICE_MIC=1，使用手机拾音偏好。实际来源由 CarWith 设置决定；不等于实现原车麦克风上行。
+
+### 验证与边界
+
+- 车主在 V11 确认触摸、滑动及 QQ 音乐已流畅；V12 仍有索引和语音问题；V13 后反馈“现在没有问题了”。未收到 V13 逐项日志，不能单独归因，也不代表其他车型已通过。
+- 本分支基于 Gitee main 的 a9faadf，保留上游大众车型改动、认证和链路重建策略。排除求助包中的原始通信记录、强制推进链路和同一连接内的重复认证实验。交接依据为本轮能力清单与已收到的 Wi-Fi 配置，不依赖旧分支的重启计数。此分支与车主使用的 V13 有差异，合并前仍需独立复测首次连接和断线重连。
+- 本分支已通过 standardDebug Kotlin 编译及 279 项定向 JVM 测试，未完成完整 CI 和跨车型验证。请重点复核通用行为与例外边界。
+- 停车复测：无线连接后空闲 90 秒，连续点击与滑动，播放 QQ 音乐两分钟，分别按上一首和下一首，检查仪表索引，再分别从屏幕和方向盘启动语音，最后断开并重新连接。
+
+### 兼容性分类
+
+- G0：触摸事件字段解析与音频有效播放判定。G1：按对端能力、请求和字段订阅返回目录及播放状态。
+- G2：断网后重复探测、实际活跃队列和相邻索引校验。G3：型号与协议版本限定的主屏、音视频、播放与拾音实验；其他车机即使声明同样的编解码能力，也未必有大帧拥塞或索引阻塞。蓝牙早期还无法取得 srcvers，需额外核对制造商、型号、完整能力清单与本轮交接状态。
+- 对照历史 #50、#106 和仓库的媒体字段说明。#50 讨论原车拾音，与本次手机拾音不同；#106 的按键转发无法单独解决未收到切歌报告的情况。字段参考公开的 [媒体目录实现](https://github.com/fw867/hypercar/blob/HEAD/app/src/main/java/io/github/hypercar/iap2/Iap2MediaLibrary.kt) 和 [CarWith 来源说明](https://github.com/fw867/hypercar/blob/HEAD/docs/CARWITH-SOURCE.md)。
+
 ## 2026-12-05：大众 ID MEB（VW3161 / Volkswagen）32B MFi 首帧导致 iAP2 停 ACK（#230）
 
 - **来源：** [issue #230](https://github.com/wangxso/mcarplay/issues/230) 的脱敏诊断与车主后续实车日志。手机

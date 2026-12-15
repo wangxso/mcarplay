@@ -21,6 +21,54 @@ import org.junit.Test
  * 全程使用可控单调 [FakeClock] 与事件记录端口，绝不调用真实 `Thread.sleep` 或依赖 Android NSD stub。
  */
 class EndpointResolverTest {
+    @Test
+    fun requiredInviteWindowWaitsOutMdnsFallbackButHonorsCancellationAndTimeout() {
+        val car = endpoint(receiverSignals = ReceiverProfile.Signals(manufacturer = "General Motors", model = "myCadillac"))
+
+        fun prepared() =
+            Harness(initialClockMillis = 100_000L, maxSleeps = 450).apply {
+                activeAdvertiser!!.currentAdvertisedAtMillis = 100_000L
+                zeroWaitDiscovered = FakeDiscoveredEndpoint("10.0.0.1", 7000, txtMap("srcvers" to "320.17.3"))
+            }
+        val late = prepared()
+        late.onSleep = { _, _ ->
+            if (late.clock.now == 117_650L) {
+                late.activeAdvertiser!!.currentInviteCount = 1
+                late.activeAdvertiser!!.currentLastInviteAtMillis = late.clock.now
+            }
+        }
+        assertTrue(
+            late.resolver.awaitCtrlInvite(
+                car,
+                9_000L,
+                requireInviteBeforeMdnsFallback = { true },
+                lateInviteTimeoutMillis = 22_000L,
+            ),
+        )
+        assertEquals(117_650L, late.clock.now)
+        val cancelled = prepared()
+        assertFalse(
+            cancelled.resolver.awaitCtrlInvite(
+                car,
+                9_000L,
+                isCancelled = { cancelled.clock.now >= 110_000L },
+                requireInviteBeforeMdnsFallback = { true },
+                lateInviteTimeoutMillis = 22_000L,
+            ),
+        )
+        assertEquals(110_000L, cancelled.clock.now)
+        val silent = prepared()
+        assertFalse(
+            silent.resolver.awaitCtrlInvite(
+                car,
+                9_000L,
+                requireInviteBeforeMdnsFallback = { true },
+                lateInviteTimeoutMillis = 22_000L,
+            ),
+        )
+        assertEquals(122_000L, silent.clock.now)
+    }
+
     private sealed interface Event {
         data class ClockRead(
             val value: Long,

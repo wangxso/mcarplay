@@ -7,6 +7,8 @@ internal data class AudioTeardownState(
     val profile: AudioProfile?,
     val startedAtMs: Long,
     val receiverKey: String,
+    /** 外部音源按已发送的源帧估算，不把起播前等待或补静音计为正常播放。 */
+    val externalMediaMillis: Long? = null,
 )
 
 /** 事件链路控制会话看门狗当前状态；读取保持调用时刻语义。 */
@@ -114,10 +116,13 @@ internal class AudioTeardown(
         }
         clear()
         if (startedAtMs == 0L || receiverKey.isBlank()) return
+        // 长时间等歌后只短播就断线，两种格式结论都缺证据。短会话也不能否掉未起播的档位。
+        val media = snapshot.externalMediaMillis
+        if (media != null && (media == 0L || (lived >= probeMillis && media < probeMillis))) return
         val context = context()
         if (lived >= probeMillis) {
             memory.recordWorking(context, receiverKey, profile.key)
-            output.working(profile, lived)
+            output.working(profile, media?.coerceAtMost(lived) ?: lived)
             return
         }
         val allKeys = allCandidateKeys(receiverKey)

@@ -12,6 +12,65 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReceiverCompatibilityTest {
+    @Test
+    fun pcmTrialRequiresObservedReceiverModelAndStack() {
+        val target = ReceiverProfile.Signals(manufacturer = "General Motors", model = "myCadillac", srcvers = "320.17.3")
+        assertTrue(ReceiverCompatibility.resolve(target).preferMediaPcm48)
+        assertTrue(ReceiverCompatibility.resolve(target).paceScreenBursts)
+        assertTrue(ReceiverCompatibility.resolve(target).syncCarWithPlayback)
+        assertTrue(ReceiverCompatibility.resolve(target).preferCarWithPhoneMic)
+        assertEquals("4", ReceiverCompatibility.resolve(target).mediaRockerUuid)
+        val generic = ReceiverCompatibility.resolve(target, preset = VehiclePreset.GENERIC)
+        assertFalse(generic.paceScreenBursts)
+        assertFalse(generic.syncCarWithPlayback)
+        assertFalse(generic.preferCarWithPhoneMic)
+        assertNull(generic.mediaRockerUuid)
+        assertFalse(ReceiverCompatibility.resolve(target, preset = VehiclePreset.GENERIC).preferMediaPcm48)
+        assertNull(generic.lateCtrlInviteSrcvers)
+        listOf(
+            ReceiverProfile.Signals(),
+            target.copy(model = null),
+            target.copy(model = "myChevrolet"),
+            target.copy(srcvers = "320.17.4"),
+            target.copy(srcvers = null),
+            target.copy(manufacturer = "Honda"),
+        ).forEach {
+            val policy = ReceiverCompatibility.resolve(it)
+            assertFalse(policy.preferMediaPcm48)
+            assertFalse(policy.paceScreenBursts)
+            assertFalse(policy.syncCarWithPlayback)
+            assertFalse(policy.preferCarWithPhoneMic)
+            assertNull(policy.mediaRockerUuid)
+            assertFalse(policy.rules.contains("gm.cadillac.media-pcm48-trial"))
+        }
+    }
+
+    @Test
+    fun inviteWaitRequiresPolicyAndMatchingObservedStackVersion() {
+        val target = ReceiverProfile.Signals(manufacturer = "General Motors", model = "myCadillac")
+        assertTrue(ReceiverCompatibility.requiresCtrlInviteBeforeMdnsFallback(target, "320.17.3"))
+        assertTrue(
+            ReceiverCompatibility.requiresCtrlInviteBeforeMdnsFallback(
+                target.copy(srcvers = "320.17.3"),
+                "320.17.3",
+            ),
+        )
+        assertFalse(ReceiverCompatibility.requiresCtrlInviteBeforeMdnsFallback(target, "320.17.4"))
+        assertFalse(ReceiverCompatibility.requiresCtrlInviteBeforeMdnsFallback(target, null))
+        assertFalse(
+            ReceiverCompatibility.requiresCtrlInviteBeforeMdnsFallback(
+                target.copy(srcvers = "320.17.2"),
+                "320.17.3",
+            ),
+        )
+        assertFalse(
+            ReceiverCompatibility.requiresCtrlInviteBeforeMdnsFallback(
+                target.copy(model = "myChevrolet"),
+                "320.17.3",
+            ),
+        )
+    }
+
     private val winPlay =
         ReceiverProfile.Signals(
             name = "WinPlay",
@@ -837,7 +896,7 @@ class ReceiverCompatibilityTest {
     }
 
     @Test
-    fun autoRequestCarplayUiIsLimitedToObservedBicvMicaReceiver() {
+    fun bicvAutoRequestCarplayUiIsLimitedToObservedMicaReceiver() {
         val bicv =
             ReceiverProfile.Signals(
                 manufacturer = "Bicv",
@@ -848,6 +907,7 @@ class ReceiverCompatibilityTest {
         val policy = ReceiverCompatibility.resolve(bicv)
 
         assertTrue(policy.autoRequestCarplayUi)
+        assertFalse(policy.reassertCarplayUiWhenPhoneOwns)
         assertTrue(policy.rules.contains("bicv.gse-ev3.475.8.3.auto-request-ui"))
 
         for (signals in listOf(
@@ -859,9 +919,47 @@ class ReceiverCompatibilityTest {
         )) {
             val other = ReceiverCompatibility.resolve(signals)
             assertFalse(other.autoRequestCarplayUi)
+            assertFalse(other.reassertCarplayUiWhenPhoneOwns)
             assertFalse(other.rules.contains("bicv.gse-ev3.475.8.3.auto-request-ui"))
         }
         assertFalse(ReceiverCompatibility.resolve(bicv, preset = VehiclePreset.GENERIC).autoRequestCarplayUi)
+    }
+
+    @Test
+    fun cadillacPoliciesAreLimitedToObservedGeneralMotorsSourceVersion() {
+        val cadillac =
+            ReceiverProfile.Signals(
+                manufacturer = "General Motors",
+                model = "myCadillac",
+                srcvers = "320.17.3",
+            )
+        val policy = ReceiverCompatibility.resolve(cadillac)
+
+        assertTrue(policy.autoRequestCarplayUi)
+        assertTrue(policy.reassertCarplayUiWhenPhoneOwns)
+        assertTrue(policy.skipScreenHidArming)
+        assertTrue(policy.waitForVirtualIapProbe)
+        assertTrue(policy.rules.contains("gm.cadillac.auto-request-ui"))
+        assertFalse(policy.skipIapTunnel)
+        assertTrue(policy.rules.contains("gm.cadillac.no-hid-arming"))
+        assertTrue(policy.rules.contains("gm.cadillac.wait-for-iap-probe"))
+
+        for (signals in listOf(
+            cadillac.copy(model = "myChevrolet"),
+            cadillac.copy(srcvers = "320.17.2"),
+            cadillac.copy(srcvers = "320.17.4"),
+            cadillac.copy(srcvers = null),
+            cadillac.copy(manufacturer = "Other Motors"),
+        )) {
+            val other = ReceiverCompatibility.resolve(signals)
+            assertFalse(other.autoRequestCarplayUi)
+            assertFalse(other.skipScreenHidArming)
+            assertFalse(other.skipIapTunnel)
+            assertFalse(other.waitForVirtualIapProbe)
+            assertFalse(other.rules.any { it.startsWith("gm.cadillac.") })
+        }
+        assertFalse(ReceiverCompatibility.resolve(cadillac, preset = VehiclePreset.GENERIC).autoRequestCarplayUi)
+        assertFalse(ReceiverCompatibility.resolve(cadillac, preset = VehiclePreset.GENERIC).skipIapTunnel)
     }
 
     @Test

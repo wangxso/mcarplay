@@ -121,6 +121,19 @@ class Iap2BluetoothServer(
 
     @Volatile
     private var activeChannel: Iap2LinkChannel? = null
+    private var inboundPeer: String? = null
+
+    internal fun watchAfterWifiLoss(
+        peer: String?,
+        stillLost: () -> Boolean,
+    ): Boolean {
+        if (peer.isNullOrBlank()) return false
+        val channel =
+            synchronized(channelLock) {
+                activeChannel?.takeIf { peer.equals(inboundPeer, ignoreCase = true) }
+            } ?: return false
+        return channel.watchAfterWifiLoss(stillLost)
+    }
 
     /** [activeChannel] 上的会话对象（与之同锁维护），退役时据此发 0xEA01。 */
     private var activeSession: Iap2SenderSession? = null
@@ -483,6 +496,7 @@ class Iap2BluetoothServer(
         val channel = createIap2BluetoothLinkChannel(stream, name = "iap2-bt", role = pairing.role, log = log)
         synchronized(channelLock) {
             activeChannel = channel
+            inboundPeer = socket.remoteDevice?.address
         }
         try {
             if (!listener.isCurrent(records)) return
@@ -517,6 +531,7 @@ class Iap2BluetoothServer(
             synchronized(channelLock) {
                 if (activeChannel === channel) {
                     activeChannel = null
+                    inboundPeer = null
                     activeSession = null
                 }
             }
@@ -536,6 +551,7 @@ class Iap2BluetoothServer(
             synchronized(channelLock) {
                 (activeChannel to activeSession).also {
                     activeChannel = null
+                    inboundPeer = null
                     activeSession = null
                 }
             }

@@ -1162,6 +1162,7 @@ class AirPlayClient(
                 networkIapAuthenticated = false
                 mib3ControlSessionDone = false
                 controlIapLinkArmed = false
+                pendingTouchDevice.set(null)
                 samplerToInterrupt = livenessSamplerThread
                 livenessSamplerThread = null
                 Triple(socket, feedbackThread, keepAliveThread).also {
@@ -1226,20 +1227,42 @@ class AirPlayClient(
         deviceUuidHex: String,
         mode: Int = 0,
     ): Boolean {
-        val sent =
-            postEventCommand(
-                linkedMapOf(
-                    "type" to "hidSetInputMode",
-                    "params" to
-                        linkedMapOf<String, Any?>(
-                            "hidInputMode" to mode.toLong(),
-                            "uuid" to deviceUuidHex,
-                        ),
-                ),
-            )
+        val sent = postEventCommand(hidInputModeCommand(deviceUuidHex, mode))
         log("AIRPLAY: hidSetInputMode(事件通道) uuid=$deviceUuidHex mode=$mode ok=$sent")
         return sent
     }
+
+    private val pendingTouchDevice =
+        java.util.concurrent.atomic
+            .AtomicReference<Pair<Long, String>?>(null)
+
+    private fun enableTouchAfterHandshake(epoch: Long) {
+        val target = pendingTouchDevice.get() ?: return
+        if (target.first != epoch || !isSessionAlive(epoch) || !mib3ControlSessionDone || !modes.phoneOwnsScreen) return
+        if (!pendingTouchDevice.compareAndSet(target, null)) return
+        try {
+            val (status, _) =
+                request(
+                    "POST",
+                    "/command",
+                    BinaryPlist.encode(hidInputModeCommand(target.second, 0)),
+                    timeoutMillis = 1_500,
+                    contentType = "application/x-apple-binary-plist",
+                    expectedEpoch = epoch,
+                )
+            log("AIRPLAY: XT5 V8 握手后初始化触摸 [$status]，等待输入事件")
+        } catch (error: IOException) {
+            log("AIRPLAY: XT5 V8 触摸初始化未确认 ${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun hidInputModeCommand(
+        uuid: String,
+        mode: Int,
+    ) = linkedMapOf<String, Any?>(
+        "type" to "hidSetInputMode",
+        "params" to linkedMapOf("hidInputMode" to mode.toLong(), "uuid" to uuid),
+    )
 
     /**
      * 手机侧发起 CarPlay UI 请求（`requestUI`）。R14G17 语义里这是“请车机把 CarPlay 界面带到前台”，
@@ -1260,6 +1283,26 @@ class AirPlayClient(
         return sent
     }
 
+    /** XT5 的事件通道写入成功不代表车机应答。使用与 modesChanged 相同的控制连接。 */
+    fun requestOwnedScreenUi(expectedEpoch: Long = connectionEpoch) {
+        if (!modes.phoneOwnsScreen) return
+        val body = BinaryPlist.encode(linkedMapOf("type" to "requestUI", "params" to emptyMap<String, Any?>()))
+        try {
+            val (status, response) =
+                request(
+                    "POST",
+                    "/command",
+                    body,
+                    timeoutMillis = 2_000,
+                    contentType = "application/x-apple-binary-plist",
+                    expectedEpoch = expectedEpoch,
+                )
+            log("AIRPLAY: XT5 requestUI 控制通道 [$status] 应答体 ${response.size}B，保持主屏归属")
+        } catch (error: IOException) {
+            log("AIRPLAY: XT5 requestUI 未确认 ${error.javaClass.simpleName}，继续按现有资源状态启动")
+        }
+    }
+
     /**
      * 声明资源归属（modesChanged）：手机持有主屏 + 主音频（对照 catplay assert_modes）。
      * 真车验证的顺序：modesChanged → 屏幕流 SETUP。跳过此声明时 Audi MIB3 对
@@ -1268,8 +1311,7 @@ class AirPlayClient(
      */
 
     // ---- 事件通道命令发送（对照 DiPlay sendCommandLocked）----
-    // 车机命令双向都走事件通道 socket 上的 POST /command（不是 RTSP 控制连接！）：
-    // iAPSendMessage（虚拟链路字节）、hidSetInputMode、modesChanged 等。
+    // 仅用于事件通道上的 POST /command；modesChanged 和 XT5 的主屏重申走控制连接。
     // 异步 fire-and-forget：不等应答（DiPlay 同款写法），独立 CSeq 计数。
 
     @Volatile
@@ -1503,6 +1545,7 @@ class AirPlayClient(
             ) {
                 explicitStartScreenClaim?.consume()
             }
+            if (accepted && announcesPhoneScreen && !releaseScreen) enableTouchAfterHandshake(expectedEpoch)
             accepted
         } catch (error: IOException) {
             log("AIRPLAY: modesChanged 失败 - ${error.message}")
@@ -1971,6 +2014,11 @@ class AirPlayClient(
                 "display=${info.displayWidth}x${info.displayHeight}@${info.maxFps} " +
                 "displayUuid=${info.displayUuid} nightMode=${info.nightMode?.let(AirPlayNightMode::label) ?: "未声明"}",
         )
+        if (compat.waitForVirtualIapProbe) {
+            val uuid = TouchReports.singleTouchDevice(info.hidDescriptors)
+            pendingTouchDevice.set(uuid?.let { connectionEpoch to it })
+            log("AIRPLAY: XT5 V8 识别唯一触摸屏=${uuid != null}")
+        }
         return info
     }
 
@@ -2041,6 +2089,10 @@ class AirPlayClient(
                     }
                 if (uuids.isEmpty()) {
                     log("AIRPLAY: 侧信道 /info 成功但车机未声明 HID 设备 → 触摸不走 AirPlay HID 通路")
+                    return@Thread
+                }
+                if (stagedReceiverCompatibility().skipScreenHidArming) {
+                    log("AIRPLAY: 侧信道拿到 HID 设备 $uuids，但该车机（GM）禁用 HID 武装——不补发 hidSetInputMode")
                     return@Thread
                 }
                 log("AIRPLAY: 侧信道拿到 HID 设备 $uuids → 补发 hidSetInputMode（触摸可能立即生效）")
@@ -2691,7 +2743,11 @@ class AirPlayClient(
         val generation = linkGeneration ?: ReceiverProfile.LinkGeneration.EVENT_LINK
         val link = obtainIapLink()
         link.setGeneration(generation)
-        if (stagedReceiverCompatibility().probeControlIapAfterScreenSetup) {
+        val compatibility = stagedReceiverCompatibility()
+        if (compatibility.waitForVirtualIapProbe) {
+            log("IAPLINK: XT5 V7 屏幕就绪，仅响应车机发来的探测")
+            link.replyWhenProbed { if (iapLink === link) controlIapLinkArmed = true }
+        } else if (compatibility.probeControlIapAfterScreenSetup) {
             link.armMib3()
             controlIapLinkArmed = true
         } else {
@@ -3605,6 +3661,11 @@ class AirPlayClient(
             val socket = Socket()
             socket.connect(InetSocketAddress(resolveAddress(host), setup.eventPort), 5_000)
             socket.tcpNoDelay = true
+            if (stagedReceiverCompatibility().paceScreenBursts) {
+                // 事件回包与小型控制请求均不等 TCP 合并。只在事件通道建立后调整本轮控制连接。
+                runCatching { this.socket?.tcpNoDelay = true }
+                    .onFailure { log("AIRPLAY: 控制通道保留系统发送策略") }
+            }
             socket.soTimeout = 30_000
             // 事件通道同样是长连接：对端消失时要能自己发现（见 TcpLiveness 注释）。
             TcpLiveness.configure(socket, "事件通道", log)
@@ -3631,6 +3692,7 @@ class AirPlayClient(
                 val accumulator = RtspFramer()
                 var pending = ByteArray(0)
                 val buffer = ByteArray(8192)
+                var receivedBytes = 0L
                 try {
                     while (true) {
                         val count =
@@ -3645,6 +3707,8 @@ class AirPlayClient(
                             log("EVENT: 通道关闭（EOF）")
                             break
                         }
+                        if (receivedBytes == 0L) log("EVENT: 首次收到车机数据 ${count}B（解析前）")
+                        receivedBytes += count
                         pending += buffer.copyOf(count)
                         val plain =
                             if (cipher == null) {
@@ -3770,7 +3834,7 @@ class AirPlayClient(
                     unregisterEventCommandChannel(socket)
                     runCatching { socket.close() }
                     log(
-                        "EVENT: 本轮车机命令统计 " +
+                        "EVENT: 本轮车机命令统计 收到 ${receivedBytes}B " +
                             eventCommandCounts.entries
                                 .sortedByDescending { it.value }
                                 .joinToString(" ") { "${it.key}=${it.value}" }

@@ -57,18 +57,26 @@ internal class EndpointResolver(
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         timeoutMillis: Long,
         isCancelled: () -> Boolean = isConnectCancelled,
+        requireInviteBeforeMdnsFallback: () -> Boolean = { false },
+        lateInviteTimeoutMillis: Long = timeoutMillis,
         sleep: (Long) -> Unit = sleepMillis,
     ): Boolean {
         val advertiser = captureInviteView()
-        val deadline = uptimeMillis() + timeoutMillis
+        var deadline = uptimeMillis() + timeoutMillis
         val startedAt = uptimeMillis()
         var lastLogAt = startedAt
         var reannouncedAt = 0L
+        var lateInviteDeadlineApplied = false
+        var deferredMdnsFallbackLogged = false
         while (uptimeMillis() < deadline) {
             if (isCancelled()) return false
             val invites = advertiser?.inviteCount ?: 0
             val now = uptimeMillis()
             val discovered = awaitEndpoint(0)
+            if (!lateInviteDeadlineApplied && discovered != null && requireInviteBeforeMdnsFallback()) {
+                lateInviteDeadlineApplied = true
+                deadline = maxOf(deadline, startedAt + lateInviteTimeoutMillis)
+            }
             when (
                 CtrlInviteGate.decide(
                     nowMillis = now,
@@ -85,11 +93,18 @@ internal class EndpointResolver(
                 }
 
                 CtrlInviteGate.Decision.MDNS_FALLBACK -> {
-                    log(
-                        "CTRL: 已发现 _airplay._tcp，广播可见/重公告后 ${CtrlInviteGate.MDNS_GRACE_MS}ms 内无新鲜邀请" +
-                            "（旧邀请 $invites 次不算，共等 ${now - startedAt}ms）——按旧机型直接连接 AirPlay",
-                    )
-                    return true
+                    if (requireInviteBeforeMdnsFallback()) {
+                        if (!deferredMdnsFallbackLogged) {
+                            deferredMdnsFallbackLogged = true
+                            log("CTRL: 已发现 _airplay._tcp，按策略等待车机邀请至本轮超时")
+                        }
+                    } else {
+                        log(
+                            "CTRL: 已发现 _airplay._tcp，广播可见/重公告后 ${CtrlInviteGate.MDNS_GRACE_MS}ms 内无新鲜邀请" +
+                                "（旧邀请 $invites 次不算，共等 ${now - startedAt}ms）——按旧机型直接连接 AirPlay",
+                        )
+                        return true
+                    }
                 }
 
                 // catplay 实测：iPhone 的 Bonjour 公告常被车机丢弃——它在每次邀请前都
@@ -121,7 +136,8 @@ internal class EndpointResolver(
                 return false
             }
         }
-        log("CTRL: ${timeoutMillis}ms 未收到邀请——按超时继续连接（可能车机走旧发现路径）")
+        val waitBudget = if (lateInviteDeadlineApplied) maxOf(timeoutMillis, lateInviteTimeoutMillis) else timeoutMillis
+        log("CTRL: ${waitBudget}ms 未收到邀请——按超时继续连接（可能车机走旧发现路径）")
         return false
     }
 

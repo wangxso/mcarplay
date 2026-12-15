@@ -1,5 +1,6 @@
 package com.mcarplay.app.session
 
+import android.os.SystemClock
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayNightMode
 import com.mcarplay.app.carlife.CarLifeProtocol
@@ -174,20 +175,35 @@ internal class AttemptMediaStartup {
 
         // 像 iPhone 一样请车机关蓝牙（真 iPhone 会话开始约 0.1 s 即发，早于屏幕流）
         if (client.receiverCompatibility().releaseBluetoothAfterSetup) client.releaseReceiverBluetooth()
-        if (client.receiverCompatibility().autoRequestCarplayUi && !client.modes.phoneOwnsScreen) {
-            if (client.requestCarplayUi()) {
-                val request = client.modes.onUserRequestedUi(takeAudio = false)
-                if (request.allowed) {
-                    port.appendLog("MODE: Bicv 主屏初始归车机——自动 requestUI 并接管主屏")
-                }
-            }
-        }
+        val compatibility = client.receiverCompatibility()
         val screenPolicy = port.screenReturnPolicy(client)
         val rebuildScreenOnReturn =
             screenPolicy.rebuildScreenOnResourceReturn &&
                 screenPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
+        var initialModesAsserted = false
+        val phoneOwnsScreen = client.modes.phoneOwnsScreen
+        if (compatibility.autoRequestCarplayUi && phoneOwnsScreen && compatibility.reassertCarplayUiWhenPhoneOwns) {
+            // XT5 已经把主屏交给手机。只请求前台，不制造一次让屏，也不覆盖等待期间的新仲裁结果。
+            client.requestOwnedScreenUi()
+        } else if (compatibility.autoRequestCarplayUi && !phoneOwnsScreen) {
+            if (client.requestCarplayUi()) {
+                val request = client.modes.onUserRequestedUi(takeAudio = false)
+                if (request.allowed) {
+                    if (request.retake) {
+                        if (client.assertModes(releaseScreen = true)) {
+                            SystemClock.sleep(200L)
+                            initialModesAsserted = client.assertModes()
+                        }
+                    }
+                    port.appendLog(
+                        "MODE: 自动 requestUI 并按资源仲裁接管主屏" +
+                            if (request.retake) "（先让出再拿回，modes=${if (initialModesAsserted) "ok" else "失败"}）" else "",
+                    )
+                }
+            }
+        }
         // 资源声明（must）：真车对未声明资源的屏幕流 SETUP 直接 400
-        client.assertModes(acknowledgeInitialScreenClaim = true)
+        if (!initialModesAsserted) client.assertModes(acknowledgeInitialScreenClaim = true)
         if (screenPolicy.repeatScreenModesDeclaration) {
             port.appendLog("AIRPLAY: MBUX 屏幕 SETUP 前重申主屏资源")
             client.assertModes()
@@ -197,6 +213,8 @@ internal class AttemptMediaStartup {
             setup.hidDeviceUuids.forEach { uuid ->
                 client.sendHidSetInputMode(uuid, mode = 0)
             }
+        } else {
+            port.appendLog("AIRPLAY: 按车型策略跳过屏幕协商前的 HID 初始化")
         }
 
         val screen = client.runScreenStream(sessionKey, setup.displayUuid)
@@ -226,7 +244,6 @@ internal class AttemptMediaStartup {
             } else {
                 CarLifeProtocol.VIDEO_REQUEST_MAX_LONG_SIDE
             }
-        val compatibility = client.receiverCompatibility()
         val negotiation =
             CarWithVideoNegotiation.decide(
                 preferVehicleResolution = compatibility.preferVehicleResolution,

@@ -169,6 +169,7 @@ internal class AttemptScreenPlanFactory(
                 receiverMaxFps = setup.maxFps,
                 transcodeFromStart = screenPolicy.transcodeFromStart,
                 externalVideoSource = carLifeSource.takeUnless { useDashboard },
+                paceScreenBursts = screenPolicy.paceScreenBursts && !useDashboard,
                 phoneOwnsScreen = {
                     client.modes.phoneOwnsScreen &&
                         !(rebuildScreenOnReturn && client.modes.screenNeedsRebuild)

@@ -10,6 +10,27 @@ import org.junit.Test
  */
 class MediaPortOrderingTest {
     @Test
+    fun ctrlAdvertiserChecksListenerBeforeApplyingCallbacks() {
+        val code = SourceTree.scan("net/CarPlayCtrlAdvertiser.kt").code
+        for ((callback, update) in listOf(
+            "onServiceRegistered" to "advertisedAtMillis =",
+            "onRegistrationFailed" to "registered = false",
+        )) {
+            val start = code.indexOf("override fun $callback")
+            val guard = code.indexOf("if (activeListener !== this) return", start)
+            assertTrue(start >= 0 && guard > start && guard < code.indexOf(update, start))
+        }
+    }
+
+    @Test
+    fun xt5DoesNotSendAnExtraTouchModeRequest() {
+        val code = SourceTree.scan("session/AttemptMediaStartup.kt").code
+        val port = code.indexOf("sessionVideoSender.openDataPort()")
+        val touch = code.indexOf("client.requestTouchMode(setup)")
+        assertTrue(port >= 0 && touch == -1)
+    }
+
+    @Test
     fun screenDataPortIsConnectedBeforeTheOptionalIapTunnel() {
         val code = SourceTree.scan("session/AttemptMediaStartup.kt").code
         val screen = code.indexOf("val screen = client.runScreenStream")
