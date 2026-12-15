@@ -197,6 +197,22 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     private val userChoicePending: (Long) -> Boolean = { false },
     private val log: (String) -> Unit,
     private val invitedWifiLabel: String,
+    private val useTemporarySilentWifi: (CarWifiInternetPreference, Boolean) -> Boolean = { _, _ -> false },
+    private val temporaryWifiJoin: (String, String, Int, Int) -> CarWifiTemporaryJoinResult = { _, _, _, _ ->
+        CarWifiTemporaryJoinResult.Unavailable("not_configured")
+    },
+    private val temporaryWifiForget: (Int) -> Boolean = { false },
+    private val bindVerifiedWithKeepAlive: (
+        String,
+        N?,
+        () -> Boolean,
+        N?,
+    ) -> Boolean = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
+        bindVerifiedAndRegister(ssid, verifiedNetwork, isCancelled, requiredCurrent)
+    },
+    private val supportsHiddenSsidCommand: () -> Boolean = {
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
+    },
 ) {
     private val wifiBindLock: Any = bindingLock
     private var disconnectOtherWifiPrompted = false
@@ -480,14 +496,16 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     }
 
     /** 实验开启时由 SessionController 走 owned netId 清理；关闭时继续原 SSID 清理。 */
-    fun usesOwnedNetworkCleanup(): Boolean = identityRotationEnabled()
+    fun usesOwnedNetworkCleanup(): Boolean = identityRotationEnabled() || ownedNetworks.hasSessionEndCleanup()
 
     /**
      * 会话末清理本进程确认 owned 的系统配置。只按 netId；无 Shizuku、读不到列表或重启后
      * registry 为空时一律不猜、不删除用户网络。
+     *
+     * 临时静默入网登记的 netId 优先经 UserService `forget`，失败回退 `cmd wifi forget-network`。
      */
     fun cleanupOwnedNetworksAtSessionEnd() {
-        if (!identityRotationEnabled()) return
+        if (!identityRotationEnabled() && !ownedNetworks.hasSessionEndCleanup()) return
         synchronized(wifiBindLock) {
             if (!sessionEndCleanupStarted.compareAndSet(false, true)) return
             if (!shellWifiReady()) {
@@ -506,6 +524,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 return
             }
             var cleaned = 0
+            var cleanedTemporary = 0
             var failed = false
             for (id in ids) {
                 val refreshed = savedNetworksForIdentity()
@@ -518,17 +537,36 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     appendLog("WIFI: [身份] 会话末 forget 前复核发现 netId 已被用户编辑/复用——跳过")
                     continue
                 }
-                val result = shell.exec("cmd wifi forget-network $id", 5_000L)
-                if (result.ok) {
+                val temporary = ownedNetworks.preferServiceForget(id)
+                val ok =
+                    if (temporary && temporaryWifiForget(id)) {
+                        appendLog("WIFI: [临时静默] 会话末已通过 Shizuku 忘记本应用创建的临时 Wi-Fi（netId=$id）")
+                        true
+                    } else {
+                        val result = shell.exec("cmd wifi forget-network $id", 5_000L)
+                        if (result.ok && temporary) {
+                            appendLog("WIFI: [临时静默] 会话末已通过 cmd forget-network 兜底忘记临时 Wi-Fi（netId=$id）")
+                        } else if (!result.ok) {
+                            appendLog("WIFI: [身份] 会话末清理 App 自建 Wi-Fi 失败（exit=${result.exitCode}）")
+                        }
+                        result.ok
+                    }
+                if (ok) {
                     ownedNetworks.forget(id)
                     cleaned++
+                    if (temporary) cleanedTemporary++
                 } else {
                     failed = true
-                    appendLog("WIFI: [身份] 会话末清理 App 自建 Wi-Fi 失败（exit=${result.exitCode}）")
                 }
             }
             if (failed) sessionEndCleanupStarted.set(false)
-            if (cleaned > 0) appendLog("WIFI: [身份] 会话末已清理 $cleaned 个本进程创建的 Wi-Fi 配置")
+            if (cleaned > 0) {
+                if (cleanedTemporary == cleaned) {
+                    appendLog("WIFI: [临时静默] 会话末已清理 $cleaned 个本应用创建的临时 Wi-Fi 配置")
+                } else {
+                    appendLog("WIFI: [身份] 会话末已清理 $cleaned 个本进程创建的 Wi-Fi 配置")
+                }
+            }
         }
     }
 
@@ -682,6 +720,29 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     )
                     return false
                 }
+            }
+            // 1b) 实验：手机流量优先 + Shizuku 就绪 + 开关开启时，先尝试临时 allowAutojoin=false
+            // 的隐藏配置零弹窗入网并绑定活跃保活请求；失败回退原手机流量默认流程。
+            if (useTemporarySilentWifi(internetNetwork, shellReady)) {
+                appendLog("NETWORK: 手机流量优先——Shizuku 临时静默入网实验已启用")
+                val temporary =
+                    synchronized(wifiBindLock) {
+                        if (cancelled()) return false
+                        joinCarWifiTemporarilyLocked(
+                            wifi,
+                            sleepFn = sleep,
+                            isCancelled = cancelled,
+                            targetBinding = targetBinding,
+                            forceRejoin = forceRejoin,
+                            endpointFingerprint = endpointFingerprint,
+                        )
+                    }
+                if (temporary is CarWifiLink.JoinResult.Joined) {
+                    joinedThisRound = true
+                    return true
+                }
+                if (cancelled()) return false
+                appendLog("WIFI: [临时静默] 未成功——回退手机流量优先默认流程")
             }
             // 2) 非 Shizuku 持久 MAC 路径：通过系统网络建议（WifiNetworkSuggestion）以按 SSID 固定 MAC 加入热点；
             //    建议被接受后保持同一入网身份；关联失败结束本轮，不切换到临时随机 MAC。
@@ -889,6 +950,251 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             return null
         }
         return connector.currentNetwork?.takeIf { !requireReceiverBand || connector.matchesReceiverBand(it, wifi.channel) }
+    }
+
+    /**
+     * 实验：手机流量优先 + Shizuku 就绪时的临时静默入网（持 [wifiBindLock] 调用）。
+     *
+     * UserService 新建的 `allowAutojoin=false` 隐藏配置、既有用户配置、cmd 兜底三条来源都
+     * 经同一核验句柄与活跃保活绑定；失败清理本次新建的精确 netId 后回退默认手机流量流程。
+     */
+    private fun joinCarWifiTemporarilyLocked(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        sleepFn: (Long) -> Unit = sleep,
+        isCancelled: () -> Boolean = { connectCancelled },
+        targetBinding: String? = null,
+        forceRejoin: Boolean = false,
+        endpointFingerprint: String? = null,
+    ): CarWifiLink.JoinResult<N> {
+        val connector = wifiConnector ?: return CarWifiLink.JoinResult.Unavailable
+        if (isCancelled()) return CarWifiLink.JoinResult.Unavailable
+        val existing = connector.currentNetwork
+        if (!forceRejoin &&
+            boundCarSsid == wifi.ssid &&
+            existing != null &&
+            !boundIdentityConflict(wifi, targetBinding, isCancelled, endpointFingerprint)
+        ) {
+            appendLog("WIFI: [临时静默] 车机热点已就绪且网络通道已绑定——跳过重复加入")
+            return CarWifiLink.JoinResult.Joined(existing)
+        }
+        if (!ensureWifiEnabledSilently(sleepFn, isCancelled)) return CarWifiLink.JoinResult.Unavailable
+        if (isCancelled()) return CarWifiLink.JoinResult.Unavailable
+        val current = liveWifiSsid()
+        val liveIdentityConflict =
+            current == wifi.ssid && boundIdentityConflict(wifi, targetBinding, isCancelled, endpointFingerprint)
+        var ownedNetId: Int? = null
+        var joinInitiated = false
+        if (current == wifi.ssid && !liveIdentityConflict && !forceRejoin) {
+            appendLog("WIFI: [临时静默] 手机已连在车机热点——直接核验并绑定（保持活跃保活请求）")
+            joinInitiated = true
+        } else {
+            if (liveIdentityConflict) {
+                appendLog("WIFI: [临时静默] 当前同名网络的安全类型/频道与目标不符——按本轮凭据重新临时加入")
+            }
+            if (wifi.securityType != 0 && wifi.passphrase.isEmpty()) {
+                appendLog("WIFI: [临时静默] 车机安全类型=${wifi.securityType} 但没有密码——不合成开放热点，回退手机流量优先默认流程")
+                return CarWifiLink.JoinResult.Unavailable
+            }
+            ui.phase(t(R.string.sc_silent_join, wifi.ssid))
+            appendLog(
+                ">>> [临时静默] 尝试经 Shizuku 临时加入车机热点（allowAutojoin=false，0 弹窗；" +
+                    "当前 ${wifiForLog(current, "未连接")}）",
+            )
+            when (val outcome = temporaryWifiJoin(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel)) {
+                is CarWifiTemporaryJoinResult.Created -> {
+                    ownedNetId = outcome.netId
+                    registerTemporaryOwnedNetId(wifi, outcome.netId, source = "UserService")
+                    appendLog(
+                        "WIFI: [临时静默] 已创建临时 Wi-Fi 配置（netId=${outcome.netId}，" +
+                            "allowAutojoin=false、hiddenSSID=true、noInternetAccessExpected=false）",
+                    )
+                    joinInitiated = true
+                }
+
+                is CarWifiTemporaryJoinResult.Existing -> {
+                    appendLog(
+                        "WIFI: [临时静默] 命中用户已保存的同名配置（netId=${outcome.netId}，" +
+                            "noInternetAccessExpected=${outcome.noInternetAccessExpected}）——不改写、会话末不删除",
+                    )
+                    joinInitiated = true
+                }
+
+                is CarWifiTemporaryJoinResult.Failed -> {
+                    appendLog("WIFI: [临时静默] UserService 入网失败（${outcome.reason}）——尝试 cmd wifi connect-network 兜底")
+                }
+
+                is CarWifiTemporaryJoinResult.Unavailable -> {
+                    appendLog("WIFI: [临时静默] UserService 不可用（${outcome.reason}）——尝试 cmd wifi connect-network 兜底")
+                }
+            }
+            if (isCancelled()) {
+                ownedNetId?.let(::forgetTemporaryOwnedNetId)
+                return CarWifiLink.JoinResult.Unavailable
+            }
+            if (!joinInitiated) {
+                val commandOutcome = attemptTemporaryWifiViaCommand(wifi, isCancelled)
+                if (!commandOutcome.initiated) return CarWifiLink.JoinResult.Unavailable
+                ownedNetId = commandOutcome.ownedNetId
+                joinInitiated = true
+            }
+            val requireRejoinProof = liveIdentityConflict || forceRejoin
+            val beforeBound = if (requireRejoinProof) existing else null
+            val beforeVerified = if (requireRejoinProof) verifiedNetworkFor(wifi.ssid) else null
+            if (!waitForCarSsid(wifi.ssid, CAR_WIFI_JOIN_WAIT_MS, sleepFn, isCancelled)) {
+                ownedNetId?.let(::forgetTemporaryOwnedNetId)
+                return CarWifiLink.JoinResult.Unavailable
+            }
+            if (requireRejoinProof) {
+                val after = verifiedNetworkFor(wifi.ssid)
+                val liveProof = liveIdentityMatches(wifi, isCancelled)
+                val changed = networkHandleChanged(beforeBound, beforeVerified, after)
+                if (liveProof != true || !changed) {
+                    appendLog(
+                        "WIFI: [临时静默] 无法证明本轮已关联到新网络" +
+                            "（liveIdentityKnown=${liveProof == true} networkChanged=$changed）——不绑定旧句柄",
+                    )
+                    ownedNetId?.let(::forgetTemporaryOwnedNetId)
+                    return CarWifiLink.JoinResult.Unavailable
+                }
+            }
+        }
+        if (isCancelled()) {
+            ownedNetId?.let(::forgetTemporaryOwnedNetId)
+            return CarWifiLink.JoinResult.Unavailable
+        }
+        val verified = verifiedNetworkFor(wifi.ssid)
+        if (verified == null) {
+            appendLog("WIFI: [临时静默] 已连在车机热点但拿不到核验过的 Network 句柄——回退手机流量优先默认流程")
+            ownedNetId?.let(::forgetTemporaryOwnedNetId)
+            return CarWifiLink.JoinResult.Unavailable
+        }
+        val bound = bindVerifiedWithKeepAlive(wifi.ssid, verified, isCancelled, null)
+        val network = connector.currentNetwork
+        if (!bound || network == null) {
+            appendLog("WIFI: [临时静默] 已核验 Network 但绑定失败——清理临时配置并回退手机流量优先默认流程")
+            ownedNetId?.let(::forgetTemporaryOwnedNetId)
+            return CarWifiLink.JoinResult.Unavailable
+        }
+        rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
+        appendLog("WIFI: [临时静默] 已绑定车机热点并启用活跃保活请求")
+        return CarWifiLink.JoinResult.Joined(network)
+    }
+
+    private data class TemporaryCommandOutcome(
+        val initiated: Boolean,
+        val ownedNetId: Int? = null,
+    )
+
+    /**
+     * UserService 反射路径不可用/失败时的 cmd 兜底：`connect-network -d`（按 API 追加 `-h`）。
+     * 已存在用户同名保存配置时不发起（避免改写/误删用户配置），直接回退默认手机流量流程。
+     */
+    private fun attemptTemporaryWifiViaCommand(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        isCancelled: () -> Boolean,
+    ): TemporaryCommandOutcome {
+        if (isCancelled()) return TemporaryCommandOutcome(false)
+        val before =
+            savedNetworkRows()
+                ?: run {
+                    appendLog("WIFI: [临时静默] cmd 兜底前无法读取系统已保存网络——不自动创建，回退手机流量优先默认流程")
+                    return TemporaryCommandOutcome(false)
+                }
+        if (before.any { it.ssid == wifi.ssid }) {
+            appendLog("WIFI: [临时静默] 系统已存在用户保存的同名配置——cmd 兜底不改写/不删除用户配置，回退默认流程")
+            return TemporaryCommandOutcome(false)
+        }
+        val hiddenSupported = supportsHiddenSsidCommand()
+        val command =
+            WifiConnectCommand.build(
+                wifi.ssid,
+                wifi.passphrase,
+                wifi.securityType,
+                macRandomization = "none",
+                disableAutojoin = true,
+                hiddenSsid = hiddenSupported,
+            ) ?: return TemporaryCommandOutcome(false)
+        appendLog(
+            "WIFI: [临时静默] 经 cmd wifi connect-network 兜底创建临时配置" +
+                "（-d${if (hiddenSupported) " -h" else ""}；0 弹窗）",
+        )
+        val result = shell.exec(command, 20_000L)
+        if (!result.ok) {
+            appendLog("WIFI: [临时静默] cmd wifi connect-network 兜底失败（exit=${result.exitCode}）")
+            return TemporaryCommandOutcome(false)
+        }
+        return TemporaryCommandOutcome(true, registerTemporaryCommandOwnedNetId(wifi, before))
+    }
+
+    private fun registerTemporaryCommandOwnedNetId(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        before: List<SavedWifiNetwork>,
+    ): Int? {
+        val after =
+            savedNetworkRows()
+                ?: run {
+                    appendLog("WIFI: [临时静默] cmd 兜底后无法读取已保存网络——不登记自动清理（防误删）")
+                    return null
+                }
+        val beforeIds = before.mapTo(HashSet()) { it.netId }
+        val newRows = after.filter { it.netId !in beforeIds && it.ssid == wifi.ssid }
+        val newIds = newRows.map { it.netId }.distinct()
+        if (newIds.size != 1) {
+            if (newIds.size > 1) {
+                appendLog("WIFI: [临时静默] cmd 兜底后出现 ${newIds.size} 个同名新增配置——不登记自动清理")
+            }
+            return null
+        }
+        if (newRows.any { !WifiSavedNetworks.securityMatches(wifi.securityType, it.security) }) {
+            appendLog("WIFI: [临时静默] cmd 兜底新增配置的 security 与本轮目标不一致——不登记自动清理")
+            return null
+        }
+        val netId = newIds.single()
+        registerTemporaryOwnedNetId(
+            wifi,
+            netId,
+            source = "cmd",
+            securityOverride = newRows.mapTo(LinkedHashSet()) { it.security },
+        )
+        return netId
+    }
+
+    private fun registerTemporaryOwnedNetId(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        netId: Int,
+        source: String,
+        securityOverride: Set<String>? = null,
+    ) {
+        val security = securityOverride ?: WifiSavedNetworks.securityCandidates(wifi.securityType)
+        if (security.isEmpty()) {
+            appendLog("WIFI: [临时静默] 无法确定新增配置的 security——不登记自动清理")
+            return
+        }
+        ownedNetworks.recordTemporary(netId, wifi.ssid, security)
+        sessionEndCleanupStarted.set(false)
+        appendLog("WIFI: [临时静默] 已登记本应用创建的临时 Wi-Fi（netId=$netId，来源=$source，会话末按 netId 清理）")
+    }
+
+    private fun forgetTemporaryOwnedNetId(netId: Int) {
+        synchronized(wifiBindLock) {
+            val ok =
+                if (temporaryWifiForget(netId)) {
+                    appendLog("WIFI: [临时静默] 已通过 Shizuku 清理未完成的临时 Wi-Fi（netId=$netId）")
+                    true
+                } else {
+                    val result = shell.exec("cmd wifi forget-network $netId", 5_000L)
+                    if (result.ok) {
+                        appendLog("WIFI: [临时静默] 已通过 cmd forget-network 兜底清理未完成的临时 Wi-Fi（netId=$netId）")
+                        true
+                    } else {
+                        appendLog(
+                            "WIFI: [临时静默] 临时 Wi-Fi 清理失败（netId=$netId exit=${result.exitCode}）——保留登记待会话末清理",
+                        )
+                        false
+                    }
+                }
+            if (ok) ownedNetworks.forget(netId)
+        }
     }
 
     /**

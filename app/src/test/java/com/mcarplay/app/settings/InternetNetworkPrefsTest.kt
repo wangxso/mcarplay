@@ -34,4 +34,12 @@ class InternetNetworkPrefsTest {
         assertTrue(InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.CAR))
         assertTrue(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.CAR))
     }
+
+    @Test
+    fun temporarySilentWifiRequiresPhoneModeShizukuAndExperiment() {
+        assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.PHONE, shizukuReady = true, experimentEnabled = false))
+        assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.PHONE, shizukuReady = false, experimentEnabled = true))
+        assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.CAR, shizukuReady = true, experimentEnabled = true))
+        assertTrue(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.PHONE, shizukuReady = true, experimentEnabled = true))
+    }
 }

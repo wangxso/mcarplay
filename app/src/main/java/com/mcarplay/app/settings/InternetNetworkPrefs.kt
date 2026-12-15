@@ -58,4 +58,15 @@ object InternetNetworkPolicy {
 
     /** Phone mode must not use connect-network fallbacks that save the hotspot system-wide. */
     fun allowSystemFallback(network: InternetNetwork): Boolean = network == InternetNetwork.CAR
+
+    /**
+     * Experimental Shizuku temporary join (default off): only phone-cellular-priority mode
+     * with Shizuku ready may create and bind an owned `allowAutojoin=false` configuration.
+     * Car mode never uses this path and remains unchanged.
+     */
+    fun useTemporarySilentWifi(
+        network: InternetNetwork,
+        shizukuReady: Boolean,
+        experimentEnabled: Boolean,
+    ): Boolean = network == InternetNetwork.PHONE && shizukuReady && experimentEnabled
 }

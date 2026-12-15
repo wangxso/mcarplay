@@ -109,6 +109,8 @@
     <string name="main_wired_desc">Connects to the receiver over a USB cable; needs Root and is unverified on real vehicles</string>
     <string name="lay_wired_usb">Experimental: USB wired connection (Root)</string>
     <string name="lay_wired_usb_desc">Shows an entry on the home screen when on. Needs Root: temporarily switches USB to an NCM + FunctionFS device and restores it on stop or exit; never writes Type-C role nodes and has no real-vehicle evidence.</string>
+    <string name="lay_temporary_wifi_join">Experimental: Shizuku silent temporary Wi-Fi (phone cellular priority)</string>
+    <string name="lay_temporary_wifi_join_desc">When enabled, only in phone-cellular-priority mode with Shizuku ready: creates a hidden temporary Wi-Fi configuration with allowAutojoin=false through Shizuku and joins the car hotspot with no confirmation dialog while keeping 4G/5G as the system default network; at session end only the netId created by this app is removed, never a user-saved network. Not verified in a real vehicle yet.</string>
     <string name="sf_wired_usb_on">Experimental USB wired entry enabled</string>
     <string name="sf_wired_usb_off">Experimental USB wired entry disabled</string>
     <string name="wired_title">USB wired CarPlay (Experimental)</string>

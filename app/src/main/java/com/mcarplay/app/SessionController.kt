@@ -109,6 +109,7 @@ import com.mcarplay.app.net.CarWifiPendingEndpointPort
 import com.mcarplay.app.net.CarWifiShellPort
 import com.mcarplay.app.net.CarWifiShellResult
 import com.mcarplay.app.net.CarWifiState
+import com.mcarplay.app.net.CarWifiTemporaryJoinResult
 import com.mcarplay.app.net.CarWifiUiPort
 import com.mcarplay.app.net.CtrlInviteGate
 import com.mcarplay.app.net.DiscoveredEndpoint
@@ -183,6 +184,7 @@ import com.mcarplay.app.settings.VideoSourcePrefs
 import com.mcarplay.app.shizuku.CarInputClient
 import com.mcarplay.app.shizuku.Shell
 import com.mcarplay.app.shizuku.ShizukuGate
+import com.mcarplay.app.shizuku.TemporaryWifiJoinOutcome
 import com.mcarplay.app.ui.ScreenDimmer
 import com.mcarplay.app.ui.car.DashboardProjection
 import com.mcarplay.app.usb.UsbMediaEndpoint
@@ -3277,6 +3279,35 @@ object SessionController {
                     requiredCurrent = requiredCurrent,
                 )
             },
+            useTemporarySilentWifi = { preference, shizukuReady ->
+                InternetNetworkPolicy.useTemporarySilentWifi(
+                    preference.toInternetNetwork(),
+                    shizukuReady,
+                    CompatibilityPrefs.temporaryWifiJoinRuntime,
+                )
+            },
+            temporaryWifiJoin = { ssid, passphrase, securityType, channel ->
+                val context = appContext
+                if (context == null) {
+                    CarWifiTemporaryJoinResult.Unavailable("no_context")
+                } else {
+                    CarInputClient
+                        .connectTemporaryWifi(context, ssid, passphrase, securityType, channel)
+                        .toTemporaryJoinResult()
+                }
+            },
+            temporaryWifiForget = { netId ->
+                appContext?.let { context -> CarInputClient.forgetTemporaryWifi(context, netId) } == true
+            },
+            bindVerifiedWithKeepAlive = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
+                bindCarWifiAndRegister(
+                    ssid = ssid,
+                    verifiedNetwork = verifiedNetwork,
+                    isCancelled = isCancelled,
+                    requiredCurrent = requiredCurrent,
+                    keepAlive = true,
+                )
+            },
             verifiedNetworkFor = ::verifiedWifiNetworkFor,
             reannounce = { ssid, force, network ->
                 ctrlAdvertiser?.ensureForNetwork(ssid, force = force, network = network)
@@ -3304,6 +3335,14 @@ object SessionController {
         when (this) {
             CarWifiInternetPreference.PHONE -> InternetNetwork.PHONE
             CarWifiInternetPreference.CAR -> InternetNetwork.CAR
+        }
+
+    private fun TemporaryWifiJoinOutcome.toTemporaryJoinResult(): CarWifiTemporaryJoinResult =
+        when (this) {
+            is TemporaryWifiJoinOutcome.Created -> CarWifiTemporaryJoinResult.Created(netId)
+            is TemporaryWifiJoinOutcome.Existing -> CarWifiTemporaryJoinResult.Existing(netId, noInternetAccessExpected)
+            is TemporaryWifiJoinOutcome.Failed -> CarWifiTemporaryJoinResult.Failed(reason)
+            is TemporaryWifiJoinOutcome.Unavailable -> CarWifiTemporaryJoinResult.Unavailable(reason)
         }
 
     /** 校对真实 WiFi 并加入车机热点（Phase 2c-2 委托给 [carWifiJoiner]）。 */
@@ -3405,7 +3444,15 @@ object SessionController {
         verifiedNetwork: Network? = null,
         isCancelled: () -> Boolean = { connectCancelled },
         requiredCurrent: Network? = null,
+        keepAlive: Boolean = false,
     ): Boolean {
+        val keepAliveRequested =
+            keepAlive ||
+                (
+                    preferredInternetNetwork() == InternetNetwork.PHONE &&
+                        CompatibilityPrefs.temporaryWifiJoinRuntime &&
+                        shellWifiReady()
+                )
         val bound =
             wifiHandoffGuard.bind(
                 isCancelled = isCancelled,
@@ -3423,7 +3470,7 @@ object SessionController {
                     ) {
                         WifiBindPlan.Decision.AlreadyBound -> true
                         is WifiBindPlan.Decision.BindVerified -> {
-                            val ok = wifiConnector?.bindVerifiedNetwork(plan.network, ssid) == true
+                            val ok = wifiConnector?.bindVerifiedNetwork(plan.network, ssid, keepAlive = keepAliveRequested) == true
                             if (ok) boundCarSsid = ssid
                             ok
                         }

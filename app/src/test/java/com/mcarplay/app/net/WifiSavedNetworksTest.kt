@@ -1,6 +1,7 @@
 package com.mcarplay.app.net
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -62,5 +63,23 @@ class WifiSavedNetworksTest {
             8            Bar                          wpa2-psk
             """.trimIndent()
         assertEquals(listOf(8), WifiSavedNetworks.idsOf(messy, "Bar"))
+    }
+
+    @Test
+    fun securityCandidatesCoverSupportedIap2TypesAndMatchParser() {
+        assertEquals(setOf("open"), WifiSavedNetworks.securityCandidates(0))
+        assertTrue(WifiSavedNetworks.securityCandidates(2).contains("wpa2-psk"))
+        assertTrue(WifiSavedNetworks.securityCandidates(3).contains("wpa3-sae"))
+        assertTrue(WifiSavedNetworks.securityCandidates(3).contains("wpa2-psk"))
+        assertEquals(setOf("wpa3-sae"), WifiSavedNetworks.securityCandidates(4))
+        assertTrue(WifiSavedNetworks.securityCandidates(99).isEmpty())
+        for (type in 0..4) {
+            for (candidate in WifiSavedNetworks.securityCandidates(type)) {
+                assertTrue(
+                    "candidate=$candidate 必须被 securityMatches($type) 接受",
+                    WifiSavedNetworks.securityMatches(type, candidate),
+                )
+            }
+        }
     }
 }

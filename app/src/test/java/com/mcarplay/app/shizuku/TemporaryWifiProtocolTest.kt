@@ -1,0 +1,82 @@
+package com.mcarplay.app.shizuku
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TemporaryWifiProtocolTest {
+    @Test
+    fun roundTripsAllOutcomes() {
+        assertEquals(
+            TemporaryWifiJoinOutcome.Created(42),
+            TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeCreated(42)),
+        )
+        assertEquals(
+            TemporaryWifiJoinOutcome.Existing(netId = 7, noInternetAccessExpected = true),
+            TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeExisting(7, noInternetAccessExpected = true)),
+        )
+        assertEquals(
+            TemporaryWifiJoinOutcome.Existing(netId = 8, noInternetAccessExpected = false),
+            TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeExisting(8, noInternetAccessExpected = false)),
+        )
+        assertEquals(
+            TemporaryWifiJoinOutcome.Failed("connect_rejected_3"),
+            TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeFailed("connect_rejected_3")),
+        )
+        assertEquals(
+            TemporaryWifiJoinOutcome.Unavailable("configured_networks_unavailable"),
+            TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeUnavailable("configured_networks_unavailable")),
+        )
+        assertEquals(
+            TemporaryWifiJoinOutcome.Unavailable("denied"),
+            TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeDenied()),
+        )
+    }
+
+    @Test
+    fun malformedResponsesFailSafelyWithoutThrowing() {
+        assertTrue(TemporaryWifiProtocol.parse(null) is TemporaryWifiJoinOutcome.Unavailable)
+        assertTrue(TemporaryWifiProtocol.parse("") is TemporaryWifiJoinOutcome.Unavailable)
+        assertTrue(TemporaryWifiProtocol.parse("garbage") is TemporaryWifiJoinOutcome.Unavailable)
+        assertTrue(TemporaryWifiProtocol.parse("created:not-a-number") is TemporaryWifiJoinOutcome.Failed)
+        assertTrue(TemporaryWifiProtocol.parse("created:-1") is TemporaryWifiJoinOutcome.Failed)
+        assertTrue(TemporaryWifiProtocol.parse("existing:7:nie=0") is TemporaryWifiJoinOutcome.Existing)
+    }
+
+    @Test
+    fun encodedReasonsAreSanitized() {
+        val encoded = TemporaryWifiProtocol.encodeFailed("bad reason: with spaces/and:colons")
+        assertFalse(encoded.contains(" "))
+        val reasonPart = encoded.substringAfterFirst(':') ?: ""
+        assertFalse(reasonPart.contains(':'))
+        val parsed = TemporaryWifiProtocol.parse(encoded)
+        assertTrue(parsed is TemporaryWifiJoinOutcome.Failed)
+    }
+
+    @Test
+    fun ssidQuoteAndUnquoteRoundTripQuotesBackslashesAndUnicode() {
+        val ssids =
+            listOf(
+                "Car Hotspot",
+                "车机 热点",
+                "DIRECT-BMW 00001",
+                "O'Reilly",
+                "quote\"inside",
+                "back\\slash",
+                "a\"b\\c'd",
+            )
+        ssids.forEach { ssid ->
+            val quoted = TemporaryWifiProtocol.quoteSsid(ssid)
+            assertTrue(quoted.startsWith("\"") && quoted.endsWith("\""))
+            assertEquals(ssid, TemporaryWifiProtocol.unquoteSsid(quoted))
+            assertTrue(TemporaryWifiProtocol.configSsidEquals(quoted, ssid))
+            assertFalse(TemporaryWifiProtocol.configSsidEquals(quoted, "$ssid-other"))
+        }
+        assertEquals("plain", TemporaryWifiProtocol.unquoteSsid("plain"))
+        assertEquals(null, TemporaryWifiProtocol.unquoteSsid(null))
+        assertEquals(null, TemporaryWifiProtocol.unquoteSsid(""))
+    }
+
+    private fun String.substringAfterFirst(delimiter: Char): String? = if (delimiter in this) substring(indexOf(delimiter) + 1) else null
+}

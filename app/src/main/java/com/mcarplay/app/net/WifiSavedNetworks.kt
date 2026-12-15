@@ -48,6 +48,17 @@ object WifiSavedNetworks {
         }
     }
 
+    /** 由 iAP2 安全类型反推 `list-networks` 可能输出的安全类型（用于会话末 netId 复核）。 */
+    internal fun securityCandidates(iap2SecurityType: Int): Set<String> =
+        when (iap2SecurityType) {
+            0 -> setOf("open")
+            1 -> setOf("wep", "wep-psk", "wep-eap")
+            2 -> setOf("wpa2-psk", "wpa-psk", "wpa2")
+            3 -> setOf("wpa2-psk", "wpa-psk", "wpa2", "wpa3-sae")
+            4 -> setOf("wpa3-sae")
+            else -> emptySet()
+        }
+
     /** 完整行视图；供 App 自建网络所有权与 netId 差集使用。 */
     internal fun networks(listNetworksOutput: String): List<SavedWifiNetwork> =
         listNetworksOutput
@@ -75,6 +86,7 @@ internal class WifiOwnedNetworks {
         val identity: WifiNetworkIdentity,
         val security: Set<String>,
         val sessionEndCleanup: Boolean,
+        val preferServiceForget: Boolean = false,
     )
 
     private val entries = LinkedHashMap<Int, Owned>()
@@ -89,6 +101,39 @@ internal class WifiOwnedNetworks {
         if (identity.targetBinding == null || security.isEmpty()) return
         entries[netId] = Owned(netId, identity, security, sessionEndCleanup)
     }
+
+    /**
+     * 临时静默入网（手机流量优先实验）由 UserService 精确返回的新建 netId。
+     * 该配置可能没有车机 binding，仍只按 netId + SSID + security 复核；会话末优先
+     * 经 UserService `forget(netId)` 清理，失败再由调用方回退 `cmd wifi forget-network`。
+     */
+    @Synchronized
+    fun recordTemporary(
+        netId: Int,
+        ssid: String,
+        security: Set<String>,
+        sessionEndCleanup: Boolean = true,
+    ) {
+        if (netId < 0 || ssid.isBlank() || security.isEmpty()) return
+        val identity =
+            WifiNetworkIdentity(
+                targetBinding = null,
+                ssid = ssid,
+                securityType = null,
+                channel = null,
+                credentialDigest = null,
+                endpointFingerprint = null,
+            )
+        entries[netId] = Owned(netId, identity, security, sessionEndCleanup, preferServiceForget = true)
+    }
+
+    /** 是否仍存在需要会话末清理的登记（含临时静默配置）。 */
+    @Synchronized
+    fun hasSessionEndCleanup(): Boolean = entries.values.any { it.sessionEndCleanup }
+
+    /** 该 netId 是否优先走 UserService `forget`（临时静默配置）。 */
+    @Synchronized
+    fun preferServiceForget(netId: Int): Boolean = entries[netId]?.preferServiceForget == true
 
     /** 系统 security 与登记不符视为用户编辑/复用 netId：丢弃所有权，不自动删除。 */
     private fun Owned.securityUnchanged(present: List<SavedWifiNetwork>): Boolean =

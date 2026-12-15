@@ -55,8 +55,61 @@ class WifiNetworkObservationTest {
         assertEquals(4, connectivity.requests.size)
         assertTrue(connectivity.requests.all { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) })
         assertTrue(connectivity.requests.none { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) })
+        assertTrue("默认绑定不得注册主动保活请求", connectivity.activeCallbacks.isEmpty())
         connectivity.lose(target)
         assertEquals(listOf("System Wi-Fi"), lost)
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun keepAliveRequestIsActiveWhileBoundAndNeverOverwritesVerifiedHandle() {
+        val other = connectivity.addWifi(101, "Office-WiFi", trusted = true)
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = true)
+        // 手机流量优先场景：系统默认 activeNetwork 仍是蜂窝（这里用 null 模拟非 Wi-Fi 默认网络）。
+        connectivity.active = null
+        val lost = mutableListOf<String>()
+        connector.onNetworkLost = { lost += it }
+
+        assertTrue(connector.bindVerifiedNetwork(target, "Car hotspot", keepAlive = true))
+        assertEquals(target, manager.boundNetworkForProcess)
+        assertEquals(target, connector.currentNetwork)
+
+        val request = connectivity.activeRequests.single()
+        assertTrue(request.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+        assertFalse(request.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+        val keepAlive = connectivity.activeCallbacks.single()
+        keepAlive.onAvailable(other)
+        keepAlive.onCapabilitiesChanged(
+            other,
+            shadowOf(NetworkCapabilities()).addTransportType(NetworkCapabilities.TRANSPORT_WIFI),
+        )
+        keepAlive.onLost(other)
+        assertEquals("保活回调不得覆盖已核验句柄", target, connector.currentNetwork)
+        assertEquals(target, manager.boundNetworkForProcess)
+        assertTrue(lost.isEmpty())
+
+        connector.release()
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        assertNull(manager.boundNetworkForProcess)
+        assertNull(connector.currentNetwork)
+    }
+
+    @Test
+    fun keepAliveStopsOnNextBindAndLoss() {
+        val first = connectivity.addWifi(101, "Car hotspot", trusted = true)
+        val second = connectivity.addWifi(102, "Car hotspot 2", trusted = true)
+        assertTrue(connector.bindVerifiedNetwork(first, "Car hotspot", keepAlive = true))
+        assertEquals(1, connectivity.activeCallbacks.size)
+
+        // 下一次默认绑定先释放上一轮保活，且自己不额外注册。
+        assertTrue(connector.bindVerifiedNetwork(second, "Car hotspot 2"))
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        assertEquals(second, connector.currentNetwork)
+
+        assertTrue(connector.bindVerifiedNetwork(second, "Car hotspot 2", keepAlive = true))
+        assertEquals(1, connectivity.activeCallbacks.size)
+        connectivity.lose(second)
+        assertTrue("网络断开后必须释放保活请求", connectivity.activeCallbacks.isEmpty())
         assertNull(manager.boundNetworkForProcess)
     }
 
@@ -109,6 +162,8 @@ class WifiNetworkObservationTest {
     class Connectivity : ShadowConnectivityManager() {
         var active: Network? = null
         val requests = mutableListOf<NetworkRequest>()
+        val activeRequests = mutableListOf<NetworkRequest>()
+        val activeCallbacks = mutableSetOf<ConnectivityManager.NetworkCallback>()
         private val networks = linkedMapOf<Network, NetworkCapabilities>()
         private val listeners = mutableMapOf<ConnectivityManager.NetworkCallback, NetworkRequest>()
 
@@ -128,8 +183,25 @@ class WifiNetworkObservationTest {
         }
 
         @Implementation
+        override fun requestNetwork(
+            request: NetworkRequest,
+            callback: ConnectivityManager.NetworkCallback,
+        ) {
+            requests += request
+            activeRequests += request
+            activeCallbacks += callback
+            networks.forEach { (network, capabilities) ->
+                if (request.canBeSatisfiedBy(capabilities)) {
+                    callback.onAvailable(network)
+                    callback.onCapabilitiesChanged(network, capabilities)
+                }
+            }
+        }
+
+        @Implementation
         override fun unregisterNetworkCallback(callback: ConnectivityManager.NetworkCallback) {
             listeners.remove(callback)
+            activeCallbacks.remove(callback)
         }
 
         fun addWifi(

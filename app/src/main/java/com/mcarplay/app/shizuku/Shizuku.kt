@@ -289,6 +289,50 @@ object CarInputClient {
             false
         }
 
+    /**
+     * 实验（手机流量优先）：请 UserService 以 shell 身份临时创建/连接 `allowAutojoin=false`
+     * 的隐藏 Wi-Fi 配置。只在后台线程调用；服务未绑定或失败返回 [TemporaryWifiJoinOutcome.Unavailable]，
+     * 由调用方回退 cmd 或原有手机流量流程。日志不记录敏感凭据。
+     */
+    internal fun connectTemporaryWifi(
+        context: Context,
+        ssid: String,
+        passphrase: String,
+        securityType: Int,
+        channel: Int,
+    ): TemporaryWifiJoinOutcome {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return TemporaryWifiJoinOutcome.Unavailable("main_thread")
+        }
+        val bound = service ?: awaitReady(context, 2_000L) ?: return TemporaryWifiJoinOutcome.Unavailable("service_not_ready")
+        return try {
+            val outcome = TemporaryWifiProtocol.parse(bound.connectTemporaryWifi(ssid, passphrase, securityType, channel))
+            diag("temporary wifi connect=${outcome.javaClass.simpleName}")
+            outcome
+        } catch (t: Throwable) {
+            diag("temporary wifi connect 失败：${t.javaClass.simpleName}")
+            TemporaryWifiJoinOutcome.Unavailable("binder_${t.javaClass.simpleName}")
+        }
+    }
+
+    /** 会话末经 UserService 忘记本应用创建的临时 netId；返回 false 时调用方回退 `cmd wifi forget-network`。 */
+    internal fun forgetTemporaryWifi(
+        context: Context,
+        netId: Int,
+    ): Boolean {
+        if (netId < 0) return false
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return false
+        val bound = service ?: awaitReady(context, 1_500L) ?: return false
+        return try {
+            val result = bound.forgetTemporaryWifi(netId)
+            diag("temporary wifi forget netId=$netId result=$result")
+            result == TemporaryWifiProtocol.FORGET_OK
+        } catch (t: Throwable) {
+            diag("temporary wifi forget 失败：${t.javaClass.simpleName}")
+            false
+        }
+    }
+
     private val conn =
         object : ServiceConnection {
             override fun onServiceConnected(

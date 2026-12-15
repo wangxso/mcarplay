@@ -109,6 +109,8 @@
     <string name="main_wired_desc">经 USB 数据线直连接收端；需要 Root，未经实车验证</string>
     <string name="lay_wired_usb">实验：USB 有线连接（需 Root）</string>
     <string name="lay_wired_usb_desc">开启后主界面出现入口。需要 Root：临时切换为 NCM + FunctionFS USB 设备，停止或退出后自动恢复；不写 Type-C 角色节点，没有任何实车兼容性证据。</string>
+    <string name="lay_temporary_wifi_join">实验：Shizuku 静默临时 Wi-Fi（手机流量优先）</string>
+    <string name="lay_temporary_wifi_join_desc">开启后，仅「手机流量优先」且 Shizuku 就绪时，经 Shizuku 创建 allowAutojoin=false 的隐藏临时 Wi-Fi 配置零弹窗加入车机热点，保持 4G/5G 为系统默认网络；会话结束只按 netId 删除本应用创建的配置，绝不删除用户已保存网络。尚未经过实车验证。</string>
     <string name="sf_wired_usb_on">已开启实验性 USB 有线入口</string>
     <string name="sf_wired_usb_off">已关闭实验性 USB 有线入口</string>
     <string name="wired_title">USB 有线 CarPlay（实验）</string>

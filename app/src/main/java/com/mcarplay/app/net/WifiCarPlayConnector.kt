@@ -90,6 +90,13 @@ internal class WifiCarPlayConnector(
             },
         )
 
+    private val verifiedKeepAlive =
+        VerifiedWifiKeepAlive(
+            requestNetwork = { request, callback -> connectivityManager.requestNetwork(request, callback) },
+            unregisterNetworkCallback = { callback -> connectivityManager.unregisterNetworkCallback(callback) },
+            log = log,
+        )
+
     override val currentNetwork: Network? get() = binding.current()
 
     private val localOnlyFailureExecutor = Executor { command -> command.run() }
@@ -1079,6 +1086,18 @@ internal class WifiCarPlayConnector(
     override fun bindVerifiedNetwork(
         network: Network,
         ssidHint: String?,
+    ): Boolean = bindVerifiedNetwork(network, ssidHint, keepAlive = false)
+
+    /**
+     * [bindVerifiedNetwork] 的可选主动保活版本：`keepAlive = true` 时额外注册一个
+     * `requestNetwork(TRANSPORT_WIFI without INTERNET)`，防止未验证车机热点在手机流量仍是
+     * 系统默认网络时被 ConnectivityService 约 30s 回收。保活回调不接触绑定句柄；
+     * `release()` / 下一次绑定会先释放上一个保活请求。
+     */
+    fun bindVerifiedNetwork(
+        network: Network,
+        ssidHint: String?,
+        keepAlive: Boolean,
     ): Boolean {
         val capabilities = wifiCapabilities(network)
         if (capabilities == null) {
@@ -1092,6 +1111,7 @@ internal class WifiCarPlayConnector(
             object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onLost(lost: Network) {
                     if (binding.lost(this, lost)) {
+                        verifiedKeepAlive.release()
                         log("WiFi: 已绑定的网络已断开（$lost）")
                         ssidHint?.let { onNetworkLost?.invoke(it) }
                     }
@@ -1119,11 +1139,15 @@ internal class WifiCarPlayConnector(
             runCatching { connectivityManager.unregisterNetworkCallback(callback) }
             return false
         }
-        log("WiFi: 已按已核验 Network 绑定 $network（SSID 已知=${!ssidHint.isNullOrBlank()}）")
+        if (registered && keepAlive) {
+            verifiedKeepAlive.acquire(request)
+        }
+        log("WiFi: 已按已核验 Network 绑定 $network（SSID 已知=${!ssidHint.isNullOrBlank()} keepAlive=$keepAlive）")
         return true
     }
 
     private fun releaseBinding() {
+        verifiedKeepAlive.release()
         binding.replaceRequest(null)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }

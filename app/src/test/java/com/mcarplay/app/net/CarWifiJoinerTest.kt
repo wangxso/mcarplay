@@ -119,6 +119,13 @@ class CarWifiJoinerTest {
             val network: WifiId?,
             val requiredCurrent: WifiId?,
             val lockHeld: Boolean,
+            val keepAlive: Boolean = false,
+        ) : Trace
+
+        data class TemporaryJoin(
+            val ssid: String,
+            val securityType: Int,
+            val channel: Int,
         ) : Trace
 
         data class Reannounce(
@@ -405,6 +412,14 @@ class CarWifiJoinerTest {
         val preferenceReads = ArrayList<CarWifiInternetPreference>()
         var onReadPreference: (() -> CarWifiInternetPreference)? = null
 
+        var temporaryExperimentEnabled: Boolean = false
+        val temporaryWifiJoinResults = ArrayDeque<CarWifiTemporaryJoinResult>()
+        var temporaryJoinHandler: ((String, String, Int, Int) -> CarWifiTemporaryJoinResult)? = null
+        val temporaryJoinCalls = ArrayList<Trace.TemporaryJoin>()
+        var temporaryForgetResult: Boolean = true
+        val temporaryForgetCalls = ArrayList<Int>()
+        var supportsHiddenSsidFlag: Boolean = false
+
         val dialogAnswers = ArrayDeque<Boolean?>()
         var onAskChoice: ((CarWifiDialogPrompt, WifiNetworkToken<WifiId>?, () -> Boolean) -> Boolean?)? = null
 
@@ -443,6 +458,29 @@ class CarWifiJoinerTest {
                     }
                 }
             }
+
+        private fun recordBind(
+            ssid: String,
+            verifiedNetwork: WifiId?,
+            isCancelled: () -> Boolean,
+            requiredCurrent: WifiId?,
+            keepAlive: Boolean,
+        ): Boolean {
+            val holdsLock = Thread.holdsLock(lock)
+            trace += Trace.BindVerifiedAndRegister(ssid, verifiedNetwork, requiredCurrent, holdsLock, keepAlive)
+            val custom = onBindVerifiedAndRegister
+            return if (custom != null) {
+                custom(ssid, verifiedNetwork, isCancelled, requiredCurrent)
+            } else if (!isCancelled() && bindVerifiedAndRegisterResult && verifiedNetwork != null) {
+                link.currentNetwork = verifiedNetwork
+                state.boundCarSsid = ssid
+                ui.phase(formatRes(R.string.sc_joined, emptyArray()))
+                trace += Trace.Reannounce(ssid, true, link.currentNetwork)
+                true
+            } else {
+                false
+            }
+        }
 
         val joiner =
             CarWifiJoiner<WifiId, WifiNetworkToken<WifiId>>(
@@ -486,21 +524,27 @@ class CarWifiJoinerTest {
                     current
                 },
                 bindVerifiedAndRegister = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
-                    val holdsLock = Thread.holdsLock(lock)
-                    trace += Trace.BindVerifiedAndRegister(ssid, verifiedNetwork, requiredCurrent, holdsLock)
-                    val custom = onBindVerifiedAndRegister
-                    if (custom != null) {
-                        custom(ssid, verifiedNetwork, isCancelled, requiredCurrent)
-                    } else if (!isCancelled() && bindVerifiedAndRegisterResult && verifiedNetwork != null) {
-                        link.currentNetwork = verifiedNetwork
-                        state.boundCarSsid = ssid
-                        ui.phase(formatRes(R.string.sc_joined, emptyArray()))
-                        trace += Trace.Reannounce(ssid, true, link.currentNetwork)
-                        true
-                    } else {
-                        false
-                    }
+                    recordBind(ssid, verifiedNetwork, isCancelled, requiredCurrent, keepAlive = false)
                 },
+                useTemporarySilentWifi = { preference, shizukuReady ->
+                    temporaryExperimentEnabled && preference == CarWifiInternetPreference.PHONE && shizukuReady
+                },
+                temporaryWifiJoin = { ssid, passphrase, securityType, channel ->
+                    val call = Trace.TemporaryJoin(ssid, securityType, channel)
+                    trace += call
+                    temporaryJoinCalls += call
+                    temporaryJoinHandler?.invoke(ssid, passphrase, securityType, channel)
+                        ?: temporaryWifiJoinResults.removeFirstOrNull()
+                        ?: CarWifiTemporaryJoinResult.Unavailable("not_configured")
+                },
+                temporaryWifiForget = { netId ->
+                    temporaryForgetCalls += netId
+                    temporaryForgetResult
+                },
+                bindVerifiedWithKeepAlive = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
+                    recordBind(ssid, verifiedNetwork, isCancelled, requiredCurrent, keepAlive = true)
+                },
+                supportsHiddenSsidCommand = { supportsHiddenSsidFlag },
                 verifiedNetworkFor = { ssid ->
                     if (verifiedNetworkBySsid.containsKey(ssid)) {
                         verifiedNetworkBySsid[ssid]
@@ -4275,5 +4319,375 @@ class CarWifiJoinerTest {
         assertTrue(h.logs.any { it.contains("没有 Shizuku——提示用户手动断开当前 Wi-Fi 后重试") })
         assertEquals(listOf(wifi.passphrase), h.trace.filterIsInstance<Trace.CopyPassphrase>().map { it.passphrase })
         assertTrue(h.trace.filterIsInstance<Trace.OpenWlanSettings>().isNotEmpty())
+    }
+
+    @Test
+    fun temporaryExperimentOffOrNoShizukuOrCarModeKeepsLegacyFlow() {
+        val net = WifiId("net-legacy")
+
+        // 1) 开关关闭：PHONE 模式绝不调用临时静默端口，保持建议流程。
+        val off = Harness()
+        off.preference = CarWifiInternetPreference.PHONE
+        off.shellReady = true
+        off.temporaryExperimentEnabled = false
+        off.link.suggestResult = true
+        off.verifiedNetworkBySsid["CarHotspot-5G"] = net
+        off.link.verifiedBySsid["CarHotspot-5G"] = net
+        off.shell.customHandler = { command, _ ->
+            if (command == "cmd wifi start-scan") CarWifiShellResult(0, "") else null
+        }
+        var joinedOff = false
+        off.joiner.autoJoinCarWifi(wifiConfig()) { joinedOff = it }
+        assertTrue(joinedOff)
+        assertTrue(off.temporaryJoinCalls.isEmpty())
+        assertEquals(listOf(true), off.link.suggestedLocalOnly)
+        assertTrue(off.logs.none { it.contains("[临时静默]") })
+
+        // 2) 开关开启但 Shizuku 未就绪：不得尝试临时静默。
+        val notReady = Harness()
+        notReady.preference = CarWifiInternetPreference.PHONE
+        notReady.shellReady = false
+        notReady.temporaryExperimentEnabled = true
+        notReady.link.suggestResult = true
+        notReady.verifiedNetworkBySsid["CarHotspot-5G"] = net
+        notReady.link.verifiedBySsid["CarHotspot-5G"] = net
+        var joinedNotReady = false
+        notReady.joiner.autoJoinCarWifi(wifiConfig()) { joinedNotReady = it }
+        assertTrue(joinedNotReady)
+        assertTrue(notReady.temporaryJoinCalls.isEmpty())
+
+        // 3) 车机网络优先模式完全不受实验开关影响。
+        val car = Harness()
+        car.preference = CarWifiInternetPreference.CAR
+        car.shellReady = true
+        car.temporaryExperimentEnabled = true
+        val wifi = wifiConfig()
+        car.shell.statusSsid = wifi.ssid
+        car.verifiedNetworkBySsid[wifi.ssid] = net
+        assertEquals(CarWifiLink.JoinResult.Joined(net), car.joiner.joinCarWifi(wifi, shellReady = true))
+        assertTrue(car.temporaryJoinCalls.isEmpty())
+        assertTrue(car.logs.none { it.contains("[临时静默]") })
+        assertTrue(
+            car.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi connect-network") },
+        )
+    }
+
+    @Test
+    fun temporaryUserServiceCreatedRegistersOwnedNetIdAndBindsKeepAlive() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-temp")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(42)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertTrue(joined)
+        assertEquals(1, h.temporaryJoinCalls.size)
+        assertEquals(wifi.ssid, h.temporaryJoinCalls.single().ssid)
+        assertEquals(wifi.channel, h.temporaryJoinCalls.single().channel)
+        val bind = h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().single()
+        assertTrue("临时静默路径必须绑定带活跃保活的已核验句柄", bind.keepAlive)
+        assertEquals(wifi.ssid, h.state.boundCarSsid)
+        assertEquals(net, h.link.currentNetwork)
+        assertTrue(h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().isEmpty())
+        assertTrue(h.link.suggestedSsids.isEmpty())
+        assertTrue(h.logs.any { it.contains("[临时静默]") && it.contains("netId=42") })
+        assertTrue(h.joiner.usesOwnedNetworkCleanup())
+
+        h.shell.listNetworksOutput = "Network Id      SSID      Security type\n42  ${wifi.ssid}  wpa2-psk\n"
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(42), h.temporaryForgetCalls)
+        assertTrue(
+            "UserService forget 成功时不得再执行 cmd forget-network",
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 42" },
+        )
+        assertTrue(h.logs.any { it.contains("会话末已通过 Shizuku 忘记") })
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(42), h.temporaryForgetCalls)
+    }
+
+    @Test
+    fun temporarySessionEndCleanupFallsBackToCmdForgetWhenServiceFails() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-temp")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(43)
+        }
+        h.temporaryForgetResult = false
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+
+        h.shell.listNetworksOutput = "Network Id      SSID      Security type\n43  ${wifi.ssid}  wpa2-psk\n"
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(43), h.temporaryForgetCalls)
+        assertEquals(
+            1,
+            h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 43" },
+        )
+        assertTrue(h.logs.any { it.contains("cmd forget-network 兜底忘记临时 Wi-Fi") })
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(
+            1,
+            h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 43" },
+        )
+    }
+
+    @Test
+    fun temporaryUserServiceExistingConfigIsNeverOwnedOrForgotten() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-existing")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Existing(netId = 7, noInternetAccessExpected = true)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertTrue(joined)
+        assertTrue(h.logs.any { it.contains("noInternetAccessExpected=true") })
+        assertTrue(h.logs.any { it.contains("不改写、会话末不删除") })
+        assertFalse("用户已保存同名配置不得登记自动清理", h.joiner.usesOwnedNetworkCleanup())
+        h.shell.listNetworksOutput = "Network Id      SSID      Security type\n7  ${wifi.ssid}  wpa2-psk\n"
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertTrue(h.temporaryForgetCalls.isEmpty())
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun temporaryUserServiceUnavailableFallsBackToCmdWithDAndHFlags() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-cmd")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.supportsHiddenSsidFlag = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header
+        h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("configured_networks_unavailable"))
+        h.shell.customHandler = { command, _ ->
+            when {
+                command.startsWith("cmd wifi connect-network ") -> {
+                    h.shell.listNetworksOutput = header + "55  ${wifi.ssid}  wpa2-psk\n"
+                    h.shell.statusSsid = wifi.ssid
+                    CarWifiShellResult(0, "")
+                }
+
+                else -> null
+            }
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertTrue(joined)
+        assertEquals(1, h.temporaryJoinCalls.size)
+        val connectCommand =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .first { it.startsWith("cmd wifi connect-network ") }
+        assertTrue(connectCommand.contains(" -r none"))
+        assertTrue(connectCommand.contains(" -d"))
+        assertTrue(connectCommand.contains(" -h"))
+        assertTrue(
+            h.trace
+                .filterIsInstance<Trace.BindVerifiedAndRegister>()
+                .single()
+                .keepAlive,
+        )
+        assertTrue(h.logs.any { it.contains("[临时静默] 已登记本应用创建的临时 Wi-Fi（netId=55") })
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(55), h.temporaryForgetCalls)
+    }
+
+    @Test
+    fun temporaryCmdFallbackOmitsHiddenFlagBelowApi33() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-cmd")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.supportsHiddenSsidFlag = false
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header
+        h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("configured_networks_unavailable"))
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network ")) {
+                h.shell.listNetworksOutput = header + "56  ${wifi.ssid}  wpa2-psk\n"
+                h.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        val command =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .first { it.startsWith("cmd wifi connect-network ") }
+        assertTrue(command.contains(" -d"))
+        assertFalse(command.contains(" -h"))
+    }
+
+    @Test
+    fun temporaryCmdFallbackDoesNotMutatePreExistingUserConfigAndFallsBack() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-suggest")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header + "3  ${wifi.ssid}  wpa2-psk\n"
+        h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("configured_networks_unavailable"))
+        h.link.suggestResult = true
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        h.link.verifiedBySsid[wifi.ssid] = net
+        h.shell.customHandler = { command, _ ->
+            if (command == "cmd wifi start-scan") CarWifiShellResult(0, "") else null
+        }
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertTrue(joined)
+        assertTrue(h.logs.any { it.contains("系统已存在用户保存的同名配置") })
+        assertTrue(h.logs.any { it.contains("回退手机流量优先默认流程") })
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi connect-network") },
+        )
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+    }
+
+    @Test
+    fun temporaryCreatedJoinTimeoutForgetsOwnedNetIdAndFallsBack() {
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Created(77))
+        h.temporaryForgetResult = false
+        h.shell.listNetworksOutput = header + "77  ${wifi.ssid}  wpa2-psk\n"
+        h.link.suggestResult = false
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Unavailable
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertFalse(joined)
+        assertEquals(listOf(77), h.temporaryForgetCalls)
+        assertEquals(
+            1,
+            h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 77" },
+        )
+        assertTrue(h.logs.any { it.contains("回退手机流量优先默认流程") })
+    }
+
+    @Test
+    fun temporaryMissingVerifiedHandleForgetsOwnedNetIdWithoutWildcardBind() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-suggest")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(78)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = null
+        h.link.suggestResult = true
+        h.shell.listNetworksOutput = header + "78  ${wifi.ssid}  wpa2-psk\n"
+        h.link.onSuggestCarPlayNetwork = { _, _, _, _ -> true }
+        h.shell.customHandler = { command, _ ->
+            if (command == "cmd wifi start-scan") CarWifiShellResult(0, "") else null
+        }
+        h.onSleep = { _, count ->
+            if (count == 1) {
+                h.verifiedNetworkBySsid[wifi.ssid] = net
+                h.link.verifiedBySsid[wifi.ssid] = net
+            }
+        }
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertTrue(joined)
+        assertEquals(listOf(78), h.temporaryForgetCalls)
+        assertTrue(h.logs.any { it.contains("已连在车机热点但拿不到核验过的 Network 句柄") })
+        assertTrue(
+            "回退建议成功后绑定保持非保活路径（由默认流程负责）",
+            h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().none { it.keepAlive },
+        )
+    }
+
+    @Test
+    fun temporaryAlreadyOnTargetBindsKeepAliveWithoutCreatingConfig() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-already")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = wifi.ssid
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertTrue(joined)
+        assertTrue(h.temporaryJoinCalls.isEmpty())
+        assertTrue(
+            h.trace
+                .filterIsInstance<Trace.BindVerifiedAndRegister>()
+                .single()
+                .keepAlive,
+        )
+        assertEquals(net, h.link.currentNetwork)
     }
 }

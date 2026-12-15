@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * 五通道 UI 写入经 SessionUiPort 接线后的完整清单：
- * 生产点保持 48 phase + 13 hint + 2 SSID + 1 ask + 1 dismiss（零减少），
+ * 生产点保持 49 phase + 13 hint + 2 SSID + 1 ask + 1 dismiss（零减少），
  * 另计 SessionController 装配 CarWifiJoiner 的窄 UI 桥接边（1 phase + 1 hint，惰性直传）。
  */
 private object SourceUiPortInventory {
@@ -35,6 +35,7 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onWifiCredentials", "ui.phase(t(R.string.sc_got_credentials))"),
             UiWriteSite(JOINER, "autoJoinCarWifi", "ui.phase(t(R.string.sc_bind_failed))"),
             UiWriteSite(JOINER, "joinCarWifiSilentlyLocked", "ui.phase(t(R.string.sc_silent_join, wifi.ssid))"),
+            UiWriteSite(JOINER, "joinCarWifiTemporarilyLocked", "ui.phase(t(R.string.sc_silent_join, wifi.ssid))"),
             UiWriteSite(JOINER, "waitForCarSsid", "ui.phase(t(R.string.sc_switching, ssid))"),
             UiWriteSite(JOINER, "joinCarWifiSpecifier", "ui.phase(t(R.string.sc_bound_existing))"),
             UiWriteSite(JOINER, "joinCarWifiSpecifier", "ui.phase(t(R.string.sc_joining_no_data, wifi.ssid))"),
@@ -442,11 +443,11 @@ class SessionUiPortInventoryTest {
         val joinerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedJoiner).count()
 
         assertEquals(18, controllerProductionPhase)
-        assertEquals(27, joinerProductionPhase)
+        assertEquals(28, joinerProductionPhase)
         assertEquals(3, runnerProductionPhase)
         assertEquals(1, controllerBridgePhase)
-        assertEquals(48, SourceUiPortInventory.PHASE_WRITES.size)
-        assertEquals(48, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
+        assertEquals(49, SourceUiPortInventory.PHASE_WRITES.size)
+        assertEquals(49, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
 
         assertEquals(10, controllerProductionHint)
         assertEquals(3, joinerProductionHint)
