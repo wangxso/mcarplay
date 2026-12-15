@@ -1184,7 +1184,7 @@ class CarWifiJoinerTest {
         hPreExisting.shell.listNetworksOutput =
             "Network Id      SSID      Security type\n" +
             "5               ${wifi.ssid}   wpa2-psk\n"
-        hPreExisting.globalCancelled = true
+        hPreExisting.onSleep = { _, _ -> hPreExisting.globalCancelled = true }
         assertNull(hPreExisting.joiner.specifierDeepFallback(wifi))
         assertNull(hPreExisting.state.shellFallbackCleanupSsid)
         assertTrue(hPreExisting.logs.contains("WIFI: \"${wifi.ssid}\" 此前已保存在系统（用户选过保留）——不作会话末清除"))
@@ -1192,7 +1192,7 @@ class CarWifiJoinerTest {
         // 3) 保存状态读取失败（null）+ connect-network 成功 -> 为防误删不登记清理
         val hUnknownSaved = Harness()
         hUnknownSaved.shell.listNetworksExitCode = 2
-        hUnknownSaved.globalCancelled = true
+        hUnknownSaved.onSleep = { _, _ -> hUnknownSaved.globalCancelled = true }
         assertNull(hUnknownSaved.joiner.specifierDeepFallback(wifi))
         assertNull(hUnknownSaved.state.shellFallbackCleanupSsid)
         assertTrue(hUnknownSaved.logs.contains("WIFI: 无法读取系统已保存网络（exit=2）——跳过检查"))

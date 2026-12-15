@@ -3,6 +3,7 @@ package com.mcarplay.app.net
 import com.mcarplay.app.iap2.Iap2SenderSession
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.ConcurrentHashMap
@@ -98,7 +99,9 @@ class CarWifiJoinerJoinRoundTest {
         val shell = FakeShell()
         val sleeper = ControllableSleep(clock)
         val dialogAnswers = java.util.concurrent.ConcurrentLinkedQueue<Boolean?>()
+        var onAskChoice: ((CarWifiDialogPrompt, () -> Boolean) -> Boolean?)? = null
         val asks = AtomicInteger(0)
+        val reannounceCount = AtomicInteger(0)
         var shellReady = true
         var preference = CarWifiInternetPreference.PHONE
 
@@ -117,9 +120,9 @@ class CarWifiJoinerJoinRoundTest {
                         override fun hint(message: () -> String) = Unit
                     },
                 text = { id, args -> if (args.isEmpty()) id.toString() else "$id:${args.joinToString(",")}" },
-                askChoice = { _, _, _, _ ->
+                askChoice = { prompt, _, isCancelled, _ ->
                     asks.incrementAndGet()
-                    dialogAnswers.poll()
+                    onAskChoice?.invoke(prompt, isCancelled) ?: dialogAnswers.poll()
                 },
                 captureToken = { null },
                 matchesToken = { _, _, _ -> false },
@@ -136,7 +139,7 @@ class CarWifiJoinerJoinRoundTest {
                     }
                 },
                 verifiedNetworkFor = { ssid -> link.verified[ssid] },
-                reannounce = { _, _, _ -> },
+                reannounce = { _, _, _ -> reannounceCount.incrementAndGet() },
                 background = { _, block -> block() },
                 uptimeMillis = { clock.get() },
                 sleep = { millis -> sleeper.sleep(millis) },
@@ -164,7 +167,22 @@ class CarWifiJoinerJoinRoundTest {
 
         val suggestCount = AtomicInteger(0)
         val releaseCount = AtomicInteger(0)
+        val bindVerifiedCount = AtomicInteger(0)
         val verified = ConcurrentHashMap<String, WifiId>()
+
+        @Volatile
+        var onCurrentWifiSsid: (() -> String?)? = null
+
+        @Volatile
+        var joinHandler:
+            (
+                (
+                    ssid: String,
+                    isCancelled: () -> Boolean,
+                    quickFallback: (() -> WifiId?)?,
+                    deepFallback: (() -> WifiId?)?,
+                ) -> CarWifiLink.JoinResult<WifiId>
+            )? = null
 
         override fun matchesReceiverBand(
             network: WifiId,
@@ -173,7 +191,7 @@ class CarWifiJoinerJoinRoundTest {
 
         override fun currentWifiNetwork(): WifiId? = currentNetwork
 
-        override fun currentWifiSsid(): String? = null
+        override fun currentWifiSsid(): String? = onCurrentWifiSsid?.invoke()
 
         override fun hasExistingWifi(): Boolean = false
 
@@ -208,7 +226,9 @@ class CarWifiJoinerJoinRoundTest {
             deepFallback: (() -> WifiId?)?,
             userChoicePending: ((Long) -> Boolean)?,
             awaitLatch: (CountDownLatch, Long) -> Boolean,
-        ): CarWifiLink.JoinResult<WifiId> = CarWifiLink.JoinResult.Unavailable
+        ): CarWifiLink.JoinResult<WifiId> =
+            joinHandler?.invoke(ssid, isCancelled, quickFallback, deepFallback)
+                ?: CarWifiLink.JoinResult.Unavailable
 
         override fun bindCurrentWifi(
             ssidHint: String?,
@@ -222,6 +242,7 @@ class CarWifiJoinerJoinRoundTest {
             network: WifiId,
             ssidHint: String?,
         ): Boolean {
+            bindVerifiedCount.incrementAndGet()
             currentNetwork = network
             return true
         }
@@ -393,6 +414,193 @@ class CarWifiJoinerJoinRoundTest {
         assertFalse(rig.logs.any { it.contains("本轮入网失败") })
         assertEquals(1, rig.asks.get())
         suggestionRound.join(1_000)
+    }
+
+    @Test
+    fun staleDialogAfterRoundPreemptionIsRejectedWithoutSideEffects() {
+        val rig = Rig()
+        rig.sleeper.releaseAllAndStopBlocking()
+        val wifi = rig.wifi()
+        val promptShown = CountDownLatch(1)
+        val releasePrompt = CountDownLatch(1)
+        val firstCancelled = AtomicReference<(() -> Boolean)?>()
+        val promptCalls = AtomicInteger(0)
+        rig.onAskChoice = { _, isCancelled ->
+            if (promptCalls.incrementAndGet() == 1) {
+                firstCancelled.set(isCancelled)
+                promptShown.countDown()
+                releasePrompt.await(2, TimeUnit.SECONDS)
+                true
+            } else {
+                null
+            }
+        }
+        val firstJoined = AtomicReference<Boolean?>()
+        val firstDone = CountDownLatch(1)
+        Thread {
+            rig.joiner.autoJoinCarWifi(wifi, onResult = {
+                firstJoined.set(it)
+                firstDone.countDown()
+            })
+        }.start()
+        assertTrue("旧轮次未进入失败弹窗", promptShown.await(2, TimeUnit.SECONDS))
+
+        val secondDone = CountDownLatch(1)
+        val second =
+            Thread {
+                rig.joiner.autoJoinCarWifi(wifi, onResult = { secondDone.countDown() })
+            }
+        second.start()
+        val deadline = System.currentTimeMillis() + 2_000
+        while (firstCancelled.get()?.invoke() != true && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertTrue("新轮次开始时旧弹窗的取消判据必须立刻生效", firstCancelled.get()?.invoke() == true)
+        releasePrompt.countDown()
+
+        assertTrue("旧轮次在迟到的弹窗回答后未退出", firstDone.await(2, TimeUnit.SECONDS))
+        assertTrue(secondDone.await(2, TimeUnit.SECONDS))
+        assertEquals(false, firstJoined.get())
+        assertEquals("旧弹窗的迟到确认不得执行 connect-network", 0, rig.shell.connectCount.get())
+        assertFalse(rig.logs.any { it.contains("用户确认临时切换系统 Wi-Fi 到车机热点") })
+        assertNull(rig.state.boundCarSsid)
+        second.join(1_000)
+    }
+
+    @Test
+    fun preemptedJoinCarWifiSilentWaitDoesNotStartNewGenerationOrCancelNewerRound() {
+        val rig = Rig()
+        val wifi = rig.wifi()
+        rig.preference = CarWifiInternetPreference.CAR
+        rig.shellReady = true
+        rig.shell.statusSsid = "Home-WiFi"
+        val oldResult = AtomicReference<CarWifiLink.JoinResult<WifiId>?>()
+        val oldDone = CountDownLatch(1)
+        Thread {
+            oldResult.set(rig.joiner.joinCarWifi(wifi, shellReady = true, isCancelled = { false }))
+            oldDone.countDown()
+        }.start()
+        assertTrue("旧静默入网未进入等待", rig.sleeper.awaitEntryCount(1, 2_000))
+
+        rig.preference = CarWifiInternetPreference.PHONE
+        val newerJoined = AtomicReference<Boolean?>()
+        val newerDone = CountDownLatch(1)
+        Thread {
+            rig.joiner.autoJoinCarWifi(wifi, onResult = {
+                newerJoined.set(it)
+                newerDone.countDown()
+            })
+        }.start()
+        val startedAt = System.currentTimeMillis() + 2_000
+        while (!rig.logs.any { it.contains("互联网优先=手机流量") } && System.currentTimeMillis() < startedAt) {
+            Thread.sleep(10)
+        }
+        assertTrue("新轮次未开始", rig.logs.any { it.contains("互联网优先=手机流量") })
+
+        // 旧静默入网仍持锁等待；释放一次 sleep 后应因轮次已被抢占而退出并释放锁，
+        // 新轮次随后进入建议等待；旧线程不得再开启新 generation 取消新轮次。
+        rig.sleeper.release(0)
+        assertTrue("被抢占的 joinCarWifi 未及时退出", oldDone.await(1, TimeUnit.SECONDS))
+        assertEquals(CarWifiLink.JoinResult.Unavailable, oldResult.get())
+        assertTrue("新轮次未进入建议等待", rig.sleeper.awaitEntryCount(2, 1_500))
+        assertFalse("取消的旧线程不得开启新 generation 取消活跃新轮次", newerDone.await(150, TimeUnit.MILLISECONDS))
+
+        rig.link.verified[wifi.ssid] = WifiId("car-net")
+        rig.sleeper.releaseAllAndStopBlocking()
+        assertTrue("新轮次应继续完成入网", newerDone.await(2, TimeUnit.SECONDS))
+        assertEquals(true, newerJoined.get())
+    }
+
+    @Test
+    fun preemptedDeepFallbackDoesNotRunConnectNetwork() {
+        val rig = Rig()
+        val wifi = rig.wifi()
+        rig.preference = CarWifiInternetPreference.PHONE
+        rig.link.suggestEnabled = false
+        val inJoin = CountDownLatch(1)
+        val releaseJoin = CountDownLatch(1)
+        val oldCancelled = AtomicReference<(() -> Boolean)?>()
+        rig.link.joinHandler = { _, isCancelled, _, deep ->
+            oldCancelled.set(isCancelled)
+            inJoin.countDown()
+            releaseJoin.await(2, TimeUnit.SECONDS)
+            deep?.invoke()
+            CarWifiLink.JoinResult.Unavailable
+        }
+        val oldResult = AtomicReference<CarWifiLink.JoinResult<WifiId>?>()
+        val oldDone = CountDownLatch(1)
+        Thread {
+            oldResult.set(
+                rig.joiner.joinCarWifiSpecifier(
+                    wifi,
+                    allowExistingSystemWifi = false,
+                    allowSystemFallback = true,
+                    isCancelled = { false },
+                ),
+            )
+            oldDone.countDown()
+        }.start()
+        assertTrue("旧 specifier 未进入 joinCarPlayNetwork", inJoin.await(2, TimeUnit.SECONDS))
+
+        val newer = Thread { rig.joiner.autoJoinCarWifi(wifi, allowSpecifier = false) }
+        newer.start()
+        val deadline = System.currentTimeMillis() + 2_000
+        while (oldCancelled.get()?.invoke() != true && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertTrue("新轮次必须取消旧 specifier 轮次", oldCancelled.get()?.invoke() == true)
+        releaseJoin.countDown()
+
+        assertTrue(oldDone.await(2, TimeUnit.SECONDS))
+        newer.join(2_000)
+        assertEquals(CarWifiLink.JoinResult.Unavailable, oldResult.get())
+        assertEquals("被抢占的 deep fallback 不得执行 cmd wifi connect-network", 0, rig.shell.connectCount.get())
+        assertFalse(rig.logs.any { it.contains("深度兜底 connect-network 直连") })
+        assertFalse(rig.logs.any { it.contains("connect-network 已执行") })
+        assertNull(rig.state.shellFallbackCleanupSsid)
+    }
+
+    @Test
+    fun preemptedImmediateBindPathDoesNotBindReannounceOrReportJoined() {
+        val rig = Rig()
+        val wifi = rig.wifi()
+        rig.link.verified[wifi.ssid] = WifiId("car-net")
+        rig.preference = CarWifiInternetPreference.PHONE
+        rig.link.suggestEnabled = false
+        val liveEntered = CountDownLatch(1)
+        val releaseLive = CountDownLatch(1)
+        rig.link.onCurrentWifiSsid = {
+            liveEntered.countDown()
+            releaseLive.await(2, TimeUnit.SECONDS)
+            wifi.ssid
+        }
+        val oldResult = AtomicReference<CarWifiLink.JoinResult<WifiId>?>()
+        val oldDone = CountDownLatch(1)
+        Thread {
+            oldResult.set(
+                rig.joiner.joinCarWifiSpecifier(
+                    wifi,
+                    allowExistingSystemWifi = true,
+                    forceRejoin = false,
+                    isCancelled = { false },
+                ),
+            )
+            oldDone.countDown()
+        }.start()
+        assertTrue("旧 specifier 未进入现有 Wi-Fi 复核", liveEntered.await(2, TimeUnit.SECONDS))
+
+        val newer = Thread { rig.joiner.autoJoinCarWifi(wifi, allowSpecifier = false) }
+        newer.start()
+        newer.join(1_000)
+        releaseLive.countDown()
+
+        assertTrue(oldDone.await(2, TimeUnit.SECONDS))
+        assertEquals(CarWifiLink.JoinResult.Unavailable, oldResult.get())
+        assertEquals("被抢占的立即绑定路径不得 bindVerifiedNetwork", 0, rig.link.bindVerifiedCount.get())
+        assertEquals("被抢占的立即绑定路径不得 reannounce", 0, rig.reannounceCount.get())
+        assertNull(rig.state.boundCarSsid)
+        assertFalse(rig.phases.contains("sc_bound_existing"))
+        assertFalse(rig.logs.any { it.contains("系统已连接同一局域网") })
     }
 
     @Test
