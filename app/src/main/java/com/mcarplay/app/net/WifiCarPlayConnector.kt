@@ -601,6 +601,48 @@ internal class WifiCarPlayConnector(
         return submitted
     }
 
+    /**
+     * 清除**本应用**为目标 SSID 提交的持久 MAC 网络建议，防止旧建议出现在
+     * `getPrivilegedConfiguredNetworks()` 时被临时静默入网误判为用户手动保存网络。
+     * `networkSuggestions` / `removeNetworkSuggestions` 只操作本应用自己的建议，不会删除
+     * 其它应用的建议；同时仅释放目标 SSID 对应的本地 `suggestionRequest`。
+     */
+    override fun clearCarPlayNetworkSuggestions(ssid: String) {
+        if (ssid.isBlank()) return
+        releaseSuggestionForSsid(ssid)
+        val wifi = wifiManager ?: return
+        val suggestions = runCatching { wifi.networkSuggestions }.getOrNull().orEmpty()
+        if (suggestions.isEmpty()) return
+        val removed =
+            removeMatchingSuggestionEntries(
+                ssid = ssid,
+                existing = suggestions,
+                suggestionSsid = { it.ssid },
+                remove = { matches ->
+                    val status = runCatching { wifi.removeNetworkSuggestions(matches) }.getOrDefault(-1)
+                    if (status != WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) {
+                        log("WiFi: 清除本应用持久 MAC 网络建议失败（status=$status）")
+                    }
+                },
+            )
+        if (removed > 0) {
+            suggestionLocalOnly.keys.filter { WifiIdentity.matches(ssid, it) }.forEach(suggestionLocalOnly::remove)
+            log("WiFi: 已清除本应用为目标热点提交的 $removed 条持久 MAC 网络建议（不触碰其它应用）")
+        }
+    }
+
+    private fun releaseSuggestionForSsid(ssid: String) {
+        releaseSuggestionRequestIfMatches(
+            ssid = ssid,
+            slot = suggestionRequest,
+            requestSsid = { it.ssid },
+            release = { callback ->
+                runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+                log("WiFi: 已释放目标热点的本地持久 MAC 建议请求")
+            },
+        )
+    }
+
     @Suppress("DEPRECATION")
     override fun triggerWifiScan(): Boolean = runCatching { wifiManager?.startScan() == true }.getOrDefault(false)
 
@@ -1342,6 +1384,34 @@ internal class WifiCarPlayConnector(
             } else {
                 SuggestionSyncOutcome.FAILED
             }
+        }
+
+        /** 只挑出与目标 SSID 匹配的本应用建议交给移除器，返回匹配条数。 */
+        internal fun <S> removeMatchingSuggestionEntries(
+            ssid: String,
+            existing: List<S>,
+            suggestionSsid: (S) -> String?,
+            remove: (List<S>) -> Unit,
+        ): Int {
+            if (ssid.isBlank()) return 0
+            val matches = existing.filter { WifiIdentity.matches(ssid, suggestionSsid(it)) }
+            if (matches.isNotEmpty()) remove(matches)
+            return matches.size
+        }
+
+        /** 仅当本地建议请求目标为同一 SSID 时从槽位摘除并释放；其它 SSID 保持不动。 */
+        internal fun <R> releaseSuggestionRequestIfMatches(
+            ssid: String,
+            slot: AtomicReference<R?>,
+            requestSsid: (R) -> String?,
+            release: (R) -> Unit,
+        ): Boolean {
+            if (ssid.isBlank()) return false
+            val current = slot.get() ?: return false
+            if (!WifiIdentity.matches(ssid, requestSsid(current))) return false
+            if (!slot.compareAndSet(current, null)) return false
+            release(current)
+            return true
         }
 
         /**

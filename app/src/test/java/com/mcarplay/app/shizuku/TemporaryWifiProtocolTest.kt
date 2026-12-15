@@ -2,6 +2,7 @@ package com.mcarplay.app.shizuku
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -79,4 +80,63 @@ class TemporaryWifiProtocolTest {
     }
 
     private fun String.substringAfterFirst(delimiter: Char): String? = if (delimiter in this) substring(indexOf(delimiter) + 1) else null
+
+    @Test
+    fun suggestionBackedConfigIsNotTreatedAsUserSavedManualConfig() {
+        val suggestion =
+            ExistingWifiConfigCandidate(
+                slotIndex = 0,
+                ssid = TemporaryWifiProtocol.quoteSsid("Car Hotspot"),
+                netId = 42,
+                noInternetAccessExpected = false,
+                allowAutojoin = true,
+                fromWifiNetworkSuggestion = true,
+            )
+        val decision = TemporaryWifiProtocol.classifyExistingWifiConfigs("Car Hotspot", listOf(suggestion))
+        assertNull("本应用建议条目绝不能冒充用户手动保存配置", decision.userSaved)
+        assertEquals(1, decision.ignoredSuggestionBacked)
+        assertEquals(0, decision.ignoredSpecifierBacked)
+    }
+
+    @Test
+    fun specifierBackedConfigIsNotTreatedAsUserSavedManualConfig() {
+        val specifier =
+            ExistingWifiConfigCandidate(
+                slotIndex = 3,
+                ssid = "\"Car Hotspot\"",
+                netId = 43,
+                fromWifiNetworkSpecifier = true,
+            )
+        val decision = TemporaryWifiProtocol.classifyExistingWifiConfigs("Car Hotspot", listOf(specifier))
+        assertNull(decision.userSaved)
+        assertEquals(0, decision.ignoredSuggestionBacked)
+        assertEquals(1, decision.ignoredSpecifierBacked)
+    }
+
+    @Test
+    fun genuineUserSavedManualConfigIsStrictlyPreserved() {
+        val suggestion =
+            ExistingWifiConfigCandidate(
+                slotIndex = 0,
+                ssid = "\"Car Hotspot\"",
+                netId = 42,
+                fromWifiNetworkSuggestion = true,
+            )
+        val manual =
+            ExistingWifiConfigCandidate(
+                slotIndex = 1,
+                ssid = "\"Car Hotspot\"",
+                netId = 7,
+                noInternetAccessExpected = true,
+                allowAutojoin = false,
+            )
+        val decision = TemporaryWifiProtocol.classifyExistingWifiConfigs("Car Hotspot", listOf(suggestion, manual))
+        assertEquals(manual, decision.userSaved)
+        assertTrue(decision.userSaved!!.isUserSavedManual)
+        assertEquals(1, decision.ignoredSuggestionBacked)
+        assertEquals(0, decision.ignoredSpecifierBacked)
+
+        val different = TemporaryWifiProtocol.classifyExistingWifiConfigs("Other Hotspot", listOf(manual))
+        assertNull(different.userSaved)
+    }
 }

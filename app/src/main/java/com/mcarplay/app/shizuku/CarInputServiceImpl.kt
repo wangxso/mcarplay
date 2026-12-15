@@ -930,23 +930,41 @@ class CarInputServiceImpl(
                     fileLog("temporary wifi: getPrivilegedConfiguredNetworks unavailable")
                     return TemporaryWifiProtocol.encodeUnavailable("configured_networks_unavailable")
                 }
-        val existing =
-            configured.firstOrNull { config ->
-                TemporaryWifiProtocol.configSsidEquals(readConfigSsid(config), ssid)
+        val candidates =
+            configured.mapIndexed { index, config ->
+                ExistingWifiConfigCandidate(
+                    slotIndex = index,
+                    ssid = readConfigSsid(config),
+                    netId = (readFieldValue(config, "networkId") as? Number)?.toInt(),
+                    noInternetAccessExpected = readFieldValue(config, "noInternetAccessExpected") as? Boolean ?: false,
+                    allowAutojoin = readFieldValue(config, "allowAutojoin") as? Boolean ?: true,
+                    fromWifiNetworkSuggestion = readFieldValue(config, "fromWifiNetworkSuggestion") as? Boolean ?: false,
+                    fromWifiNetworkSpecifier = readFieldValue(config, "fromWifiNetworkSpecifier") as? Boolean ?: false,
+                )
             }
+        val decision = TemporaryWifiProtocol.classifyExistingWifiConfigs(ssid, candidates)
+        if (decision.ignoredSuggestionBacked > 0 || decision.ignoredSpecifierBacked > 0) {
+            fileLog(
+                "temporary wifi: ignoring non-user same-SSID config(s) " +
+                    "fromSuggestion=${decision.ignoredSuggestionBacked} " +
+                    "fromSpecifier=${decision.ignoredSpecifierBacked} (not treated as user-saved)",
+            )
+        }
+        val existing = decision.userSaved
         if (existing != null) {
-            val netId = (readFieldValue(existing, "networkId") as? Number)?.toInt()
+            val netId = existing.netId
             if (netId == null || netId < 0) {
                 fileLog("temporary wifi: existing same-SSID config has invalid netId")
                 return TemporaryWifiProtocol.encodeUnavailable("existing_config_invalid")
             }
-            val noInternet = readFieldValue(existing, "noInternetAccessExpected") as? Boolean ?: false
-            val allowAutojoin = readFieldValue(existing, "allowAutojoin") as? Boolean ?: true
+            val noInternet = existing.noInternetAccessExpected
+            val allowAutojoin = existing.allowAutojoin
             fileLog(
-                "temporary wifi: existing config netId=$netId noInternetAccessExpected=$noInternet " +
+                "temporary wifi: existing user-saved config netId=$netId noInternetAccessExpected=$noInternet " +
                     "allowAutojoin=$allowAutojoin (left unchanged, not owned)",
             )
-            val connected = connectTemporaryNetwork(wifiManager, netId, existing)
+            val existingConfig = configured.getOrNull(existing.slotIndex)
+            val connected = connectTemporaryNetwork(wifiManager, netId, existingConfig)
             if (!connected.ok) {
                 fileLog("temporary wifi: existing connect failed netId=$netId reason=${connected.reason}")
                 return TemporaryWifiProtocol.encodeFailed("connect_${connected.reason}")

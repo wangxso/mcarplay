@@ -28,6 +28,32 @@ internal sealed interface TemporaryWifiJoinOutcome {
     ) : TemporaryWifiJoinOutcome
 }
 
+/**
+ * `getPrivilegedConfiguredNetworks()` 中的一条同 SSID 配置快照（纯数据，供分类单测）。
+ *
+ * `fromWifiNetworkSuggestion` / `fromWifiNetworkSpecifier` 标记由框架持有的临时条目；
+ * 只有两者都为 false 的条目才是用户手动保存的系统配置，必须原样保留、绝不自动删除。
+ */
+internal data class ExistingWifiConfigCandidate(
+    val slotIndex: Int = 0,
+    val ssid: String?,
+    val netId: Int? = null,
+    val noInternetAccessExpected: Boolean = false,
+    val allowAutojoin: Boolean = true,
+    val fromWifiNetworkSuggestion: Boolean = false,
+    val fromWifiNetworkSpecifier: Boolean = false,
+) {
+    val isUserSavedManual: Boolean
+        get() = !fromWifiNetworkSuggestion && !fromWifiNetworkSpecifier
+}
+
+/** 同 SSID 配置分类结果：用户手动配置至多取第一条；其余临时条目仅计数用于诊断日志。 */
+internal data class ExistingWifiConfigDecision(
+    val userSaved: ExistingWifiConfigCandidate?,
+    val ignoredSuggestionBacked: Int,
+    val ignoredSpecifierBacked: Int,
+)
+
 /** UserService 与 App 进程共用的编码/解析与 SSID 比较纯函数。 */
 internal object TemporaryWifiProtocol {
     const val FORGET_OK = 0
@@ -112,6 +138,22 @@ internal object TemporaryWifiProtocol {
         configSsid: String?,
         expected: String,
     ): Boolean = unquoteSsid(configSsid) == expected
+
+    /**
+     * 找出同 SSID 的用户手动保存配置；suggestion/specifier 临时条目单独计数、绝不当作手动配置。
+     * 只要存在真正的用户手动配置就优先返回它（严格保留，不修改/不清理）。
+     */
+    fun classifyExistingWifiConfigs(
+        targetSsid: String,
+        candidates: List<ExistingWifiConfigCandidate>,
+    ): ExistingWifiConfigDecision {
+        val matching = candidates.filter { configSsidEquals(it.ssid, targetSsid) }
+        return ExistingWifiConfigDecision(
+            userSaved = matching.firstOrNull { it.isUserSavedManual },
+            ignoredSuggestionBacked = matching.count { it.fromWifiNetworkSuggestion },
+            ignoredSpecifierBacked = matching.count { it.fromWifiNetworkSpecifier },
+        )
+    }
 
     private fun joinReason(parts: List<String>): String = sanitizeReason(parts.drop(1).joinToString("_"))
 

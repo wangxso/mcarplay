@@ -128,6 +128,10 @@ class CarWifiJoinerTest {
             val channel: Int,
         ) : Trace
 
+        data class ClearCarPlaySuggestions(
+            val ssid: String,
+        ) : Trace
+
         data class Reannounce(
             val ssid: String,
             val force: Boolean,
@@ -236,6 +240,10 @@ class CarWifiJoinerTest {
             suggestedSsids += ssid
             suggestedLocalOnly += localOnly
             return onSuggestCarPlayNetwork?.invoke(ssid, passphrase, securityType, channel) ?: suggestResult
+        }
+
+        override fun clearCarPlayNetworkSuggestions(ssid: String) {
+            trace += Trace.ClearCarPlaySuggestions(ssid)
         }
 
         override fun joinCarPlayNetwork(
@@ -4802,5 +4810,70 @@ class CarWifiJoinerTest {
             noAdopt.joiner.joinCarWifi(wifi, shellReady = false),
         )
         assertTrue(noAdopt.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
+    }
+
+    @Test
+    fun temporaryJoinClearsOwnSuggestionBeforeServiceAndCmdFallback() {
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+
+        // UserService 路径：调用 temporaryWifiJoin 之前清理本应用为同一 SSID 提交的建议。
+        val service = Harness()
+        service.preference = CarWifiInternetPreference.PHONE
+        service.shellReady = true
+        service.temporaryExperimentEnabled = true
+        service.shell.statusSsid = "Office-WiFi"
+        service.temporaryJoinHandler = { _, _, _, _ ->
+            service.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(101)
+        }
+        service.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-clear-service")
+        var joinedService = false
+        service.joiner.autoJoinCarWifi(wifi) { joinedService = it }
+        assertTrue(joinedService)
+        val clearBeforeService =
+            service.trace.indexOfFirst { it is Trace.ClearCarPlaySuggestions && it.ssid == wifi.ssid }
+        val temporaryJoinIndex = service.trace.indexOfFirst { it is Trace.TemporaryJoin }
+        assertTrue("临时静默入网前必须清理本应用同名建议", clearBeforeService >= 0)
+        assertTrue("清理建议必须发生在 temporaryWifiJoin 之前", clearBeforeService < temporaryJoinIndex)
+
+        // cmd 兜底路径：在 connect-network 兜底前同样清理本应用建议。
+        val fallback = Harness()
+        fallback.preference = CarWifiInternetPreference.PHONE
+        fallback.shellReady = true
+        fallback.temporaryExperimentEnabled = true
+        fallback.shell.statusSsid = "Office-WiFi"
+        fallback.shell.listNetworksOutput = header
+        fallback.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("configured_networks_unavailable"))
+        fallback.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network ")) {
+                fallback.shell.listNetworksOutput = header + "102  ${wifi.ssid}  wpa2-psk\n"
+                fallback.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        fallback.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-clear-cmd")
+        var joinedFallback = false
+        fallback.joiner.autoJoinCarWifi(wifi) { joinedFallback = it }
+        assertTrue(joinedFallback)
+        val fallbackTempIndex = fallback.trace.indexOfFirst { it is Trace.TemporaryJoin }
+        val connectIndex =
+            fallback.trace.indexOfFirst {
+                it is Trace.ShellExec && it.command.startsWith("cmd wifi connect-network ")
+            }
+        val clearIndices =
+            fallback.trace.withIndex().mapNotNull { (index, entry) ->
+                if (entry is Trace.ClearCarPlaySuggestions && entry.ssid == wifi.ssid) index else null
+            }
+        assertTrue(
+            "应在 temporaryWifiJoin 前清理建议",
+            clearIndices.any { it < fallbackTempIndex },
+        )
+        assertTrue(
+            "应在 cmd connect-network 兜底前清理建议",
+            clearIndices.any { it in (fallbackTempIndex + 1) until connectIndex },
+        )
     }
 }

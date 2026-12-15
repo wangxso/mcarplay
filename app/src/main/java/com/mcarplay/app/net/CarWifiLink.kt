@@ -74,6 +74,13 @@ internal interface CarWifiLink<N : Any> {
         localOnly: Boolean = false,
     ): Boolean = false
 
+    /**
+     * 清除本应用为目标 SSID 提交过的 `WifiNetworkSuggestion`，并释放目标 SSID 的本地建议请求。
+     * 仅作用于本应用自己的建议（Android `removeNetworkSuggestions` 按调用应用隔离），
+     * 默认无操作，供临时静默入网路径避免旧建议被误判为用户保存网络。
+     */
+    fun clearCarPlayNetworkSuggestions(ssid: String) {}
+
     /** 主动触发一次全信道扫描（绕过部分厂商 ROM 的 partial scan 跳过 5G 高信道）。 */
     fun triggerWifiScan(): Boolean = false
 

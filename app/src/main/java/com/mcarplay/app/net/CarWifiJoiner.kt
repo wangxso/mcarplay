@@ -1000,6 +1000,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 ">>> [临时静默] 尝试经 Shizuku 临时加入车机热点（allowAutojoin=false，0 弹窗；" +
                     "当前 ${wifiForLog(current, "未连接")}）",
             )
+            // 先清掉本应用为目标 SSID 提交的持久 MAC 建议，避免它出现在系统配置列表里
+            // 被 UserService 误判为用户手动保存网络，也避免与临时配置冲突。
+            connector.clearCarPlayNetworkSuggestions(wifi.ssid)
             when (val outcome = temporaryWifiJoin(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel)) {
                 is CarWifiTemporaryJoinResult.Created -> {
                     ownedNetId = outcome.netId
@@ -1094,6 +1097,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         isCancelled: () -> Boolean,
     ): TemporaryCommandOutcome {
         if (isCancelled()) return TemporaryCommandOutcome(false)
+        // cmd 兜底前再清一次本应用建议，避免旧建议计入"已存在同名配置"或与新建配置冲突。
+        wifiConnector?.clearCarPlayNetworkSuggestions(wifi.ssid)
         val before =
             savedNetworkRows()
                 ?: run {
