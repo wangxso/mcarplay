@@ -53,7 +53,12 @@ class TemporaryWifiReflectiveGatewayTest {
     }
 
     class UpdateOnlyManager {
-        fun updateNetwork(config: Any): Int = 9
+        var updateCalls: Int = 0
+
+        fun updateNetwork(config: Any): Int {
+            updateCalls++
+            return 9
+        }
     }
 
     class ConnectIntManager {
@@ -154,7 +159,39 @@ class TemporaryWifiReflectiveGatewayTest {
         assertEquals(8, gateway().addNetwork(twoArg, "config", uid = 2000))
         assertEquals(2000, twoArg.uid)
 
-        assertEquals(9, gateway().addNetwork(UpdateOnlyManager(), "config", uid = 2000))
+        val updateOnly = UpdateOnlyManager()
+        assertNull(
+            "addNetworkPrivileged 失败时绝不回退 updateNetwork（会改写既有用户配置）",
+            gateway().addNetwork(updateOnly, "config", uid = 2000),
+        )
+        assertEquals(0, updateOnly.updateCalls)
+    }
+
+    @Test
+    fun capabilityProbesAndConnectTimeoutFailClosed() {
+        val config = "config-object"
+        assertTrue(gateway().hasConnectMethod(ConnectIntManager(), config))
+        assertFalse(gateway().hasConnectMethod(IntAddManager(), config))
+        assertTrue(gateway().hasForgetMethod(ForgetManager()))
+        assertFalse(gateway().hasForgetMethod(IntAddManager()))
+        assertTrue(gateway().hasAllowAutojoinMethod(AllowAutojoinManager()))
+        assertFalse(gateway().hasAllowAutojoinMethod(IntAddManager()))
+
+        val noCallback =
+            object {
+                @Suppress("unused")
+                fun connect(
+                    netId: Int,
+                    listener: TestActionListener,
+                ): Unit = Unit
+            }
+        val result =
+            TemporaryWifiReflectiveGateway(
+                listenerClass = TestActionListener::class.java,
+                connectTimeoutMs = 25L,
+            ).connectNetwork(noCallback, netId = 9, config = config)
+        assertFalse("回调超时必须按失败返回", result.ok)
+        assertEquals("timeout", result.reason)
     }
 
     @Test

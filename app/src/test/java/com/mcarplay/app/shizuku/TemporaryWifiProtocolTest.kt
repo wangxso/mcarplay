@@ -30,6 +30,16 @@ class TemporaryWifiProtocolTest {
             TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeUnavailable("configured_networks_unavailable")),
         )
         assertEquals(
+            TemporaryWifiJoinOutcome.Failed("connect_timeout", cleanupNetId = 55),
+            TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeFailed("connect_timeout", cleanupNetId = 55)),
+        )
+        assertEquals(
+            TemporaryWifiJoinOutcome.Unavailable("allow_autojoin_unverified", cleanupNetId = 56),
+            TemporaryWifiProtocol.parse(
+                TemporaryWifiProtocol.encodeUnavailable("allow_autojoin_unverified", cleanupNetId = 56),
+            ),
+        )
+        assertEquals(
             TemporaryWifiJoinOutcome.Unavailable("denied"),
             TemporaryWifiProtocol.parse(TemporaryWifiProtocol.encodeDenied()),
         )
@@ -43,6 +53,39 @@ class TemporaryWifiProtocolTest {
         assertTrue(TemporaryWifiProtocol.parse("created:not-a-number") is TemporaryWifiJoinOutcome.Failed)
         assertTrue(TemporaryWifiProtocol.parse("created:-1") is TemporaryWifiJoinOutcome.Failed)
         assertTrue(TemporaryWifiProtocol.parse("existing:7:nie=0") is TemporaryWifiJoinOutcome.Existing)
+        val failedNoCleanup = TemporaryWifiProtocol.parse("failed:reason:net=bad")
+        assertTrue(failedNoCleanup is TemporaryWifiJoinOutcome.Failed)
+        assertNull((failedNoCleanup as TemporaryWifiJoinOutcome.Failed).cleanupNetId)
+    }
+
+    @Test
+    fun inputValidationEnforcesNullSsidLengthSecurityAndPassphraseRules() {
+        val wpa = CharArray(12) { i -> ('a' + i) }.concatToString()
+        val hex64 = "a".repeat(64)
+        assertEquals(null, TemporaryWifiProtocol.validateJoinInput("Car", wpa, 2, 36))
+        assertEquals(null, TemporaryWifiProtocol.validateJoinInput("Car", wpa, 3, 36))
+        assertEquals(null, TemporaryWifiProtocol.validateJoinInput("Car", hex64, 2, 0))
+        assertEquals(null, TemporaryWifiProtocol.validateJoinInput("Car", null, 0, 0))
+        assertEquals(null, TemporaryWifiProtocol.validateJoinInput("Car", "bad\u0001", 0, 0))
+        assertEquals(null, TemporaryWifiProtocol.validateJoinInput("Car", CharArray(10) { i -> ('0' + i) }.concatToString(), 4, 36))
+
+        assertEquals("invalid_ssid", TemporaryWifiProtocol.validateJoinInput(null, wpa, 2, 36))
+        assertEquals("invalid_ssid", TemporaryWifiProtocol.validateJoinInput(" ", wpa, 2, 36))
+        assertEquals("invalid_ssid", TemporaryWifiProtocol.validateJoinInput("a".repeat(33), wpa, 2, 36))
+        assertEquals(null, TemporaryWifiProtocol.validateJoinInput("a".repeat(32), wpa, 2, 36))
+        assertEquals("invalid_ssid", TemporaryWifiProtocol.validateJoinInput("车".repeat(11), wpa, 2, 36))
+
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", null, 2, 36))
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", "short", 2, 36))
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", "a".repeat(63) + "z", 2, 36))
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", "g".repeat(64), 2, 36))
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", "1234567\u0001", 2, 36))
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", "密码密码密码", 2, 36))
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", "", 4, 36))
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", "a".repeat(64), 4, 36))
+        assertEquals("invalid_passphrase", TemporaryWifiProtocol.validateJoinInput("Car", "abc\u0000def", 4, 36))
+        assertEquals("unsupported_security", TemporaryWifiProtocol.validateJoinInput("Car", wpa, 1, 36))
+        assertEquals("unsupported_security", TemporaryWifiProtocol.validateJoinInput("Car", wpa, 9, 36))
     }
 
     @Test
@@ -163,15 +206,19 @@ class TemporaryWifiProtocolTest {
                 fromWifiNetworkSpecifier = true,
             )
         val candidates = listOf(suggestion, manual, specifier)
-        val preExisting = TemporaryWifiProtocol.preExistingNonSuggestionNetIds(candidates)
-        assertEquals(setOf(7, 8), preExisting)
+        val preExisting = TemporaryWifiProtocol.preExistingNetIds(candidates)
+        assertEquals("必须包含全部既有 netId（含 suggestion 42）", setOf(42, 7, 8), preExisting)
+        assertEquals(preExisting, TemporaryWifiProtocol.preExistingNonSuggestionNetIds(candidates))
+        assertTrue(
+            "addNetworkPrivileged 返回已有 suggestion netId 时也不得登记为新建拥有",
+            !TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(42, preExisting),
+        )
         assertTrue(
             "addNetworkPrivileged 返回已有非 suggestion netId 时不得登记为新建拥有",
             !TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(7, preExisting),
         )
         assertTrue(!TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(8, preExisting))
         assertTrue(TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(9, preExisting))
-        assertTrue(TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(42, preExisting))
         assertTrue(!TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(-1, preExisting))
     }
 }

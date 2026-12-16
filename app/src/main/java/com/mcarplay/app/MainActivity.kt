@@ -1372,12 +1372,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateInternetNetworkRow() {
         val network = InternetNetworkPrefs.get(this)
-        networkPrefDesc.text =
-            getString(
-                R.string.main_internet_network_current,
-                internetNetworkLabel(network),
-                internetNetworkDescription(network),
-            )
+        val label = internetNetworkLabel(network)
+        val description = internetNetworkDescription(network)
+        val currentText = getString(R.string.main_internet_network_current, label, description)
+        networkPrefDesc.text = currentText
+        val row = findViewById<View>(R.id.rowInternetNetwork)
+        row.contentDescription = currentText
+        row.stateDescription = getString(R.string.main_internet_network_selected, label)
+        row.isSelected = true
     }
 
     private fun showInternetNetworkPicker() {
@@ -1589,7 +1591,7 @@ class MainActivity : AppCompatActivity() {
             log("MODE: 上车自动播放音乐 ${if (checked) "开启" else "关闭"}")
         }
 
-        // ---- 互联网网络：自动（按 Shizuku 切换）/ 始终手机流量优先（默认）/ 始终系统 WLAN（下次连接生效）----
+        // ---- 互联网网络：始终手机流量优先（默认）/ 自动（按 Shizuku 切换）/ 始终系统 WLAN（下次连接生效）----
         findViewById<View>(R.id.rowInternetNetwork).setOnClickListener { showInternetNetworkPicker() }
         updateInternetNetworkRow()
 

@@ -29,7 +29,7 @@
     <string name="main_hotspot_go">Connect</string>
     <string name="main_internet_network_title">Internet network</string>
     <string name="main_internet_network_auto">Automatic (by Shizuku)</string>
-    <string name="main_internet_network_auto_desc">When selected, switches by Shizuku state: prefers mobile data when Shizuku is ready; without Shizuku, follows Android\'s default WLAN rules to improve connection success.</string>
+    <string name="main_internet_network_auto_desc">When selected, resolved and frozen once at each connection start from Shizuku state: prefers mobile data when Shizuku is ready; without Shizuku, follows Android\'s default WLAN rules to improve connection success.</string>
     <string name="main_internet_network_phone">Phone data (default)</string>
     <string name="main_internet_network_phone_desc">Default: never saves the car hotspot as the system default network; keeps 4G/5G mobile data.</string>
     <string name="main_internet_network_car">Always car Wi-Fi</string>
@@ -108,7 +108,7 @@
     <string name="vehicle_preset_mercedes_mb_e">Mercedes-Benz MB_E-P / GLC (experimental: vehicle display size, unverified)</string>
     <string name="vehicle_preset_bmw_idrive_8">BMW iDrive 8 (experimental Bluetooth reconnection)</string>
     <string name="main_internet_car_default_offline">The car hotspot is the default with no verified Internet. Offline maps still work.</string>
-    <string name="main_internet_auto_car_default_offline">Automatic mode uses the car hotspot as the system default with no verified Internet. Offline maps still work; switch to "Always phone data" or enable Shizuku.</string>
+    <string name="main_internet_auto_car_default_offline">Automatic mode currently uses the car hotspot as the system default with no verified Internet. Offline maps still work; switch to "Phone data (default)".</string>
     <string name="main_internet_car_default">Android is using the car hotspot for Internet instead of mobile data.</string>
     <string name="main_internet_cellular_offline">Mobile data has no verified Internet yet. Offline maps still work.</string>
     <string name="main_internet_default_offline">The default network has no verified Internet yet. Offline maps still work.</string>
@@ -118,12 +118,13 @@
     <string name="main_wired_desc">Connects to the receiver over a USB cable; needs Root and is unverified on real vehicles</string>
     <string name="lay_wired_usb">Experimental: USB wired connection (Root)</string>
     <string name="lay_wired_usb_desc">Shows an entry on the home screen when on. Needs Root: temporarily switches USB to an NCM + FunctionFS device and restores it on stop or exit; never writes Type-C role nodes and has no real-vehicle evidence.</string>
-    <string name="lay_temporary_wifi_join">Experimental: Shizuku silent temporary Wi-Fi (phone cellular priority)</string>
-    <string name="lay_temporary_wifi_join_desc">When enabled, only in phone-cellular-priority mode with Shizuku ready: creates a hidden temporary Wi-Fi configuration with allowAutojoin=false through Shizuku and joins the car hotspot with no confirmation dialog while keeping 4G/5G as the system default network; at session end only the netId created by this app is removed, never a user-saved network. Not verified in a real vehicle yet.</string>
+    <string name="lay_temporary_wifi_join">Experimental: Shizuku silent temporary Wi-Fi (phone data / Automatic)</string>
+    <string name="lay_temporary_wifi_join_desc">When enabled, in phone-data priority mode, or in Automatic mode when Shizuku is ready at session start (resolved to phone-data priority): creates a hidden temporary Wi-Fi configuration with allowAutojoin=false through Shizuku and joins the car hotspot with no confirmation dialog while keeping 4G/5G as the system default network; at session end only the netId created by this app is removed, never a user-saved network. Not verified in a real vehicle yet.</string>
     <string name="sf_wired_usb_on">Experimental USB wired entry enabled</string>
     <string name="sf_wired_usb_off">Experimental USB wired entry disabled</string>
     <string name="wired_title">USB wired CarPlay (Experimental)</string>
     <string name="wired_risk_banner">Experimental and needs Root. Temporarily switches the phone USB to an iPhone-compatible NCM composite device; media travels over AirPlay on USB NCM. Failure or stop rolls back and restores Android USB. Bench-verified only, not a vehicle compatibility claim.</string>
     <string name="wired_confirm_title">Start experimental USB wired connection?</string>
     <string name="wired_confirm_message">This requests Root and temporarily switches the USB device (restored on disconnect or exit).</string>
+    <string name="main_internet_network_selected">Selected: %1$s</string>
 </resources>

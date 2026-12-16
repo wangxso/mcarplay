@@ -21,6 +21,8 @@ internal class TemporaryWifiReflectiveGateway(
     private val listenerClass: Class<*>? =
         runCatching { Class.forName("android.net.wifi.WifiManager\$ActionListener") }.getOrNull(),
     private val log: (String) -> Unit = {},
+    private val connectTimeoutMs: Long = CONNECT_CALLBACK_TIMEOUT_MS,
+    private val forgetTimeoutMs: Long = FORGET_CALLBACK_TIMEOUT_MS,
 ) {
     data class ConnectResult(
         val ok: Boolean,
@@ -72,20 +74,35 @@ internal class TemporaryWifiReflectiveGateway(
                 return netId
             }
         }
-        val update = methodsNamed(wifiManager, "updateNetwork").firstOrNull { it.parameterTypes.size == 1 } ?: return null
-        val updated =
-            try {
-                invokeReflective(wifiManager, update, config) as? Int
-            } catch (t: Throwable) {
-                log("temporary wifi: updateNetwork failed: ${t.javaClass.simpleName}")
-                null
-            }
-        if (updated != null && updated >= 0) {
-            log("temporary wifi: updateNetwork ok netId=$updated")
-            return updated
-        }
+        // 注意：绝不回退 updateNetwork。updateNetwork 会按 SSID/配置匹配修改既有用户配置，
+        // 不是新建 API；失败时返回 null 让上层回退 cmd wifi connect-network 或默认流程。
+        log("temporary wifi: addNetworkPrivileged unavailable or failed")
         return null
     }
+
+    /** connect 前确认存在可用的反射 connect(int|config, ActionListener) 签名。 */
+    fun hasConnectMethod(
+        wifiManager: Any,
+        config: Any?,
+    ): Boolean = selectConnectMethod(wifiManager, config) != null
+
+    /** forget 前确认存在可用的反射 forget(int, ActionListener) 签名。 */
+    fun hasForgetMethod(wifiManager: Any): Boolean {
+        val iface = listenerClass ?: return false
+        return methodsNamed(wifiManager, "forget").any {
+            it.parameterTypes.size == 2 &&
+                isIntType(it.parameterTypes[0]) &&
+                iface.isAssignableFrom(it.parameterTypes[1])
+        }
+    }
+
+    /** allowAutojoin 前确认存在反射 allowAutojoin(int, boolean) 签名。 */
+    fun hasAllowAutojoinMethod(wifiManager: Any): Boolean =
+        methodsNamed(wifiManager, "allowAutojoin").any {
+            it.parameterTypes.size == 2 &&
+                isIntType(it.parameterTypes[0]) &&
+                isBooleanType(it.parameterTypes[1])
+        }
 
     fun setAllowAutojoin(
         wifiManager: Any,
@@ -97,12 +114,16 @@ internal class TemporaryWifiReflectiveGateway(
                 it.parameterTypes.size == 2 &&
                     isIntType(it.parameterTypes[0]) &&
                     isBooleanType(it.parameterTypes[1])
-            } ?: return false
+            } ?: run {
+                log("temporary wifi: allowAutojoin method unavailable netId=$netId")
+                return false
+            }
         return try {
             val result = invokeReflective(wifiManager, method, netId, allow)
             when (result) {
                 is Boolean -> result
                 is Number -> result.toInt() != 0
+                null -> true
                 else -> true
             }
         } catch (t: Throwable) {
@@ -134,7 +155,7 @@ internal class TemporaryWifiReflectiveGateway(
             ) ?: return false
         return try {
             invokeReflective(wifiManager, method, netId, listener)
-            val completed = latch.await(FORGET_CALLBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val completed = latch.await(forgetTimeoutMs, TimeUnit.MILLISECONDS)
             val ok = completed && success.get()
             log("temporary wifi: forget netId=$netId ok=$ok completed=$completed")
             ok
@@ -144,26 +165,37 @@ internal class TemporaryWifiReflectiveGateway(
         }
     }
 
+    private fun selectConnectMethod(
+        wifiManager: Any,
+        config: Any?,
+    ): Pair<Method, Any>? {
+        val iface = listenerClass ?: return null
+        val candidates =
+            methodsNamed(wifiManager, "connect").filter {
+                it.parameterTypes.size == 2 && iface.isAssignableFrom(it.parameterTypes[1])
+            }
+        val intConnect = candidates.firstOrNull { isIntType(it.parameterTypes[0]) }
+        if (intConnect != null) return intConnect to 0 // 参数值由调用方按 netId 替换
+        val configConnect =
+            config?.let { target ->
+                candidates.firstOrNull { it.parameterTypes[0].isAssignableFrom(target.javaClass) }
+            }
+        return configConnect?.let { it to config!! }
+    }
+
     fun connectNetwork(
         wifiManager: Any,
         netId: Int,
         config: Any?,
     ): ConnectResult {
         val iface = listenerClass ?: return ConnectResult(false, "listener_unavailable")
-        val candidates =
-            methodsNamed(wifiManager, "connect").filter {
-                it.parameterTypes.size == 2 && iface.isAssignableFrom(it.parameterTypes[1])
-            }
-        val intConnect = candidates.firstOrNull { isIntType(it.parameterTypes[0]) }
-        val configConnect =
-            config?.let { target ->
-                candidates.firstOrNull { it.parameterTypes[0].isAssignableFrom(target.javaClass) }
-            }
         val selected: Pair<Method, Any> =
-            when {
-                intConnect != null -> intConnect to netId
-                configConnect != null -> configConnect to config!!
-                else -> return ConnectResult(false, "connect_method_unavailable")
+            when (val match = selectConnectMethod(wifiManager, config)) {
+                null -> return ConnectResult(false, "connect_method_unavailable")
+                else -> {
+                    val method = match.first
+                    if (isIntType(method.parameterTypes[0])) method to netId else match
+                }
             }
         val latch = CountDownLatch(1)
         val success = AtomicBoolean(false)
@@ -187,7 +219,7 @@ internal class TemporaryWifiReflectiveGateway(
         }
         val completed =
             try {
-                latch.await(CONNECT_CALLBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                latch.await(connectTimeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 false
@@ -196,8 +228,9 @@ internal class TemporaryWifiReflectiveGateway(
             completed && success.get() -> ConnectResult(true, "success")
             completed -> ConnectResult(false, "rejected_${failureReason.get()}")
             else -> {
-                log("temporary wifi: connect pending netId=$netId")
-                ConnectResult(true, "pending")
+                // 回调超时按失败处理并交给上层回滚/回退，绝不在未确认连接时声称成功。
+                log("temporary wifi: connect timeout netId=$netId")
+                ConnectResult(false, "timeout")
             }
         }
     }

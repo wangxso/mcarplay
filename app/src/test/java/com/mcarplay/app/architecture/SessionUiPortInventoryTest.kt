@@ -35,7 +35,7 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onWifiCredentials", "ui.phase(t(R.string.sc_got_credentials))"),
             UiWriteSite(JOINER, "autoJoinCarWifi", "ui.phase(t(R.string.sc_bind_failed))"),
             UiWriteSite(JOINER, "joinCarWifiSilentlyLocked", "ui.phase(t(R.string.sc_silent_join, wifi.ssid))"),
-            UiWriteSite(JOINER, "joinCarWifiTemporarilyLocked", "ui.phase(t(R.string.sc_silent_join, wifi.ssid))"),
+            UiWriteSite(JOINER, "joinCarWifiTemporarily", "ui.phase(t(R.string.sc_silent_join, wifi.ssid))"),
             UiWriteSite(JOINER, "waitForCarSsid", "ui.phase(t(R.string.sc_switching, ssid))"),
             UiWriteSite(JOINER, "joinCarWifiSpecifier", "ui.phase(t(R.string.sc_bound_existing))"),
             UiWriteSite(JOINER, "joinCarWifiSpecifier", "ui.phase(t(R.string.sc_joining_no_data, wifi.ssid))"),

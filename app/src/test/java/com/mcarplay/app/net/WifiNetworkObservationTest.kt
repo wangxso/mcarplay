@@ -186,6 +186,7 @@ class WifiNetworkObservationTest {
         val activeRequests = mutableListOf<NetworkRequest>()
         val activeCallbacks = mutableSetOf<ConnectivityManager.NetworkCallback>()
         val registeredPassiveCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
+        var failRequestNetwork: Boolean = false
         private val networks = linkedMapOf<Network, NetworkCapabilities>()
         private val listeners = mutableMapOf<ConnectivityManager.NetworkCallback, NetworkRequest>()
 
@@ -210,6 +211,7 @@ class WifiNetworkObservationTest {
             request: NetworkRequest,
             callback: ConnectivityManager.NetworkCallback,
         ) {
+            if (failRequestNetwork) throw IllegalStateException("too many requests")
             requests += request
             activeRequests += request
             activeCallbacks += callback
@@ -253,5 +255,46 @@ class WifiNetworkObservationTest {
                 if (request.canBeSatisfiedBy(capabilities)) callback.onLost(network)
             }
         }
+    }
+
+    @Test
+    fun keepAliveAcquireFailureLogsActualFalseAndDoesNotClaimTrue() {
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        val logs = mutableListOf<String>()
+        val localConnector =
+            WifiCarPlayConnector(application, automaticRetries = { false }, log = { logs += it })
+        connectivity.failRequestNetwork = true
+        assertTrue("保活失败不应导致已核验网络绑定失败", localConnector.bindVerifiedNetwork(target, "Car hotspot", keepAlive = true))
+        assertTrue(logs.any { it.contains("已按已核验 Network 绑定") && it.contains("keepAlive=false") })
+        assertTrue("acquire 失败时日志绝不能写 keepAlive=true", logs.none { it.contains("keepAlive=true") })
+        assertTrue(logs.any { it.contains("启用已核验网络保活请求失败") })
+        assertEquals(target, localConnector.currentNetwork)
+        localConnector.release()
+    }
+
+    @Test
+    fun ensureVerifiedKeepAliveReusesActiveTokenAndReportsActualFailure() {
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        val logs = mutableListOf<String>()
+        val localConnector =
+            WifiCarPlayConnector(application, automaticRetries = { false }, log = { logs += it })
+        assertTrue(localConnector.bindVerifiedNetwork(target, "Car hotspot"))
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+
+        assertTrue(localConnector.ensureVerifiedKeepAlive())
+        assertEquals(1, connectivity.activeCallbacks.size)
+        val requestCount = connectivity.requests.size
+        assertTrue("应在已有保活时复用 token/回调", localConnector.ensureVerifiedKeepAlive())
+        assertEquals(1, connectivity.activeCallbacks.size)
+        assertEquals(requestCount, connectivity.requests.size)
+
+        localConnector.release()
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        assertTrue(localConnector.bindVerifiedNetwork(target, "Car hotspot"))
+        connectivity.failRequestNetwork = true
+        assertFalse(localConnector.ensureVerifiedKeepAlive())
+        assertTrue(logs.any { it.contains("已绑定网络保活确认 keepAlive=false") })
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        localConnector.release()
     }
 }

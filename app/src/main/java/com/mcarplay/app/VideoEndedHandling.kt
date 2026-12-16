@@ -68,6 +68,9 @@ internal interface VideoEndActions<S : Any, L : Any, T : Any, B : Any, K : Any> 
 
     fun cleanupShellFallbackNetwork()
 
+    /** 会话进入终态 teardown 时清除会话级冻结偏好快照；默认空实现保持测试桩兼容。 */
+    fun clearSessionInternetSnapshot() {}
+
     fun attributeAudioTeardown()
 
     fun recordAutoReconnectOutcome(
@@ -115,6 +118,7 @@ internal class VideoEndedHandling<S : Any, L : Any, T : Any, B : Any, K : Any>(
         actions.restorePhoneScreen(sleepIfCarSide = true)
         actions.cleanupShellFallbackNetwork()
         actions.attributeAudioTeardown()
+        actions.clearSessionInternetSnapshot()
         if (actions.recordAutoReconnectOutcome(capture.attempt, capture.peerAddress)) {
             slots.context?.let(actions::disconnect)
         }

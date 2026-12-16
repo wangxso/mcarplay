@@ -14,8 +14,8 @@
     <string name="sf_chery_disable_bt_off">Off: keep Chery head unit Bluetooth on (applies on the next connection)</string>
     <string name="sf_transcode_mismatch_on">On: transcode immediately on size mismatch (applies on the next connection)</string>
     <string name="sf_transcode_mismatch_off">Off: transcode only on a key-frame storm or a clearly wider source (applies on the next connection)</string>
-    <string name="sf_temporary_wifi_on">On: try Shizuku dialog-free temporary Wi-Fi join in phone cellular priority mode (applies on the next connection)</string>
-    <string name="sf_temporary_wifi_off">Off: phone cellular priority keeps the existing join flow</string>
+    <string name="sf_temporary_wifi_on">On: try dialog-free temporary Wi-Fi join in phone-data mode, or Automatic with Shizuku ready (applies on the next connection)</string>
+    <string name="sf_temporary_wifi_off">Off: keep the existing join flow</string>
     <string name="sf_scale_running">Applies on the next connection; the current one runs at %1$d%%</string>
     <string name="sf_scale_saved">Resolution %1$d%% saved; applies on the next connection</string>
     <string name="sf_duck_saved">Music lowered to %1$d dB during navigation</string>

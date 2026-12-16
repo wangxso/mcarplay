@@ -17,11 +17,18 @@ internal sealed interface CarWifiTemporaryJoinResult {
         val noInternetAccessExpected: Boolean,
     ) : CarWifiTemporaryJoinResult
 
+    /**
+     * UserService 新建配置后失败；[cleanupNetId] 非空表示其内部回滚 forget 失败，
+     * 上层仍须登记该 netId 为临时所有权并尝试通过 cmd 清理，不能视为无残留。
+     */
     data class Failed(
         val reason: String = "failed",
+        val cleanupNetId: Int? = null,
     ) : CarWifiTemporaryJoinResult
 
+    /** UserService 不可用/拒绝；[cleanupNetId] 同 [Failed.cleanupNetId]。 */
     data class Unavailable(
         val reason: String = "unavailable",
+        val cleanupNetId: Int? = null,
     ) : CarWifiTemporaryJoinResult
 }

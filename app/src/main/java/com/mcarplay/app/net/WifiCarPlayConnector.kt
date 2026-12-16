@@ -1194,8 +1194,23 @@ internal class WifiCarPlayConnector(
                 return false
             }
         }
-        log("WiFi: 已按已核验 Network 绑定 $network（SSID 已知=${!ssidHint.isNullOrBlank()} keepAlive=$keepAlive）")
+        val keepAliveActive = keepAliveToken.get() != VerifiedWifiKeepAlive.NO_TOKEN
+        log("WiFi: 已按已核验 Network 绑定 $network（SSID 已知=${!ssidHint.isNullOrBlank()} keepAlive=$keepAliveActive）")
         return true
+    }
+
+    /**
+     * 已绑定/重绑定分支（如临时路径 AlreadyBound）重新确认活跃保活请求。
+     * 日志/返回值均按 `VerifiedWifiKeepAlive.acquire/ensure` 的实际结果，不宣称未注册成功。
+     */
+    fun ensureVerifiedKeepAlive(): Boolean {
+        val network = binding.current() ?: return false
+        val capabilities = wifiCapabilities(network) ?: return false
+        val request = wifiRequest(requireTrusted = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
+        val token = verifiedKeepAlive.ensure(request)
+        val active = token != VerifiedWifiKeepAlive.NO_TOKEN
+        log("WiFi: 已绑定网络保活确认 keepAlive=$active")
+        return active
     }
 
     private fun releaseBinding() {

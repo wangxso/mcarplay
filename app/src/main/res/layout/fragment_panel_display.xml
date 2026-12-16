@@ -1160,9 +1160,8 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- 实验：Shizuku 临时静默 Wi-Fi（手机流量优先，默认关闭） -->
+            <!-- 实验：Shizuku 临时静默 Wi-Fi（手机流量优先 / 自动且 Shizuku 就绪，默认关闭） -->
             <LinearLayout
-                android:id="@+id/experimentalTemporaryWifiSection"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical">

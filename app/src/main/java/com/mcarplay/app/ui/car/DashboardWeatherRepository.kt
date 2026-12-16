@@ -14,10 +14,8 @@ import android.os.Build
 import android.os.CancellationSignal
 import androidx.core.content.ContextCompat
 import com.mcarplay.app.R
+import com.mcarplay.app.SessionController
 import com.mcarplay.app.settings.InternetNetwork
-import com.mcarplay.app.settings.InternetNetworkPolicy
-import com.mcarplay.app.settings.InternetNetworkPrefs
-import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.util.Bg
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -79,18 +77,13 @@ internal fun <T> pickWeatherNetwork(
     preference: InternetNetwork,
     candidates: List<WeatherNetworkCandidate<T>>,
 ): T? {
+    require(preference != InternetNetwork.AUTO) {
+        "AUTO must be resolved to the session-frozen effective PHONE/CAR preference before weather network selection"
+    }
     val internet = candidates.filter { it.hasInternet }
     if (internet.isEmpty()) return null
     val picked =
         when (preference) {
-            InternetNetwork.AUTO ->
-                internet.firstOrNull { !it.isBoundProjectionWifi && it.isSystemDefault && it.isValidated }
-                    ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isCellular && it.isValidated }
-                    ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isValidated }
-                    ?: internet.firstOrNull { it.isSystemDefault && it.isValidated }
-                    ?: internet.firstOrNull { it.isValidated }
-                    ?: internet.firstOrNull { !it.isBoundProjectionWifi }
-
             InternetNetwork.PHONE ->
                 internet.firstOrNull { !it.isBoundProjectionWifi && it.isSystemDefault && it.isValidated }
                     ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isCellular && it.isValidated }
@@ -105,6 +98,8 @@ internal fun <T> pickWeatherNetwork(
                     ?: internet.firstOrNull { it.isSystemDefault && it.isValidated }
                     ?: internet.firstOrNull { it.isValidated }
                     ?: internet.firstOrNull { it.isBoundProjectionWifi }
+
+            InternetNetwork.AUTO -> error("unreachable: AUTO was rejected above")
         }
     return (picked ?: internet.firstOrNull())?.token
 }
@@ -175,6 +170,10 @@ internal fun parseOpenMeteoWeather(
 
 internal class DashboardWeatherRepository(
     private val appContext: Context,
+    /** 会话冻结的 effective 偏好（PHONE/CAR）或其注入提供者；不得每次刷新重读偏好/live Shizuku。 */
+    private val effectivePreferenceProvider: () -> InternetNetwork = {
+        SessionController.currentSessionEffectiveInternetNetwork()
+    },
 ) {
     private val prefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
@@ -349,10 +348,10 @@ internal class DashboardWeatherRepository(
         }.getOrNull()
 
     private fun selectWeatherNetwork(): Network? {
-        val stored = runCatching { InternetNetworkPrefs.get(appContext) }.getOrDefault(InternetNetworkPrefs.DEFAULT)
-        val shizukuReady =
-            runCatching { ShizukuGate.state(appContext) == ShizukuGate.State.READY }.getOrDefault(false)
-        val preference = InternetNetworkPolicy.effective(stored, shizukuReady)
+        val preference = effectivePreferenceProvider()
+        require(preference != InternetNetwork.AUTO) {
+            "weather effective preference must be session-frozen PHONE/CAR, got AUTO"
+        }
         val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
         val active =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

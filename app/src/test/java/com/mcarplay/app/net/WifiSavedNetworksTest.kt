@@ -82,4 +82,38 @@ class WifiSavedNetworksTest {
             }
         }
     }
+
+    @Test
+    fun android17SecuritySuffixesAreNormalizedForMatchingAndOwnership() {
+        assertEquals("wpa2-psk", WifiSavedNetworks.normalizeSecurityToken(" WPA2-PSK^ "))
+        assertEquals("open", WifiSavedNetworks.normalizeSecurityToken("OPEN^"))
+        assertTrue(WifiSavedNetworks.securityMatches(2, "WPA2-PSK^"))
+        val saeCandidate = WifiSavedNetworks.securityCandidates(4).first()
+        assertTrue(WifiSavedNetworks.securityMatches(4, saeCandidate.uppercase() + "^"))
+
+        val android17 =
+            """
+            Network Id      SSID                         Security type
+            9              CarHotspot                   WPA2-PSK^
+            10             CarHotspot5G                 ${saeCandidate.uppercase()}^
+            """.trimIndent()
+        val rows = WifiSavedNetworks.networks(android17)
+        assertEquals(listOf("wpa2-psk", saeCandidate), rows.map { it.security })
+        assertEquals(listOf(9), WifiSavedNetworks.idsOf(android17, "CarHotspot"))
+
+        val registry = WifiOwnedNetworks()
+        registry.recordTemporary(9, "CarHotspot", WifiSavedNetworks.securityCandidates(2))
+        registry.recordTemporary(10, "CarHotspot5G", WifiSavedNetworks.securityCandidates(4))
+        assertEquals(setOf(9, 10), registry.presentOwnedIds(rows))
+        assertEquals(
+            setOf(9, 10),
+            registry.presentOwnedIds(
+                listOf(
+                    SavedWifiNetwork(9, "CarHotspot", "WPA2-PSK^"),
+                    SavedWifiNetwork(10, "CarHotspot5G", saeCandidate.uppercase() + "^"),
+                ),
+            ),
+        )
+        assertTrue(registry.stillOwned(9, listOf(SavedWifiNetwork(9, "CarHotspot", "WPA2-PSK^"))))
+    }
 }

@@ -38,7 +38,7 @@ object WifiSavedNetworks {
         iap2SecurityType: Int,
         systemSecurity: String,
     ): Boolean {
-        val value = systemSecurity.lowercase()
+        val value = normalizeSecurityToken(systemSecurity)
         return when {
             value == "open" -> iap2SecurityType == 0
             value.startsWith("wep") -> iap2SecurityType == 1
@@ -47,6 +47,13 @@ object WifiSavedNetworks {
             else -> false
         }
     }
+
+    /**
+     * Android 17 等版本的 `cmd wifi list-networks` 可能输出带后缀/标记/大小写差异的安全类型
+     * （如 `WPA2-PSK^`）。统一小写并去掉首尾非字母数字/连字符标记后再比较，避免误判
+     * security 变化而跳过本应清理的临时配置。
+     */
+    internal fun normalizeSecurityToken(raw: String): String = raw.trim().lowercase().trim { !it.isLetterOrDigit() && it != '-' }
 
     /** 由 iAP2 安全类型反推 `list-networks` 可能输出的安全类型（用于会话末 netId 复核）。 */
     internal fun securityCandidates(iap2SecurityType: Int): Set<String> =
@@ -70,7 +77,7 @@ object WifiSavedNetworks {
                 if (parts.size < 3) return@mapNotNull null
                 val id = parts.first().toIntOrNull() ?: return@mapNotNull null
                 val name = parts.subList(1, parts.size - 1).joinToString(" ")
-                SavedWifiNetwork(netId = id, ssid = name, security = parts.last())
+                SavedWifiNetwork(netId = id, ssid = name, security = normalizeSecurityToken(parts.last()))
             }.toList()
 }
 
@@ -79,6 +86,11 @@ object WifiSavedNetworks {
  *
  * 只按 netId 记录，不按 SSID 删除；进程重启后丢失（宁可不清理，也不猜所有权）。
  * 身份变化时只清理同一 SSID 下身份不同、且登记为本进程创建的 netId。
+ *
+ * 崩溃恢复边界：尚未实现跨进程持久化待清理 netId（避免持久化文件被伪造后误删用户配置）；
+ * 会话结束清理仍以本进程登记为准，明确记录此限制。
+ * 安全类型统一经 [WifiSavedNetworks.normalizeSecurityToken] 归一化后比较，兼容 Android 17
+ * `WPA2-PSK^` 等带后缀输出，防止误判为 security 变化而跳过清理。
  */
 internal class WifiOwnedNetworks {
     private data class Owned(
@@ -98,8 +110,9 @@ internal class WifiOwnedNetworks {
         security: Set<String>,
         sessionEndCleanup: Boolean = false,
     ) {
-        if (identity.targetBinding == null || security.isEmpty()) return
-        entries[netId] = Owned(netId, identity, security, sessionEndCleanup)
+        val normalized = normalizeSecurity(security)
+        if (identity.targetBinding == null || normalized.isEmpty()) return
+        entries[netId] = Owned(netId, identity, normalized, sessionEndCleanup)
     }
 
     /**
@@ -114,7 +127,8 @@ internal class WifiOwnedNetworks {
         security: Set<String>,
         sessionEndCleanup: Boolean = true,
     ) {
-        if (netId < 0 || ssid.isBlank() || security.isEmpty()) return
+        val normalized = normalizeSecurity(security)
+        if (netId < 0 || ssid.isBlank() || normalized.isEmpty()) return
         val identity =
             WifiNetworkIdentity(
                 targetBinding = null,
@@ -124,8 +138,13 @@ internal class WifiOwnedNetworks {
                 credentialDigest = null,
                 endpointFingerprint = null,
             )
-        entries[netId] = Owned(netId, identity, security, sessionEndCleanup, preferServiceForget = true)
+        entries[netId] = Owned(netId, identity, normalized, sessionEndCleanup, preferServiceForget = true)
     }
+
+    private fun normalizeSecurity(security: Set<String>): Set<String> =
+        security
+            .mapTo(LinkedHashSet()) { WifiSavedNetworks.normalizeSecurityToken(it) }
+            .filterTo(LinkedHashSet()) { it.isNotEmpty() }
 
     /** 是否仍存在需要会话末清理的登记（含临时静默配置）。 */
     @Synchronized
@@ -137,7 +156,11 @@ internal class WifiOwnedNetworks {
 
     /** 系统 security 与登记不符视为用户编辑/复用 netId：丢弃所有权，不自动删除。 */
     private fun Owned.securityUnchanged(present: List<SavedWifiNetwork>): Boolean =
-        present.any { it.netId == netId && it.ssid == identity.ssid && it.security in security }
+        present.any {
+            it.netId == netId &&
+                it.ssid == identity.ssid &&
+                WifiSavedNetworks.normalizeSecurityToken(it.security) in security
+        }
 
     @Synchronized
     fun forget(netId: Int) {
@@ -182,7 +205,7 @@ internal class WifiOwnedNetworks {
             }.map { it.netId }
     }
 
-    /** list→forget 复核：候选 netId 仍必须是同一 SSID/security 的已登记配置。 */
+    /** list→forget 复核：候选 netId 仍必须是同一 SSID/安全类型 的已登记配置。 */
     @Synchronized
     fun stillOwned(
         netId: Int,

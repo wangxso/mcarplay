@@ -40,6 +40,19 @@ import java.util.concurrent.CountDownLatch
  * Deterministic, opaque test-only Wi-Fi fixture. It is deliberately generated from a short
  * label so secret scanners do not mistake synthetic test values for real credentials.
  */
+internal fun defaultEffectivePreference(
+    preference: CarWifiInternetPreference,
+    shizukuReady: Boolean,
+): CarWifiInternetPreference =
+    when (preference) {
+        CarWifiInternetPreference.AUTO ->
+            if (shizukuReady) CarWifiInternetPreference.PHONE else CarWifiInternetPreference.CAR
+
+        CarWifiInternetPreference.PHONE,
+        CarWifiInternetPreference.CAR,
+        -> preference
+    }
+
 internal fun syntheticWifiFixture(label: String): String {
     val bytes = ByteArray(24)
     var state = label.hashCode()
@@ -430,6 +443,7 @@ class CarWifiJoinerTest {
         var temporaryJoinHandler: ((String, String, Int, Int) -> CarWifiTemporaryJoinResult)? = null
         val temporaryJoinCalls = ArrayList<Trace.TemporaryJoin>()
         var temporaryForgetResult: Boolean = true
+        var temporaryForgetOutcome: CarWifiTemporaryForgetResult? = null
         val temporaryForgetCalls = ArrayList<Int>()
         var supportsHiddenSsidFlag: Boolean = false
 
@@ -539,13 +553,31 @@ class CarWifiJoinerTest {
                 effectivePreference = { preference ->
                     defaultEffectivePreference(preference, effectiveResolutionReady ?: shellReady)
                 },
+                useSystemWifi = { preference, liveShellReady ->
+                    val policyReady = effectiveResolutionReady ?: shellReady
+                    liveShellReady &&
+                        defaultEffectivePreference(preference, policyReady) == CarWifiInternetPreference.CAR &&
+                        policyReady
+                },
+                allowExistingSystemWifi = { preference, _ ->
+                    val policyReady = effectiveResolutionReady ?: shellReady
+                    defaultEffectivePreference(preference, policyReady) == CarWifiInternetPreference.CAR
+                },
+                allowSystemFallback = { preference, liveShellReady ->
+                    val policyReady = effectiveResolutionReady ?: shellReady
+                    liveShellReady &&
+                        defaultEffectivePreference(preference, policyReady) == CarWifiInternetPreference.CAR &&
+                        policyReady
+                },
                 bindVerifiedAndRegister = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
                     recordBind(ssid, verifiedNetwork, isCancelled, requiredCurrent, keepAlive = false)
                 },
-                useTemporarySilentWifi = { preference, shizukuReady ->
+                useTemporarySilentWifi = { preference, liveShellReady ->
+                    val policyReady = effectiveResolutionReady ?: shellReady
                     temporaryExperimentEnabled &&
-                        defaultEffectivePreference(preference, shizukuReady) == CarWifiInternetPreference.PHONE &&
-                        shizukuReady
+                        liveShellReady &&
+                        defaultEffectivePreference(preference, policyReady) == CarWifiInternetPreference.PHONE &&
+                        policyReady
                 },
                 temporaryWifiJoin = { ssid, passphrase, securityType, channel ->
                     val call = Trace.TemporaryJoin(ssid, securityType, channel)
@@ -557,7 +589,12 @@ class CarWifiJoinerTest {
                 },
                 temporaryWifiForget = { netId ->
                     temporaryForgetCalls += netId
-                    temporaryForgetResult
+                    temporaryForgetOutcome
+                        ?: if (temporaryForgetResult) {
+                            CarWifiTemporaryForgetResult.FORGOTTEN
+                        } else {
+                            CarWifiTemporaryForgetResult.UNAVAILABLE
+                        }
                 },
                 bindVerifiedWithKeepAlive = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
                     recordBind(ssid, verifiedNetwork, isCancelled, requiredCurrent, keepAlive = true)
@@ -1869,35 +1906,53 @@ class CarWifiJoinerTest {
         )
         val controllerCode = SourceTree.scan("SessionController.kt").code
         assertTrue(
-            "SessionController 必须在会话开始时用 Shizuku 快照冻结 AUTO 解析",
+            "SessionController 必须使用不可变 SessionInternetSnapshot 在会话开始时冻结 AUTO 解析",
+            controllerCode.contains("SessionInternetSnapshot("),
+        )
+        assertTrue(
+            "快照必须包含 raw/effective/shizukuReadyAtSessionStart",
             Regex(
-                """sessionEffectiveInternetNetwork\s*=\s*InternetNetworkPolicy\.effective\(rawInternetNetwork, shizukuReadyAtSessionStart\)""",
+                """effectivePreference\s*=\s*InternetNetworkPolicy\.effective\(rawInternetNetwork, shizukuReadyAtSessionStart\)""",
             ).containsMatchIn(controllerCode),
         )
-        val useSystem = bodies.getValue("useSystemWifi")
-        assertEquals(
-            "系统 Wi-Fi 首选项必须透传原名 Shizuku 就绪判定",
-            1,
-            Regex("""InternetNetworkPolicy\.useSystemWifi\(preference\.toInternetNetwork\(\), shizukuReady\)""")
-                .findAll(useSystem)
-                .count(),
+        assertTrue(
+            "teardown 必须清除会话冻结快照",
+            Regex("""sessionInternetSnapshot\s*=\s*null""").containsMatchIn(controllerCode),
         )
-        listOf(
-            "allowExistingSystemWifi" to
-                "InternetNetworkPolicy.allowExistingSystemWifi(preference.toInternetNetwork(), shizukuReady)",
-            "allowSystemFallback" to
-                "InternetNetworkPolicy.allowSystemFallback(preference.toInternetNetwork(), shizukuReady)",
-        ).forEach { (adapter, expected) ->
-            assertEquals(
-                "$adapter 必须精确映射到 InternetNetworkPolicy",
-                1,
-                Regex(Regex.escape(expected)).findAll(bodies.getValue(adapter)).count(),
+        val useSystem = bodies.getValue("useSystemWifi")
+        assertTrue(
+            "useSystemWifi 必须使用冻结策略位并保留实时 Shizuku 能力门控",
+            useSystem.contains("shizukuReady &&") &&
+                Regex(
+                    """InternetNetworkPolicy\.useSystemWifi\(\s*preference\.toInternetNetwork\(\),\s*sessionPolicyShizukuReady\(\),\s*\)""",
+                ).containsMatchIn(useSystem),
+        )
+        val allowExisting = bodies.getValue("allowExistingSystemWifi")
+        assertTrue(
+            "allowExistingSystemWifi 必须使用冻结策略位",
+            Regex(
+                """InternetNetworkPolicy\.allowExistingSystemWifi\(\s*preference\.toInternetNetwork\(\),\s*sessionPolicyShizukuReady\(\),\s*\)""",
+            ).containsMatchIn(allowExisting),
+        )
+        assertFalse("allowExistingSystemWifi 不应使用 live Shizuku 值重新判定", allowExisting.contains("shizukuReady"))
+        val allowFallback = bodies.getValue("allowSystemFallback")
+        assertTrue(
+            "allowSystemFallback 必须使用冻结策略位并保留实时 Shizuku 能力门控",
+            allowFallback.contains("shizukuReady &&") &&
+                Regex(
+                    """InternetNetworkPolicy\.allowSystemFallback\(\s*preference\.toInternetNetwork\(\),\s*sessionPolicyShizukuReady\(\),\s*\)""",
+                ).containsMatchIn(allowFallback),
+        )
+        listOf(useSystem, allowExisting, allowFallback).forEach { body ->
+            assertFalse(
+                "生产闭包不得再用 Shizuku 状态重新解析 AUTO",
+                body.contains("InternetNetworkPolicy.effective("),
+            )
+            assertFalse(
+                "不得绕过 InternetNetworkPolicy 直接按 PHONE/CAR 手写入网策略",
+                body.contains("preference == CarWifiInternetPreference.CAR"),
             )
         }
-        assertFalse(
-            "不得绕过 InternetNetworkPolicy 直接按 PHONE/CAR 手写入网策略",
-            useSystem.contains("preference == CarWifiInternetPreference.CAR"),
-        )
     }
 
     private fun carWifiJoinerAdapterBodies(): Map<String, String> {
@@ -4924,13 +4979,22 @@ class CarWifiJoinerTest {
         carFrozen.temporaryExperimentEnabled = true
         carFrozen.shell.statusSsid = "Office-WiFi"
         carFrozen.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        carFrozen.link.suggestResult = true
         carFrozen.verifiedNetworkBySsid[wifi.ssid] = net
+        carFrozen.link.verifiedBySsid[wifi.ssid] = net
         var joinedCar = false
         carFrozen.joiner.autoJoinCarWifi(wifi) { joinedCar = it }
         assertTrue(joinedCar)
         assertTrue("冻结为 CAR 后不得因 Shizuku 启动改走临时静默", carFrozen.temporaryJoinCalls.isEmpty())
+        assertTrue(
+            "AUTO 冻结为 CAR 后中途 Shizuku 就绪不得走 system-level/silent connect-network 路径",
+            carFrozen.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .none { it.command.startsWith("cmd wifi connect-network") },
+        )
         assertTrue(carFrozen.logs.contains("NETWORK: 互联网优先=自动（无 Shizuku→系统默认规则）"))
         assertTrue(carFrozen.logs.none { it.contains("Shizuku 就绪→手机流量优先") })
+        assertEquals("AUTO 冻结为 CAR 后沿用 trusted 系统默认 WLAN 规则", listOf(false), carFrozen.link.suggestedLocalOnly)
     }
 
     @Test
@@ -5110,5 +5174,207 @@ class CarWifiJoinerTest {
         assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.parse("auto"))
         assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse("phone"))
         assertEquals(InternetNetwork.CAR, InternetNetworkPrefs.parse("car"))
+    }
+
+    @Test
+    fun temporaryExistingConfigWithoutCurrentConnectionFallsBackWithoutSystemConnectOrWait() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-phone-fallback")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            CarWifiTemporaryJoinResult.Existing(netId = 7, noInternetAccessExpected = false)
+        }
+        h.link.suggestResult = true
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        h.link.verifiedBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        assertTrue(h.logs.any { it.contains("不改写、会话末不删除") })
+        assertTrue(h.logs.any { it.contains("不调用系统级 connect") })
+        assertEquals("Existing 未连接时不得等待 25s", 0, h.sleepCount)
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(h.temporaryForgetCalls.isEmpty())
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none {
+                it.command.startsWith("cmd wifi connect-network") || it.command.startsWith("cmd wifi forget-network")
+            },
+        )
+    }
+
+    @Test
+    fun temporaryExistingWhenAlreadyConnectedBindsWithKeepAliveWithoutOwnership() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-existing-connected")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Existing(netId = 7, noInternetAccessExpected = true)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        val bind = h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().single()
+        assertTrue("已连接 Existing 绑定也必须启用保活", bind.keepAlive)
+        assertTrue(h.logs.any { it.contains("noInternetAccessExpected=true") })
+        assertTrue(h.temporaryForgetCalls.isEmpty())
+        assertFalse(h.joiner.usesOwnedNetworkCleanup())
+    }
+
+    @Test
+    fun temporaryAlreadyBoundFastPathEnsuresKeepAlive() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-fast-bound")
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = wifi.ssid
+        h.state.boundCarSsid = wifi.ssid
+        h.link.currentNetwork = net
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        assertTrue(h.temporaryJoinCalls.isEmpty())
+        val bind = h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().single()
+        assertTrue("AlreadyBound 临时路径必须重新确认 keep-alive", bind.keepAlive)
+        assertEquals(net, h.link.currentNetwork)
+    }
+
+    @Test
+    fun temporaryServiceFailureCleanupNetIdIsRegisteredAndCleaned() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-fallback-after-cleanup")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryWifiJoinResults.add(
+            CarWifiTemporaryJoinResult.Failed("connect_timeout", cleanupNetId = 66),
+        )
+        h.shell.listNetworksOutput = header + "66  ${wifi.ssid}  wpa2-psk\n"
+        h.link.suggestResult = true
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        h.link.verifiedBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        assertTrue(h.logs.any { it.contains("已登记本应用创建的临时 Wi-Fi（netId=66") })
+        assertEquals(listOf(66), h.temporaryForgetCalls)
+        assertTrue(
+            "服务失败但已返回 cleanup netId 时必须由上层清理/登记，不得遗留含凭据配置",
+            h.logs.any { it.contains("已清理 UserService 失败回滚遗留配置（netId=66）") },
+        )
+    }
+
+    @Test
+    fun temporaryRejectedForgetDoesNotFallBackToCmdForgetUserConfig() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-suggest-after-reject")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(44)
+        }
+        h.temporaryForgetOutcome = CarWifiTemporaryForgetResult.REJECTED_NOT_OWNED
+        h.shell.listNetworksOutput = header + "44  ${wifi.ssid}  wpa2-psk\n"
+        h.verifiedNetworkBySsid[wifi.ssid] = null
+        h.link.suggestResult = true
+        h.link.onSuggestCarPlayNetwork = { _, _, _, _ ->
+            h.verifiedNetworkBySsid[wifi.ssid] = net
+            h.link.verifiedBySsid[wifi.ssid] = net
+            true
+        }
+        h.link.verifiedBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        assertEquals(listOf(44), h.temporaryForgetCalls)
+        assertTrue(h.logs.any { it.contains("拒绝忘记非本服务创建的 netId=44") })
+        assertTrue(
+            "服务拒绝未知 netId 时不得回退 cmd forget-network",
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") },
+        )
+    }
+
+    @Test
+    fun explicitPhoneAndCarRemainUnaffectedByMidSessionShizukuChanges() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-explicit")
+
+        // 显式 PHONE：会话开始无 Shizuku（策略冻结 ready=false），中途就绪也不得开启临时静默。
+        val phone = Harness()
+        phone.preference = CarWifiInternetPreference.PHONE
+        phone.effectiveResolutionReady = false
+        phone.shellReady = true
+        phone.temporaryExperimentEnabled = true
+        phone.link.suggestResult = true
+        phone.verifiedNetworkBySsid[wifi.ssid] = net
+        phone.link.verifiedBySsid[wifi.ssid] = net
+        var joinedPhone = false
+        phone.joiner.autoJoinCarWifi(wifi) { joinedPhone = it }
+        assertTrue(joinedPhone)
+        assertTrue(phone.temporaryJoinCalls.isEmpty())
+        assertEquals(listOf(true), phone.link.suggestedLocalOnly)
+
+        // 显式 CAR：会话开始无 Shizuku（策略冻结 ready=false），中途就绪也不得改走系统级 connect-network。
+        val car = Harness()
+        car.preference = CarWifiInternetPreference.CAR
+        car.effectiveResolutionReady = false
+        car.shellReady = true
+        car.temporaryExperimentEnabled = true
+        car.link.suggestResult = true
+        car.verifiedNetworkBySsid[wifi.ssid] = net
+        car.link.verifiedBySsid[wifi.ssid] = net
+        var joinedCar = false
+        car.joiner.autoJoinCarWifi(wifi) { joinedCar = it }
+        assertTrue(joinedCar)
+        assertTrue(car.temporaryJoinCalls.isEmpty())
+        assertTrue(
+            car.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi connect-network") },
+        )
+        assertEquals(listOf(false), car.link.suggestedLocalOnly)
+
+        // 显式 CAR 会话开始 Shizuku 就绪、中途掉线：不能执行 cmd，但仍沿用 CAR 的系统默认规则建议。
+        val carLost = Harness()
+        carLost.preference = CarWifiInternetPreference.CAR
+        carLost.effectiveResolutionReady = true
+        carLost.shellReady = false
+        carLost.link.suggestResult = true
+        carLost.verifiedNetworkBySsid[wifi.ssid] = net
+        carLost.link.verifiedBySsid[wifi.ssid] = net
+        var joinedLost = false
+        carLost.joiner.autoJoinCarWifi(wifi) { joinedLost = it }
+        assertTrue(joinedLost)
+        assertTrue(
+            carLost.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi connect-network") },
+        )
+        assertEquals(listOf(false), carLost.link.suggestedLocalOnly)
+    }
+
+    @Test
+    fun weatherRepositoryUsesSessionFrozenEffectiveProviderNotLivePrefsOrShizuku() {
+        val code = SourceTree.scan("ui/car/DashboardWeatherRepository.kt").code
+        assertFalse("天气选网不得每次重读偏好", code.contains("InternetNetworkPrefs"))
+        assertFalse("天气选网不得每次重读 live Shizuku 状态", code.contains("ShizukuGate"))
+        assertFalse("天气选网不得重新解析 AUTO", code.contains("InternetNetworkPolicy.effective("))
+        assertTrue("天气选网必须通过注入/冻结的 effective provider", code.contains("effectivePreferenceProvider()"))
     }
 }

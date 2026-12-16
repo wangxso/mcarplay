@@ -21,8 +21,6 @@ import com.mcarplay.app.audio.NavigationPlaybackState
 import java.lang.reflect.Method
 import java.util.BitSet
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 /**
  * Shizuku UserService 实现：运行在常驻 shell 进程（uid 2000），
@@ -44,6 +42,17 @@ class CarInputServiceImpl(
     private val navigationAudio = ShellNavigationAudio(context)
     private val temporaryWifiLock = Any()
     private val temporaryWifiReflection = TemporaryWifiReflectiveGateway(log = { message -> fileLog(message) })
+    private val temporaryWifiCore =
+        TemporaryWifiServiceCore(
+            gateway = temporaryWifiReflection,
+            configFactory = { ssid, passphrase, securityType, _ ->
+                buildTemporaryWifiConfiguration(ssid, passphrase, securityType)
+            },
+            readField = ::readReflectiveField,
+            writeField = ::writeReflectiveField,
+            uidProvider = { android.os.Process.myUid() },
+            log = { message -> fileLog(message) },
+        )
 
     override fun openNavigationAudio(
         sampleRate: Int,
@@ -890,121 +899,35 @@ class CarInputServiceImpl(
 
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi", "MissingPermission")
     override fun connectTemporaryWifi(
-        ssid: String,
-        passphrase: String,
+        ssid: String?,
+        passphrase: String?,
         securityType: Int,
         channel: Int,
     ): String {
         if (Binder.getCallingUid() != context.applicationInfo.uid) return TemporaryWifiProtocol.encodeDenied()
+        // AIDL 跨进程允许 Java 调用方传 null：显式校验，避免 Kotlin 非空断言异常或记录原始凭据。
+        if (ssid == null) return TemporaryWifiProtocol.encodeUnavailable("invalid_ssid")
+        if (passphrase == null && securityType in 2..4) {
+            return TemporaryWifiProtocol.encodeUnavailable("invalid_passphrase")
+        }
         val identity = Binder.clearCallingIdentity()
         return try {
             synchronized(temporaryWifiLock) {
-                connectTemporaryWifiLocked(ssid, passphrase, securityType, channel)
+                temporaryWifiCore.connectTemporaryWifi(
+                    wifiManagerProvider = ::shellWifiManager,
+                    ssid = ssid,
+                    passphrase = passphrase,
+                    securityType = securityType,
+                    channel = channel,
+                )
             }
         } catch (t: Throwable) {
+            // 只记录异常类型，绝不记录 ssid/passphrase 或异常原文。
             fileLog("connectTemporaryWifi failed: ${t.javaClass.simpleName}")
             TemporaryWifiProtocol.encodeUnavailable(t.javaClass.simpleName)
         } finally {
             Binder.restoreCallingIdentity(identity)
         }
-    }
-
-    @Suppress("DEPRECATION")
-    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi", "MissingPermission")
-    private fun connectTemporaryWifiLocked(
-        ssid: String,
-        passphrase: String,
-        securityType: Int,
-        channel: Int,
-    ): String {
-        if (ssid.isBlank()) return TemporaryWifiProtocol.encodeUnavailable("invalid_ssid")
-        if (securityType != 0 && passphrase.isEmpty()) return TemporaryWifiProtocol.encodeUnavailable("missing_passphrase")
-        if (securityType !in setOf(0, 2, 3, 4)) return TemporaryWifiProtocol.encodeUnavailable("unsupported_security")
-        val wifiManager =
-            shellWifiManager() ?: return TemporaryWifiProtocol.encodeUnavailable("shell_wifi_manager_unavailable")
-        val configured =
-            temporaryWifiReflection.readPrivilegedConfiguredNetworks(wifiManager)
-                ?: run {
-                    fileLog("temporary wifi: getPrivilegedConfiguredNetworks unavailable")
-                    return TemporaryWifiProtocol.encodeUnavailable("configured_networks_unavailable")
-                }
-        val candidates =
-            configured.mapIndexed { index, config ->
-                ExistingWifiConfigCandidate(
-                    slotIndex = index,
-                    ssid = readConfigSsid(config),
-                    netId = (readFieldValue(config, "networkId") as? Number)?.toInt(),
-                    noInternetAccessExpected = readFieldValue(config, "noInternetAccessExpected") as? Boolean ?: false,
-                    allowAutojoin = readFieldValue(config, "allowAutojoin") as? Boolean ?: true,
-                    fromWifiNetworkSuggestion = readFieldValue(config, "fromWifiNetworkSuggestion") as? Boolean ?: false,
-                    fromWifiNetworkSpecifier = readFieldValue(config, "fromWifiNetworkSpecifier") as? Boolean ?: false,
-                )
-            }
-        val preExistingNonSuggestionNetIds = TemporaryWifiProtocol.preExistingNonSuggestionNetIds(candidates)
-        val decision = TemporaryWifiProtocol.classifyExistingWifiConfigs(ssid, candidates)
-        if (decision.ignoredSuggestionBacked > 0 || decision.ignoredSpecifierBacked > 0) {
-            fileLog(
-                "temporary wifi: ignoring non-user same-SSID config(s) " +
-                    "fromSuggestion=${decision.ignoredSuggestionBacked} " +
-                    "fromSpecifier=${decision.ignoredSpecifierBacked} (not treated as user-saved)",
-            )
-        }
-        val existing = decision.userSaved
-        if (existing != null) {
-            val netId = existing.netId
-            if (netId == null || netId < 0) {
-                fileLog("temporary wifi: existing same-SSID config has invalid netId")
-                return TemporaryWifiProtocol.encodeUnavailable("existing_config_invalid")
-            }
-            val noInternet = existing.noInternetAccessExpected
-            val allowAutojoin = existing.allowAutojoin
-            fileLog(
-                "temporary wifi: existing user-saved config netId=$netId noInternetAccessExpected=$noInternet " +
-                    "allowAutojoin=$allowAutojoin (left unchanged, not owned)",
-            )
-            val existingConfig = configured.getOrNull(existing.slotIndex)
-            val connected = temporaryWifiReflection.connectNetwork(wifiManager, netId, existingConfig)
-            if (!connected.ok) {
-                fileLog("temporary wifi: existing connect failed netId=$netId reason=${connected.reason}")
-                return TemporaryWifiProtocol.encodeFailed("connect_${connected.reason}")
-            }
-            return TemporaryWifiProtocol.encodeExisting(netId, noInternet)
-        }
-        val config =
-            buildTemporaryWifiConfiguration(ssid, passphrase, securityType)
-                ?: return TemporaryWifiProtocol.encodeUnavailable("config_build_failed")
-        val allowAutojoinFieldSet = writeFieldValue(config, "allowAutojoin", false)
-        val noInternetFieldSet = writeFieldValue(config, "noInternetAccessExpected", false)
-        val netId =
-            temporaryWifiReflection.addNetwork(wifiManager, config, android.os.Process.myUid())
-                ?: return TemporaryWifiProtocol.encodeUnavailable("add_network_failed")
-        if (!TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(netId, preExistingNonSuggestionNetIds)) {
-            fileLog(
-                "temporary wifi: addNetworkPrivileged returned pre-existing non-suggestion netId=$netId " +
-                    "— refusing ownership (not forgotten)",
-            )
-            return TemporaryWifiProtocol.encodeUnavailable("existing_net_id_collision")
-        }
-        val allowAutojoinMethodOk = temporaryWifiReflection.setAllowAutojoin(wifiManager, netId, false)
-        if (!allowAutojoinFieldSet && !allowAutojoinMethodOk) {
-            fileLog("temporary wifi: allowAutojoin could not be disabled netId=$netId")
-            forgetTemporaryNetworkBestEffort(wifiManager, netId)
-            return TemporaryWifiProtocol.encodeUnavailable("allow_autojoin_unavailable")
-        }
-        val connected = temporaryWifiReflection.connectNetwork(wifiManager, netId, config)
-        if (!connected.ok) {
-            fileLog("temporary wifi: connect failed netId=$netId reason=${connected.reason}")
-            forgetTemporaryNetworkBestEffort(wifiManager, netId)
-            return TemporaryWifiProtocol.encodeFailed("connect_${connected.reason}")
-        }
-        // connect 可能触发框架重新读取/规范化配置，成功后再显式关一次自动回连。
-        temporaryWifiReflection.setAllowAutojoin(wifiManager, netId, false)
-        fileLog(
-            "temporary wifi: created netId=$netId channel=$channel hiddenSSID=true " +
-                "noInternetAccessExpected=false(field=$noInternetFieldSet) allowAutojoin=false" +
-                "(field=$allowAutojoinFieldSet method=$allowAutojoinMethodOk)",
-        )
-        return TemporaryWifiProtocol.encodeCreated(netId)
     }
 
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi", "MissingPermission")
@@ -1013,13 +936,10 @@ class CarInputServiceImpl(
         val identity = Binder.clearCallingIdentity()
         return try {
             synchronized(temporaryWifiLock) {
-                if (netId < 0) return TemporaryWifiProtocol.FORGET_UNAVAILABLE
-                val wifiManager = shellWifiManager() ?: return TemporaryWifiProtocol.FORGET_UNAVAILABLE
-                if (temporaryWifiReflection.forgetNetwork(wifiManager, netId)) {
-                    TemporaryWifiProtocol.FORGET_OK
-                } else {
-                    TemporaryWifiProtocol.FORGET_UNAVAILABLE
-                }
+                temporaryWifiCore.forgetTemporaryWifi(
+                    wifiManagerProvider = ::shellWifiManager,
+                    netId = netId,
+                )
             }
         } catch (t: Throwable) {
             fileLog("forgetTemporaryWifi failed: ${t.javaClass.simpleName}")
@@ -1108,7 +1028,7 @@ class CarInputServiceImpl(
                 fileLog("temporary wifi: setMacRandomizationSetting failed: ${t.javaClass.simpleName}")
             }
         }
-        if (!writeFieldValue(config, "macRandomizationSetting", constant)) {
+        if (!writeReflectiveField(config, "macRandomizationSetting", constant)) {
             fileLog("temporary wifi: macRandomizationSetting 字段不可用（保持 ROM 默认）")
         }
     }
@@ -1124,60 +1044,6 @@ class CarInputServiceImpl(
         return runCatching {
             shellContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
         }.getOrNull()
-    }
-
-    private fun readConfigSsid(config: Any): String? {
-        (readFieldValue(config, "SSID") as? String)?.let { return it }
-        readFieldValue(config, "wifiSsid")?.let { value ->
-            runCatching { value.toString() }.getOrNull()?.takeIf { it.isNotBlank() }?.let { return it }
-        }
-        return runCatching { config.javaClass.getMethod("getSSID").invoke(config) as? String }.getOrNull()
-    }
-
-    private fun forgetTemporaryNetworkBestEffort(
-        wifiManager: Any,
-        netId: Int,
-    ) {
-        if (!temporaryWifiReflection.forgetNetwork(wifiManager, netId)) {
-            fileLog("temporary wifi: cleanup after failed connect skipped netId=$netId")
-        }
-    }
-
-    private fun readFieldValue(
-        instance: Any,
-        name: String,
-    ): Any? {
-        var cls: Class<*>? = instance.javaClass
-        while (cls != null) {
-            val field = runCatching { cls.getDeclaredField(name) }.getOrNull()
-            if (field != null) {
-                return runCatching {
-                    field.isAccessible = true
-                    field.get(instance)
-                }.getOrNull()
-            }
-            cls = cls.superclass
-        }
-        return null
-    }
-
-    private fun writeFieldValue(
-        instance: Any,
-        name: String,
-        value: Any,
-    ): Boolean {
-        var cls: Class<*>? = instance.javaClass
-        while (cls != null) {
-            val field = runCatching { cls.getDeclaredField(name) }.getOrNull()
-            if (field != null) {
-                return runCatching {
-                    field.isAccessible = true
-                    field.set(instance, value)
-                }.isSuccess
-            }
-            cls = cls.superclass
-        }
-        return false
     }
 
     @SuppressLint("MissingPermission")

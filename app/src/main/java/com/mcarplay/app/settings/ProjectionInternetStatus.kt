@@ -9,42 +9,60 @@ import androidx.annotation.StringRes
 import com.mcarplay.app.R
 import com.mcarplay.app.net.WifiIdentity
 
-/** Observes Android's default route, not mcarplay's process binding for projection. */
+/**
+ * Observes Android's default route, not mcarplay's process binding for projection.
+ *
+ * Match/hint always follow the session-frozen effective policy (PHONE/CAR). For AUTO, callers
+ * pass the frozen Shizuku readiness or the resolved effective mode; this type never re-resolves
+ * AUTO from live Shizuku state.
+ */
 internal data class ProjectionInternetStatus(
     val preference: InternetNetwork,
     val transport: Transport,
     val validated: Boolean,
     val carIsDefault: Boolean?,
+    val shizukuReady: Boolean = false,
+    val effectivePreference: InternetNetwork =
+        InternetNetworkPolicy.effective(preference, shizukuReady),
 ) {
+    constructor(
+        preference: InternetNetwork,
+        effectivePreference: InternetNetwork,
+        transport: Transport,
+        validated: Boolean,
+        carIsDefault: Boolean?,
+    ) : this(
+        preference = preference,
+        transport = transport,
+        validated = validated,
+        carIsDefault = carIsDefault,
+        shizukuReady = false,
+        effectivePreference = effectivePreference,
+    )
+
     enum class Transport { NONE, CELLULAR, WIFI, ETHERNET, VPN, OTHER }
 
-    val preferenceMatches: Boolean?
+    /** AUTO must resolve to PHONE/CAR; guard malformed explicit combinations without live Shizuku reads. */
+    val effectiveMode: InternetNetwork
         get() =
-            when (preference) {
+            when (effectivePreference) {
                 InternetNetwork.AUTO ->
-                    when {
-                        validated -> true
-                        carIsDefault == true -> false
-                        else -> null
+                    InternetNetworkPolicy.effective(preference, shizukuReady).let {
+                        if (it == InternetNetwork.AUTO) InternetNetwork.CAR else it
                     }
 
                 InternetNetwork.PHONE,
                 InternetNetwork.CAR,
-                -> carIsDefault?.let { it == (preference == InternetNetwork.CAR) }
+                -> effectivePreference
             }
+
+    val preferenceMatches: Boolean?
+        get() = carIsDefault?.let { it == (effectiveMode == InternetNetwork.CAR) }
 
     @get:StringRes
     val hint: Int?
         get() =
-            when (preference) {
-                InternetNetwork.AUTO ->
-                    when {
-                        carIsDefault == true && !validated -> R.string.main_internet_auto_car_default_offline
-                        validated -> null
-                        transport == Transport.CELLULAR -> R.string.main_internet_cellular_offline
-                        else -> R.string.main_internet_default_offline
-                    }
-
+            when (effectiveMode) {
                 InternetNetwork.PHONE ->
                     when {
                         carIsDefault == true && !validated -> R.string.main_internet_car_default_offline
@@ -64,6 +82,8 @@ internal data class ProjectionInternetStatus(
                         !validated -> R.string.main_internet_default_offline
                         else -> null // Wi-Fi identity may be redacted; do not guess.
                     }
+
+                InternetNetwork.AUTO -> null
             }
 
     fun logLine(): String =
@@ -75,6 +95,8 @@ internal data class ProjectionInternetStatus(
             preference: InternetNetwork,
             projection: Network?,
             carSsid: String?,
+            shizukuReady: Boolean = false,
+            effectivePreference: InternetNetwork = InternetNetworkPolicy.effective(preference, shizukuReady),
         ): ProjectionInternetStatus {
             val manager = context.getSystemService(ConnectivityManager::class.java)
             val active = manager?.activeNetwork
@@ -97,10 +119,12 @@ internal data class ProjectionInternetStatus(
                     else -> null
                 }
             return ProjectionInternetStatus(
-                preference,
-                transport,
-                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
-                carIsDefault,
+                preference = preference,
+                transport = transport,
+                validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+                carIsDefault = carIsDefault,
+                shizukuReady = shizukuReady,
+                effectivePreference = effectivePreference,
             )
         }
     }

@@ -233,13 +233,18 @@ These are planned validation steps, not compatibility guarantees.
    See [automatic builds](#automatic-apk-builds). No external download mirror is maintained here.
 2. Install it on a Xiaomi phone with CarWith and the Xiaomi CarLife component.
 3. Pair the phone with the wireless CarPlay receiver and follow its Wi-Fi/hotspot
-   flow. Select the intended receiver in mcarplay and start the connection.
-   The "Prefer car network" switch applies on the next connection. When off,
-   mcarplay requests the car hotspot for projection only; Android independently
-   chooses the default Internet route for other apps. A saved hotspot or missing
-   Internet does not block projection. If the local Wi-Fi join itself fails while
-   Android is already on the car hotspot, check system Wi-Fi, forget that hotspot
-   manually if needed, or turn on "Prefer car network" and reconnect.
+   flow. Select the intended receiver in mcarplay and choose the **Internet network**
+   row (three states, applied on the next connection):
+   - **Phone data (default)**: mcarplay binds the car hotspot only to its own process;
+     Android independently chooses the default Internet route for other apps.
+   - **Automatic (by Shizuku)**: resolved once and frozen at session start from Shizuku
+     readiness — ready resolves to phone-data priority; not ready follows Android's
+     default WLAN rules to improve connection success. It does not change mid-session.
+   - **Always car Wi-Fi**: allows Android to use the car hotspot as a system network.
+   A saved hotspot or missing Internet does not block projection. If the local Wi-Fi
+   join itself fails while Android is already on the car hotspot, check system Wi-Fi,
+   forget that hotspot manually if needed, or choose **Always car Wi-Fi** (or
+   Automatic without Shizuku) and reconnect.
 4. Choose whether to enable sound. Native CarWith audio requires no separate
    screen-recording grant in mcarplay.
 5. For bench testing, use a second Android device running [DiPlay](https://github.com/shihabal3amri/DiPlay),
@@ -272,7 +277,7 @@ The optional weather card uses an approximate location (rounded to roughly 1 km)
 from Open-Meteo. It sends no account, device identifier or precise coordinates; switch the center card to clock,
 driving or spectrum to stop the requests.
 
-Choose **Enable audio** at connection time and grant recording and screen capture permission. Android's playback capture rules and each app's capture policy determine which audio reaches the car. Both display sources default to an app-only car hotspot connection, preserving the phone's internet route. **Prefer car network** overrides that default for the next connection. Disconnect before selecting a different display source.
+Choose **Enable audio** at connection time and grant recording and screen capture permission. Android's playback capture rules and each app's capture policy determine which audio reaches the car. Both display sources default to an app-only car hotspot connection, preserving the phone's internet route. The three-state **Internet network** selector (**Phone data (default)**, **Automatic (by Shizuku)**, **Always car Wi-Fi**) overrides that default for the next connection and is frozen at session start. Disconnect before selecting a different display source.
 
 ## Interface
 
@@ -353,8 +358,9 @@ Coordinate calibration and configuration import are future work. See [implementa
 
 ## Compatibility fallbacks
 
-Two fallbacks from earlier versions are off by default. They have no vehicle evidence;
-turn one on only for the symptom below, then reconnect. Open **Settings → 车机设置 → 显示** and find:
+Fallbacks and experiments in this table are off by default unless noted, and have no
+vehicle evidence; turn one on only for the symptom below, then reconnect. Open
+**Settings → 车机设置 → 显示** and find:
 
 | Switch | Symptom it addresses | What it does | Risk |
 | --- | --- | --- | --- |
@@ -363,6 +369,7 @@ turn one on only for the symptom below, then reconnect. Open **Settings → 车�
 | **Chery: ask head unit to turn off Bluetooth** (`奇瑞：连接后请车机关蓝牙`, off by default) | Troubleshooting Bluetooth interference or audio-routing conflicts on a Chery head unit | Sends `disableBluetooth` after session setup on Chery head units (matching iPhone behavior) | Turning off the ignition without disconnecting first can leave the head unit's Bluetooth turned off on the next start |
 | **Experimental: transcode immediately on size mismatch** (`实验：源画面尺寸不符时直接转码`, off by default) | The head unit stays black or stretched without sending key-frame storms when CarWith emits an H.264 SPS size different from the head-unit stream size | When valid `/info displays[0]` geometry is active and CarWith's first SPS dimensions still differ from the stream dimensions, starts on-phone H.264 transcoding immediately without waiting for `forceKeyFrame` requests | Increases phone heat, CPU/GPU load, and battery drain; applies on the next connection |
 | **Experimental: Passat return to CarPlay** (pick one, off by default; requires Vehicle profile = Volkswagen on the home page) | Passat 2025 (VW4211) only sometimes re-enters CarPlay after returning to the native UI | Rebuild on fail: rebuild the screen stream once if the car shows no touch and asks for no key frame within 3 s; Disconnect on fail: end the session after two such failures in a row; No rebuild: tapping the icon only re-asserts ownership and resends parameter sets | No vehicle evidence for any of them; try one at a time; Disconnect on fail may misfire if you do not touch the screen |
+| **Experimental: Shizuku temporary silent Wi-Fi** (`Shizuku 临时静默入网`, `compat_temporary_wifi_join`, off by default) | In Phone data mode (or Automatic with Shizuku ready at session start) you want a zero-dialog join without saving the car hotspot as the system default network | Creates a hidden temporary `allowAutojoin=false` Wi-Fi configuration through the Shizuku UserService, verifies the persisted `allowAutojoin=false` readback, attaches a Wi-Fi-only keep-alive request, and at session end removes only exact netIds created by this service; invalid input is rejected before adding | Experimental and not verified in a real vehicle; requires Shizuku and compatible ROM reflection; unavailable paths fall back to `cmd wifi connect-network` or the normal flow |
 
 Turn the switch off again if it does not help. When reporting a problem, mention which
 switches were on; the diagnostic log records a `COMPAT:` line or an audio fallback line.

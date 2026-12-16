@@ -315,21 +315,31 @@ object CarInputClient {
         }
     }
 
-    /** 会话末经 UserService 忘记本应用创建的临时 netId；返回 false 时调用方回退 `cmd wifi forget-network`。 */
+    /**
+     * 会话末经 UserService 忘记本应用创建的临时 netId。
+     * 只有服务明确拒绝（未知 netId/非本服务创建）时返回 [TemporaryWifiForgetOutcome.NOT_OWNED]，
+     * 调用方不得再回退 cmd 以免误删用户配置；其它不可用才允许 cmd 兜底。
+     */
     internal fun forgetTemporaryWifi(
         context: Context,
         netId: Int,
-    ): Boolean {
-        if (netId < 0) return false
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return false
-        val bound = service ?: awaitReady(context, 1_500L) ?: return false
+    ): TemporaryWifiForgetOutcome {
+        if (netId < 0) return TemporaryWifiForgetOutcome.NOT_OWNED
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return TemporaryWifiForgetOutcome.UNAVAILABLE
+        }
+        val bound = service ?: awaitReady(context, 1_500L) ?: return TemporaryWifiForgetOutcome.UNAVAILABLE
         return try {
             val result = bound.forgetTemporaryWifi(netId)
             diag("temporary wifi forget netId=$netId result=$result")
-            result == TemporaryWifiProtocol.FORGET_OK
+            when (result) {
+                TemporaryWifiProtocol.FORGET_OK -> TemporaryWifiForgetOutcome.FORGOTTEN
+                TemporaryWifiProtocol.FORGET_NOT_OWNED -> TemporaryWifiForgetOutcome.NOT_OWNED
+                else -> TemporaryWifiForgetOutcome.UNAVAILABLE
+            }
         } catch (t: Throwable) {
             diag("temporary wifi forget 失败：${t.javaClass.simpleName}")
-            false
+            TemporaryWifiForgetOutcome.UNAVAILABLE
         }
     }
 

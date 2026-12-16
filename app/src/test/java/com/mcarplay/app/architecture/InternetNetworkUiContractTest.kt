@@ -16,6 +16,13 @@ class InternetNetworkUiContractTest {
     fun internetNetworkUsesThreeStatePickerInsteadOfTwoStateSwitch() {
         assertTrue(layout.contains("""android:id="@+id/rowInternetNetwork""""))
         assertTrue(layout.contains("""android:id="@+id/networkPrefDesc""""))
+        assertTrue(
+            "activity_main 初始文案必须是默认 PHONE 描述，而不是 AUTO 描述",
+            layout.contains("""android:text="@string/main_internet_network_phone_desc""""),
+        )
+        assertFalse("不得残留未使用的实验区 id", layout.contains("experimentalTemporaryWifiSection"))
+        assertTrue("三态行必须暴露无障碍 stateDescription", activity.contains("row.stateDescription"))
+        assertTrue("三态行必须暴露当前选择 contentDescription", activity.contains("row.contentDescription"))
         assertFalse("旧 2-state 开关必须移除", layout.contains("switchCarNetwork"))
         assertFalse(activity.contains("switchCarNetwork"))
         assertTrue(activity.contains("showInternetNetworkPicker()"))
@@ -36,6 +43,7 @@ class InternetNetworkUiContractTest {
                 "main_internet_network_car",
                 "main_internet_network_car_desc",
                 "main_internet_network_needs_shizuku",
+                "main_internet_network_selected",
             )
         keys.forEach { key ->
             assertTrue("中文缺少 $key", string(zh, key).isNotBlank())
@@ -55,6 +63,23 @@ class InternetNetworkUiContractTest {
         assertTrue(string(en, "main_internet_network_car").contains("car Wi-Fi"))
         assertTrue(string(zh, "main_internet_network_auto_desc").contains("Shizuku"))
         assertTrue(string(en, "main_internet_network_auto_desc").contains("Shizuku"))
+        assertTrue("AUTO 描述必须说明会话开始冻结", string(zh, "main_internet_network_auto_desc").contains("冻结"))
+        assertTrue(
+            "AUTO description must mention session-start freeze",
+            string(en, "main_internet_network_auto_desc").contains("frozen", ignoreCase = true),
+        )
+        assertFalse(
+            "Shizuku 已就绪时 AUTO 离线文案不得仍建议开启 Shizuku",
+            string(zh, "main_internet_auto_car_default_offline").contains("Shizuku"),
+        )
+        assertFalse(
+            "AUTO offline copy must not advise enabling Shizuku",
+            string(en, "main_internet_auto_car_default_offline").contains("Shizuku"),
+        )
+        assertTrue(string(zh, "lay_temporary_wifi_join_desc").contains("自动"))
+        assertTrue(string(zh, "lay_temporary_wifi_join_desc").contains("Shizuku"))
+        assertTrue(string(en, "lay_temporary_wifi_join_desc").contains("Automatic"))
+        assertTrue(string(en, "lay_temporary_wifi_join_desc").contains("Shizuku"))
     }
 
     private fun string(

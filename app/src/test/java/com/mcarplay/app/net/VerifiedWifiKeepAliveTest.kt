@@ -95,4 +95,41 @@ class VerifiedWifiKeepAliveTest {
         keepAlive.release(token)
         keepAlive.releaseAll()
     }
+
+    @Test
+    fun ensureReusesActiveTokenWithoutReplacingCallbackAndReportsFailure() {
+        val registered = mutableListOf<ConnectivityManager.NetworkCallback>()
+        val unregistered = mutableListOf<ConnectivityManager.NetworkCallback>()
+        val logs = mutableListOf<String>()
+        val keepAlive =
+            VerifiedWifiKeepAlive(
+                requestNetwork = { _, callback -> registered += callback },
+                unregisterNetworkCallback = { unregistered += it },
+                log = { logs += it },
+            )
+        val first = keepAlive.ensure(request)
+        assertTrue(first != VerifiedWifiKeepAlive.NO_TOKEN)
+        val again = keepAlive.ensure(request)
+        assertEquals(first, again)
+        assertEquals(1, registered.size)
+        assertTrue(unregistered.isEmpty())
+        keepAlive.release(first)
+        keepAlive.releaseAll()
+        assertTrue(unregistered.size == 1)
+
+        var fail = false
+        val failing =
+            VerifiedWifiKeepAlive(
+                requestNetwork = { _, _ -> if (fail) throw IllegalStateException("failed") else Unit },
+                unregisterNetworkCallback = {},
+                log = { logs += it },
+            )
+        fail = true
+        assertEquals(VerifiedWifiKeepAlive.NO_TOKEN, failing.ensure(request))
+        assertFalse(failing.isActive())
+        fail = false
+        val token = failing.ensure(request)
+        assertTrue(token != VerifiedWifiKeepAlive.NO_TOKEN)
+        assertEquals(token, failing.ensure(request))
+    }
 }

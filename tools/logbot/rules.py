@@ -153,7 +153,7 @@ LOG_PATTERNS = [
         "warn",
         re.compile(r"NETWORK: phone-private-join-failed systemOnCar=true"),
         "手机流量优先的应用专属入网失败，同时观察到系统已经连接车机热点。",
-        "在系统 WLAN 检查该热点，可手动忘记后重试，或改用「优先使用车机网络」再连接。",
+        "在系统 WLAN 检查该热点，可手动忘记后重试，或改用「始终系统 WLAN（车机网络）」再连接。",
     ),
     LogPattern(
         "wifi_local_only_failure",

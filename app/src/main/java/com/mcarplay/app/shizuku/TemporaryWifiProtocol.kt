@@ -17,14 +17,20 @@ internal sealed interface TemporaryWifiJoinOutcome {
         val noInternetAccessExpected: Boolean,
     ) : TemporaryWifiJoinOutcome
 
-    /** 连接请求被拒绝或立即失败；调用方回退 `cmd wifi connect-network` 或原手机流量流程。 */
+    /**
+     * 连接请求被拒绝或立即失败；调用方回退 `cmd wifi connect-network` 或原手机流量流程。
+     * [cleanupNetId] 非空表示本服务已创建该 netId 但回滚 forget 失败，上层必须继续登记/清理，
+     * 不能当作不存在的临时配置而永久遗留含凭据的配置。
+     */
     data class Failed(
         val reason: String,
+        val cleanupNetId: Int? = null,
     ) : TemporaryWifiJoinOutcome
 
-    /** 反射/权限/服务不可用；调用方回退 `cmd wifi connect-network` 或原手机流量流程。 */
+    /** 反射/权限/服务不可用；上层回退 `cmd wifi connect-network` 或原手机流量流程。 */
     data class Unavailable(
         val reason: String,
+        val cleanupNetId: Int? = null,
     ) : TemporaryWifiJoinOutcome
 }
 
@@ -59,6 +65,7 @@ internal object TemporaryWifiProtocol {
     const val FORGET_OK = 0
     const val FORGET_UNAVAILABLE = -1
     const val FORGET_PERMISSION_DENIED = -2
+    const val FORGET_NOT_OWNED = -3
 
     fun encodeCreated(netId: Int): String = "created:$netId"
 
@@ -67,9 +74,15 @@ internal object TemporaryWifiProtocol {
         noInternetAccessExpected: Boolean,
     ): String = "existing:$netId:nie=${if (noInternetAccessExpected) 1 else 0}"
 
-    fun encodeFailed(reason: String): String = "failed:${sanitizeReason(reason)}"
+    fun encodeFailed(
+        reason: String,
+        cleanupNetId: Int? = null,
+    ): String = "failed:${sanitizeReason(reason)}" + cleanupSuffix(cleanupNetId)
 
-    fun encodeUnavailable(reason: String): String = "unavailable:${sanitizeReason(reason)}"
+    fun encodeUnavailable(
+        reason: String,
+        cleanupNetId: Int? = null,
+    ): String = "unavailable:${sanitizeReason(reason)}" + cleanupSuffix(cleanupNetId)
 
     fun encodeDenied(): String = "denied"
 
@@ -99,8 +112,16 @@ internal object TemporaryWifiProtocol {
                 }
             }
 
-            "failed" -> TemporaryWifiJoinOutcome.Failed(joinReason(parts))
-            "unavailable" -> TemporaryWifiJoinOutcome.Unavailable(joinReason(parts))
+            "failed" -> {
+                val decoded = decodeFailure(parts)
+                TemporaryWifiJoinOutcome.Failed(decoded.first, decoded.second)
+            }
+
+            "unavailable" -> {
+                val decoded = decodeFailure(parts)
+                TemporaryWifiJoinOutcome.Unavailable(decoded.first, decoded.second)
+            }
+
             "denied" -> TemporaryWifiJoinOutcome.Unavailable("denied")
             else -> TemporaryWifiJoinOutcome.Unavailable("unknown_response")
         }
@@ -155,17 +176,78 @@ internal object TemporaryWifiProtocol {
         )
     }
 
-    /** addNetworkPrivileged 前记录全部非 suggestion 配置的 netId（含用户配置/specifier），用于证明新建归属。 */
-    fun preExistingNonSuggestionNetIds(candidates: List<ExistingWifiConfigCandidate>): Set<Int> =
-        candidates.filter { !it.fromWifiNetworkSuggestion }.mapNotNull { it.netId }.toSet()
+    /**
+     * addNetworkPrivileged 前记录**全部**已存在配置的 netId（含用户配置、suggestion 与 specifier），
+     * 用于证明返回 id 确实是新建。
+     *
+     * 旧实现排除了 suggestion，导致系统返回既有 suggestion netId 时被误登记为本服务新建，
+     * 后续 cleanup 可能删掉其它路径创建/用户可见的建议配置。
+     */
+    fun preExistingNetIds(candidates: List<ExistingWifiConfigCandidate>): Set<Int> = candidates.mapNotNull { it.netId }.toSet()
 
-    /** 只有非负且不与此前已有非 suggestion netId 冲突的返回 id 才可登记为本应用新建拥有。 */
+    /** 兼容旧调用名：必须包含全部已存在 netId，不得只排除 suggestion。 */
+    fun preExistingNonSuggestionNetIds(candidates: List<ExistingWifiConfigCandidate>): Set<Int> = preExistingNetIds(candidates)
+
+    /** 只有非负且不与此前任何已有 netId 冲突的返回 id 才可登记为本应用新建拥有。 */
     fun isNewlyCreatedOwnedNetId(
         netId: Int,
-        preExistingNonSuggestionNetIds: Set<Int>,
-    ): Boolean = netId >= 0 && netId !in preExistingNonSuggestionNetIds
+        preExistingNetIds: Set<Int>,
+    ): Boolean = netId >= 0 && netId !in preExistingNetIds
 
-    private fun joinReason(parts: List<String>): String = sanitizeReason(parts.drop(1).joinToString("_"))
+    /**
+     * AIDL 入口校验：显式处理 null、SSID UTF-8 字节长度 1..32、安全类型与口令规则。
+     * 返回 null 表示合法；否则返回不含任何凭据内容的稳定原因码。
+     *
+     * - open(0)：忽略口令（即使为 null/非法字符串也接受）。
+     * - WPA/WPA2(2/3)：8..63 个可打印 ASCII 字符，或 64 位十六进制字符串；拒绝控制字符/超长/非 ASCII。
+     * - SAE(4)：1..63 个可打印 ASCII 字符；拒绝空串/控制字符/超长/非 ASCII。
+     * - WEP(1) 及其它未知值：明确不支持。
+     */
+    fun validateJoinInput(
+        ssid: String?,
+        passphrase: String?,
+        securityType: Int,
+        channel: Int,
+    ): String? {
+        if (ssid == null || ssid.isBlank()) return "invalid_ssid"
+        val ssidBytes =
+            runCatching { ssid.toByteArray(Charsets.UTF_8) }.getOrElse { return "invalid_ssid" }
+        if (ssidBytes.isEmpty() || ssidBytes.size > 32) return "invalid_ssid"
+        return when (securityType) {
+            0 -> null
+            2, 3 -> if (isValidWpaPskPassphrase(passphrase)) null else "invalid_passphrase"
+            4 -> if (isValidSaePassphrase(passphrase)) null else "invalid_passphrase"
+            else -> "unsupported_security"
+        }
+    }
+
+    private fun isValidWpaPskPassphrase(passphrase: String?): Boolean {
+        if (passphrase == null) return false
+        if (passphrase.length == 64) return passphrase.all(::isHexDigit)
+        if (passphrase.length !in 8..63) return false
+        return passphrase.all(::isPrintableAscii)
+    }
+
+    private fun isValidSaePassphrase(passphrase: String?): Boolean {
+        if (passphrase == null || passphrase.isEmpty() || passphrase.length > 63) return false
+        return passphrase.all(::isPrintableAscii)
+    }
+
+    private fun isPrintableAscii(ch: Char): Boolean = ch.code in 0x20..0x7E
+
+    private fun isHexDigit(ch: Char): Boolean = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+
+    private fun cleanupSuffix(cleanupNetId: Int?): String = cleanupNetId?.takeIf { it >= 0 }?.let { ":net=$it" }.orEmpty()
+
+    private fun decodeFailure(parts: List<String>): Pair<String, Int?> {
+        val tail = parts.lastOrNull()
+        if (tail != null && tail.startsWith("net=")) {
+            val netId = tail.removePrefix("net=").toIntOrNull()?.takeIf { it >= 0 }
+            val reasonParts = if (parts.size <= 2) emptyList() else parts.subList(1, parts.size - 1)
+            return sanitizeReason(reasonParts.joinToString("_")) to netId
+        }
+        return sanitizeReason(parts.drop(1).joinToString("_")) to null
+    }
 
     private fun sanitizeReason(reason: String): String =
         reason

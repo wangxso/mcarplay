@@ -70,9 +70,10 @@ interface ICarInput {
 
     // 实验（手机流量优先）：经 shell 身份临时创建/连接一个 allowAutojoin=false 的隐藏 Wi-Fi 配置。
     // 返回值：created:<netId>（本助手新建，会话末可按 netId 清理）/
-    // existing:<netId>:nie=<0|1>（用户已保存的同名配置，绝不自动删除）/
-    // failed:<reason> / unavailable:<reason> / denied。
+    // existing:<netId>:nie=<0|1>（用户已保存的同名配置，绝不自动删除，也不触发系统级连接）/
+    // failed:<reason>[:net=<cleanupNetId>] / unavailable:<reason>[:net=<cleanupNetId>] / denied。
+    // cleanupNetId 表示配置已创建但内部回滚 forget 失败，上层必须登记并在会话末清理。
     String connectTemporaryWifi(String ssid, String passphrase, int securityType, int channel);
-    // 会话末按精确 netId 忘记本助手创建的临时配置：0=成功 / -1=不可用 / -2=权限不足。
+    // 仅允许忘记本服务创建的临时 netId：0=成功 / -1=不可用 / -2=权限不足 / -3=非本服务拥有（拒绝）。
     int forgetTemporaryWifi(int netId);
 }

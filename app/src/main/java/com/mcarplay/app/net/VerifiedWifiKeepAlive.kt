@@ -49,6 +49,13 @@ internal class VerifiedWifiKeepAlive(
         }
     }
 
+    /** 已持有活跃保活时复用其 token，不重复注册/扰动回调；否则等价于 [acquire]。 */
+    @Synchronized
+    fun ensure(request: NetworkRequest): Long {
+        active?.let { return it.token }
+        return acquire(request)
+    }
+
     @Synchronized
     fun release(token: Long) {
         if (token == NO_TOKEN) return
