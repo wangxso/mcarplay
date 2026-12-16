@@ -194,6 +194,9 @@ class WifiNetworkObservationTest {
         override fun getActiveNetwork(): Network? = active
 
         @Implementation
+        override fun getAllNetworks(): Array<Network> = networks.keys.toTypedArray()
+
+        @Implementation
         override fun registerNetworkCallback(
             request: NetworkRequest,
             callback: ConnectivityManager.NetworkCallback,
@@ -296,5 +299,29 @@ class WifiNetworkObservationTest {
         assertTrue(logs.any { it.contains("已绑定网络保活确认 keepAlive=false") })
         assertTrue(connectivity.activeCallbacks.isEmpty())
         localConnector.release()
+    }
+
+    @Test
+    fun verifiedWifiNetworkScansAllNetworksBySsidWhenActiveIsNullAndTwoWifiExist() {
+        connectivity.active = null
+        val p2p = connectivity.addWifi(101, "P2P-direct", trusted = false)
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        assertNull("两张 Wi-Fi 并存时旧 singleWifiNetwork 无法选唯一句柄", connector.singleWifiNetwork())
+        assertEquals(
+            "清掉 suggestion request 且 activeNetwork=null 时，应按 SSID 从 allNetworks 找到目标句柄",
+            target,
+            connector.verifiedWifiNetwork("Car hotspot"),
+        )
+        assertEquals(p2p, connector.verifiedWifiNetwork("P2P-direct"))
+        assertNull(connector.verifiedWifiNetwork("Missing Network"))
+    }
+
+    @Test
+    fun verifiedWifiNetworkScansAllNetworksWithTrustedTargetAndUntrustedNeighbor() {
+        connectivity.active = null
+        val other = connectivity.addWifi(101, "P2P-direct", trusted = false)
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = true)
+        assertEquals(target, connector.verifiedWifiNetwork("Car hotspot"))
+        assertEquals(other, connector.verifiedWifiNetwork("P2P-direct"))
     }
 }

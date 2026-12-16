@@ -81,6 +81,17 @@ internal interface CarWifiLink<N : Any> {
      */
     fun clearCarPlayNetworkSuggestions(ssid: String) {}
 
+    /**
+     * 带轮次复核的清除入口：实现方与 `suggestCarPlayNetwork` 共用一个短锁，持锁后调用
+     * [shouldProceed]；旧轮次被抢占时返回 false 并跳过删除新轮次刚提交的建议。
+     */
+    fun clearCarPlayNetworkSuggestions(
+        ssid: String,
+        shouldProceed: () -> Boolean,
+    ) {
+        if (shouldProceed()) clearCarPlayNetworkSuggestions(ssid)
+    }
+
     /** 主动触发一次全信道扫描（绕过部分厂商 ROM 的 partial scan 跳过 5G 高信道）。 */
     fun triggerWifiScan(): Boolean = false
 

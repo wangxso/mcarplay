@@ -123,6 +123,7 @@ internal class WifiCarPlayConnector(
     private val suggestionRequest = AtomicReference<SuggestionRequest?>(null)
     private val suggestionBssids = SuggestionBssidCache<MacAddress>()
     private val suggestionLocalOnly = ConcurrentHashMap<String, Boolean>()
+    private val suggestionMutationGate = WifiSuggestionMutationGate()
 
     private inner class SuggestionRequest(
         val ssid: String,
@@ -225,19 +226,71 @@ internal class WifiCarPlayConnector(
     }
 
     /**
-     * 在同一次网络回调中同时取得目标 Network 与其 SSID；无定位权限时宁可失败也不猜网络。
-     * 不能先 isConnectedTo(A) 再重新 currentWifiNetwork() 选到 B。
+     * 按目标 SSID 取得可核验的 Wi-Fi `Network` 句柄；无定位权限时宁可失败也不猜网络。
+     *
+     * - 已绑定到某个 Wi-Fi 时只核验该绑定句柄，不跨到其它网络（避免绑定错网）。
+     * - 无进程绑定时：先复用已核验的本地 suggestion 句柄；否则在短时回调中按 SSID 扫描
+     *   `allNetworks`。临时静默路径清掉 suggestion request 后，蜂窝仍是 activeNetwork 且
+     *   allNetworks 同时有 P2P/其它 Wi-Fi 时，目标句柄仍可通过 SSID 匹配拿到，不再退回 null。
      */
     override fun verifiedWifiNetwork(ssid: String): Network? {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null
         val suggested = suggestionRequest.get()
-        if (suggested != null) {
-            if (!WifiIdentity.matches(ssid, suggested.ssid)) return null
-            return suggested.network?.takeIf { wifiCapabilities(it) != null }
+        if (suggested != null && WifiIdentity.matches(ssid, suggested.ssid)) {
+            suggested.network?.takeIf { wifiCapabilities(it) != null }?.let { return it }
         }
-        val target = currentWifiNetwork() ?: return null
-        val capabilities = wifiCapabilities(target) ?: return null
-        return target.takeIf { WifiIdentity.matches(ssid, readWifiSsid(target, capabilities)) }
+        val bound = binding.current()
+        if (bound != null) {
+            val capabilities = wifiCapabilities(bound) ?: return null
+            return bound.takeIf { WifiIdentity.matches(ssid, readWifiSsid(bound, capabilities)) }
+        }
+        // 系统 activeNetwork 是 Wi-Fi 时保持既有“只核验 active Wi-Fi 句柄”的路径（含 trusted 请求约束）；
+        // 仅当 activeNetwork 为蜂窝/null 且可能存在未被 activeNetwork 返回的临时热点时扫描 allNetworks。
+        val activeWifi =
+            runCatching { connectivityManager.activeNetwork }.getOrNull()?.takeIf { network ->
+                wifiCapabilities(network) != null
+            }
+        if (activeWifi != null) {
+            val capabilities = wifiCapabilities(activeWifi) ?: return null
+            return activeWifi.takeIf { WifiIdentity.matches(ssid, readWifiSsid(activeWifi, capabilities)) }
+        }
+        val candidates =
+            runCatching {
+                connectivityManager.allNetworks.filter { network ->
+                    connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                }
+            }.getOrDefault(emptyList())
+        if (candidates.isEmpty()) return null
+        val requireTrusted = candidates.all { isTrustedWifiNetwork(it) }
+        val request = wifiRequest(requireTrusted = requireTrusted)
+        val matched = ConcurrentHashMap.newKeySet<Network>()
+        val latch = CountDownLatch(1)
+        val observer =
+            object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    capabilities: NetworkCapabilities,
+                ) {
+                    if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return
+                    val actual = WifiIdentity.normalizeSsid((capabilities.transportInfo as? WifiInfo)?.ssid) ?: return
+                    if (WifiIdentity.matches(ssid, actual)) {
+                        matched += network
+                        latch.countDown()
+                    }
+                }
+            }
+        return try {
+            connectivityManager.registerNetworkCallback(request, observer)
+            latch.await(1_000, TimeUnit.MILLISECONDS)
+            matched.firstOrNull()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { connectivityManager.unregisterNetworkCallback(observer) }
+        }
     }
 
     /** The user's already-connected saved network may outrank a local-only suggestion with the same SSID. */
@@ -495,8 +548,19 @@ internal class WifiCarPlayConnector(
         }
     }
 
-    /** 提交持久 MAC 建议；本地模式通过非信任网络请求保留系统默认互联网路由。 */
+    /** 提交持久 MAC 建议；与清除建议共用短锁，避免与旧轮次清理交错。 */
     override fun suggestCarPlayNetwork(
+        ssid: String,
+        passphrase: String,
+        securityType: Int,
+        channel: Int,
+        localOnly: Boolean,
+    ): Boolean =
+        suggestionMutationGate.run {
+            suggestCarPlayNetworkLocked(ssid, passphrase, securityType, channel, localOnly)
+        }
+
+    private fun suggestCarPlayNetworkLocked(
         ssid: String,
         passphrase: String,
         securityType: Int,
@@ -612,7 +676,18 @@ internal class WifiCarPlayConnector(
      * 到下次提交/移除建议或用户手动忘记，不能把它当作临时路径泄漏。
      */
     override fun clearCarPlayNetworkSuggestions(ssid: String) {
+        clearCarPlayNetworkSuggestions(ssid) { true }
+    }
+
+    override fun clearCarPlayNetworkSuggestions(
+        ssid: String,
+        shouldProceed: () -> Boolean,
+    ) {
         if (ssid.isBlank()) return
+        suggestionMutationGate.runIf(shouldProceed) { clearCarPlayNetworkSuggestionsLocked(ssid) }
+    }
+
+    private fun clearCarPlayNetworkSuggestionsLocked(ssid: String) {
         releaseSuggestionForSsid(ssid)
         val wifi = wifiManager ?: return
         val suggestions = runCatching { wifi.networkSuggestions }.getOrNull().orEmpty()
@@ -626,6 +701,9 @@ internal class WifiCarPlayConnector(
                     val status = runCatching { wifi.removeNetworkSuggestions(matches) }.getOrDefault(-1)
                     if (status != WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) {
                         log("WiFi: 清除本应用持久 MAC 网络建议失败（status=$status）")
+                        false
+                    } else {
+                        true
                     }
                 },
             )
@@ -1415,17 +1493,17 @@ internal class WifiCarPlayConnector(
             }
         }
 
-        /** 只挑出与目标 SSID 匹配的本应用建议交给移除器，返回匹配条数。 */
+        /** 只挑出与目标 SSID 匹配的本应用建议交给移除器；仅移除回调返回 true 时返回实际删除条数。 */
         internal fun <S> removeMatchingSuggestionEntries(
             ssid: String,
             existing: List<S>,
             suggestionSsid: (S) -> String?,
-            remove: (List<S>) -> Unit,
+            remove: (List<S>) -> Boolean,
         ): Int {
             if (ssid.isBlank()) return 0
             val matches = existing.filter { WifiIdentity.matches(ssid, suggestionSsid(it)) }
-            if (matches.isNotEmpty()) remove(matches)
-            return matches.size
+            if (matches.isEmpty()) return 0
+            return if (runCatching { remove(matches) }.getOrDefault(false)) matches.size else 0
         }
 
         /** 仅当本地建议请求目标为同一 SSID 时从槽位摘除并释放；其它 SSID 保持不动。 */

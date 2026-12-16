@@ -5,6 +5,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -22,7 +26,10 @@ class WifiSuggestionCleanupTest {
                 ssid = "Car Hotspot",
                 existing = existing,
                 suggestionSsid = { it },
-                remove = { removedBatches += it },
+                remove = {
+                    removedBatches += it
+                    true
+                },
             )
 
         assertEquals(1, count)
@@ -39,7 +46,10 @@ class WifiSuggestionCleanupTest {
                 ssid = "Car Hotspot",
                 existing = existing,
                 suggestionSsid = { it },
-                remove = { removeCalls++ },
+                remove = {
+                    removeCalls++
+                    true
+                },
             )
 
         assertEquals(0, count)
@@ -54,7 +64,10 @@ class WifiSuggestionCleanupTest {
                 ssid = "   ",
                 existing = listOf("Car Hotspot"),
                 suggestionSsid = { it },
-                remove = { removeCalls++ },
+                remove = {
+                    removeCalls++
+                    true
+                },
             )
         assertEquals(0, count)
         assertEquals(0, removeCalls)
@@ -114,5 +127,73 @@ class WifiSuggestionCleanupTest {
             ),
         )
         assertTrue(released.isEmpty())
+    }
+
+    @Test
+    fun removeFailureReturnsZeroAndNeverClaimsSuccessfulRemoval() {
+        val events = mutableListOf<String>()
+        val count =
+            WifiCarPlayConnector.removeMatchingSuggestionEntries(
+                ssid = "Car Hotspot",
+                existing = listOf("Car Hotspot", "Office-WiFi"),
+                suggestionSsid = { it },
+                remove = { matches ->
+                    events += "remove:${matches.size}"
+                    false
+                },
+            )
+        assertEquals("removeNetworkSuggestions 失败时实际删除数必须为 0", 0, count)
+        assertEquals(listOf("remove:1"), events)
+
+        val throwing =
+            WifiCarPlayConnector.removeMatchingSuggestionEntries(
+                ssid = "Car Hotspot",
+                existing = listOf("Car Hotspot"),
+                suggestionSsid = { it },
+                remove = { throw SecurityException("denied") },
+            )
+        assertEquals(0, throwing)
+    }
+
+    @Test
+    fun mutationGateSerializesNewSuggestionSubmitAheadOfStaleClearWithLockRecheck() {
+        val gate = WifiSuggestionMutationGate()
+        val activeSuggestions = CopyOnWriteArrayList<String>()
+        val oldCancelled = AtomicBoolean(false)
+        val newHoldingLock = CountDownLatch(1)
+        val releaseNew = CountDownLatch(1)
+        val oldEntered = CountDownLatch(1)
+        val oldDone = CountDownLatch(1)
+
+        val newRound =
+            Thread {
+                gate.run {
+                    activeSuggestions += "CarHotspot"
+                    newHoldingLock.countDown()
+                    releaseNew.await(2, TimeUnit.SECONDS)
+                }
+            }
+        newRound.start()
+        assertTrue(newHoldingLock.await(2, TimeUnit.SECONDS))
+
+        val oldRound =
+            Thread {
+                oldEntered.countDown()
+                // old round passed its pre-lock check before waiting for the shared mutation lock
+                gate.runIf({ !oldCancelled.get() }) {
+                    activeSuggestions.remove("CarHotspot")
+                }
+                oldDone.countDown()
+            }
+        oldRound.start()
+        assertTrue(oldEntered.await(2, TimeUnit.SECONDS))
+        // new round's begin() cancels old token while old clear is blocked on the gate lock
+        oldCancelled.set(true)
+        releaseNew.countDown()
+
+        assertTrue(oldDone.await(2, TimeUnit.SECONDS))
+        assertEquals("旧轮次持锁后复核取消，不得删除新轮次提交的建议", listOf("CarHotspot"), activeSuggestions)
+        newRound.join(1_000)
+        oldRound.join(1_000)
     }
 }

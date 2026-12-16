@@ -3334,6 +3334,7 @@ object SessionController {
                     TemporaryWifiForgetOutcome.FORGOTTEN -> CarWifiTemporaryForgetResult.FORGOTTEN
                     TemporaryWifiForgetOutcome.NOT_OWNED -> CarWifiTemporaryForgetResult.REJECTED_NOT_OWNED
                     TemporaryWifiForgetOutcome.UNAVAILABLE -> CarWifiTemporaryForgetResult.UNAVAILABLE
+                    TemporaryWifiForgetOutcome.SERVICE_RESTARTED -> CarWifiTemporaryForgetResult.SERVICE_RESTARTED
                 }
             },
             bindVerifiedWithKeepAlive = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->

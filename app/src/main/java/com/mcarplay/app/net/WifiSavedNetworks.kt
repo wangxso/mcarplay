@@ -101,7 +101,7 @@ internal class WifiOwnedNetworks {
         val identity: WifiNetworkIdentity,
         val security: Set<String>,
         val sessionEndCleanup: Boolean,
-        val preferServiceForget: Boolean = false,
+        val temporarySource: TemporaryWifiOwnershipSource? = null,
     )
 
     private val entries = LinkedHashMap<Int, Owned>()
@@ -119,9 +119,11 @@ internal class WifiOwnedNetworks {
     }
 
     /**
-     * 临时静默入网（手机流量优先实验）由 UserService 精确返回的新建 netId。
-     * 该配置可能没有车机 binding，仍只按 netId + SSID + security 复核；会话末优先
-     * 经 UserService `forget(netId)` 清理，失败再由调用方回退 `cmd wifi forget-network`。
+     * 临时静默入网（手机流量优先实验）由 UserService 或 cmd 兜底精确返回的新建 netId。
+     * 该配置可能没有车机 binding，仍只按 netId + SSID + security 复核。
+     * [source] 决定清理通道：CMD 来源直接 stillOwned 复核后执行 cmd forget，不先询问
+     * UserService（UserService 只承认本实例创建的 netId，会返回 NOT_OWNED 造成残留）；
+     * SERVICE 来源优先经 UserService forget，服务实例重启时由上层复核 stillOwned 后回退 cmd。
      */
     @Synchronized
     fun recordTemporary(
@@ -129,6 +131,7 @@ internal class WifiOwnedNetworks {
         ssid: String,
         security: Set<String>,
         sessionEndCleanup: Boolean = true,
+        source: TemporaryWifiOwnershipSource = TemporaryWifiOwnershipSource.SERVICE,
     ) {
         val normalized = normalizeSecurity(security)
         if (netId < 0 || ssid.isBlank() || normalized.isEmpty()) return
@@ -141,7 +144,7 @@ internal class WifiOwnedNetworks {
                 credentialDigest = null,
                 endpointFingerprint = null,
             )
-        entries[netId] = Owned(netId, identity, normalized, sessionEndCleanup, preferServiceForget = true)
+        entries[netId] = Owned(netId, identity, normalized, sessionEndCleanup, temporarySource = source)
     }
 
     private fun normalizeSecurity(security: Set<String>): Set<String> =
@@ -153,9 +156,13 @@ internal class WifiOwnedNetworks {
     @Synchronized
     fun hasSessionEndCleanup(): Boolean = entries.values.any { it.sessionEndCleanup }
 
-    /** 该 netId 是否优先走 UserService `forget`（临时静默配置）。 */
+    /** 临时配置来源（cmd vs service）；普通 identity 登记返回 null。 */
     @Synchronized
-    fun preferServiceForget(netId: Int): Boolean = entries[netId]?.preferServiceForget == true
+    fun temporarySource(netId: Int): TemporaryWifiOwnershipSource? = entries[netId]?.temporarySource
+
+    /** 该 netId 是否优先走 UserService `forget`（Service 来源的临时静默配置）。 */
+    @Synchronized
+    fun preferServiceForget(netId: Int): Boolean = entries[netId]?.temporarySource == TemporaryWifiOwnershipSource.SERVICE
 
     /** 系统 security 与登记不符视为用户编辑/复用 netId：丢弃所有权，不自动删除。 */
     private fun Owned.securityUnchanged(present: List<SavedWifiNetwork>): Boolean =

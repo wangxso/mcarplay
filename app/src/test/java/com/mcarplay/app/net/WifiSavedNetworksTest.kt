@@ -148,4 +148,17 @@ class WifiSavedNetworksTest {
         )
         assertTrue(registry.stillOwned(86, rows))
     }
+
+    @Test
+    fun temporaryOwnershipRemembersCmdVersusServiceSource() {
+        val registry = WifiOwnedNetworks()
+        registry.recordTemporary(11, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.CMD)
+        registry.recordTemporary(12, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.SERVICE)
+
+        assertEquals(TemporaryWifiOwnershipSource.CMD, registry.temporarySource(11))
+        assertEquals(TemporaryWifiOwnershipSource.SERVICE, registry.temporarySource(12))
+        assertFalse(registry.preferServiceForget(11))
+        assertTrue(registry.preferServiceForget(12))
+        assertEquals(null, registry.temporarySource(99))
+    }
 }

@@ -341,6 +341,7 @@ class CarWifiJoinerJoinRoundTest {
 
         val connectCount = AtomicInteger(0)
         val setWifiEnabledCount = AtomicInteger(0)
+        val forgetTargets = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
         override fun exec(
             command: String,
@@ -379,7 +380,12 @@ class CarWifiJoinerJoinRoundTest {
                     CarWifiShellResult(0, "")
                 }
 
-                else -> CarWifiShellResult(0, "")
+                else -> {
+                    if (command.startsWith("cmd wifi forget-network ")) {
+                        forgetTargets += command.removePrefix("cmd wifi forget-network ").trim()
+                    }
+                    CarWifiShellResult(0, "")
+                }
             }
     }
 
@@ -1029,7 +1035,11 @@ class CarWifiJoinerJoinRoundTest {
             "connect-network 成功后即使被抢占也必须登记清理",
             rig.logs.any { it.contains("已登记本应用创建的临时 Wi-Fi（netId=55") },
         )
-        assertEquals("成功副作用必须继续登记并尝试清理", 1, rig.temporaryForgetCalls.get())
+        assertTrue(
+            "cmd 来源不先询问 UserService，直接执行 cmd forget 清理",
+            rig.temporaryForgetCalls.get() == 0,
+        )
+        assertEquals("成功副作用必须继续登记并尝试 cmd 清理", listOf("55"), rig.shell.forgetTargets.toList())
         assertEquals("被抢占的旧轮次不得覆盖新绑定", WifiId("new-net"), rig.link.currentNetwork)
     }
 

@@ -221,4 +221,56 @@ class TemporaryWifiProtocolTest {
         assertTrue(TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(9, preExisting))
         assertTrue(!TemporaryWifiProtocol.isNewlyCreatedOwnedNetId(-1, preExisting))
     }
+
+    @Test
+    fun forgetResultClassifierDistinguishesServiceRestartFromTrulyUnknownNetId() {
+        assertEquals(
+            TemporaryWifiForgetOutcome.FORGOTTEN,
+            TemporaryWifiProtocol.classifyForgetResult(
+                TemporaryWifiProtocol.FORGET_OK,
+                creationServiceToken = 100L,
+                currentServiceToken = 200L,
+            ),
+        )
+        assertEquals(
+            TemporaryWifiForgetOutcome.NOT_OWNED,
+            TemporaryWifiProtocol.classifyForgetResult(
+                TemporaryWifiProtocol.FORGET_NOT_OWNED,
+                creationServiceToken = 100L,
+                currentServiceToken = 100L,
+            ),
+        )
+        assertEquals(
+            TemporaryWifiForgetOutcome.SERVICE_RESTARTED,
+            TemporaryWifiProtocol.classifyForgetResult(
+                TemporaryWifiProtocol.FORGET_NOT_OWNED,
+                creationServiceToken = 100L,
+                currentServiceToken = 200L,
+            ),
+        )
+        assertEquals(
+            TemporaryWifiForgetOutcome.NOT_OWNED,
+            TemporaryWifiProtocol.classifyForgetResult(
+                TemporaryWifiProtocol.FORGET_NOT_OWNED,
+                creationServiceToken = null,
+                currentServiceToken = 200L,
+            ),
+        )
+        assertEquals(
+            TemporaryWifiForgetOutcome.NOT_OWNED,
+            TemporaryWifiProtocol.classifyForgetResult(
+                TemporaryWifiProtocol.FORGET_NOT_OWNED,
+                creationServiceToken = 0L,
+                currentServiceToken = 200L,
+            ),
+        )
+        assertEquals(
+            TemporaryWifiForgetOutcome.UNAVAILABLE,
+            TemporaryWifiProtocol.classifyForgetResult(
+                TemporaryWifiProtocol.FORGET_UNAVAILABLE,
+                creationServiceToken = 100L,
+                currentServiceToken = 200L,
+            ),
+        )
+    }
 }
