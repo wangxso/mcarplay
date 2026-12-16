@@ -145,6 +145,10 @@ class VideoEndedHandlingTest {
                     recorder.record("cleanup-shell")
                 }
 
+                override fun clearSessionInternetSnapshot(attempt: String?) {
+                    recorder.record("clear-snapshot:$attempt")
+                }
+
                 override fun attributeAudioTeardown() {
                     recorder.record("attribute-audio")
                     if (failingAction == "attribute-audio") throw failure
@@ -229,7 +233,16 @@ class VideoEndedHandlingTest {
         if (fixture.bridgeState.get() != null) events += "stop-bridge:${fixture.bridgeState.get()}"
         events += listOf("clear-native-bridge", "log-end")
         if (fixture.btClientState.get() != null) events += "arm-bt:${fixture.btClientState.get()}"
-        events += listOf("session-inactive", "dimmer-inactive", "restore:true", "cleanup-shell", "attribute-audio", "record:attempt:peer")
+        events +=
+            listOf(
+                "session-inactive",
+                "dimmer-inactive",
+                "restore:true",
+                "cleanup-shell",
+                "attribute-audio",
+                "clear-snapshot:attempt",
+                "record:attempt:peer",
+            )
         if (outcome) events += "disconnect:context"
         return events
     }
@@ -437,7 +450,7 @@ class VideoEndedHandlingTest {
 
         fixture.failingAction = null
         fixture.run(fixture.capture(mediaObservation = "observation", peer = "peer"))
-        val firstTrace = completeEvents(fixture).dropLast(1)
+        val firstTrace = completeEvents(fixture).dropLast(2)
         val secondTrace = completeEvents(fixture)
         assertEquals(firstTrace + listOf("throw:RuntimeException") + secondTrace, fixture.recorder.events.toList())
     }

@@ -144,7 +144,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnExternalHu: TextView
     private lateinit var switchAlwaysOn: androidx.appcompat.widget.SwitchCompat
     private lateinit var switchAutoPlayMusic: androidx.appcompat.widget.SwitchCompat
-    private lateinit var switchCarNetwork: androidx.appcompat.widget.SwitchCompat
     private lateinit var switchUpdateNotifications: androidx.appcompat.widget.SwitchCompat
     private lateinit var networkPrefDesc: TextView
     private lateinit var advBody: View
@@ -1079,7 +1078,6 @@ class MainActivity : AppCompatActivity() {
         btnExternalHu = findViewById(R.id.btnExternalHu)
         switchAlwaysOn = findViewById(R.id.switchAlwaysOn)
         switchAutoPlayMusic = findViewById(R.id.switchAutoPlayMusic)
-        switchCarNetwork = findViewById(R.id.switchCarNetwork)
         switchUpdateNotifications = findViewById(R.id.switchUpdateNotifications)
         networkPrefDesc = findViewById(R.id.networkPrefDesc)
         advBody = findViewById(R.id.advBody)
@@ -1354,6 +1352,87 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun internetNetworkLabel(network: InternetNetwork): String =
+        getString(
+            when (network) {
+                InternetNetwork.AUTO -> R.string.main_internet_network_auto
+                InternetNetwork.PHONE -> R.string.main_internet_network_phone
+                InternetNetwork.CAR -> R.string.main_internet_network_car
+            },
+        )
+
+    private fun internetNetworkDescription(network: InternetNetwork): String =
+        getString(
+            when (network) {
+                InternetNetwork.AUTO -> R.string.main_internet_network_auto_desc
+                InternetNetwork.PHONE -> R.string.main_internet_network_phone_desc
+                InternetNetwork.CAR -> R.string.main_internet_network_car_desc
+            },
+        )
+
+    private fun updateInternetNetworkRow() {
+        val network = InternetNetworkPrefs.get(this)
+        val label = internetNetworkLabel(network)
+        val description = internetNetworkDescription(network)
+        val currentText = getString(R.string.main_internet_network_current, label, description)
+        networkPrefDesc.text = currentText
+        val row = findViewById<View>(R.id.rowInternetNetwork)
+        row.contentDescription = currentText
+        row.stateDescription = getString(R.string.main_internet_network_selected, label)
+        row.isSelected = true
+    }
+
+    private fun showInternetNetworkPicker() {
+        val current = InternetNetworkPrefs.get(this)
+        val options = listOf(InternetNetwork.AUTO, InternetNetwork.PHONE, InternetNetwork.CAR)
+        val descriptions =
+            options.joinToString("\n\n") { network ->
+                getString(
+                    R.string.main_internet_network_option_line,
+                    internetNetworkLabel(network),
+                    internetNetworkDescription(network),
+                )
+            }
+        DarkMessageDialog.show(
+            activity = this,
+            title = getString(R.string.main_internet_network_title),
+            message = getString(R.string.main_internet_network_dialog_hint) + "\n\n" + descriptions,
+            actions =
+                options.map { option ->
+                    val label = internetNetworkLabel(option)
+                    DarkMessageDialog.Action(
+                        label = label,
+                        emphasis = if (option == current) DarkMessageDialog.Emphasis.PRIMARY else DarkMessageDialog.Emphasis.TEXT,
+                        selected = option == current,
+                        stateDescription =
+                            getString(
+                                if (option == current) {
+                                    R.string.main_internet_network_selected
+                                } else {
+                                    R.string.main_internet_network_not_selected
+                                },
+                                label,
+                            ),
+                    ) {
+                        if (option != current) {
+                            InternetNetworkPrefs.set(this, option)
+                            updateInternetNetworkRow()
+                            val shizukuReady = ShizukuGate.state(this) == ShizukuGate.State.READY
+                            val messageRes =
+                                when {
+                                    option == InternetNetwork.CAR && !shizukuReady -> R.string.main_internet_network_needs_shizuku
+                                    option == InternetNetwork.AUTO -> R.string.main_internet_network_auto_on
+                                    option == InternetNetwork.PHONE -> R.string.main_internet_network_phone_on
+                                    else -> R.string.main_internet_network_car_on
+                                }
+                            snack(getString(messageRes))
+                            log("NETWORK: 互联网网络 ${internetNetworkLabel(option)}（下次连接生效）")
+                        }
+                    }
+                },
+        )
+    }
+
     private fun updateLanguageRow() {
         findViewById<TextView>(R.id.languageDesc).text =
             getString(
@@ -1522,33 +1601,9 @@ class MainActivity : AppCompatActivity() {
             log("MODE: 上车自动播放音乐 ${if (checked) "开启" else "关闭"}")
         }
 
-        // ---- 互联网网络：车机网络 / 手机流量（下次连接生效）----
-        var carNetworkPreferred = InternetNetworkPrefs.get(this) == InternetNetwork.CAR
-
-        fun refreshNetworkPreference(carPreferred: Boolean) {
-            switchCarNetwork.isChecked = carPreferred
-            networkPrefDesc.setText(
-                if (carPreferred) R.string.main_internet_network_car_desc else R.string.main_internet_network_phone_desc,
-            )
-        }
-
-        refreshNetworkPreference(carNetworkPreferred)
-        switchCarNetwork.setOnCheckedChangeListener { _, checked ->
-            if (checked == carNetworkPreferred) return@setOnCheckedChangeListener
-            carNetworkPreferred = checked
-            InternetNetworkPrefs.set(this, if (checked) InternetNetwork.CAR else InternetNetwork.PHONE)
-            networkPrefDesc.setText(
-                if (checked) R.string.main_internet_network_car_desc else R.string.main_internet_network_phone_desc,
-            )
-            val message =
-                if (checked && ShizukuGate.state(this) != ShizukuGate.State.READY) {
-                    R.string.main_internet_network_needs_shizuku
-                } else {
-                    if (checked) R.string.main_internet_network_car_on else R.string.main_internet_network_phone_on
-                }
-            snack(getString(message))
-            log("NETWORK: 互联网优先 ${if (checked) "车机网络" else "手机流量"}（下次连接生效）")
-        }
+        // ---- 互联网网络：始终手机流量优先（默认）/ 自动（按 Shizuku 切换）/ 始终系统 WLAN（下次连接生效）----
+        findViewById<View>(R.id.rowInternetNetwork).setOnClickListener { showInternetNetworkPicker() }
+        updateInternetNetworkRow()
 
         // ---- 英雄卡主操作 ----
         ctaButton.setOnClickListener {

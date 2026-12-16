@@ -902,12 +902,15 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- 互联网网络：车机网络优先 / 手机流量优先（下次连接生效） -->
+            <!-- 互联网网络：始终手机流量优先（默认）/ 自动（按 Shizuku 切换）/ 始终系统 WLAN（车机网络，下次连接生效） -->
             <LinearLayout
+                android:id="@+id/rowInternetNetwork"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:background="@drawable/bg_card"
+                android:clickable="true"
+                android:focusable="true"
                 android:gravity="center_vertical"
                 android:minHeight="68dp"
                 android:orientation="horizontal"
@@ -955,12 +958,12 @@
                         android:textSize="12sp" />
                 </LinearLayout>
 
-                <androidx.appcompat.widget.SwitchCompat
-                    android:id="@+id/switchCarNetwork"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:thumb="@drawable/ui_sw_thumb"
-                    app:track="@drawable/ui_sw_track" />
+                <ImageView
+                    android:layout_width="22dp"
+                    android:layout_height="22dp"
+                    android:contentDescription="@string/cd_enter"
+                    android:src="@drawable/ic_chev_right"
+                    app:tint="@color/ui_text_secondary" />
             </LinearLayout>
 
 

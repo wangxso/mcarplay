@@ -5,6 +5,7 @@ import android.os.Looper
 import android.view.View
 import com.mcarplay.app.audio.AudioSpectrumState
 import com.mcarplay.app.settings.InternetNetwork
+import com.mcarplay.app.settings.InternetNetworkPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -120,6 +121,25 @@ class DashboardCenterWidgetsTest {
         assertEquals("phone_vpn", pickWeatherNetwork(InternetNetwork.PHONE, listOf(carOnlineWifi, phoneVpnDefault)))
         assertEquals("car_wifi", pickWeatherNetwork(InternetNetwork.PHONE, listOf(carOnlineWifi)))
         assertNull(pickWeatherNetwork(InternetNetwork.PHONE, listOf(carOfflineWifi.copy(hasInternet = false))))
+
+        // AUTO 必须先按会话冻结解析为 effective PHONE/CAR，再进入选择器（不再保留不可达 AUTO 分支）。
+        val effectivePhone = InternetNetworkPolicy.effective(InternetNetwork.AUTO, shizukuReady = true)
+        assertEquals(InternetNetwork.PHONE, effectivePhone)
+        assertEquals(phoneCell.token, pickWeatherNetwork(effectivePhone, listOf(carOfflineWifi, phoneCell)))
+        assertEquals(phoneCell.token, pickWeatherNetwork(effectivePhone, listOf(carOnlineWifi, phoneCell)))
+        assertNull(pickWeatherNetwork(effectivePhone, listOf(carOfflineWifi.copy(hasInternet = false))))
+
+        val effectiveCar = InternetNetworkPolicy.effective(InternetNetwork.AUTO, shizukuReady = false)
+        assertEquals(InternetNetwork.CAR, effectiveCar)
+        assertEquals("car_wifi", pickWeatherNetwork(effectiveCar, listOf(carOnlineWifi, phoneCell)))
+        assertNull(pickWeatherNetwork(effectiveCar, listOf(carOfflineWifi.copy(hasInternet = false))))
+        var rejectedUnresolvedAuto = false
+        try {
+            pickWeatherNetwork(InternetNetwork.AUTO, listOf(carOnlineWifi, phoneCell))
+        } catch (_: IllegalArgumentException) {
+            rejectedUnresolvedAuto = true
+        }
+        assertTrue("pickWeatherNetwork 必须拒绝未解析的 AUTO", rejectedUnresolvedAuto)
     }
 
     @Test

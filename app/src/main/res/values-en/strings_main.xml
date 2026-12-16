@@ -27,12 +27,20 @@
     <string name="main_hotspot_title">Car hotspot</string>
     <string name="main_hotspot_hint">Receiver hotspot SSID (sent in 0x5703)</string>
     <string name="main_hotspot_go">Connect</string>
-    <string name="main_internet_network_title">Prefer car network</string>
-    <string name="main_internet_network_car_desc">On: the system may use the car hotspot for Internet (needs Shizuku); mobile data may be affected if the hotspot has no Internet · applies next connection</string>
-    <string name="main_internet_network_phone_desc">Off: car Wi‑Fi is used only for projection and other apps keep the system default network (usually mobile data); projection works offline · applies next connection</string>
-    <string name="main_internet_network_car_on">Car network preferred (applies to the next connection)</string>
-    <string name="main_internet_network_phone_on">Phone data preferred (applies to the next connection)</string>
-    <string name="main_internet_network_needs_shizuku">Car-network preference needs Shizuku; without it the app falls back to phone data</string>
+    <string name="main_internet_network_title">Internet network</string>
+    <string name="main_internet_network_auto">Automatic (by Shizuku)</string>
+    <string name="main_internet_network_auto_desc">When selected, resolved and frozen once at each connection start from Shizuku state: prefers mobile data when Shizuku is ready; without Shizuku, follows Android\'s default WLAN rules to improve connection success.</string>
+    <string name="main_internet_network_phone">Phone data (default)</string>
+    <string name="main_internet_network_phone_desc">Default: never saves the car hotspot as the system default network; keeps 4G/5G mobile data.</string>
+    <string name="main_internet_network_car">Always car Wi-Fi</string>
+    <string name="main_internet_network_car_desc">Allows Android to use the car hotspot as a system network.</string>
+    <string name="main_internet_network_current">%1$s: %2$s (applies next connection)</string>
+    <string name="main_internet_network_option_line">%1$s: %2$s</string>
+    <string name="main_internet_network_dialog_hint">Choose the Internet network policy; applies to the next connection.</string>
+    <string name="main_internet_network_auto_on">Switched to Automatic (by Shizuku) (applies to the next connection)</string>
+    <string name="main_internet_network_car_on">Switched to Always car Wi-Fi (applies to the next connection)</string>
+    <string name="main_internet_network_phone_on">Switched to Phone data (default) (applies to the next connection)</string>
+    <string name="main_internet_network_needs_shizuku">Always car Wi-Fi needs Shizuku; without it the app follows Android\'s default WLAN rules</string>
     <string name="cd_sound">Sound</string>
     <string name="main_audio_title">Sound on car</string>
     <string name="main_audio_desc_needs">Needs screen-capture permission · optional · the car is silent when off</string>
@@ -109,10 +117,14 @@
     <string name="main_wired_desc">Connects to the receiver over a USB cable; needs Root and is unverified on real vehicles</string>
     <string name="lay_wired_usb">Experimental: USB wired connection (Root)</string>
     <string name="lay_wired_usb_desc">Shows an entry on the home screen when on. Needs Root: temporarily switches USB to an NCM + FunctionFS device and restores it on stop or exit; never writes Type-C role nodes and has no real-vehicle evidence.</string>
+    <string name="lay_temporary_wifi_join">Experimental: Shizuku silent temporary Wi-Fi (phone data / Automatic)</string>
+    <string name="lay_temporary_wifi_join_desc">When enabled, in phone-data priority mode, or in Automatic mode when Shizuku is ready at session start (resolved to phone-data priority): creates a hidden temporary Wi-Fi configuration with allowAutojoin=false through Shizuku and joins the car hotspot with no confirmation dialog while keeping 4G/5G as the system default network; at session end only the netId created by this app is removed, never a user-saved network. Not verified in a real vehicle yet.</string>
     <string name="sf_wired_usb_on">Experimental USB wired entry enabled</string>
     <string name="sf_wired_usb_off">Experimental USB wired entry disabled</string>
     <string name="wired_title">USB wired CarPlay (Experimental)</string>
     <string name="wired_risk_banner">Experimental and needs Root. Temporarily switches the phone USB to an iPhone-compatible NCM composite device; media travels over AirPlay on USB NCM. Failure or stop rolls back and restores Android USB. Bench-verified only, not a vehicle compatibility claim.</string>
     <string name="wired_confirm_title">Start experimental USB wired connection?</string>
     <string name="wired_confirm_message">This requests Root and temporarily switches the USB device (restored on disconnect or exit).</string>
+    <string name="main_internet_network_selected">Selected: %1$s</string>
+    <string name="main_internet_network_not_selected">Not selected: %1$s</string>
 </resources>

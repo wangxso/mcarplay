@@ -57,7 +57,12 @@ class CarWifiJoinerJoinRoundTest {
         private val entries = ArrayList<Entry>()
         private val blocking = AtomicBoolean(true)
 
+        @Volatile var lockWatch: Any? = null
+        val heldLockObserved = AtomicBoolean(false)
+
         fun sleep(millis: Long) {
+            val watch = lockWatch
+            if (watch != null && Thread.holdsLock(watch)) heldLockObserved.set(true)
             val entry = Entry(Thread.currentThread(), millis)
             monitor.withLock {
                 entries += entry
@@ -117,6 +122,14 @@ class CarWifiJoinerJoinRoundTest {
         @Volatile var deferBackground = false
         var shellReady = true
         var preference = CarWifiInternetPreference.PHONE
+        var temporaryExperimentEnabled = false
+        var temporaryJoinHandler: ((String, String, Int, Int) -> CarWifiTemporaryJoinResult)? = null
+        val temporaryJoinCalls = AtomicInteger(0)
+        val temporaryForgetCalls = AtomicInteger(0)
+
+        @Volatile var temporaryForgetOutcome: CarWifiTemporaryForgetResult = CarWifiTemporaryForgetResult.FORGOTTEN
+        val bindKeepAliveCount = AtomicInteger(0)
+        val temporaryHeldLockFlags = java.util.concurrent.CopyOnWriteArrayList<String>()
 
         val joiner =
             CarWifiJoiner<WifiId, Any>(
@@ -145,8 +158,34 @@ class CarWifiJoinerJoinRoundTest {
                     preferenceReads.incrementAndGet()
                     preference
                 },
-                bindVerifiedAndRegister = { ssid, verifiedNetwork, _, _ ->
-                    if (verifiedNetwork != null) {
+                bindVerifiedAndRegister = { ssid, verifiedNetwork, isCancelled, _ ->
+                    if (!isCancelled() && verifiedNetwork != null) {
+                        link.currentNetwork = verifiedNetwork
+                        state.boundCarSsid = ssid
+                        true
+                    } else {
+                        false
+                    }
+                },
+                useTemporarySilentWifi = { preference, liveShellReady ->
+                    temporaryExperimentEnabled &&
+                        liveShellReady &&
+                        preference == CarWifiInternetPreference.PHONE
+                },
+                temporaryWifiJoin = { ssid, _, _, _ ->
+                    temporaryJoinCalls.incrementAndGet()
+                    if (Thread.holdsLock(lock)) temporaryHeldLockFlags += "join"
+                    temporaryJoinHandler?.invoke(ssid, wifi(ssid).passphrase, wifi(ssid).securityType, wifi(ssid).channel)
+                        ?: CarWifiTemporaryJoinResult.Unavailable("not_configured")
+                },
+                temporaryWifiForget = { _ ->
+                    temporaryForgetCalls.incrementAndGet()
+                    if (Thread.holdsLock(lock)) temporaryHeldLockFlags += "forget"
+                    temporaryForgetOutcome
+                },
+                bindVerifiedWithKeepAlive = { ssid, verifiedNetwork, isCancelled, _ ->
+                    bindKeepAliveCount.incrementAndGet()
+                    if (!isCancelled() && verifiedNetwork != null) {
                         link.currentNetwork = verifiedNetwork
                         state.boundCarSsid = ssid
                         true
@@ -297,8 +336,12 @@ class CarWifiJoinerJoinRoundTest {
         @Volatile
         var onStatus: (() -> Unit)? = null
 
+        @Volatile
+        var onListNetworks: (() -> Unit)? = null
+
         val connectCount = AtomicInteger(0)
         val setWifiEnabledCount = AtomicInteger(0)
+        val forgetTargets = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
         override fun exec(
             command: String,
@@ -319,7 +362,10 @@ class CarWifiJoinerJoinRoundTest {
                     )
                 }
 
-                command == "cmd wifi list-networks" -> CarWifiShellResult(0, listNetworksOutput)
+                command == "cmd wifi list-networks" -> {
+                    onListNetworks?.invoke()
+                    CarWifiShellResult(0, listNetworksOutput)
+                }
                 command == "cmd wifi start-scan" -> CarWifiShellResult(0, "")
                 command == "cmd wifi set-wifi-enabled enabled" -> {
                     setWifiEnabledCount.incrementAndGet()
@@ -334,7 +380,12 @@ class CarWifiJoinerJoinRoundTest {
                     CarWifiShellResult(0, "")
                 }
 
-                else -> CarWifiShellResult(0, "")
+                else -> {
+                    if (command.startsWith("cmd wifi forget-network ")) {
+                        forgetTargets += command.removePrefix("cmd wifi forget-network ").trim()
+                    }
+                    CarWifiShellResult(0, "")
+                }
             }
     }
 
@@ -834,5 +885,221 @@ class CarWifiJoinerJoinRoundTest {
         assertTrue(second.generation > first.generation)
         gate.cancel()
         assertTrue(second.isCancelled)
+    }
+
+    @Test
+    fun temporaryPathNeverHoldsBindLockAcrossServiceWaitOrForget() {
+        val rig = Rig()
+        rig.preference = CarWifiInternetPreference.PHONE
+        rig.temporaryExperimentEnabled = true
+        rig.link.suggestEnabled = false
+        rig.shell.statusSsid = "Office-WiFi"
+        val header = "Network Id      SSID      Security type\n"
+        rig.shell.listNetworksOutput = header + "77  DIRECT-BMW  wpa2-psk\n"
+        rig.sleeper.lockWatch = rig.lock
+        rig.temporaryJoinHandler = { _, _, _, _ ->
+            CarWifiTemporaryJoinResult.Created(77)
+        }
+        var statusUnderLock = false
+        rig.shell.onStatus = { if (Thread.holdsLock(rig.lock)) statusUnderLock = true }
+        val wifi = rig.wifi()
+        val done = CountDownLatch(1)
+        val joined = AtomicReference<Boolean?>()
+        Thread {
+            rig.joiner.autoJoinCarWifi(wifi, onResult = {
+                joined.set(it)
+                done.countDown()
+            })
+        }.start()
+        assertTrue("临时路径未进入 waitForCarSsid 睡眠", rig.sleeper.awaitEntryCount(1, 2_000))
+
+        val lockAcquired = CountDownLatch(1)
+        Thread {
+            synchronized(rig.lock) { lockAcquired.countDown() }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        assertTrue("临时等待期间持有 wifiBindLock", lockAcquired.await(500, TimeUnit.MILLISECONDS))
+
+        rig.link.verified[wifi.ssid] = WifiId("car-temp")
+        rig.shell.statusSsid = wifi.ssid
+        rig.sleeper.releaseAllAndStopBlocking()
+        assertTrue("临时入网未完成", done.await(2, TimeUnit.SECONDS))
+        assertEquals(true, joined.get())
+        assertFalse("睡眠/轮询期间不得持有 wifiBindLock", rig.sleeper.heldLockObserved.get())
+        assertFalse("status 查询不得在 wifiBindLock 内执行", statusUnderLock)
+        assertFalse("UserService 调用不得在 wifiBindLock 内执行", rig.temporaryHeldLockFlags.contains("join"))
+        assertEquals("成功临时绑定必须带保活", 1, rig.bindKeepAliveCount.get())
+
+        var listUnderLock = false
+        rig.shell.onListNetworks = { if (Thread.holdsLock(rig.lock)) listUnderLock = true }
+        rig.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertFalse("会话末 list-networks 不得在 wifiBindLock 内执行", listUnderLock)
+        assertFalse("会话末 forget 不得在 wifiBindLock 内执行", rig.temporaryHeldLockFlags.contains("forget"))
+        assertEquals(1, rig.temporaryForgetCalls.get())
+    }
+
+    @Test
+    fun newRoundPreemptsBlockedTemporaryWaitWithoutStaleBindAndKeepsCleanup() {
+        val rig = Rig()
+        rig.preference = CarWifiInternetPreference.PHONE
+        rig.temporaryExperimentEnabled = true
+        rig.shell.statusSsid = "Office-WiFi"
+        val header = "Network Id      SSID      Security type\n"
+        rig.shell.listNetworksOutput = header + "100  DIRECT-BMW  wpa2-psk\n"
+        rig.temporaryJoinHandler = { _, _, _, _ -> CarWifiTemporaryJoinResult.Created(100) }
+        val wifi = rig.wifi()
+        val oldJoined = AtomicReference<Boolean?>()
+        val oldDone = CountDownLatch(1)
+        Thread {
+            rig.joiner.autoJoinCarWifi(wifi, onResult = {
+                oldJoined.set(it)
+                oldDone.countDown()
+            })
+        }.start()
+        assertTrue("旧临时轮次未进入等待", rig.sleeper.awaitEntryCount(1, 2_000))
+
+        // 非阻塞新轮次：关闭实验走普通 PHONE 建议并立即绑定成功；旧轮次不得占锁阻塞它。
+        rig.temporaryExperimentEnabled = false
+        rig.link.verified[wifi.ssid] = WifiId("new-net")
+        val newJoined = AtomicReference<Boolean?>()
+        val newDone = CountDownLatch(1)
+        Thread {
+            rig.joiner.autoJoinCarWifi(wifi, onResult = {
+                newJoined.set(it)
+                newDone.countDown()
+            })
+        }.start()
+        assertTrue("旧临时轮次阻塞了新轮次", newDone.await(2, TimeUnit.SECONDS))
+        assertEquals(true, newJoined.get())
+
+        rig.sleeper.releaseAllAndStopBlocking()
+        assertTrue("被抢占的旧临时轮次未退出", oldDone.await(2, TimeUnit.SECONDS))
+        assertEquals("被抢占的旧轮次不得报告成功/覆盖新绑定", false, oldJoined.get())
+        assertEquals(WifiId("new-net"), rig.link.currentNetwork)
+        assertEquals(wifi.ssid, rig.state.boundCarSsid)
+        assertTrue(
+            "服务创建 netId 的副作用即使随后被抢占也必须登记所有权",
+            rig.logs.any { it.contains("已登记本应用创建的临时 Wi-Fi（netId=100") },
+        )
+        assertEquals("被抢占后仍应清理本次创建的临时 netId", 1, rig.temporaryForgetCalls.get())
+        assertFalse(rig.temporaryHeldLockFlags.contains("join"))
+        assertFalse(rig.temporaryHeldLockFlags.contains("forget"))
+    }
+
+    @Test
+    fun temporaryCmdFallbackCanceledAfterSuccessfulConnectStillRegistersAndCleansOwnedNetId() {
+        val rig = Rig()
+        rig.preference = CarWifiInternetPreference.PHONE
+        rig.temporaryExperimentEnabled = true
+        rig.shell.statusSsid = "Office-WiFi"
+        val header = "Network Id      SSID      Security type\n"
+        rig.shell.listNetworksOutput = header
+        rig.temporaryJoinHandler = { _, _, _, _ ->
+            CarWifiTemporaryJoinResult.Unavailable("configured_networks_unavailable")
+        }
+        val connectStarted = CountDownLatch(1)
+        val releaseConnect = CountDownLatch(1)
+        var connectHeldLock = false
+        rig.shell.onConnectNetwork = {
+            if (Thread.holdsLock(rig.lock)) connectHeldLock = true
+            connectStarted.countDown()
+            releaseConnect.await(2, TimeUnit.SECONDS)
+            rig.shell.listNetworksOutput = header + "55  DIRECT-BMW  wpa2-psk\n"
+            rig.shell.statusSsid = "DIRECT-BMW"
+        }
+        val wifi = rig.wifi()
+        val oldJoined = AtomicReference<Boolean?>()
+        val oldDone = CountDownLatch(1)
+        Thread {
+            rig.joiner.autoJoinCarWifi(wifi, onResult = {
+                oldJoined.set(it)
+                oldDone.countDown()
+            })
+        }.start()
+        assertTrue("cmd 兜底未执行 connect-network", connectStarted.await(2, TimeUnit.SECONDS))
+
+        rig.temporaryExperimentEnabled = false
+        rig.link.verified[wifi.ssid] = WifiId("new-net")
+        val newDone = CountDownLatch(1)
+        Thread {
+            rig.joiner.autoJoinCarWifi(wifi, onResult = { newDone.countDown() })
+        }.start()
+        assertTrue("新轮次被旧 cmd 兜底阻塞", newDone.await(2, TimeUnit.SECONDS))
+        releaseConnect.countDown()
+        assertTrue(oldDone.await(2, TimeUnit.SECONDS))
+        assertEquals(false, oldJoined.get())
+        assertFalse("cmd connect-network 不得在 wifiBindLock 内执行", connectHeldLock)
+        assertTrue(
+            "connect-network 成功后即使被抢占也必须登记清理",
+            rig.logs.any { it.contains("已登记本应用创建的临时 Wi-Fi（netId=55") },
+        )
+        assertTrue(
+            "cmd 来源不先询问 UserService，直接执行 cmd forget 清理",
+            rig.temporaryForgetCalls.get() == 0,
+        )
+        assertEquals("成功副作用必须继续登记并尝试 cmd 清理", listOf("55"), rig.shell.forgetTargets.toList())
+        assertEquals("被抢占的旧轮次不得覆盖新绑定", WifiId("new-net"), rig.link.currentNetwork)
+    }
+
+    @Test
+    fun cleanupResetsGuardAfterSuccessAndRemovesStaleRecheckEntries() {
+        val rig = Rig()
+        rig.preference = CarWifiInternetPreference.PHONE
+        rig.temporaryExperimentEnabled = true
+        rig.link.suggestEnabled = false
+        val wifi = rig.wifi()
+        val header = "Network Id      SSID      Security type\n"
+
+        fun joinTemporary(netId: Int): WifiId {
+            rig.link.currentNetwork = null
+            rig.state.boundCarSsid = null
+            rig.shell.statusSsid = "Office-WiFi"
+            val net = WifiId("net-$netId")
+            rig.link.verified[wifi.ssid] = net
+            rig.temporaryJoinHandler = { _, _, _, _ ->
+                rig.shell.statusSsid = wifi.ssid
+                CarWifiTemporaryJoinResult.Created(netId)
+            }
+            val joined = AtomicReference<Boolean?>()
+            rig.joiner.autoJoinCarWifi(wifi, onResult = { joined.set(it) })
+            assertEquals(true, joined.get())
+            rig.shell.listNetworksOutput = header + "$netId  ${wifi.ssid}  wpa2-psk\n"
+            return net
+        }
+
+        joinTemporary(100)
+        var listUnderLock = false
+        rig.shell.onListNetworks = { if (Thread.holdsLock(rig.lock)) listUnderLock = true }
+        rig.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(1, rig.temporaryForgetCalls.get())
+        assertFalse(listUnderLock)
+
+        // 成功清理后 guard 必须复位：新登记的临时 netId 仍能被下一次会话末清理。
+        joinTemporary(101)
+        rig.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(2, rig.temporaryForgetCalls.get())
+
+        // 首次列表通过、forget 前复核列表发现 netId 被用户复用：必须移除登记，不得卡住后续清理。
+        joinTemporary(102)
+        val forgetsBefore = rig.temporaryForgetCalls.get()
+        var listCall = 0
+        rig.shell.onListNetworks = {
+            listCall++
+            when (listCall) {
+                1 -> rig.shell.listNetworksOutput = header + "102  ${wifi.ssid}  wpa2-psk\n"
+                else -> rig.shell.listNetworksOutput = header + "102  UserHome  wpa2-psk\n"
+            }
+        }
+        rig.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals("复核发现复用后不得 forget", forgetsBefore, rig.temporaryForgetCalls.get())
+        assertTrue(rig.logs.any { it.contains("移除登记并跳过") })
+
+        // 登记已被移除：恢复同名同安全行后再次清理也不得删除该 netId。
+        rig.shell.onListNetworks = null
+        rig.shell.listNetworksOutput = header + "102  ${wifi.ssid}  wpa2-psk\n"
+        rig.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals("复核失败的 entry 必须移除而非保留", forgetsBefore, rig.temporaryForgetCalls.get())
     }
 }

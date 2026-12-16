@@ -55,9 +55,83 @@ class WifiNetworkObservationTest {
         assertEquals(4, connectivity.requests.size)
         assertTrue(connectivity.requests.all { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) })
         assertTrue(connectivity.requests.none { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) })
+        assertTrue("默认绑定不得注册主动保活请求", connectivity.activeCallbacks.isEmpty())
         connectivity.lose(target)
         assertEquals(listOf("System Wi-Fi"), lost)
         assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun keepAliveRequestIsActiveWhileBoundAndNeverOverwritesVerifiedHandle() {
+        val other = connectivity.addWifi(101, "Office-WiFi", trusted = true)
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = true)
+        // 手机流量优先场景：系统默认 activeNetwork 仍是蜂窝（这里用 null 模拟非 Wi-Fi 默认网络）。
+        connectivity.active = null
+        val lost = mutableListOf<String>()
+        connector.onNetworkLost = { lost += it }
+
+        assertTrue(connector.bindVerifiedNetwork(target, "Car hotspot", keepAlive = true))
+        assertEquals(target, manager.boundNetworkForProcess)
+        assertEquals(target, connector.currentNetwork)
+
+        val request = connectivity.activeRequests.single()
+        assertTrue(request.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+        assertFalse(request.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+        val keepAlive = connectivity.activeCallbacks.single()
+        keepAlive.onAvailable(other)
+        keepAlive.onCapabilitiesChanged(
+            other,
+            shadowOf(NetworkCapabilities()).addTransportType(NetworkCapabilities.TRANSPORT_WIFI),
+        )
+        keepAlive.onLost(other)
+        assertEquals("保活回调不得覆盖已核验句柄", target, connector.currentNetwork)
+        assertEquals(target, manager.boundNetworkForProcess)
+        assertTrue(lost.isEmpty())
+
+        connector.release()
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        assertNull(manager.boundNetworkForProcess)
+        assertNull(connector.currentNetwork)
+    }
+
+    @Test
+    fun keepAliveStopsOnNextBindAndLoss() {
+        val first = connectivity.addWifi(101, "Car hotspot", trusted = true)
+        val second = connectivity.addWifi(102, "Car hotspot 2", trusted = true)
+        assertTrue(connector.bindVerifiedNetwork(first, "Car hotspot", keepAlive = true))
+        assertEquals(1, connectivity.activeCallbacks.size)
+
+        // 下一次默认绑定先释放上一轮保活，且自己不额外注册。
+        assertTrue(connector.bindVerifiedNetwork(second, "Car hotspot 2"))
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        assertEquals(second, connector.currentNetwork)
+
+        assertTrue(connector.bindVerifiedNetwork(second, "Car hotspot 2", keepAlive = true))
+        assertEquals(1, connectivity.activeCallbacks.size)
+        connectivity.lose(second)
+        assertTrue("网络断开后必须释放保活请求", connectivity.activeCallbacks.isEmpty())
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun staleOnLostFromOlderBindingCannotReleaseNewKeepAlive() {
+        val first = connectivity.addWifi(101, "Car hotspot 1", trusted = true)
+        val second = connectivity.addWifi(102, "Car hotspot 2", trusted = true)
+
+        assertTrue(connector.bindVerifiedNetwork(first, "Car hotspot 1", keepAlive = true))
+        val firstPassive = connectivity.registeredPassiveCallbacks.single()
+        assertEquals(1, connectivity.activeCallbacks.size)
+
+        assertTrue(connector.bindVerifiedNetwork(second, "Car hotspot 2", keepAlive = true))
+        val secondKeepAlive = connectivity.activeCallbacks.single()
+        assertEquals(second, connector.currentNetwork)
+
+        // 模拟旧绑定的被动回调在下一轮绑定后才迟到：不得注销新绑定的保活请求。
+        firstPassive.onLost(first)
+        assertEquals(1, connectivity.activeCallbacks.size)
+        assertTrue(secondKeepAlive in connectivity.activeCallbacks)
+        assertEquals(second, connector.currentNetwork)
+        assertEquals(second, manager.boundNetworkForProcess)
     }
 
     @Test
@@ -109,6 +183,10 @@ class WifiNetworkObservationTest {
     class Connectivity : ShadowConnectivityManager() {
         var active: Network? = null
         val requests = mutableListOf<NetworkRequest>()
+        val activeRequests = mutableListOf<NetworkRequest>()
+        val activeCallbacks = mutableSetOf<ConnectivityManager.NetworkCallback>()
+        val registeredPassiveCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
+        var failRequestNetwork: Boolean = false
         private val networks = linkedMapOf<Network, NetworkCapabilities>()
         private val listeners = mutableMapOf<ConnectivityManager.NetworkCallback, NetworkRequest>()
 
@@ -116,11 +194,15 @@ class WifiNetworkObservationTest {
         override fun getActiveNetwork(): Network? = active
 
         @Implementation
+        override fun getAllNetworks(): Array<Network> = networks.keys.toTypedArray()
+
+        @Implementation
         override fun registerNetworkCallback(
             request: NetworkRequest,
             callback: ConnectivityManager.NetworkCallback,
         ) {
             requests += request
+            registeredPassiveCallbacks += callback
             listeners[callback] = request
             networks.forEach { (network, capabilities) ->
                 if (request.canBeSatisfiedBy(capabilities)) callback.onCapabilitiesChanged(network, capabilities)
@@ -128,8 +210,26 @@ class WifiNetworkObservationTest {
         }
 
         @Implementation
+        override fun requestNetwork(
+            request: NetworkRequest,
+            callback: ConnectivityManager.NetworkCallback,
+        ) {
+            if (failRequestNetwork) throw IllegalStateException("too many requests")
+            requests += request
+            activeRequests += request
+            activeCallbacks += callback
+            networks.forEach { (network, capabilities) ->
+                if (request.canBeSatisfiedBy(capabilities)) {
+                    callback.onAvailable(network)
+                    callback.onCapabilitiesChanged(network, capabilities)
+                }
+            }
+        }
+
+        @Implementation
         override fun unregisterNetworkCallback(callback: ConnectivityManager.NetworkCallback) {
             listeners.remove(callback)
+            activeCallbacks.remove(callback)
         }
 
         fun addWifi(
@@ -158,5 +258,70 @@ class WifiNetworkObservationTest {
                 if (request.canBeSatisfiedBy(capabilities)) callback.onLost(network)
             }
         }
+    }
+
+    @Test
+    fun keepAliveAcquireFailureLogsActualFalseAndDoesNotClaimTrue() {
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        val logs = mutableListOf<String>()
+        val localConnector =
+            WifiCarPlayConnector(application, automaticRetries = { false }, log = { logs += it })
+        connectivity.failRequestNetwork = true
+        assertTrue("保活失败不应导致已核验网络绑定失败", localConnector.bindVerifiedNetwork(target, "Car hotspot", keepAlive = true))
+        assertTrue(logs.any { it.contains("已按已核验 Network 绑定") && it.contains("keepAlive=false") })
+        assertTrue("acquire 失败时日志绝不能写 keepAlive=true", logs.none { it.contains("keepAlive=true") })
+        assertTrue(logs.any { it.contains("启用已核验网络保活请求失败") })
+        assertEquals(target, localConnector.currentNetwork)
+        localConnector.release()
+    }
+
+    @Test
+    fun ensureVerifiedKeepAliveReusesActiveTokenAndReportsActualFailure() {
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        val logs = mutableListOf<String>()
+        val localConnector =
+            WifiCarPlayConnector(application, automaticRetries = { false }, log = { logs += it })
+        assertTrue(localConnector.bindVerifiedNetwork(target, "Car hotspot"))
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+
+        assertTrue(localConnector.ensureVerifiedKeepAlive())
+        assertEquals(1, connectivity.activeCallbacks.size)
+        val requestCount = connectivity.requests.size
+        assertTrue("应在已有保活时复用 token/回调", localConnector.ensureVerifiedKeepAlive())
+        assertEquals(1, connectivity.activeCallbacks.size)
+        assertEquals(requestCount, connectivity.requests.size)
+
+        localConnector.release()
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        assertTrue(localConnector.bindVerifiedNetwork(target, "Car hotspot"))
+        connectivity.failRequestNetwork = true
+        assertFalse(localConnector.ensureVerifiedKeepAlive())
+        assertTrue(logs.any { it.contains("已绑定网络保活确认 keepAlive=false") })
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        localConnector.release()
+    }
+
+    @Test
+    fun verifiedWifiNetworkScansAllNetworksBySsidWhenActiveIsNullAndTwoWifiExist() {
+        connectivity.active = null
+        val p2p = connectivity.addWifi(101, "P2P-direct", trusted = false)
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        assertNull("两张 Wi-Fi 并存时旧 singleWifiNetwork 无法选唯一句柄", connector.singleWifiNetwork())
+        assertEquals(
+            "清掉 suggestion request 且 activeNetwork=null 时，应按 SSID 从 allNetworks 找到目标句柄",
+            target,
+            connector.verifiedWifiNetwork("Car hotspot"),
+        )
+        assertEquals(p2p, connector.verifiedWifiNetwork("P2P-direct"))
+        assertNull(connector.verifiedWifiNetwork("Missing Network"))
+    }
+
+    @Test
+    fun verifiedWifiNetworkScansAllNetworksWithTrustedTargetAndUntrustedNeighbor() {
+        connectivity.active = null
+        val other = connectivity.addWifi(101, "P2P-direct", trusted = false)
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = true)
+        assertEquals(target, connector.verifiedWifiNetwork("Car hotspot"))
+        assertEquals(other, connector.verifiedWifiNetwork("P2P-direct"))
     }
 }

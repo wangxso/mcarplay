@@ -67,4 +67,13 @@ interface ICarInput {
     // 返回值：get -> 策略值（>=0）或 -1 不可用 / -2 权限被拒；set -> 0 成功 / -1 不可用 / -2 权限被拒。
     int getBluetoothProfilePolicy(String address, int profile);
     int setBluetoothProfilePolicy(String address, int profile, int policy);
+
+    // 实验（手机流量优先）：经 shell 身份临时创建/连接一个 allowAutojoin=false 的隐藏 Wi-Fi 配置。
+    // 返回值：created:<netId>（本助手新建，会话末可按 netId 清理）/
+    // existing:<netId>:nie=<0|1>（用户已保存的同名配置，绝不自动删除，也不触发系统级连接）/
+    // failed:<reason>[:net=<cleanupNetId>] / unavailable:<reason>[:net=<cleanupNetId>] / denied。
+    // cleanupNetId 表示配置已创建但内部回滚 forget 失败，上层必须登记并在会话末清理。
+    String connectTemporaryWifi(String ssid, String passphrase, int securityType, int channel);
+    // 仅允许忘记本服务创建的临时 netId：0=成功 / -1=不可用 / -2=权限不足 / -3=非本服务拥有（拒绝）。
+    int forgetTemporaryWifi(int netId);
 }

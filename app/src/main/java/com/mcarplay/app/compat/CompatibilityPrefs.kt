@@ -25,6 +25,7 @@ object CompatibilityPrefs {
     private const val KEY_CREDENTIAL_IDENTITY = "compat_credential_identity"
     private const val KEY_STREAM_GEOMETRY_EXPERIMENT = "compat_stream_geometry_experiment"
     private const val KEY_SOCKET_LEASE = "compat_socket_lease"
+    private const val KEY_TEMPORARY_WIFI_JOIN = "compat_temporary_wifi_join"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
     const val ENDPOINT_CANDIDATE_RACE_DEFAULT = false
@@ -36,6 +37,7 @@ object CompatibilityPrefs {
     const val CREDENTIAL_IDENTITY_DEFAULT = false
     const val STREAM_GEOMETRY_EXPERIMENT_DEFAULT = false
     const val SOCKET_LEASE_DEFAULT = false
+    const val TEMPORARY_WIFI_JOIN_DEFAULT = false
 
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 在无 Context 调用处读取；启动与设置变更时同步。 */
     @Volatile
@@ -55,6 +57,16 @@ object CompatibilityPrefs {
      */
     @Volatile
     var streamGeometryExperimentRuntime: Boolean = STREAM_GEOMETRY_EXPERIMENT_DEFAULT
+        private set
+
+    /**
+     * 进程内缓存：实验（默认关）手机流量优先模式下经 Shizuku 临时静默加入车机热点。
+     *
+     * 开启且 Shizuku 就绪时，只对 `PHONE` 模式尝试创建 `allowAutojoin=false` 的隐藏临时配置，
+     * 会话末按精确 netId 清理；关闭时行为完全保持原手机流量优先流程。
+     */
+    @Volatile
+    var temporaryWifiJoinRuntime: Boolean = TEMPORARY_WIFI_JOIN_DEFAULT
         private set
 
     /**
@@ -80,6 +92,7 @@ object CompatibilityPrefs {
         transcodeOnGeometryMismatchRuntime = transcodeOnGeometryMismatch(context)
         credentialIdentityRuntime = credentialIdentity(context)
         streamGeometryExperimentRuntime = streamGeometryExperiment(context)
+        temporaryWifiJoinRuntime = temporaryWifiJoin(context)
     }
 
     /** Recognize a generic identity only for a receiver previously confirmed by its normal identity. */
@@ -335,5 +348,28 @@ object CompatibilityPrefs {
             .putBoolean(KEY_STREAM_GEOMETRY_EXPERIMENT, enabled)
             .apply()
         streamGeometryExperimentRuntime = enabled
+    }
+
+    /**
+     * 实验（默认关）：手机流量优先模式下，Shizuku 就绪时经 shell 身份临时创建
+     * `allowAutojoin=false` 的隐藏 Wi-Fi 配置并静默加入车机热点（0 弹窗），保持 4G/5G 为
+     * 系统默认网络；只清理本应用创建且精确 netId 的配置，绝不删除用户已保存网络。
+     * 关闭时行为保持原 `WifiNetworkSuggestion` → `WifiNetworkSpecifier` → 手动提示流程。
+     */
+    fun temporaryWifiJoin(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TEMPORARY_WIFI_JOIN, TEMPORARY_WIFI_JOIN_DEFAULT)
+
+    fun setTemporaryWifiJoin(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TEMPORARY_WIFI_JOIN, enabled)
+            .apply()
+        temporaryWifiJoinRuntime = enabled
     }
 }

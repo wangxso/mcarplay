@@ -15,23 +15,63 @@ class InternetNetworkPrefsTest {
     }
 
     @Test
-    fun parsesStoredValues() {
+    fun parsesStoredValuesIncludingExplicitAutoAndLegacyPhoneAndCar() {
+        assertEquals(InternetNetwork.AUTO, InternetNetworkPrefs.parse("auto"))
         assertEquals(InternetNetwork.PHONE, InternetNetworkPrefs.parse("phone"))
         assertEquals(InternetNetwork.CAR, InternetNetworkPrefs.parse("car"))
     }
 
     @Test
-    fun systemWifiRequiresCarModeAndShizuku() {
-        assertTrue(InternetNetworkPolicy.useSystemWifi(InternetNetwork.CAR, shizukuReady = true))
-        assertFalse(InternetNetworkPolicy.useSystemWifi(InternetNetwork.CAR, shizukuReady = false))
-        assertFalse(InternetNetworkPolicy.useSystemWifi(InternetNetwork.PHONE, shizukuReady = true))
+    fun effectiveResolvesAutoFromShizukuAndKeepsExplicitChoicesLocked() {
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPolicy.effective(InternetNetwork.AUTO, shizukuReady = true))
+        assertEquals(InternetNetwork.CAR, InternetNetworkPolicy.effective(InternetNetwork.AUTO, shizukuReady = false))
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPolicy.effective(InternetNetwork.PHONE, shizukuReady = true))
+        assertEquals(InternetNetwork.PHONE, InternetNetworkPolicy.effective(InternetNetwork.PHONE, shizukuReady = false))
+        assertEquals(InternetNetwork.CAR, InternetNetworkPolicy.effective(InternetNetwork.CAR, shizukuReady = true))
+        assertEquals(InternetNetwork.CAR, InternetNetworkPolicy.effective(InternetNetwork.CAR, shizukuReady = false))
     }
 
     @Test
-    fun phoneModeDisablesSystemWifiAndFallbacks() {
-        assertFalse(InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.PHONE))
-        assertFalse(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.PHONE))
-        assertTrue(InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.CAR))
-        assertTrue(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.CAR))
+    fun systemWifiRequiresResolvedCarModeAndShizuku() {
+        assertTrue(InternetNetworkPolicy.useSystemWifi(InternetNetwork.CAR, shizukuReady = true))
+        assertFalse(InternetNetworkPolicy.useSystemWifi(InternetNetwork.CAR, shizukuReady = false))
+        assertFalse(InternetNetworkPolicy.useSystemWifi(InternetNetwork.PHONE, shizukuReady = true))
+        assertFalse(InternetNetworkPolicy.useSystemWifi(InternetNetwork.PHONE, shizukuReady = false))
+        assertFalse(InternetNetworkPolicy.useSystemWifi(InternetNetwork.AUTO, shizukuReady = true))
+        assertFalse(InternetNetworkPolicy.useSystemWifi(InternetNetwork.AUTO, shizukuReady = false))
+    }
+
+    @Test
+    fun existingSystemWifiAndFallbackFollowResolvedMode() {
+        assertFalse(InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.PHONE, shizukuReady = true))
+        assertFalse(InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.PHONE, shizukuReady = false))
+        assertTrue(InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.CAR, shizukuReady = true))
+        assertTrue(InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.CAR, shizukuReady = false))
+        assertFalse(
+            "AUTO + Shizuku resolves to PHONE",
+            InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.AUTO, shizukuReady = true),
+        )
+        assertTrue(
+            "AUTO without Shizuku follows system default rules",
+            InternetNetworkPolicy.allowExistingSystemWifi(InternetNetwork.AUTO, shizukuReady = false),
+        )
+
+        assertFalse(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.PHONE, shizukuReady = true))
+        assertFalse(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.PHONE, shizukuReady = false))
+        assertTrue(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.CAR, shizukuReady = true))
+        assertFalse(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.CAR, shizukuReady = false))
+        assertFalse(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.AUTO, shizukuReady = true))
+        assertFalse(InternetNetworkPolicy.allowSystemFallback(InternetNetwork.AUTO, shizukuReady = false))
+    }
+
+    @Test
+    fun temporarySilentWifiCoversAutoWithShizukuAndExplicitPhone() {
+        assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.PHONE, shizukuReady = true, experimentEnabled = false))
+        assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.PHONE, shizukuReady = false, experimentEnabled = true))
+        assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.CAR, shizukuReady = true, experimentEnabled = true))
+        assertTrue(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.PHONE, shizukuReady = true, experimentEnabled = true))
+        assertTrue(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.AUTO, shizukuReady = true, experimentEnabled = true))
+        assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.AUTO, shizukuReady = true, experimentEnabled = false))
+        assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.AUTO, shizukuReady = false, experimentEnabled = true))
     }
 }

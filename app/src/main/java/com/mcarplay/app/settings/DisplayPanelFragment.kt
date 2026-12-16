@@ -365,6 +365,16 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
 
+        bindSwitchRow(
+            view.findViewById(R.id.rowTemporaryWifiJoin),
+            view.findViewById(R.id.switchTemporaryWifiJoin),
+            CompatibilityPrefs.temporaryWifiJoin(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setTemporaryWifiJoin(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_temporary_wifi_on else R.string.sf_temporary_wifi_off))
+            refreshSummaryAndBadges()
+        }
+
         // 帕萨特「回主界面再进」实验策略：四选一
         val passatButtons =
             listOf(
@@ -479,6 +489,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             CompatibilityPrefs.screenReturnStrategy(ctx) != ScreenReturnStrategy.OFF,
             DisplayPrefs.hidRawLog(ctx),
             CompatibilityPrefs.experimentalWiredUsb(ctx),
+            CompatibilityPrefs.temporaryWifiJoin(ctx),
         ).count { it }
 
     private fun bindSwitchRow(
