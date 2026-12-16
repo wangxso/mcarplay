@@ -318,6 +318,15 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
         bindSwitchRow(
+            view.findViewById(R.id.rowAudioForcePcm),
+            view.findViewById(R.id.switchAudioForcePcm),
+            CompatibilityPrefs.audioForcePcm(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setAudioForcePcm(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_audio_force_pcm_on else R.string.sf_audio_force_pcm_off))
+            refreshSummaryAndBadges()
+        }
+        bindSwitchRow(
             view.findViewById(R.id.rowCheryDisableBt),
             view.findViewById(R.id.switchCheryDisableBt),
             CompatibilityPrefs.cheryDisableBluetooth(ctx),
@@ -464,6 +473,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         listOf(
             CompatibilityPrefs.plainFallback(ctx),
             CompatibilityPrefs.audioBaseline(ctx),
+            CompatibilityPrefs.audioForcePcm(ctx),
             CompatibilityPrefs.cheryDisableBluetooth(ctx),
             CompatibilityPrefs.transcodeOnGeometryMismatch(ctx),
             CompatibilityPrefs.screenReturnStrategy(ctx) != ScreenReturnStrategy.OFF,

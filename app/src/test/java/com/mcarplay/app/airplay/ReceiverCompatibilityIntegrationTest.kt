@@ -1195,6 +1195,90 @@ class ReceiverCompatibilityIntegrationTest {
     }
 
     @Test
+    fun preferCompatSkipsAacForUnknownAndOtherReceiverIdentitiesWithoutChangingDefault() {
+        val formats =
+            listOf(
+                format(102, "media", 1L shl 23),
+                format(100, "media", (1L shl 15) or (1L shl 11)),
+            )
+        val identities =
+            listOf(
+                "unknown" to ReceiverProfile.Signals(),
+                "chery" to ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo"),
+                "bmw" to ReceiverProfile.Signals(manufacturer = "BMW Group", model = "MGU-44"),
+            )
+        identities.forEach { (label, signals) ->
+            val client = AirPlayClient(endpoint().copy(receiverSignals = signals), log = {})
+            try {
+                setInfo(client, formats)
+                val normal = client.audioCandidates()
+                assertEquals("$label 默认候选仍应包含 AAC", AudioCodec.AAC_LC, normal.first().codec)
+                assertTrue("$label 默认候选应同时包含 PCM", normal.any { it.codec == AudioCodec.PCM })
+
+                val pcmOnly = client.audioCandidates(preferCompat = true)
+                assertTrue("$label preferCompat 必须跳过 AAC", pcmOnly.isNotEmpty() && pcmOnly.none { it.codec == AudioCodec.AAC_LC })
+                assertTrue("$label 只允许 type=100", pcmOnly.all { it.streamType == 100L && it.codec == AudioCodec.PCM })
+                assertEquals("$label PCM 48k 优先", 48_000, pcmOnly.first().sampleRate)
+                assertEquals(listOf(48_000, 44_100), pcmOnly.map { it.sampleRate })
+            } finally {
+                client.close()
+            }
+        }
+
+        // 只声明 AAC 的接收端：强制 PCM 不回落到 AAC，而是按协议基线 PCM 48k 尝试，便于直接 A/B。
+        val aacOnly = AirPlayClient(endpoint(), log = {})
+        try {
+            setInfo(aacOnly, listOf(format(102, "media", 1L shl 23)))
+            assertEquals(listOf(AudioCodec.AAC_LC), aacOnly.audioCandidates().map { it.codec })
+            val forced = aacOnly.audioCandidates(preferCompat = true)
+            assertEquals(1, forced.size)
+            val baseline = forced.single()
+            assertEquals(AudioCodec.PCM, baseline.codec)
+            assertEquals(100L, baseline.streamType)
+            assertEquals(48_000, baseline.sampleRate)
+            assertEquals("media", baseline.audioType)
+        } finally {
+            aacOnly.close()
+        }
+    }
+
+    @Test
+    fun preferCompatOrdersPcmBy48kBeforeAudioTypeAndMediaBeforeCompatibilityAtSameRate() {
+        val client = AirPlayClient(endpoint(), log = {})
+        try {
+            // compatibility 44.1k + media 48k：48k 必须优先于 audioType 排序。
+            setInfo(
+                client,
+                listOf(
+                    format(100, "compatibility", 1L shl 11),
+                    format(100, "media", 1L shl 15),
+                ),
+            )
+            val mixedRates = client.audioCandidates(preferCompat = true)
+            assertEquals(
+                listOf("media" to 48_000, "compatibility" to 44_100),
+                mixedRates.map { it.audioType to it.sampleRate },
+            )
+
+            // 同采样率 48k：media 优先于 compatibility，同时保留兼容档语义。
+            setInfo(
+                client,
+                listOf(
+                    format(100, "compatibility", 1L shl 15),
+                    format(100, "media", 1L shl 15),
+                ),
+            )
+            val sameRate = client.audioCandidates(preferCompat = true)
+            assertEquals(
+                listOf("media" to 48_000, "compatibility" to 48_000),
+                sameRate.map { it.audioType to it.sampleRate },
+            )
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
     fun audioBaselineSwitchRestoresLegacyFallback() {
         val client = AirPlayClient(endpoint(), log = {})
         setInfo(client, emptyList())

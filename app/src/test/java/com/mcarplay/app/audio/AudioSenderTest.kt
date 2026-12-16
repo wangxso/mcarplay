@@ -74,10 +74,96 @@ class AudioSenderTest {
                     val plain = AirPlayCrypto.chachaOpen(key, nonce, wire.copyOfRange(12, wire.size - 8), wire.copyOfRange(4, 12))
                     if (index == 0) {
                         assertArrayEquals(pcm, AudioSender.bigEndianS16(plain))
+                    } else if (index == 1) {
+                        // 第一帧补静音从最后真实样本淡出到 0（避免硬切爆音），其余保持全零。
+                        val restored = AudioSender.bigEndianS16(plain)
+                        val lastLeft = (pcm[pcm.size - 4].toInt() and 0xFF) or ((pcm[pcm.size - 3].toInt() and 0xFF) shl 8)
+                        val lastRight = (pcm[pcm.size - 2].toInt() and 0xFF) or ((pcm[pcm.size - 1].toInt() and 0xFF) shl 8)
+                        val firstLeft = (restored[0].toInt() and 0xFF) or ((restored[1].toInt() and 0xFF) shl 8)
+                        val firstRight = (restored[2].toInt() and 0xFF) or ((restored[3].toInt() and 0xFF) shl 8)
+                        assertEquals(lastLeft.toShort().toInt(), firstLeft.toShort().toInt())
+                        assertEquals(lastRight.toShort().toInt(), firstRight.toShort().toInt())
+                        val fadeBytes = 240 * AudioSender.CHANNELS * 2
+                        assertArrayEquals(ByteArray(AudioSender.PACKET_BYTES - fadeBytes), restored.copyOfRange(fadeBytes, restored.size))
                     } else {
                         assertArrayEquals(ByteArray(AudioSender.PACKET_BYTES), plain)
                     }
                 }
+            } finally {
+                sender.stopExternalSource()
+            }
+        }
+    }
+
+    @Test
+    fun gapDiagnosticsIncludeClippingCountsAndFadeTransitionStats() {
+        DatagramSocket(0).use { receiver ->
+            receiver.soTimeout = 2000
+            val logLine = java.util.concurrent.CountDownLatch(1)
+            val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val sender =
+                AudioSender("127.0.0.1", receiver.localPort, key, { line ->
+                    logs += line
+                    if (line.startsWith("AUDIO: 外部 PCM 断流约")) logLine.countDown()
+                })
+            val pcm = ByteArray(AudioSender.PACKET_BYTES)
+            // 第一个样本达到 +32767（削波诊断），最后一个样本非零（验证淡出边界）。
+            pcm[0] = 0xFF.toByte()
+            pcm[1] = 0x7F
+            pcm[pcm.size - 4] = 0x20
+            pcm[pcm.size - 3] = 0x4E
+            // 恢复帧也带一个 +32767 削波样本，验证日志计入恢复帧处理后的统计。
+            val resumed = ByteArray(AudioSender.PACKET_BYTES)
+            resumed[0] = 0xFF.toByte()
+            resumed[1] = 0x7F
+            try {
+                org.junit.Assert.assertTrue(sender.startExternalSource())
+                sender.submitExternalPcm(pcm)
+                receiver.receive(DatagramPacket(ByteArray(4096), 4096))
+                Thread.sleep(220L)
+                sender.submitExternalPcm(resumed)
+                org.junit.Assert.assertTrue("等待断流日志", logLine.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                val gapLog = logs.first { it.startsWith("AUDIO: 外部 PCM 断流约") }
+                org.junit.Assert.assertTrue(gapLog, gapLog.contains("削波样本=2"))
+                org.junit.Assert.assertTrue(gapLog, gapLog.contains("补静音段数=1"))
+                org.junit.Assert.assertTrue(gapLog, gapLog.contains("淡入=1 淡出=1"))
+                org.junit.Assert.assertTrue(gapLog, gapLog.contains("静音边界最大跳变=0"))
+            } finally {
+                sender.stopExternalSource()
+            }
+        }
+    }
+
+    @Test
+    fun gapDiagnosticsIncludeResumedFrameBoundaryJumpWhenFadeDisabled() {
+        DatagramSocket(0).use { receiver ->
+            receiver.soTimeout = 2000
+            val logLine = java.util.concurrent.CountDownLatch(1)
+            val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val sender =
+                AudioSender("127.0.0.1", receiver.localPort, key, { line ->
+                    logs += line
+                    if (line.startsWith("AUDIO: 外部 PCM 断流约")) logLine.countDown()
+                }, silenceFadeMs = 0)
+            val pcm = ByteArray(AudioSender.PACKET_BYTES)
+            // 最后真实样本 20000 → 硬切到静音的边界跳变 20000。
+            pcm[pcm.size - 4] = 0x20
+            pcm[pcm.size - 3] = 0x4E
+            val resumed = ByteArray(AudioSender.PACKET_BYTES)
+            // 恢复帧首样本 30000 → 静音到恢复帧的边界跳变 30000，日志必须计入恢复帧。
+            resumed[0] = 0x30
+            resumed[1] = 0x75
+            try {
+                org.junit.Assert.assertTrue(sender.startExternalSource())
+                sender.submitExternalPcm(pcm)
+                receiver.receive(DatagramPacket(ByteArray(4096), 4096))
+                Thread.sleep(220L)
+                sender.submitExternalPcm(resumed)
+                org.junit.Assert.assertTrue("等待断流日志", logLine.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                val gapLog = logs.first { it.startsWith("AUDIO: 外部 PCM 断流约") }
+                org.junit.Assert.assertTrue(gapLog, gapLog.contains("淡入=0 淡出=0"))
+                org.junit.Assert.assertTrue(gapLog, gapLog.contains("补静音段数=1"))
+                org.junit.Assert.assertTrue(gapLog, gapLog.contains("静音边界最大跳变=30000"))
             } finally {
                 sender.stopExternalSource()
             }
