@@ -38,11 +38,14 @@ object WifiSavedNetworks {
         iap2SecurityType: Int,
         systemSecurity: String,
     ): Boolean {
-        val value = normalizeSecurityToken(systemSecurity)
+        val raw = systemSecurity.trim()
+        val wpa2Wpa3Transition = raw.endsWith("^")
+        val value = normalizeSecurityToken(raw)
         return when {
             value == "open" -> iap2SecurityType == 0
             value.startsWith("wep") -> iap2SecurityType == 1
-            "wpa3-sae" in value -> iap2SecurityType == 3 || iap2SecurityType == 4
+            "wpa3-sae" in value ->
+                iap2SecurityType == 3 || iap2SecurityType == 4 || (wpa2Wpa3Transition && iap2SecurityType == 2)
             "wpa2" in value || "wpa-psk" in value -> iap2SecurityType == 2 || iap2SecurityType == 3
             else -> false
         }

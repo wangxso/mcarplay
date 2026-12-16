@@ -1,6 +1,7 @@
 package com.mcarplay.app.net
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -115,5 +116,36 @@ class WifiSavedNetworksTest {
             ),
         )
         assertTrue(registry.stillOwned(9, listOf(SavedWifiNetwork(9, "CarHotspot", "WPA2-PSK^"))))
+    }
+
+    @Test
+    fun hyperOsWpa2Wpa3DualRowsMatchWpa2AndSurviveOwnershipCleanup() {
+        val saeToken = WifiSavedNetworks.securityCandidates(4).first()
+        assertTrue(
+            "带 ^ 过渡标记的 WPA3 token 与 WPA2 兼容",
+            WifiSavedNetworks.securityMatches(2, saeToken.uppercase() + "^"),
+        )
+        assertFalse(
+            "无过渡标记的纯 WPA3 token 仍不得匹配 WPA2（防误删负例）",
+            WifiSavedNetworks.securityMatches(2, saeToken),
+        )
+
+        val dualRows =
+            """
+            Network Id      SSID                         Security type
+            86             CarHotspot                    wpa2-psk
+            86             CarHotspot                    ${saeToken.uppercase()}^
+            """.trimIndent()
+        val rows = WifiSavedNetworks.networks(dualRows)
+        assertEquals(listOf("wpa2-psk", saeToken), rows.map { it.security })
+
+        val registry = WifiOwnedNetworks()
+        registry.recordTemporary(86, "CarHotspot", WifiSavedNetworks.securityCandidates(2))
+        assertEquals(
+            "同 netId 多一行 WPA2/WPA3 过渡 token 不得丢弃所有权",
+            setOf(86),
+            registry.presentOwnedIds(rows),
+        )
+        assertTrue(registry.stillOwned(86, rows))
     }
 }

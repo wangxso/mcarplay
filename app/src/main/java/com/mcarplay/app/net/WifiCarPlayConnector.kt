@@ -606,6 +606,10 @@ internal class WifiCarPlayConnector(
      * `getPrivilegedConfiguredNetworks()` 时被临时静默入网误判为用户手动保存网络。
      * `networkSuggestions` / `removeNetworkSuggestions` 只操作本应用自己的建议，不会删除
      * 其它应用的建议；同时仅释放目标 SSID 对应的本地 `suggestionRequest`。
+     *
+     * 注意：普通 suggestion 路径（含临时路径失败后的回退）提交的持久 MAC 建议按既有设计保留，
+     * 不属于临时 owned netId 的会话末清理范围；其系统侧配置项（creatorUid 为本应用）可能持续
+     * 到下次提交/移除建议或用户手动忘记，不能把它当作临时路径泄漏。
      */
     override fun clearCarPlayNetworkSuggestions(ssid: String) {
         if (ssid.isBlank()) return

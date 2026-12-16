@@ -5377,4 +5377,150 @@ class CarWifiJoinerTest {
         assertFalse("天气选网不得重新解析 AUTO", code.contains("InternetNetworkPolicy.effective("))
         assertTrue("天气选网必须通过注入/冻结的 effective provider", code.contains("effectivePreferenceProvider()"))
     }
+
+    @Test
+    fun temporaryCmdFallbackAcceptsHyperOsDualTransitionRowsAndCleansOwnedNetId() {
+        val wifi = wifiConfig(securityType = 2)
+        val net = WifiId("net-hyperos-dual")
+        val header = "Network Id      SSID      Security type\n"
+        val saeToken = WifiSavedNetworks.securityCandidates(4).first()
+        val dualRows =
+            header +
+                "86  ${wifi.ssid}  wpa2-psk\n" +
+                "86  ${wifi.ssid}  ${saeToken.uppercase()}^\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.supportsHiddenSsidFlag = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header
+        h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("service_not_ready"))
+        h.shell.customHandler = { command, _ ->
+            when {
+                command.startsWith("cmd wifi connect-network ") -> {
+                    h.shell.listNetworksOutput = dualRows
+                    h.shell.statusSsid = wifi.ssid
+                    CarWifiShellResult(0, "")
+                }
+
+                else -> null
+            }
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        assertTrue(
+            "同 netId 的 WPA2/WPA3 双行输出必须登记 cmd 兜底临时配置",
+            h.logs.any { it.contains("已登记本应用创建的临时 Wi-Fi（netId=86") },
+        )
+        assertTrue(
+            h.logs.none { it.contains("cmd 兜底新增配置的 security 与本轮目标不一致") },
+        )
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(86), h.temporaryForgetCalls)
+        assertTrue(
+            "Shizuku forget 成功时不得再执行 cmd forget-network",
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 86" },
+        )
+        assertTrue(h.logs.any { it.contains("会话末已通过 Shizuku 忘记") })
+    }
+
+    @Test
+    fun temporaryCmdFallbackRejectsNonTargetOnlySecurityRows() {
+        val wifi = wifiConfig(securityType = 2)
+        val net = WifiId("net-wrong-security")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.supportsHiddenSsidFlag = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header
+        h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("service_not_ready"))
+        h.shell.customHandler = { command, _ ->
+            when {
+                command.startsWith("cmd wifi connect-network ") -> {
+                    // 只有 open 行，与目标 WPA2(2) 不匹配：必须拒绝登记，防误删用户配置。
+                    h.shell.listNetworksOutput = header + "86  ${wifi.ssid}  open\n"
+                    h.shell.statusSsid = wifi.ssid
+                    CarWifiShellResult(0, "")
+                }
+
+                else -> null
+            }
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        assertTrue(
+            h.logs.any { it.contains("cmd 兜底新增配置的 security 与本轮目标不一致——不登记自动清理") },
+        )
+        assertTrue(
+            h.logs.none { it.contains("已登记本应用创建的临时 Wi-Fi（netId=86") },
+        )
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertTrue(h.temporaryForgetCalls.isEmpty())
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none {
+                it.command.startsWith("cmd wifi forget-network 86")
+            },
+        )
+    }
+
+    @Test
+    fun identityCmdPathAcceptsHyperOsDualTransitionRowsAndCleansOwnedNetId() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val wifi = wifiConfig(securityType = 2)
+        val header = "Network Id      SSID      Security type\n"
+        val saeToken = WifiSavedNetworks.securityCandidates(4).first()
+        val dualRows =
+            header +
+                "9  ${wifi.ssid}  wpa2-psk\n" +
+                "9  ${wifi.ssid}  ${saeToken.uppercase()}^\n"
+        val h = Harness()
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.shell.customHandler = { command, _ ->
+            when {
+                command.startsWith("cmd wifi connect-network ") -> {
+                    h.shell.listNetworksOutput = dualRows
+                    h.shell.statusSsid = wifi.ssid
+                    CarWifiShellResult(0, "")
+                }
+
+                command.startsWith("cmd wifi forget-network ") -> {
+                    val id = command.removePrefix("cmd wifi forget-network ").trim()
+                    h.shell.listNetworksOutput =
+                        h.shell.listNetworksOutput
+                            .lineSequence()
+                            .filterNot { it.trim().startsWith("$id ") }
+                            .joinToString("\n")
+                    CarWifiShellResult(0, "")
+                }
+
+                else -> null
+            }
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-id-dual")
+        h.joiner.specifierDeepFallback(wifi.copy(observation = ReceiverObservation("car-a", 1, 1)))
+
+        assertTrue(
+            "身份 cmd 路径也必须接受同 netId 双行过渡输出",
+            h.logs.contains("WIFI: [身份] 已登记 1 个 App 自建 Wi-Fi 配置（binding 与 security 已确认）"),
+        )
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        val forgets =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .filter { it.startsWith("cmd wifi forget-network ") }
+        assertEquals(listOf("cmd wifi forget-network 9"), forgets)
+        assertTrue(h.logs.contains("WIFI: [身份] 会话末已清理 1 个本进程创建的 Wi-Fi 配置"))
+    }
 }

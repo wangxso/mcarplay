@@ -488,11 +488,20 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             }
             return
         }
-        if (newRows.any { !WifiSavedNetworks.securityMatches(wifi.securityType, it.security) }) {
+        val matchingSecurityRows =
+            newRows.filter { WifiSavedNetworks.securityMatches(wifi.securityType, it.security) }
+        if (matchingSecurityRows.isEmpty()) {
             appendLog("WIFI: [身份] 新增配置的 security 与本轮目标不一致——不登记所有权")
             return
         }
-        ownedNetworks.record(newIds.single(), identity, newRows.mapTo(LinkedHashSet()) { it.security }, sessionEndCleanup)
+        // 同 netId 的多行 WPA2/WPA3 transition 输出按任一兼容行即接受；所有权只记录兼容行，
+        // 后续 presentOwnedIds 仍以“任一行匹配已登记 security”复核，不会被多余过渡行丢弃。
+        ownedNetworks.record(
+            newIds.single(),
+            identity,
+            matchingSecurityRows.mapTo(LinkedHashSet()) { WifiSavedNetworks.normalizeSecurityToken(it.security) },
+            sessionEndCleanup,
+        )
         if (sessionEndCleanup) sessionEndCleanupStarted.set(false)
         appendLog("WIFI: [身份] 已登记 1 个 App 自建 Wi-Fi 配置（binding 与 security 已确认）")
     }
@@ -1361,7 +1370,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             }
             return null
         }
-        if (newRows.any { !WifiSavedNetworks.securityMatches(wifi.securityType, it.security) }) {
+        val matchingSecurityRows =
+            newRows.filter { WifiSavedNetworks.securityMatches(wifi.securityType, it.security) }
+        if (matchingSecurityRows.isEmpty()) {
             appendLog("WIFI: [临时静默] cmd 兜底新增配置的 security 与本轮目标不一致——不登记自动清理")
             return null
         }
@@ -1370,7 +1381,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             wifi,
             netId,
             source = "cmd",
-            securityOverride = newRows.mapTo(LinkedHashSet()) { it.security },
+            securityOverride =
+                matchingSecurityRows.mapTo(LinkedHashSet()) {
+                    WifiSavedNetworks.normalizeSecurityToken(it.security)
+                },
         )
         return netId
     }
