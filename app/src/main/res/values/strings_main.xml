@@ -108,7 +108,6 @@
     <string name="vehicle_preset_mercedes_mb_e">奔驰 MB_E-P / GLC（实验：按车机显示尺寸，未验证）</string>
     <string name="vehicle_preset_bmw_idrive_8">宝马 iDrive 8（实验：蓝牙回连）</string>
     <string name="main_internet_car_default_offline">系统默认使用无外网的车机热点，仍可使用离线地图。</string>
-    <string name="main_internet_auto_car_default_offline">自动模式当前将无外网的车机热点作为系统默认网络，仍可使用离线地图；可改用「始终手机流量优先」。</string>
     <string name="main_internet_car_default">系统目前用车机热点上网，而不是手机流量。</string>
     <string name="main_internet_cellular_offline">手机流量暂时未验证可上网，仍可使用离线地图。</string>
     <string name="main_internet_default_offline">当前默认网络未验证可上网，仍可使用离线地图。</string>
@@ -127,4 +126,5 @@
     <string name="wired_confirm_title">启动实验性 USB 有线连接？</string>
     <string name="wired_confirm_message">将申请 Root 权限并临时切换 USB 设备（断开或退出后自动恢复）。</string>
     <string name="main_internet_network_selected">当前选择：%1$s</string>
+    <string name="main_internet_network_not_selected">未选择：%1$s</string>
 </resources>

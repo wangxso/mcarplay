@@ -7,9 +7,14 @@ package com.mcarplay.app.settings
  * 会话中途的 binder 断开/启动不会改变它。[shizukuReadyAtSessionStart] 作为策略冻结位，
  * 与实时能力门控（是否真的能执行 shell）分开，避免 AUTO 冻结为 CAR 后因 Shizuku 稍后就绪
  * 误走系统级/静默 connect-network 路径。
+ *
+ * [sessionToken] 标识创建快照的诊断 attempt；迟到 teardown 必须以相同 token 才能清除快照。
+ * [temporaryWifiJoinEnabled] 在会话开始时冻结实验开关，会话中切换只对下次连接生效。
  */
 internal data class SessionInternetSnapshot(
     val rawPreference: InternetNetwork,
     val effectivePreference: InternetNetwork,
     val shizukuReadyAtSessionStart: Boolean,
+    val sessionToken: String = "",
+    val temporaryWifiJoinEnabled: Boolean = false,
 )

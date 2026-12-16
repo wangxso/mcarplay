@@ -1906,18 +1906,25 @@ class CarWifiJoinerTest {
         )
         val controllerCode = SourceTree.scan("SessionController.kt").code
         assertTrue(
-            "SessionController 必须使用不可变 SessionInternetSnapshot 在会话开始时冻结 AUTO 解析",
-            controllerCode.contains("SessionInternetSnapshot("),
+            "SessionController 必须通过 SessionInternetSnapshotStore 在会话开始时冻结 AUTO 解析",
+            controllerCode.contains("SessionInternetSnapshotStore("),
         )
         assertTrue(
-            "快照必须包含 raw/effective/shizukuReadyAtSessionStart",
-            Regex(
-                """effectivePreference\s*=\s*InternetNetworkPolicy\.effective\(rawInternetNetwork, shizukuReadyAtSessionStart\)""",
-            ).containsMatchIn(controllerCode),
+            "会话开始必须以 diagnostic attempt 为 token 冻结偏好与实验开关",
+            Regex("""token\s*=\s*diagnosticAttempt""").containsMatchIn(controllerCode) &&
+                controllerCode.contains("temporaryWifiJoinEnabled = temporaryWifiJoinAtStart"),
         )
         assertTrue(
-            "teardown 必须清除会话冻结快照",
-            Regex("""sessionInternetSnapshot\s*=\s*null""").containsMatchIn(controllerCode),
+            "teardown 必须按 session token 清除快照而非无条件清空",
+            controllerCode.contains("clearSessionInternetSnapshotState(attempt)") &&
+                controllerCode.contains("clearForSession(") &&
+                controllerCode.contains("sessionInternetSnapshotStore.clearCurrent()"),
+        )
+        val useTemporary = bodies.getValue("useTemporarySilentWifi")
+        assertTrue(
+            "临时入网闭包必须使用会话冻结的开关而非 live runtime",
+            useTemporary.contains("temporaryWifiJoinEnabledForSession()") &&
+                !useTemporary.contains("CompatibilityPrefs.temporaryWifiJoinRuntime"),
         )
         val useSystem = bodies.getValue("useSystemWifi")
         assertTrue(
@@ -1987,6 +1994,7 @@ class CarWifiJoinerTest {
                 "allowExistingSystemWifi",
                 "allowSystemFallback",
                 "bindVerifiedAndRegister",
+                "useTemporarySilentWifi",
             )
         val starts = adapters.map { adapter -> adapter to wiring.indexOf("$adapter = {") }
         starts.forEach { (adapter, at) -> check(at >= 0) { "找不到 $adapter 生产适配器" } }

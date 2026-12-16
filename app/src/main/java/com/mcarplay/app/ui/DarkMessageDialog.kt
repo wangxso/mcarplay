@@ -46,6 +46,9 @@ object DarkMessageDialog {
         val label: String,
         val emphasis: Emphasis = Emphasis.TEXT,
         val dismissOnClick: Boolean = true,
+        /** 非空表示这是一项单选型动作；按钮会设置 selected/stateDescription 语义。 */
+        val selected: Boolean? = null,
+        val stateDescription: String? = null,
         val onClick: () -> Unit,
     )
 
@@ -165,6 +168,11 @@ object DarkMessageDialog {
     ): TextView =
         TextView(activity).apply {
             text = action.label
+            action.selected?.let { selected ->
+                isSelected = selected
+                contentDescription = action.label
+                action.stateDescription?.let { stateDescription = it }
+            }
             textSize = 13f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER

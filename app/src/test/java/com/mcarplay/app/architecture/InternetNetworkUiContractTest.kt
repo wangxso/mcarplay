@@ -44,6 +44,7 @@ class InternetNetworkUiContractTest {
                 "main_internet_network_car_desc",
                 "main_internet_network_needs_shizuku",
                 "main_internet_network_selected",
+                "main_internet_network_not_selected",
             )
         keys.forEach { key ->
             assertTrue("中文缺少 $key", string(zh, key).isNotBlank())
@@ -68,14 +69,12 @@ class InternetNetworkUiContractTest {
             "AUTO description must mention session-start freeze",
             string(en, "main_internet_network_auto_desc").contains("frozen", ignoreCase = true),
         )
-        assertFalse(
-            "Shizuku 已就绪时 AUTO 离线文案不得仍建议开启 Shizuku",
-            string(zh, "main_internet_auto_car_default_offline").contains("Shizuku"),
-        )
-        assertFalse(
-            "AUTO offline copy must not advise enabling Shizuku",
-            string(en, "main_internet_auto_car_default_offline").contains("Shizuku"),
-        )
+        assertFalse("选择器按钮不得再用 ✓ 文本前缀代替选中语义", activity.contains("if (option == current) \"✓ "))
+        assertTrue("选择器必须传递 selected 语义", activity.contains("selected = option == current"))
+        assertTrue("选择器必须传递未选中 radio 文案", activity.contains("main_internet_network_not_selected"))
+        val dialogCode = File(repo, "app/src/main/java/com/mcarplay/app/ui/DarkMessageDialog.kt").readText()
+        assertTrue("DarkMessageDialog 必须应用 Action.selected", dialogCode.contains("isSelected = selected"))
+        assertTrue("DarkMessageDialog 必须暴露 stateDescription", dialogCode.contains("stateDescription = it"))
         assertTrue(string(zh, "lay_temporary_wifi_join_desc").contains("自动"))
         assertTrue(string(zh, "lay_temporary_wifi_join_desc").contains("Shizuku"))
         assertTrue(string(en, "lay_temporary_wifi_join_desc").contains("Automatic"))

@@ -108,7 +108,6 @@
     <string name="vehicle_preset_mercedes_mb_e">Mercedes-Benz MB_E-P / GLC (experimental: vehicle display size, unverified)</string>
     <string name="vehicle_preset_bmw_idrive_8">BMW iDrive 8 (experimental Bluetooth reconnection)</string>
     <string name="main_internet_car_default_offline">The car hotspot is the default with no verified Internet. Offline maps still work.</string>
-    <string name="main_internet_auto_car_default_offline">Automatic mode currently uses the car hotspot as the system default with no verified Internet. Offline maps still work; switch to "Phone data (default)".</string>
     <string name="main_internet_car_default">Android is using the car hotspot for Internet instead of mobile data.</string>
     <string name="main_internet_cellular_offline">Mobile data has no verified Internet yet. Offline maps still work.</string>
     <string name="main_internet_default_offline">The default network has no verified Internet yet. Offline maps still work.</string>
@@ -127,4 +126,5 @@
     <string name="wired_confirm_title">Start experimental USB wired connection?</string>
     <string name="wired_confirm_message">This requests Root and temporarily switches the USB device (restored on disconnect or exit).</string>
     <string name="main_internet_network_selected">Selected: %1$s</string>
+    <string name="main_internet_network_not_selected">Not selected: %1$s</string>
 </resources>

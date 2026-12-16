@@ -1401,8 +1401,18 @@ class MainActivity : AppCompatActivity() {
                 options.map { option ->
                     val label = internetNetworkLabel(option)
                     DarkMessageDialog.Action(
-                        label = if (option == current) "✓ $label" else label,
+                        label = label,
                         emphasis = if (option == current) DarkMessageDialog.Emphasis.PRIMARY else DarkMessageDialog.Emphasis.TEXT,
+                        selected = option == current,
+                        stateDescription =
+                            getString(
+                                if (option == current) {
+                                    R.string.main_internet_network_selected
+                                } else {
+                                    R.string.main_internet_network_not_selected
+                                },
+                                label,
+                            ),
                     ) {
                         if (option != current) {
                             InternetNetworkPrefs.set(this, option)

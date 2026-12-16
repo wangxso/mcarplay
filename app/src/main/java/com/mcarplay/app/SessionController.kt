@@ -180,7 +180,7 @@ import com.mcarplay.app.settings.InternetNetworkPolicy
 import com.mcarplay.app.settings.InternetNetworkPrefs
 import com.mcarplay.app.settings.MediaPrefs
 import com.mcarplay.app.settings.ProjectionInternetStatus
-import com.mcarplay.app.settings.SessionInternetSnapshot
+import com.mcarplay.app.settings.SessionInternetSnapshotStore
 import com.mcarplay.app.settings.VideoSource
 import com.mcarplay.app.settings.VideoSourcePrefs
 import com.mcarplay.app.shizuku.CarInputClient
@@ -2381,9 +2381,13 @@ object SessionController {
         if (!alreadyRunning) clearStreamingInvite()
         if (!alreadyRunning) connectionSession.beginRound()
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
+        var rawInternetNetworkAtStart: InternetNetwork? = null
+        var temporaryWifiJoinAtStart = false
+        var shizukuReadyAtStart = false
         if (!alreadyRunning) {
             val selectedSource = VideoSourcePrefs.get(context)
             val shizukuReadyAtSessionStart = ShizukuGate.state(context) == ShizukuGate.State.READY
+            shizukuReadyAtStart = shizukuReadyAtSessionStart
             if (selectedSource == VideoSource.DASHBOARD) {
                 if (!shizukuReadyAtSessionStart) {
                     appendLog("DASHBOARD: Shizuku 尚未就绪")
@@ -2393,14 +2397,8 @@ object SessionController {
                 CarInputClient.ensure(context)
             }
             sessionVideoSource = selectedSource
-            val rawInternetNetwork = InternetNetworkPrefs.get(context)
-            // AUTO 只在会话开始时按 Shizuku 就绪快照冻结一次；会话中途 binder 断开/启动不改变策略模式。
-            sessionInternetSnapshot =
-                SessionInternetSnapshot(
-                    rawPreference = rawInternetNetwork,
-                    effectivePreference = InternetNetworkPolicy.effective(rawInternetNetwork, shizukuReadyAtSessionStart),
-                    shizukuReadyAtSessionStart = shizukuReadyAtSessionStart,
-                )
+            rawInternetNetworkAtStart = InternetNetworkPrefs.get(context)
+            temporaryWifiJoinAtStart = CompatibilityPrefs.temporaryWifiJoinRuntime
             // 新一轮从已知对端起步；手动连接不沿用上一台车机的地址，避免失败记到别人头上。
             val selected = TargetDevicePrefs.get(context)?.address
             activePeerAddress = if (automatic) automaticPeerAddress ?: selected else selected
@@ -2420,6 +2418,16 @@ object SessionController {
                 if (automatic) "auto_start" else "user_start",
                 alreadyRunning,
             )
+        if (!alreadyRunning) {
+            val rawInternetNetwork = rawInternetNetworkAtStart ?: InternetNetworkPrefs.get(context)
+            // AUTO 与实验开关都只在会话开始时按 Shizuku 就绪快照冻结一次；会话中途变化不影响本轮。
+            sessionInternetSnapshotStore.startSession(
+                token = diagnosticAttempt,
+                rawPreference = rawInternetNetwork,
+                shizukuReadyAtStart = shizukuReadyAtStart,
+                temporaryWifiJoinEnabled = temporaryWifiJoinAtStart,
+            )
+        }
         if (automatic && !alreadyRunning) {
             ConnectionDiagnostics.autoConnect(
                 stage = AutoConnectTraceStage.SESSION_START,
@@ -2659,7 +2667,7 @@ object SessionController {
             CarPlayService
                 .stop(context)
             boundCarSsid = null
-            sessionInternetSnapshot = null
+            sessionInternetSnapshotStore.clearCurrent()
             // shell 兜底存下的系统网络（connect-network）自动 forget 还原：无互联网热点
             // 被系统当默认网会挤掉移动数据。失败只记日志（用户可到 WLAN 手动删）。
         } finally {
@@ -3077,8 +3085,8 @@ object SessionController {
                     this@SessionController.cleanupShellFallbackNetwork()
                 }
 
-                override fun clearSessionInternetSnapshot() {
-                    this@SessionController.clearSessionInternetSnapshotState()
+                override fun clearSessionInternetSnapshot(attempt: String?) {
+                    this@SessionController.clearSessionInternetSnapshotState(attempt)
                 }
 
                 override fun attributeAudioTeardown() {
@@ -3313,7 +3321,7 @@ object SessionController {
                     InternetNetworkPolicy.useTemporarySilentWifi(
                         preference.toInternetNetwork(),
                         sessionPolicyShizukuReady(),
-                        CompatibilityPrefs.temporaryWifiJoinRuntime,
+                        temporaryWifiJoinEnabledForSession(),
                     )
             },
             temporaryWifiJoin = { ssid, passphrase, securityType, channel ->
@@ -3402,29 +3410,32 @@ object SessionController {
         shellReady: Boolean,
     ): CarWifiLink.JoinResult<Network> = carWifiJoiner.joinCarWifi(wifi, shellReady)
 
-    /** 会话开始时冻结不可变的 raw/effective/Shizuku 快照；teardown 时清除。 */
-    @Volatile
-    private var sessionInternetSnapshot: SessionInternetSnapshot? = null
+    /** 会话开始时冻结不可变的 raw/effective/Shizuku/实验开关快照；teardown 时按 session token 清除。 */
+    private val sessionInternetSnapshotStore =
+        SessionInternetSnapshotStore(
+            storedPreference = { appContext?.let(InternetNetworkPrefs::get) ?: InternetNetworkPrefs.DEFAULT },
+            storedTemporaryWifiJoin = { CompatibilityPrefs.temporaryWifiJoinRuntime },
+            liveShizukuReady = { shellWifiReady() },
+        )
 
-    private fun preferredInternetNetwork(): InternetNetwork =
-        sessionInternetSnapshot?.rawPreference
-            ?: appContext?.let(InternetNetworkPrefs::get)
-            ?: InternetNetworkPrefs.DEFAULT
+    private fun preferredInternetNetwork(): InternetNetwork = sessionInternetSnapshotStore.rawPreference()
 
-    private fun preferredEffectiveInternetNetwork(): InternetNetwork =
-        sessionInternetSnapshot?.effectivePreference
-            ?: when (val raw = preferredInternetNetwork()) {
-                InternetNetwork.AUTO -> InternetNetworkPolicy.effective(raw, shellWifiReady())
-                else -> raw
-            }
+    private fun preferredEffectiveInternetNetwork(): InternetNetwork = sessionInternetSnapshotStore.effectivePreference()
 
     /** 策略冻结位：会话中固定为开始时的 Shizuku 就绪状态；实时 shellWifiReady 仅作显式能力门控。 */
-    private fun sessionPolicyShizukuReady(): Boolean = sessionInternetSnapshot?.shizukuReadyAtSessionStart ?: shellWifiReady()
+    private fun sessionPolicyShizukuReady(): Boolean = sessionInternetSnapshotStore.policyShizukuReady()
+
+    /** 实验开关在会话开始时冻结；会话中切换只影响下次连接。 */
+    private fun temporaryWifiJoinEnabledForSession(): Boolean = sessionInternetSnapshotStore.temporaryWifiJoinEnabled()
 
     internal fun currentSessionEffectiveInternetNetwork(): InternetNetwork = preferredEffectiveInternetNetwork()
 
-    private fun clearSessionInternetSnapshotState() {
-        sessionInternetSnapshot = null
+    private fun clearSessionInternetSnapshotState(sessionToken: String? = null) {
+        if (sessionToken == null) {
+            sessionInternetSnapshotStore.clearCurrent()
+        } else {
+            sessionInternetSnapshotStore.clearForSession(sessionToken)
+        }
     }
 
     internal fun projectionInternetStatus(context: Context): ProjectionInternetStatus {
@@ -3520,7 +3531,7 @@ object SessionController {
         // + 会话开始时 Shizuku 就绪。普通 suggestion/specifier 回退路径绝不附带保活请求。
         val keepAliveRequested =
             keepAlive &&
-                CompatibilityPrefs.temporaryWifiJoinRuntime &&
+                temporaryWifiJoinEnabledForSession() &&
                 preferredEffectiveInternetNetwork() == InternetNetwork.PHONE &&
                 sessionPolicyShizukuReady()
         val bound =

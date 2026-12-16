@@ -4,7 +4,6 @@ import com.mcarplay.app.R
 import com.mcarplay.app.settings.ProjectionInternetStatus.Transport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,11 +55,6 @@ class ProjectionInternetStatusTest {
         val phoneCellularOffline =
             ProjectionInternetStatus(InternetNetwork.AUTO, Transport.CELLULAR, validated = false, carIsDefault = false, shizukuReady = true)
         assertEquals(R.string.main_internet_cellular_offline, phoneCellularOffline.hint)
-        assertNotEquals(
-            "Shizuku 已就绪时 AUTO 离线文案不得再建议去开启 Shizuku",
-            R.string.main_internet_auto_car_default_offline,
-            phoneCellularOffline.hint,
-        )
 
         // AUTO + Shizuku not ready -> effective CAR (Android default WLAN rules).
         val carOnline =
