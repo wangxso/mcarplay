@@ -141,6 +141,22 @@ class TemporaryWifiReflectiveGatewayTest {
         }
     }
 
+    class ForgetFailManager {
+        fun forget(
+            netId: Int,
+            listener: TestActionListener,
+        ) {
+            listener.onFailure(2)
+        }
+    }
+
+    class ForgetTimeoutManager {
+        fun forget(
+            netId: Int,
+            listener: TestActionListener,
+        ): Unit = Unit
+    }
+
     private fun gateway(logs: MutableList<String> = mutableListOf()): TemporaryWifiReflectiveGateway =
         TemporaryWifiReflectiveGateway(listenerClass = TestActionListener::class.java, log = { logs += it })
 
@@ -233,5 +249,31 @@ class TemporaryWifiReflectiveGatewayTest {
         assertFalse(gateway().setAllowAutojoin(IntAddManager(), netId = 1, allow = false))
         assertFalse(gateway().forgetNetwork(IntAddManager(), netId = 1))
         assertFalse(TemporaryWifiReflectiveGateway(listenerClass = null).forgetNetwork(forget, netId = 2))
+    }
+
+    @Test
+    fun forgetFailureTimeoutAndInterruptReturnFalseSafely() {
+        assertFalse(gateway().forgetNetwork(ForgetFailManager(), netId = 31))
+
+        val logs = mutableListOf<String>()
+        val timeoutGateway =
+            TemporaryWifiReflectiveGateway(
+                listenerClass = TestActionListener::class.java,
+                log = { logs += it },
+                forgetTimeoutMs = 25L,
+            )
+        assertFalse("forget 回调超时必须按失败返回", timeoutGateway.forgetNetwork(ForgetTimeoutManager(), netId = 32))
+        assertTrue(logs.any { it.contains("forget netId=32 ok=false completed=false") })
+
+        Thread.currentThread().interrupt()
+        try {
+            assertFalse(
+                "forget 中断时必须退出并保持中断标记",
+                gateway().forgetNetwork(ForgetTimeoutManager(), netId = 33),
+            )
+            assertTrue("中断标记必须恢复", Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
     }
 }

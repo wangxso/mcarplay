@@ -26,7 +26,10 @@ class TemporaryWifiServiceCoreTest {
         var allowAutojoin: Boolean = true,
         var fromWifiNetworkSuggestion: Boolean = false,
         var fromWifiNetworkSpecifier: Boolean = false,
-    )
+        var methodSsid: String? = null,
+    ) {
+        fun getSsid(): String? = methodSsid
+    }
 
     private class FakeWifiManager {
         val configs = ArrayList<FakeConfig>()
@@ -39,13 +42,15 @@ class TemporaryWifiServiceCoreTest {
         var failAdd: Boolean = false
         var returnExistingNetId: Int? = null
         var markAddedAsSuggestion: Boolean = false
+        var markAddedAsSpecifier: Boolean = false
+        var failConfiguredRead: Boolean = false
         var forcePersistedAllowAutojoin: Boolean? = null
         var allowAutojoinMethodResult: Boolean = true
         var applyAllowAutojoin: Boolean = true
         var forgetFailuresRemaining: Int = 0
         var connectMode: String = "success"
 
-        fun getPrivilegedConfiguredNetworks(): List<FakeConfig> = configs.toList()
+        fun getPrivilegedConfiguredNetworks(): List<FakeConfig>? = if (failConfiguredRead) null else configs.toList()
 
         fun addNetworkPrivileged(config: Any): Int {
             addCalls++
@@ -55,6 +60,7 @@ class TemporaryWifiServiceCoreTest {
             val id = nextNetId++
             fake.networkId = id
             if (markAddedAsSuggestion) fake.fromWifiNetworkSuggestion = true
+            if (markAddedAsSpecifier) fake.fromWifiNetworkSpecifier = true
             forcePersistedAllowAutojoin?.let { fake.allowAutojoin = it }
             configs += fake
             return id
@@ -355,5 +361,137 @@ class TemporaryWifiServiceCoreTest {
         val result = core.connectTemporaryWifi({ manager }, "Car", "carplay-pass-1234", 2, 36)
         assertEquals(TemporaryWifiProtocol.encodeUnavailable("connect_method_unavailable"), result)
         assertEquals(0, manager.addCalls)
+    }
+
+    @Test
+    fun forgetVerifiesConfiguredSsidMatchesOwnedNetId() {
+        val reused = Rig()
+        assertEquals(TemporaryWifiProtocol.encodeCreated(100), reused.connect())
+        reused.manager.configs
+            .single()
+            .SSID = TemporaryWifiProtocol.quoteSsid("Other Hotspot")
+        assertEquals(
+            "netId 被复用为其它 SSID 时拒绝 forget 并清除陈旧所有权",
+            TemporaryWifiProtocol.FORGET_NOT_OWNED,
+            reused.forget(100),
+        )
+        assertEquals(0, reused.manager.forgetCalls)
+        assertTrue(reused.core.ownedNetIdsForTest().isEmpty())
+        assertTrue(reused.manager.configs.any { it.networkId == 100 && it.SSID == TemporaryWifiProtocol.quoteSsid("Other Hotspot") })
+        assertTrue(reused.logs.any { it.contains("SSID no longer matches owned") })
+
+        val absent = Rig()
+        assertEquals(TemporaryWifiProtocol.encodeCreated(100), absent.connect())
+        absent.manager.configs.clear()
+        assertEquals(TemporaryWifiProtocol.FORGET_OK, absent.forget(100))
+        assertEquals("配置已不存在时不得调用 gateway.forget", 0, absent.manager.forgetCalls)
+        assertTrue(absent.core.ownedNetIdsForTest().isEmpty())
+        assertTrue(absent.logs.any { it.contains("already absent") })
+
+        val unreadable = Rig()
+        assertEquals(TemporaryWifiProtocol.encodeCreated(100), unreadable.connect())
+        unreadable.manager.failConfiguredRead = true
+        assertEquals(TemporaryWifiProtocol.FORGET_UNAVAILABLE, unreadable.forget(100))
+        assertEquals(0, unreadable.manager.forgetCalls)
+        assertEquals("读取列表失败时保留所有权待重试", setOf(100), unreadable.core.ownedNetIdsForTest())
+    }
+
+    @Test
+    fun configSsidFallbackReadsGetSsidMethodAndMatchesExistingConfig() {
+        val rig = Rig()
+        rig.manager.configs +=
+            FakeConfig(
+                SSID = "",
+                networkId = 7,
+                methodSsid = TemporaryWifiProtocol.quoteSsid("Car Hotspot"),
+            )
+        val result = rig.connect()
+        assertEquals(TemporaryWifiProtocol.encodeExisting(7, noInternetAccessExpected = false), result)
+        assertEquals(0, rig.manager.addCalls)
+    }
+
+    @Test
+    fun returnedNetIdWithSpecifierFlagIsNotOwnedOrForgotten() {
+        val rig = Rig()
+        rig.manager.markAddedAsSpecifier = true
+        val result = rig.connect()
+        assertEquals(TemporaryWifiProtocol.encodeUnavailable("created_config_not_owned"), result)
+        assertEquals("框架标记为 specifier 的条目绝不删除", 0, rig.manager.forgetCalls)
+        assertTrue(rig.core.ownedNetIdsForTest().isEmpty())
+    }
+
+    @Test
+    fun preflightRejectsMissingForgetOrAllowAutojoinBeforeAdd() {
+        class NoForgetManager {
+            var addCalls = 0
+
+            fun getPrivilegedConfiguredNetworks(): List<Any> = emptyList<Any>()
+
+            fun addNetworkPrivileged(config: Any): Int {
+                addCalls++
+                return 100
+            }
+
+            fun connect(
+                netId: Int,
+                listener: TestActionListener,
+            ) = listener.onSuccess()
+
+            fun allowAutojoin(
+                netId: Int,
+                allow: Boolean,
+            ): Boolean = true
+        }
+
+        class NoAllowManager {
+            var addCalls = 0
+
+            fun getPrivilegedConfiguredNetworks(): List<Any> = emptyList<Any>()
+
+            fun addNetworkPrivileged(config: Any): Int {
+                addCalls++
+                return 101
+            }
+
+            fun connect(
+                netId: Int,
+                listener: TestActionListener,
+            ) = listener.onSuccess()
+
+            fun forget(
+                netId: Int,
+                listener: TestActionListener,
+            ) = listener.onSuccess()
+        }
+
+        fun run(manager: Any): Pair<String, Int> {
+            val rig = Rig()
+            val core =
+                TemporaryWifiServiceCore(
+                    gateway = rig.gateway,
+                    configFactory = { ssid, _, _, _ -> FakeConfig(SSID = TemporaryWifiProtocol.quoteSsid(ssid)) },
+                    readField = ::readReflectiveField,
+                    writeField = ::writeReflectiveField,
+                    uidProvider = { 2000 },
+                    log = { rig.logs += it },
+                )
+            val result = core.connectTemporaryWifi({ manager }, "Car", syntheticTestPassphrase(), 2, 36)
+            val adds =
+                when (manager) {
+                    is NoForgetManager -> manager.addCalls
+                    is NoAllowManager -> manager.addCalls
+                    else -> -1
+                }
+            return result to adds
+        }
+
+        assertEquals(
+            TemporaryWifiProtocol.encodeUnavailable("forget_method_unavailable") to 0,
+            run(NoForgetManager()),
+        )
+        assertEquals(
+            TemporaryWifiProtocol.encodeUnavailable("allow_autojoin_method_unavailable") to 0,
+            run(NoAllowManager()),
+        )
     }
 }

@@ -273,4 +273,25 @@ class TemporaryWifiProtocolTest {
             ),
         )
     }
+
+    @Test
+    fun raw64HexWpaPskIsNotQuotedForWifiConfiguration() {
+        val rawHex = "01".repeat(32)
+        assertEquals(rawHex, TemporaryWifiProtocol.preSharedKeyForConfiguration(rawHex, 2))
+        assertEquals(rawHex, TemporaryWifiProtocol.preSharedKeyForConfiguration(rawHex, 3))
+        val regular = CharArray(12) { i -> ('a' + i) }.concatToString()
+        assertEquals(TemporaryWifiProtocol.quoteSsid(regular), TemporaryWifiProtocol.preSharedKeyForConfiguration(regular, 2))
+        assertEquals(null, TemporaryWifiProtocol.preSharedKeyForConfiguration(null, 0))
+        assertEquals(null, TemporaryWifiProtocol.preSharedKeyForConfiguration(regular, 0))
+        assertTrue(TemporaryWifiProtocol.isRawWpaPskHex(rawHex, 2))
+        assertFalse(TemporaryWifiProtocol.isRawWpaPskHex("z".repeat(64), 2))
+        assertFalse(TemporaryWifiProtocol.isRawWpaPskHex(rawHex, 4))
+    }
+
+    @Test
+    fun unquoteSsidPreservesLeadingTrailingSpacesAsContent() {
+        assertEquals("  Padded Car  ", TemporaryWifiProtocol.unquoteSsid("\"  Padded Car  \""))
+        assertEquals("  raw-space  ", TemporaryWifiProtocol.unquoteSsid("  raw-space  "))
+        assertEquals("plain", TemporaryWifiProtocol.unquoteSsid("plain"))
+    }
 }

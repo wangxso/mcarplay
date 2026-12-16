@@ -981,7 +981,7 @@ class CarInputServiceImpl(
         return WifiConfiguration().apply {
             SSID = TemporaryWifiProtocol.quoteSsid(ssid)
             hiddenSSID = true
-            preSharedKey = if (securityType == 0) null else TemporaryWifiProtocol.quoteSsid(passphrase)
+            preSharedKey = TemporaryWifiProtocol.preSharedKeyForConfiguration(passphrase, securityType)
             allowedKeyManagement = BitSet().apply { set(keyMgmtValue) }
             if (securityType != 0) {
                 allowedProtocols =

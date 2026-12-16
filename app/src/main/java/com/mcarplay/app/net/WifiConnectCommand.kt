@@ -47,7 +47,13 @@ object WifiConnectCommand {
                 securityType == 4 -> "wpa3"
                 else -> "wpa2"
             }
-        val credentials = if (open) "" else " " + quote(passphrase)
+        // WPA/WPA2 的 64 位十六进制原始 PSK 必须原样作为单个参数传递（不能加引号语义改变）；
+        // 由 hex 字符组成的裸参数也不存在 shell 元字符注入风险。
+        val rawPskHex =
+            (securityType == 2 || securityType == 3) &&
+                passphrase.length == 64 &&
+                passphrase.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        val credentials = if (open) "" else " " + if (rawPskHex) passphrase else quote(passphrase)
         val randomization =
             when {
                 macRandomization.isNullOrBlank() -> ""

@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Shizuku 临时 Wi-Fi 的 WifiManager 反射分发器（Android 12–17 / API 31–36 签名兼容）。
+ * Shizuku 临时 Wi-Fi 的 WifiManager 反射分发器（Android 12+ / API 31–37 签名兼容）。
  *
  * 抽成独立类便于 JVM 单测用假 WifiManager / 假 ActionListener 接口覆盖：
  * - `addNetworkPrivileged` 的 int 返回与 `AddNetworkResult` 对象返回；
@@ -159,6 +159,10 @@ internal class TemporaryWifiReflectiveGateway(
             val ok = completed && success.get()
             log("temporary wifi: forget netId=$netId ok=$ok completed=$completed")
             ok
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            log("temporary wifi: forget netId=$netId interrupted")
+            false
         } catch (t: Throwable) {
             log("temporary wifi: forget netId=$netId err=${t.javaClass.simpleName}")
             false

@@ -130,14 +130,38 @@ internal object TemporaryWifiProtocol {
     /** `WifiConfiguration.SSID` 的带引号转义形式。 */
     fun quoteSsid(ssid: String): String = "\"" + ssid.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
+    /** Android `WifiConfiguration.preSharedKey` 要求：64 位十六进制原始 PSK 不加引号，普通口令才加引号。 */
+    fun isRawWpaPskHex(
+        passphrase: String?,
+        securityType: Int,
+    ): Boolean =
+        (securityType == 2 || securityType == 3) &&
+            passphrase != null &&
+            passphrase.length == 64 &&
+            passphrase.all(::isHexDigit)
+
+    /** 按 WPA/WPA2 规则输出 `preSharedKey`：64 hex 原样、其余口令 quoteSsid、开放网络 null。 */
+    fun preSharedKeyForConfiguration(
+        passphrase: String?,
+        securityType: Int,
+    ): String? =
+        when {
+            securityType == 0 -> null
+            passphrase == null -> null
+            isRawWpaPskHex(passphrase, securityType) -> passphrase
+            else -> quoteSsid(passphrase)
+        }
+
     fun unquoteSsid(raw: String?): String? {
-        val trimmed = raw?.trim() ?: return null
+        if (raw == null || raw.isEmpty()) return null
+        val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
         val inner =
             if (trimmed.length >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
                 trimmed.substring(1, trimmed.length - 1)
             } else {
-                trimmed
+                // 未加引号的原始 SSID 不先 trim，保留首尾空格作为 SSID 内容。
+                raw
             }
         val out = StringBuilder(inner.length)
         var escaped = false

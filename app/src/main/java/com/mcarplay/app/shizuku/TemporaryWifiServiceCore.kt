@@ -92,6 +92,8 @@ internal class TemporaryWifiServiceCore(
         }
 
         val preExistingAllNetIds = TemporaryWifiProtocol.preExistingNetIds(usableCandidates)
+        // channel 仅用于诊断日志；WifiConfiguration 没有稳定可用的公开 STA 频段字段，
+        // 实际频段由上层绑定后 matchesReceiverBand 核验，错频段临时配置会被立即清理并回退。
         val config =
             configFactory(targetSsid, passphrase.orEmpty(), securityType, channel)
                 ?: return TemporaryWifiProtocol.encodeUnavailable("config_build_failed")
@@ -171,18 +173,38 @@ internal class TemporaryWifiServiceCore(
         netId: Int,
     ): Int {
         if (netId < 0) return TemporaryWifiProtocol.FORGET_NOT_OWNED
-        synchronized(stateLock) {
-            if (!ownedNetIds.containsKey(netId)) {
-                log("temporary wifi: refuse forget unknown netId=$netId (not created by this service)")
-                return TemporaryWifiProtocol.FORGET_NOT_OWNED
+        val expectedSsid =
+            synchronized(stateLock) {
+                ownedNetIds[netId]
+                    ?: run {
+                        log("temporary wifi: refuse forget unknown netId=$netId (not created by this service)")
+                        return TemporaryWifiProtocol.FORGET_NOT_OWNED
+                    }
             }
-        }
         val wifiManager =
             wifiManagerProvider()
                 ?: run {
                     log("temporary wifi: shell WifiManager unavailable for forget netId=$netId")
                     return TemporaryWifiProtocol.FORGET_UNAVAILABLE
                 }
+        val configured =
+            gateway.readPrivilegedConfiguredNetworks(wifiManager)
+                ?: run {
+                    log("temporary wifi: forget netId=$netId configured networks unavailable")
+                    return TemporaryWifiProtocol.FORGET_UNAVAILABLE
+                }
+        val current = configured.firstOrNull { candidateNetId(it) == netId }
+        if (current == null) {
+            forgetOwned(netId)
+            log("temporary wifi: forget netId=$netId config already absent — cleared stale ownership")
+            return TemporaryWifiProtocol.FORGET_OK
+        }
+        if (!TemporaryWifiProtocol.configSsidEquals(readConfigSsid(current), expectedSsid)) {
+            // netId 已被用户删除/复用为其它配置：拒绝误删，并清除陈旧所有权。
+            forgetOwned(netId)
+            log("temporary wifi: refuse forget netId=$netId because configured SSID no longer matches owned — cleared ownership")
+            return TemporaryWifiProtocol.FORGET_NOT_OWNED
+        }
         if (!gateway.forgetNetwork(wifiManager, netId)) {
             log("temporary wifi: forget failed netId=$netId")
             return TemporaryWifiProtocol.FORGET_UNAVAILABLE
@@ -217,13 +239,26 @@ internal class TemporaryWifiServiceCore(
     ): Boolean = readField(config, name) as? Boolean ?: false
 
     private fun readConfigSsid(config: Any): String? {
-        (readField(config, "SSID") as? String)?.let { return it }
+        (readField(config, "SSID") as? String)?.takeIf { it.isNotBlank() }?.let { return it }
         readField(config, "wifiSsid")?.let { value ->
-            runCatching { value.toString() }.getOrNull()?.takeIf { it.isNotBlank() }?.let { return it }
+            val text = if (value is String) value else runCatching { value.toString() }.getOrNull()
+            text?.takeIf { it.isNotBlank() }?.let { return it }
         }
-        return runCatching {
-            config.javaClass.getMethod("getSSID").invoke(config) as? String
-        }.getOrNull()
+        // 兼容不同 API/ROM：WifiConfiguration 暴露 getSsid()/getSSID() 或 WifiSsid 对象。
+        // 注意 getSSID() 可能返回空串而 getSsid() 才是有效值，需遍历候选方法直到拿到非空值。
+        val methods =
+            runCatching {
+                config.javaClass.methods.filter { method ->
+                    method.parameterTypes.isEmpty() &&
+                        method.name in setOf("getSSID", "getSsid", "getWifiSsid")
+                }
+            }.getOrDefault(emptyList())
+        for (method in methods) {
+            val value = runCatching { method.invoke(config) }.getOrNull()
+            val text = if (value is String) value else runCatching { value?.toString() }.getOrNull()
+            text?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return null
     }
 
     private fun verifyAllowAutojoin(
