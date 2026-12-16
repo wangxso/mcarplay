@@ -204,6 +204,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         CarWifiTemporaryJoinResult.Unavailable("not_configured")
     },
     private val temporaryWifiForget: (Int) -> CarWifiTemporaryForgetResult = { CarWifiTemporaryForgetResult.UNAVAILABLE },
+    /** 临时配置的清理/登记结束（cmd 清理成功或明确拒绝放弃）后释放 Shizuku 侧实例 token 跟踪。 */
+    private val releaseTemporaryWifiTracking: (Int) -> Unit = {},
     private val bindVerifiedWithKeepAlive: (
         String,
         N?,
@@ -584,9 +586,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     }
 
     /**
-     * Service 来源临时配置 forget：UserService 成功即完成；同一实例明确 NOT_OWNED 时拒绝 cmd。
+     * Service 来源临时配置 forget：UserService 成功即完成；同一实例明确 NOT_OWNED 时拒绝 cmd，
+     * 并移除本应用登记避免后续每轮重复清理，同时释放 token 跟踪。
      * 服务实例重启导致其内存 ownedNetIds 丢失时返回 SERVICE_RESTARTED，必须复核 stillOwned 后再回退
-     * cmd，避免把 netId 被用户复用后的配置误删；服务不可用（UNAVAILABLE）直接回退 cmd。
+     * cmd，避免把 netId 被用户复用后的配置误删；Shizuku 侧保留创建 token 直到 cmd 清理成功后释放，
+     * 使 cmd 失败重试仍判为重启而不退化为同实例拒绝。服务不可用（UNAVAILABLE）直接回退 cmd。
      */
     private fun forgetTemporaryViaServiceOrCommand(
         netId: Int,
@@ -594,6 +598,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ): Boolean =
         when (temporaryWifiForget(netId)) {
             CarWifiTemporaryForgetResult.FORGOTTEN -> {
+                releaseTemporaryWifiTracking(netId)
                 appendLog(
                     if (sessionEnd) {
                         "WIFI: [临时静默] 会话末已通过 Shizuku 忘记本应用创建的临时 Wi-Fi（netId=$netId）"
@@ -605,8 +610,12 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             }
 
             CarWifiTemporaryForgetResult.REJECTED_NOT_OWNED -> {
+                // 同一服务实例明确拒绝后即使保留登记也只会每轮重复收到 NOT_OWNED；移除登记并
+                // 释放 token 跟踪，绝不放宽成 cmd forget 以免误删用户配置。
+                ownedNetworks.forget(netId)
+                releaseTemporaryWifiTracking(netId)
                 appendLog(
-                    "WIFI: [临时静默] Shizuku 拒绝忘记非本服务创建的 netId=$netId——不回退 cmd，避免误删用户配置",
+                    "WIFI: [临时静默] Shizuku 拒绝忘记非本服务创建的 netId=$netId——不回退 cmd，避免误删用户配置；已移除本应用登记避免重复清理",
                 )
                 false
             }
@@ -632,6 +641,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     ): Boolean {
         val result = shell.exec("cmd wifi forget-network $netId", 5_000L)
         if (result.ok) {
+            releaseTemporaryWifiTracking(netId)
             appendLog(
                 if (sessionEnd) {
                     "WIFI: [临时静默] 会话末已通过 cmd forget-network 兜底忘记临时 Wi-Fi（netId=$netId）"
@@ -661,6 +671,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 }
         if (!ownedNetworks.stillOwned(netId, present)) {
             ownedNetworks.forget(netId)
+            releaseTemporaryWifiTracking(netId)
             appendLog("WIFI: [临时静默] cmd 兜底前复核发现 netId 已被用户编辑/复用或不存在——跳过 forget")
             return false
         }

@@ -3345,6 +3345,9 @@ object SessionController {
                     TemporaryWifiForgetOutcome.SERVICE_RESTARTED -> CarWifiTemporaryForgetResult.SERVICE_RESTARTED
                 }
             },
+            releaseTemporaryWifiTracking = { netId ->
+                CarInputClient.releaseTemporaryWifiTracking(netId)
+            },
             bindVerifiedWithKeepAlive = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
                 bindCarWifiAndRegister(
                     ssid = ssid,

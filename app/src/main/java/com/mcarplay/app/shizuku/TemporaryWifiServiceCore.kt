@@ -199,7 +199,14 @@ internal class TemporaryWifiServiceCore(
             log("temporary wifi: forget netId=$netId config already absent — cleared stale ownership")
             return TemporaryWifiProtocol.FORGET_OK
         }
-        if (!TemporaryWifiProtocol.configSsidEquals(readConfigSsid(current), expectedSsid)) {
+        val currentSsid = readConfigSsid(current)
+        if (currentSsid == null) {
+            // 部分 ROM 的 getPrivilegedConfiguredNetworks() 可能读不到 SSID：无法确认归属，
+            // 不能当作「已被用户复用」清除所有权或拒绝，保留所有权返回不可用等待重试/上层兜底。
+            log("temporary wifi: forget netId=$netId configured SSID unreadable — keep ownership for retry")
+            return TemporaryWifiProtocol.FORGET_UNAVAILABLE
+        }
+        if (!TemporaryWifiProtocol.configSsidEquals(currentSsid, expectedSsid)) {
             // netId 已被用户删除/复用为其它配置：拒绝误删，并清除陈旧所有权。
             forgetOwned(netId)
             log("temporary wifi: refuse forget netId=$netId because configured SSID no longer matches owned — cleared ownership")

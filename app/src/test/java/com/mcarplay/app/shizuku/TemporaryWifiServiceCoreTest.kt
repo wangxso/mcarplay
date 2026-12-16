@@ -394,6 +394,24 @@ class TemporaryWifiServiceCoreTest {
         assertEquals(TemporaryWifiProtocol.FORGET_UNAVAILABLE, unreadable.forget(100))
         assertEquals(0, unreadable.manager.forgetCalls)
         assertEquals("读取列表失败时保留所有权待重试", setOf(100), unreadable.core.ownedNetIdsForTest())
+
+        val unreadableSsid = Rig()
+        assertEquals(TemporaryWifiProtocol.encodeCreated(100), unreadableSsid.connect())
+        val config = unreadableSsid.manager.configs.single()
+        config.SSID = ""
+        config.methodSsid = null
+        assertEquals(
+            "ROM 读不到配置 SSID 时不得误判为已复用/不匹配，应返回不可用并保留所有权",
+            TemporaryWifiProtocol.FORGET_UNAVAILABLE,
+            unreadableSsid.forget(100),
+        )
+        assertEquals(0, unreadableSsid.manager.forgetCalls)
+        assertEquals(setOf(100), unreadableSsid.core.ownedNetIdsForTest())
+        assertTrue(unreadableSsid.logs.any { it.contains("configured SSID unreadable") })
+        // SSID 恢复可读后同一所有权仍可正常完成 forget。
+        config.SSID = TemporaryWifiProtocol.quoteSsid("Car Hotspot")
+        assertEquals(TemporaryWifiProtocol.FORGET_OK, unreadableSsid.forget(100))
+        assertTrue(unreadableSsid.core.ownedNetIdsForTest().isEmpty())
     }
 
     @Test

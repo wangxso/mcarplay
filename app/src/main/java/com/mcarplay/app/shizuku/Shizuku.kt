@@ -306,19 +306,18 @@ object CarInputClient {
         }
         val bound = service ?: awaitReady(context, 2_000L) ?: return TemporaryWifiJoinOutcome.Unavailable("service_not_ready")
         val serviceToken = temporaryServiceInstanceToken(bound)
+        if (serviceToken <= 0L) diag("temporary wifi service instance token unavailable")
         return try {
             val outcome = TemporaryWifiProtocol.parse(bound.connectTemporaryWifi(ssid, passphrase, securityType, channel))
-            if (serviceToken > 0L) {
-                when (outcome) {
-                    is TemporaryWifiJoinOutcome.Created -> temporaryServiceCreationTokens[outcome.netId] = serviceToken
-                    is TemporaryWifiJoinOutcome.Failed ->
-                        outcome.cleanupNetId?.let { temporaryServiceCreationTokens[it] = serviceToken }
+            when (outcome) {
+                is TemporaryWifiJoinOutcome.Created -> temporaryServiceTokens.recordCreation(outcome.netId, serviceToken)
+                is TemporaryWifiJoinOutcome.Failed ->
+                    outcome.cleanupNetId?.let { temporaryServiceTokens.recordCreation(it, serviceToken) }
 
-                    is TemporaryWifiJoinOutcome.Unavailable ->
-                        outcome.cleanupNetId?.let { temporaryServiceCreationTokens[it] = serviceToken }
+                is TemporaryWifiJoinOutcome.Unavailable ->
+                    outcome.cleanupNetId?.let { temporaryServiceTokens.recordCreation(it, serviceToken) }
 
-                    is TemporaryWifiJoinOutcome.Existing -> Unit
-                }
+                is TemporaryWifiJoinOutcome.Existing -> Unit
             }
             diag("temporary wifi connect=${outcome.javaClass.simpleName}")
             outcome
@@ -328,10 +327,10 @@ object CarInputClient {
         }
     }
 
-    /** netId -> 创建它的 UserService 进程实例 token（pid）。 */
-    private val temporaryServiceCreationTokens = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+    /** netId -> 创建它的 UserService 进程实例 token（PID），生命周期见 [TemporaryWifiServiceTokenTracker]。 */
+    private val temporaryServiceTokens = TemporaryWifiServiceTokenTracker()
 
-    private fun temporaryServiceInstanceToken(bound: ICarInput): Long = runCatching { bound.pid().toLong() }.getOrDefault(0L)
+    private fun temporaryServiceInstanceToken(bound: ICarInput): Long = resolveTemporaryServiceInstanceToken(pid = { bound.pid() })
 
     /**
      * 会话末经 UserService 忘记本应用创建的临时 netId。
@@ -351,16 +350,16 @@ object CarInputClient {
             val currentToken = temporaryServiceInstanceToken(bound)
             val result = bound.forgetTemporaryWifi(netId)
             diag("temporary wifi forget netId=$netId result=$result")
-            val creationToken = temporaryServiceCreationTokens[netId]
-            val outcome = TemporaryWifiProtocol.classifyForgetResult(result, creationToken, currentToken)
-            if (outcome != TemporaryWifiForgetOutcome.UNAVAILABLE) {
-                temporaryServiceCreationTokens.remove(netId)
-            }
-            outcome
+            temporaryServiceTokens.classifyForget(netId, result, currentToken)
         } catch (t: Throwable) {
             diag("temporary wifi forget 失败：${t.javaClass.simpleName}")
             TemporaryWifiForgetOutcome.UNAVAILABLE
         }
+    }
+
+    /** 上层已通过 cmd 完成清理或放弃登记后释放实例 token 跟踪（幂等）。 */
+    internal fun releaseTemporaryWifiTracking(netId: Int) {
+        temporaryServiceTokens.release(netId)
     }
 
     private val conn =

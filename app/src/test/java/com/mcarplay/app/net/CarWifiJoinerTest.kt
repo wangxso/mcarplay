@@ -444,7 +444,9 @@ class CarWifiJoinerTest {
         val temporaryJoinCalls = ArrayList<Trace.TemporaryJoin>()
         var temporaryForgetResult: Boolean = true
         var temporaryForgetOutcome: CarWifiTemporaryForgetResult? = null
+        val temporaryForgetOutcomes = ArrayDeque<CarWifiTemporaryForgetResult>()
         val temporaryForgetCalls = ArrayList<Int>()
+        val releasedTemporaryTracking = ArrayList<Int>()
         var supportsHiddenSsidFlag: Boolean = false
 
         val dialogAnswers = ArrayDeque<Boolean?>()
@@ -589,12 +591,16 @@ class CarWifiJoinerTest {
                 },
                 temporaryWifiForget = { netId ->
                     temporaryForgetCalls += netId
-                    temporaryForgetOutcome
+                    temporaryForgetOutcomes.removeFirstOrNull()
+                        ?: temporaryForgetOutcome
                         ?: if (temporaryForgetResult) {
                             CarWifiTemporaryForgetResult.FORGOTTEN
                         } else {
                             CarWifiTemporaryForgetResult.UNAVAILABLE
                         }
+                },
+                releaseTemporaryWifiTracking = { netId ->
+                    releasedTemporaryTracking += netId
                 },
                 bindVerifiedWithKeepAlive = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
                     recordBind(ssid, verifiedNetwork, isCancelled, requiredCurrent, keepAlive = true)
@@ -5650,5 +5656,70 @@ class CarWifiJoinerTest {
             h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 102" },
         )
         assertTrue(h.logs.any { it.contains("拒绝忘记非本服务创建的 netId=102") })
+        assertTrue(h.logs.any { it.contains("已移除本应用登记避免重复清理") })
+        assertEquals(listOf(102), h.releasedTemporaryTracking)
+        assertFalse("明确拒绝后已移除本应用登记", h.joiner.usesOwnedNetworkCleanup())
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals("移除登记后不得后续每轮重复清理同一 netId", listOf(102), h.temporaryForgetCalls)
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 102" },
+        )
+    }
+
+    @Test
+    fun temporaryServiceRestartCmdFailureRetryStaysRestartAndSucceeds() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-service-restart-retry")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(103)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        h.shell.listNetworksOutput = header + "103  ${wifi.ssid}  wpa2-psk\n"
+        h.temporaryForgetOutcomes.addAll(
+            listOf(
+                CarWifiTemporaryForgetResult.SERVICE_RESTARTED,
+                CarWifiTemporaryForgetResult.SERVICE_RESTARTED,
+            ),
+        )
+        var forgetAttempts = 0
+        h.shell.customHandler = { command, _ ->
+            if (command == "cmd wifi forget-network 103") {
+                forgetAttempts++
+                if (forgetAttempts == 1) CarWifiShellResult(1, "fail") else CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+
+        // 首次：服务已重启 → cmd 兜底失败；必须保留登记与 Shizuku 创建 token 供重试。
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(103), h.temporaryForgetCalls)
+        assertTrue(h.logs.any { it.contains("Shizuku 服务实例已重启（netId=103）") })
+        assertTrue(h.logs.any { it.contains("会话末清理 App 自建 Wi-Fi 失败（exit=1）") })
+        assertTrue("cmd 失败时不得释放创建 token 跟踪", h.releasedTemporaryTracking.isEmpty())
+        assertTrue("清理失败必须保留登记待重试", h.joiner.usesOwnedNetworkCleanup())
+
+        // 重试：Shizuku 保留创建 token 后仍判为重启（非 NOT_OWNED），cmd 成功并释放跟踪。
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(103, 103), h.temporaryForgetCalls)
+        assertEquals(2, h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 103" })
+        assertTrue(h.logs.any { it.contains("会话末已通过 cmd forget-network 兜底忘记临时 Wi-Fi（netId=103）") })
+        assertEquals(listOf(103), h.releasedTemporaryTracking)
+        assertFalse(h.joiner.usesOwnedNetworkCleanup())
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(103, 103), h.temporaryForgetCalls)
+        assertEquals(2, h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 103" })
     }
 }
