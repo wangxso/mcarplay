@@ -246,9 +246,11 @@ internal object TemporaryWifiProtocol {
     }
 
     /**
-     * 区分「同服务实例真正拒绝未知 netId」与「服务进程重启导致内存 ownedNetIds 丢失」：
-     * 创建 token 与当前 token 均为有效进程实例 token 且不同时，NOT_OWNED 视为 SERVICE_RESTARTED，
-     * 上层可复核 stillOwned 后安全回退 cmd；否则严格保持 NOT_OWNED，禁止误删用户配置。
+     * 区分三种 NOT_OWNED 语义：
+     * - 创建/当前 token 均有效且不同：SERVICE_RESTARTED，上层可复核 stillOwned 后安全回退 cmd；
+     * - 创建/当前 token 均有效且相同：同服务实例明确拒绝的 NOT_OWNED，禁止回退 cmd 并可清理登记；
+     * - 任一 token 无效/缺失（如 pid() 不可读）：NOT_OWNED_UNVERIFIED，未证明同实例的保守拒绝，
+     *   调用方必须保留登记与创建 token 待下次重试，同样不执行 cmd，避免服务重启后永久残留配置。
      */
     fun classifyForgetResult(
         result: Int,
@@ -258,14 +260,13 @@ internal object TemporaryWifiProtocol {
         when (result) {
             FORGET_OK -> TemporaryWifiForgetOutcome.FORGOTTEN
             FORGET_NOT_OWNED -> {
-                if (creationServiceToken != null &&
-                    creationServiceToken > 0L &&
-                    currentServiceToken > 0L &&
-                    creationServiceToken != currentServiceToken
-                ) {
-                    TemporaryWifiForgetOutcome.SERVICE_RESTARTED
-                } else {
-                    TemporaryWifiForgetOutcome.NOT_OWNED
+                val creationToken = creationServiceToken?.takeIf { it > 0L }
+                when {
+                    creationToken != null && currentServiceToken > 0L && creationToken != currentServiceToken ->
+                        TemporaryWifiForgetOutcome.SERVICE_RESTARTED
+
+                    creationToken != null && currentServiceToken > 0L -> TemporaryWifiForgetOutcome.NOT_OWNED
+                    else -> TemporaryWifiForgetOutcome.NOT_OWNED_UNVERIFIED
                 }
             }
 

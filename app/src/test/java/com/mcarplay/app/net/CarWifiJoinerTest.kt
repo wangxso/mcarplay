@@ -5184,6 +5184,8 @@ class CarWifiJoinerTest {
         assertTrue(h.temporaryForgetCalls.isEmpty())
         assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") })
         assertTrue(h.logs.any { it.contains("立即清理前复核发现 netId 已被用户编辑/复用或不存在——跳过 forget") })
+        assertEquals("复核失败移除临时登记时必须释放 Shizuku 侧 token 跟踪", listOf(88), h.releasedTemporaryTracking)
+        assertFalse(h.joiner.usesOwnedNetworkCleanup())
     }
 
     @Test
@@ -5721,5 +5723,175 @@ class CarWifiJoinerTest {
         h.joiner.cleanupOwnedNetworksAtSessionEnd()
         assertEquals(listOf(103, 103), h.temporaryForgetCalls)
         assertEquals(2, h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 103" })
+    }
+
+    @Test
+    fun temporaryUnverifiedNotOwnedRetainsRegistrationAndTokenUntilRetryRestart() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-service-unverified-retry")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(104)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        h.shell.listNetworksOutput = header + "104  ${wifi.ssid}  wpa2-psk\n"
+        h.temporaryForgetOutcomes.addAll(
+            listOf(
+                CarWifiTemporaryForgetResult.NOT_OWNED_UNVERIFIED,
+                CarWifiTemporaryForgetResult.SERVICE_RESTARTED,
+            ),
+        )
+
+        // 首次：拒绝但实例 token 不可读 → 保留登记与 token、不执行 cmd、允许下次重试。
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(104), h.temporaryForgetCalls)
+        assertTrue(h.logs.any { it.contains("无法确认服务实例") })
+        assertTrue(
+            "未验证拒绝不得执行 cmd forget",
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 104" },
+        )
+        assertTrue("未验证拒绝不得释放创建 token 跟踪", h.releasedTemporaryTracking.isEmpty())
+        assertTrue("未验证拒绝必须保留登记待重试", h.joiner.usesOwnedNetworkCleanup())
+
+        // 下次 token 可读并判为服务重启 → stillOwned 复核后 cmd 成功并释放跟踪。
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(104, 104), h.temporaryForgetCalls)
+        assertEquals(1, h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 104" })
+        assertTrue(h.logs.any { it.contains("会话末已通过 cmd forget-network 兜底忘记临时 Wi-Fi（netId=104）") })
+        assertEquals(listOf(104), h.releasedTemporaryTracking)
+        assertFalse(h.joiner.usesOwnedNetworkCleanup())
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(104, 104), h.temporaryForgetCalls)
+    }
+
+    @Test
+    fun temporaryUnverifiedNotOwnedRetriesThenHonorsConfirmedSameInstanceReject() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-service-unverified-reject")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(105)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        h.shell.listNetworksOutput = header + "105  ${wifi.ssid}  wpa2-psk\n"
+        h.temporaryForgetOutcomes.addAll(
+            listOf(
+                CarWifiTemporaryForgetResult.NOT_OWNED_UNVERIFIED,
+                CarWifiTemporaryForgetResult.REJECTED_NOT_OWNED,
+            ),
+        )
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(105), h.temporaryForgetCalls)
+        assertTrue(h.releasedTemporaryTracking.isEmpty())
+        assertTrue(h.joiner.usesOwnedNetworkCleanup())
+
+        // 第二次 token 可读且证明同实例：才移除登记并释放 token，仍绝不回退 cmd。
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(105, 105), h.temporaryForgetCalls)
+        assertTrue(h.logs.any { it.contains("拒绝忘记非本服务创建的 netId=105") })
+        assertTrue(h.logs.any { it.contains("已移除本应用登记避免重复清理") })
+        assertEquals(listOf(105), h.releasedTemporaryTracking)
+        assertFalse(h.joiner.usesOwnedNetworkCleanup())
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 105" },
+        )
+    }
+
+    @Test
+    fun temporarySessionEndStillOwnedFailureReleasesTemporaryTracking() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-session-recheck-fail")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(106)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+
+        // 第一次 list 仍归属（presentOwnedIds 返回 106）；第二次复核已被用户复用为其它 SSID。
+        var listCalls = 0
+        h.shell.customHandler = { command, _ ->
+            if (command == "cmd wifi list-networks") {
+                listCalls++
+                val output =
+                    if (listCalls == 1) {
+                        header + "106  ${wifi.ssid}  wpa2-psk\n"
+                    } else {
+                        header + "106  UserHome  wpa2-psk\n"
+                    }
+                CarWifiShellResult(0, output)
+            } else {
+                null
+            }
+        }
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+
+        assertTrue(h.temporaryForgetCalls.isEmpty())
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 106" },
+        )
+        assertTrue(h.logs.any { it.contains("会话末 forget 前复核发现 netId 已被用户编辑/复用——移除登记并跳过") })
+        assertEquals("会话末复核失败移除临时登记时必须释放 token 跟踪", listOf(106), h.releasedTemporaryTracking)
+        assertFalse(h.joiner.usesOwnedNetworkCleanup())
+    }
+
+    @Test
+    fun temporarySessionEndPrunedAbsentEntryReleasesTemporaryTracking() {
+        val wifi = wifiConfig()
+        val net = WifiId("net-session-pruned")
+        val header = "Network Id      SSID      Security type\n"
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.shell.statusSsid = "Office-WiFi"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(107)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue(joined)
+        // 系统列表已不含该临时 netId：presentOwnedIds prune 条目时必须释放 token 跟踪。
+        h.shell.listNetworksOutput = header
+
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+
+        assertTrue(h.temporaryForgetCalls.isEmpty())
+        assertTrue(
+            h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 107" },
+        )
+        assertEquals("presentOwnedIds prune 临时条目时必须释放 token 跟踪", listOf(107), h.releasedTemporaryTracking)
+        assertFalse(h.joiner.usesOwnedNetworkCleanup())
     }
 }

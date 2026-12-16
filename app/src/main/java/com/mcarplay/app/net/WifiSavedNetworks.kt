@@ -95,7 +95,10 @@ object WifiSavedNetworks {
  * 安全类型统一经 [WifiSavedNetworks.normalizeSecurityToken] 归一化后比较，兼容 Android 17
  * `WPA2-PSK^` 等带后缀输出，防止误判为 security 变化而跳过清理。
  */
-internal class WifiOwnedNetworks {
+internal class WifiOwnedNetworks(
+    /** 登记被清理/prune 且原先是临时配置时回调其 netId，用于统一释放 Shizuku 侧实例 token 跟踪。 */
+    private val onTemporaryReleased: (Int) -> Unit = {},
+) {
     private data class Owned(
         val netId: Int,
         val identity: WifiNetworkIdentity,
@@ -106,6 +109,21 @@ internal class WifiOwnedNetworks {
 
     private val entries = LinkedHashMap<Int, Owned>()
 
+    private fun removeEntry(entry: Owned) {
+        entries.remove(entry.netId)
+        if (entry.temporarySource != null) onTemporaryReleased(entry.netId)
+    }
+
+    /** 丢弃已不在系统列表或 security 已变化的登记；临时条目被移除时通知释放 token。 */
+    private fun pruneInvalid(present: List<SavedWifiNetwork>) {
+        val presentIds = present.mapTo(HashSet()) { it.netId }
+        val removed =
+            entries.values.filter { entry ->
+                entry.netId !in presentIds || !entry.securityUnchanged(present)
+            }
+        removed.forEach(::removeEntry)
+    }
+
     @Synchronized
     fun record(
         netId: Int,
@@ -115,7 +133,10 @@ internal class WifiOwnedNetworks {
     ) {
         val normalized = normalizeSecurity(security)
         if (identity.targetBinding == null || normalized.isEmpty()) return
+        val previous = entries[netId]
         entries[netId] = Owned(netId, identity, normalized, sessionEndCleanup)
+        // 同 netId 从临时配置被普通身份登记覆盖：旧临时配置的 Shizuku 实例 token 跟踪一并释放。
+        if (previous?.temporarySource != null) onTemporaryReleased(netId)
     }
 
     /**
@@ -174,7 +195,8 @@ internal class WifiOwnedNetworks {
 
     @Synchronized
     fun forget(netId: Int) {
-        entries.remove(netId)
+        val removed = entries.remove(netId) ?: return
+        if (removed.temporarySource != null) onTemporaryReleased(netId)
     }
 
     /** 已登记且仍存在于系统列表中的同 SSID netId。 */
@@ -185,9 +207,7 @@ internal class WifiOwnedNetworks {
         present: List<SavedWifiNetwork>,
     ): Set<Int> {
         val target = binding?.trim()?.takeIf { it.isNotEmpty() } ?: return emptySet()
-        val presentIds = present.mapTo(HashSet()) { it.netId }
-        entries.keys.retainAll { it in presentIds }
-        entries.values.removeAll { !it.securityUnchanged(present) }
+        pruneInvalid(present)
         return entries.values
             .filter { it.identity.targetBinding == target && it.identity.ssid == ssid }
             .mapTo(LinkedHashSet()) { it.netId }
@@ -202,9 +222,7 @@ internal class WifiOwnedNetworks {
         identity: WifiNetworkIdentity,
         present: List<SavedWifiNetwork>,
     ): List<Int> {
-        val presentIds = present.mapTo(HashSet()) { it.netId }
-        entries.keys.retainAll { it in presentIds }
-        entries.values.removeAll { !it.securityUnchanged(present) }
+        pruneInvalid(present)
         return entries.values
             .filter {
                 // 只清理同一已确认车机绑定；任一端未知都不猜、不删。
@@ -225,14 +243,14 @@ internal class WifiOwnedNetworks {
     /** 会话末清理：只返回仍存在且本进程登记过的 netId；不按 SSID 猜。 */
     @Synchronized
     fun presentOwnedIds(present: List<SavedWifiNetwork>): Set<Int> {
-        val presentIds = present.mapTo(HashSet()) { it.netId }
-        entries.keys.retainAll { it in presentIds }
-        entries.values.removeAll { !it.securityUnchanged(present) }
+        pruneInvalid(present)
         return entries.values.filter { it.sessionEndCleanup }.mapTo(LinkedHashSet()) { it.netId }
     }
 
     @Synchronized
     fun clear() {
+        val temporaryIds = entries.values.filter { it.temporarySource != null }.map { it.netId }
         entries.clear()
+        temporaryIds.forEach(onTemporaryReleased)
     }
 }

@@ -1,5 +1,6 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.iap2.WifiNetworkIdentity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -147,6 +148,52 @@ class WifiSavedNetworksTest {
             registry.presentOwnedIds(rows),
         )
         assertTrue(registry.stillOwned(86, rows))
+    }
+
+    @Test
+    fun pruningOrForgettingTemporaryEntriesReleasesTrackingCallback() {
+        val released = ArrayList<Int>()
+        val registry = WifiOwnedNetworks { netId -> released += netId }
+        registry.recordTemporary(90, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.SERVICE)
+        assertEquals(emptySet<Int>(), registry.presentOwnedIds(emptyList()))
+        assertEquals("presentOwnedIds 因条目不存在 prune 时释放临时 token", listOf(90), released)
+
+        registry.recordTemporary(91, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.CMD)
+        assertEquals(
+            emptySet<Int>(),
+            registry.presentOwnedIds(listOf(SavedWifiNetwork(91, "CarHotspot", "open"))),
+        )
+        assertEquals("presentOwnedIds 因 security 变化 prune 时释放临时 token", listOf(90, 91), released)
+
+        registry.recordTemporary(92, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.SERVICE)
+        assertEquals(emptySet<Int>(), registry.ownedIds("binding", "CarHotspot", emptyList()))
+        assertEquals("ownedIds prune 时释放临时 token", listOf(90, 91, 92), released)
+
+        registry.recordTemporary(93, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.SERVICE)
+        val identity =
+            WifiNetworkIdentity(
+                targetBinding = "binding",
+                ssid = "CarHotspot",
+                securityType = 2,
+                channel = 36,
+                credentialDigest = null,
+                endpointFingerprint = null,
+            )
+        assertTrue(registry.staleFor(identity, emptyList()).isEmpty())
+        assertEquals("staleFor prune 时释放临时 token", listOf(90, 91, 92, 93), released)
+
+        registry.recordTemporary(94, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.SERVICE)
+        registry.forget(94)
+        registry.forget(94)
+        assertEquals("forget 释放一次且幂等", listOf(90, 91, 92, 93, 94), released)
+
+        registry.recordTemporary(95, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.SERVICE)
+        registry.clear()
+        assertEquals("clear 释放剩余临时 token", listOf(90, 91, 92, 93, 94, 95), released)
+
+        registry.recordTemporary(96, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.SERVICE)
+        registry.record(96, identity, setOf("wpa2-psk"))
+        assertEquals("普通登记覆盖临时条目时释放旧 token 跟踪", listOf(90, 91, 92, 93, 94, 95, 96), released)
     }
 
     @Test

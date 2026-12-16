@@ -249,7 +249,8 @@ class TemporaryWifiProtocolTest {
             ),
         )
         assertEquals(
-            TemporaryWifiForgetOutcome.NOT_OWNED,
+            "缺少创建 token 时无法证明同实例，只能保守判定未验证拒绝",
+            TemporaryWifiForgetOutcome.NOT_OWNED_UNVERIFIED,
             TemporaryWifiProtocol.classifyForgetResult(
                 TemporaryWifiProtocol.FORGET_NOT_OWNED,
                 creationServiceToken = null,
@@ -257,11 +258,29 @@ class TemporaryWifiProtocolTest {
             ),
         )
         assertEquals(
-            TemporaryWifiForgetOutcome.NOT_OWNED,
+            "创建 token 非正同样无法证明同实例",
+            TemporaryWifiForgetOutcome.NOT_OWNED_UNVERIFIED,
             TemporaryWifiProtocol.classifyForgetResult(
                 TemporaryWifiProtocol.FORGET_NOT_OWNED,
                 creationServiceToken = 0L,
                 currentServiceToken = 200L,
+            ),
+        )
+        assertEquals(
+            "当前 token 不可读时不得判为同实例拒绝",
+            TemporaryWifiForgetOutcome.NOT_OWNED_UNVERIFIED,
+            TemporaryWifiProtocol.classifyForgetResult(
+                TemporaryWifiProtocol.FORGET_NOT_OWNED,
+                creationServiceToken = 100L,
+                currentServiceToken = 0L,
+            ),
+        )
+        assertEquals(
+            TemporaryWifiForgetOutcome.NOT_OWNED_UNVERIFIED,
+            TemporaryWifiProtocol.classifyForgetResult(
+                TemporaryWifiProtocol.FORGET_NOT_OWNED,
+                creationServiceToken = null,
+                currentServiceToken = 0L,
             ),
         )
         assertEquals(

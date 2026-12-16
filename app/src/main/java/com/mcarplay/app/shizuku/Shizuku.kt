@@ -334,8 +334,10 @@ object CarInputClient {
 
     /**
      * 会话末经 UserService 忘记本应用创建的临时 netId。
-     * 只有服务明确拒绝（未知 netId/非本服务创建）时返回 [TemporaryWifiForgetOutcome.NOT_OWNED]，
-     * 调用方不得再回退 cmd 以免误删用户配置；其它不可用才允许 cmd 兜底。
+     * 仅当同服务实例可证明时返回 [TemporaryWifiForgetOutcome.NOT_OWNED]，调用方不得回退 cmd
+     * 以免误删用户配置；服务拒绝但实例 token 不可读/缺失时返回
+     * [TemporaryWifiForgetOutcome.NOT_OWNED_UNVERIFIED]（保留登记与 token 待重试、同样不执行 cmd）；
+     * 其它不可用才允许 cmd 兜底。
      */
     internal fun forgetTemporaryWifi(
         context: Context,

@@ -7,20 +7,29 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * 进程实例 token 由 [resolveTemporaryServiceInstanceToken] 从服务 `pid()` 取得：
  * - 仅在 FORGOTTEN 或**可证明同实例**的 NOT_OWNED 时删除 token；
+ * - NOT_OWNED_UNVERIFIED（token 缺失/不可读，未证明同实例）必须保留 token 与上层登记，
+ *   否则服务实际重启且 pid() 瞬时不可读时会被误当同实例拒绝而永久残留配置；
  * - SERVICE_RESTARTED 必须保留创建 token，直到上层 cmd 清理成功后调用 [release]，
  *   否则 cmd 失败后的重试会把 NOT_OWNED 误判为同实例拒绝并永久阻断 cmd 兜底；
- * - UNAVAILABLE 或未证明同实例的 NOT_OWNED（如当前 token 读取失败）不删除 token，
- *   下一次重试仍可判定重启或保持保守的同实例拒绝。
+ * - UNAVAILABLE 同样保留 token 待重试。
  */
 internal class TemporaryWifiServiceTokenTracker {
     private val creationTokens = ConcurrentHashMap<Int, Long>()
 
-    /** 记录创建/回滚遗留 netId 属于哪个服务进程实例；token<=0 表示实例不可辨识，明确降级不记录。 */
+    /**
+     * 记录创建/回滚遗留 netId 属于哪个服务进程实例。
+     * token<=0 表示实例不可辨识：清除该 netId 可能残留的旧 token，明确降级为
+     * NOT_OWNED_UNVERIFIED（保守拒绝且保留登记），绝不复用旧实例 token。
+     */
     fun recordCreation(
         netId: Int,
         serviceToken: Long,
     ) {
-        if (netId < 0 || serviceToken <= 0L) return
+        if (netId < 0) return
+        if (serviceToken <= 0L) {
+            creationTokens.remove(netId)
+            return
+        }
         creationTokens[netId] = serviceToken
     }
 
@@ -36,17 +45,14 @@ internal class TemporaryWifiServiceTokenTracker {
         val creationToken = creationTokens[netId]
         val outcome = TemporaryWifiProtocol.classifyForgetResult(result, creationToken, currentServiceToken)
         when (outcome) {
-            TemporaryWifiForgetOutcome.FORGOTTEN -> creationTokens.remove(netId)
-            TemporaryWifiForgetOutcome.NOT_OWNED -> {
-                val provenSameInstance =
-                    creationToken != null &&
-                        creationToken > 0L &&
-                        currentServiceToken > 0L &&
-                        creationToken == currentServiceToken
-                if (provenSameInstance) creationTokens.remove(netId)
-            }
+            TemporaryWifiForgetOutcome.FORGOTTEN,
+            TemporaryWifiForgetOutcome.NOT_OWNED,
+            -> creationTokens.remove(netId)
 
-            TemporaryWifiForgetOutcome.SERVICE_RESTARTED, TemporaryWifiForgetOutcome.UNAVAILABLE -> Unit
+            TemporaryWifiForgetOutcome.NOT_OWNED_UNVERIFIED,
+            TemporaryWifiForgetOutcome.SERVICE_RESTARTED,
+            TemporaryWifiForgetOutcome.UNAVAILABLE,
+            -> Unit
         }
         return outcome
     }

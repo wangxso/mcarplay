@@ -3341,6 +3341,9 @@ object SessionController {
                 when (outcome) {
                     TemporaryWifiForgetOutcome.FORGOTTEN -> CarWifiTemporaryForgetResult.FORGOTTEN
                     TemporaryWifiForgetOutcome.NOT_OWNED -> CarWifiTemporaryForgetResult.REJECTED_NOT_OWNED
+                    TemporaryWifiForgetOutcome.NOT_OWNED_UNVERIFIED ->
+                        CarWifiTemporaryForgetResult.NOT_OWNED_UNVERIFIED
+
                     TemporaryWifiForgetOutcome.UNAVAILABLE -> CarWifiTemporaryForgetResult.UNAVAILABLE
                     TemporaryWifiForgetOutcome.SERVICE_RESTARTED -> CarWifiTemporaryForgetResult.SERVICE_RESTARTED
                 }
