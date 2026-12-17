@@ -9,6 +9,7 @@ import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
 import org.json.JSONObject
 import java.io.File
+import java.net.URI
 import java.security.MessageDigest
 import java.util.ArrayDeque
 
@@ -92,6 +93,10 @@ object BridgeClient {
     /** 当前连接尝试走的是否默认网络（welcome 成功时用于复位路由失败判定）。 */
     @Volatile
     private var connUsedDefaultNetwork = false
+
+    /** 当前连接尝试是否指向本机侧车（adb reverse 暴露的 lab sidecar）：绕开蜂窝兜底。 */
+    @Volatile
+    private var connUsedLoopback = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -179,7 +184,10 @@ object BridgeClient {
             // 路由选择必须进日志流：车机会话期间进程网络被绑到热点上，连接走蜂窝
             // 还是默认、失败原因是什么——这些不看日志就等于盲调（2026-10-22 实测：
             // WS 入热点即断、4 分钟后才自愈，期间日志流停更却无任何痕迹可查）
-            val network = route?.current()
+            // 本机 loopback sidecar（adb reverse）必须走普通默认 socket：车机会话期间
+            // InternetRoute 会切到蜂窝，而 127.0.0.1 只能由默认路由到达。
+            val loopback = isLoopbackBridgeUrl(url)
+            val network = if (loopback) null else route?.current()
             attempt++
             lateinit var client: WsClient
             client =
@@ -213,9 +221,17 @@ object BridgeClient {
             setState("连接中…")
             nextRetryAtElapsed = 0
             connUsedDefaultNetwork = network == null
+            connUsedLoopback = loopback
             debugLog(
-                "连接尝试 #$attempt 路由=${if (network != null) "蜂窝" else "默认网络"} " +
-                    "退避=${backoffMs}ms（backoff 重置说明上一轮曾成功）",
+                "连接尝试 #$attempt 路由=${
+                    if (loopback) {
+                        "本机"
+                    } else if (network != null) {
+                        "蜂窝"
+                    } else {
+                        "默认网络"
+                    }
+                } 退避=${backoffMs}ms（backoff 重置说明上一轮曾成功）",
             )
             try {
                 client.connect()
@@ -229,7 +245,7 @@ object BridgeClient {
                 // 同一条死路，noteFailure 后下一轮切蜂窝。
                 debugLog("连接失败（${error.message ?: error.javaClass.simpleName}）")
                 lastDisconnectReason = (error.message ?: error.javaClass.simpleName).take(40)
-                route?.noteFailure(connUsedDefaultNetwork)
+                if (!connUsedLoopback) route?.noteFailure(connUsedDefaultNetwork)
             }
             logStream.end(client)
             synchronized(lifecycleLock) {
@@ -280,7 +296,7 @@ object BridgeClient {
                     // 实机记录必需的版本号自动上报，复测时无需人工查询
                     appContext?.let { DebugFileLog.append(it, DeviceEnvironment.summary(it)) }
                     // 本轮连接走默认网络且真通了：清除「假 VALIDATED」失败判定
-                    route?.noteSuccess(connUsedDefaultNetwork)
+                    if (!connUsedLoopback) route?.noteSuccess(connUsedDefaultNetwork)
                     if (!wasConnected) {
                         wasConnected = true
                         runCatching { connectionEvents?.invoke(true) }
@@ -305,13 +321,7 @@ object BridgeClient {
                 val args = msg.optJSONObject("args") ?: JSONObject()
                 Bg.run("bridge-cmd") {
                     val result = BridgeCommands.handle(appContext, name, args)
-                    send(
-                        JSONObject()
-                            .put("t", "cmd.result")
-                            .put("id", id)
-                            .put("ok", result.optBoolean("ok"))
-                            .put("detail", result.optString("detail")),
-                    )
+                    send(commandResultMessage(id, result))
                 }
             }
 
@@ -449,4 +459,26 @@ object BridgeClient {
             start()
         }
     }
+}
+
+/** 本机 sidecar 地址（`adb reverse tcp:8787 tcp:8787` 转发到主机）：不能绑蜂窝 socket。 */
+internal fun isLoopbackBridgeUrl(url: String): Boolean {
+    val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+}
+
+/** 命令结果消息：保留旧 `id/ok/detail`，把白名单内可选的 `code/data` 结构化透传给服务端。 */
+internal fun commandResultMessage(
+    id: String,
+    result: JSONObject,
+): JSONObject {
+    val message =
+        JSONObject()
+            .put("t", "cmd.result")
+            .put("id", id)
+            .put("ok", result.optBoolean("ok"))
+            .put("detail", result.optString("detail"))
+    if (result.has("code") && !result.isNull("code")) message.put("code", result.optString("code"))
+    result.optJSONObject("data")?.let { message.put("data", it) }
+    return message
 }
