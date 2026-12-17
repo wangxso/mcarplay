@@ -187,8 +187,11 @@ internal class EventCommandRouter(
                         null
                     }
                 if (navKeys.isNotEmpty()) {
-                    if (receivedAt != null && uuid == mediaRockerUuid && report?.size == 4 &&
-                        navKeys.size == 1 && HidNavigation.isNavigationDevice(descriptor) &&
+                    if (receivedAt != null &&
+                        uuid == mediaRockerUuid &&
+                        report?.size == 4 &&
+                        navKeys.size == 1 &&
+                        HidNavigation.isNavigationDevice(descriptor) &&
                         routeMediaRocker(navKeys.single(), receivedAt)
                     ) {
                         return null
