@@ -146,7 +146,10 @@ internal enum class InternetRoutePreference {
     /** 手机优先：绕开进程绑定的投影 Wi-Fi，尽量走已验证的非投影出口。 */
     PHONE,
 
-    /** 车机优先：显式 CAR 偏好下优先投影 Wi-Fi（仍需有网且非俘虏门户）。 */
+    /**
+     * 车机优先：显式 CAR 偏好下先选**已验证**的投影 Wi-Fi（仍需有网且非俘虏门户），
+     * 其次已验证 Wi-Fi / 系统默认 / 其它已验证出口；未验证的投影 Wi-Fi 仅作兜底。
+     */
     CAR,
 }
 
