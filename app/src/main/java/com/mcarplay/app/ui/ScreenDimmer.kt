@@ -51,6 +51,7 @@ object ScreenDimmer {
     private var handler: Handler? = null
     private var dimView: View? = null
     private var watchView: View? = null
+    private var watchParams: WindowManager.LayoutParams? = null
 
     @Volatile
     private var dimShown = false
@@ -88,12 +89,18 @@ object ScreenDimmer {
         if (active) {
             if (!enabled) return
             enableStayAwake(ctx)
-            h?.post { schedule() }
+            h?.post {
+                updateKeepScreenOn()
+                schedule()
+            }
             Log.i("CarPlaySender", "DIMMER: 会话开始——常亮/自动暗幕生效（${IDLE_TIMEOUT_MS / 1000}s 无操作后变暗）")
         } else {
             h?.removeCallbacks(showRunnable)
             // 会话结束时如果暗幕正盖着（车机自己断开），立即撤掉，让用户看到手机正常界面
-            h?.post { hideDim() }
+            h?.post {
+                hideDim()
+                updateKeepScreenOn()
+            }
             restorePanelIfNeeded()
             restoreTimeout(ctx)
             Log.i("CarPlaySender", "DIMMER: 会话结束——自动暗幕已停、屏幕超时已恢复")
@@ -105,7 +112,12 @@ object ScreenDimmer {
             // 已附着：本次若为「启用」切换，补齐常亮与自动计时（触摸探针此前已挂）
             if (enabled && sessionActive) {
                 enableStayAwake(context)
-                handler?.post { schedule() }
+                handler?.post {
+                    updateKeepScreenOn()
+                    schedule()
+                }
+            } else {
+                handler?.post { updateKeepScreenOn() }
             }
             return
         }
@@ -125,6 +137,7 @@ object ScreenDimmer {
         handler?.post {
             addWatcher()
             registerScreenOffReceiver(context)
+            updateKeepScreenOn()
             if (enabled && sessionActive) schedule()
         }
         if (!enabled) {
@@ -142,10 +155,25 @@ object ScreenDimmer {
         val ctx = appContext ?: return
         restoreTimeout(ctx)
         handler?.removeCallbacks(showRunnable)
-        handler?.post { hideDim() }
+        handler?.post {
+            hideDim()
+            updateKeepScreenOn()
+        }
         restorePanelIfNeeded()
         Log.i("CarPlaySender", "DIMMER: 常亮/暗幕已关闭（触摸探针保留）")
     }
+
+    /**
+     * 常亮窗口是否应当持 `FLAG_KEEP_SCREEN_ON`：设置开启、会话活跃、窗口已附着且屏幕
+     * 处于交互态。Shizuku 不可用时改系统屏幕超时会失败，这个窗口标记仍能阻止自动息屏；
+     * 真休眠（按电源键）后清除，亮屏解锁时恢复。
+     */
+    internal fun shouldKeepScreenOn(
+        enabled: Boolean,
+        sessionActive: Boolean,
+        attached: Boolean,
+        interactive: Boolean,
+    ): Boolean = enabled && sessionActive && attached && interactive
 
     /**
      * 自动暗幕是否应当生效（纯函数，见 [shouldAutoDim]）。
@@ -173,6 +201,7 @@ object ScreenDimmer {
         val watch = watchView
         dimView = null
         watchView = null
+        watchParams = null
         dimShown = false
         windowManager = null
         h?.post {
@@ -216,6 +245,8 @@ object ScreenDimmer {
 
     private fun schedule() {
         if (!sessionActive) return
+        val ctx = appContext ?: return
+        if (!screenIsInteractive(ctx)) return
         handler?.removeCallbacks(showRunnable)
         handler?.postDelayed(showRunnable, IDLE_TIMEOUT_MS)
     }
@@ -249,7 +280,8 @@ object ScreenDimmer {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.OPAQUE,
             )
         runCatching { wm.addView(view, params) }
@@ -301,9 +333,48 @@ object ScreenDimmer {
                     y = 0
                 }
         runCatching { wm.addView(view, params) }
-            .onSuccess { watchView = view }
-            .onFailure { Log.w(TAG, "触摸探针添加失败：${it.message}") }
+            .onSuccess {
+                watchView = view
+                watchParams = params
+                updateKeepScreenOn()
+            }.onFailure { Log.w(TAG, "触摸探针添加失败：${it.message}") }
     }
+
+    /**
+     * 会话活跃且屏幕处于交互态时，在 1px 探针窗口上持 `FLAG_KEEP_SCREEN_ON`，阻止自动息屏。
+     *
+     * 系统设置屏幕超时依赖 Shizuku（[enableStayAwake]），失败时此标记仍能生效；
+     * 真休眠（按电源键）后清除，亮屏/解锁时恢复。窗口本身不可见，不改变触摸行为。
+     */
+    private fun updateKeepScreenOn() {
+        val view = watchView ?: return
+        val wm = windowManager ?: return
+        val params = watchParams ?: return
+        val ctx = appContext ?: return
+        val wanted =
+            shouldKeepScreenOn(
+                enabled = enabled,
+                sessionActive = sessionActive,
+                attached = isAttached(),
+                interactive = screenIsInteractive(ctx),
+            )
+        val current = (params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+        if (current == wanted) return
+        params.flags =
+            if (wanted) {
+                params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            } else {
+                params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+            }
+        runCatching { wm.updateViewLayout(view, params) }
+            .onFailure { Log.w(TAG, "常亮窗口更新失败：${it.message}") }
+        Log.i("CarPlaySender", "DIMMER: 常亮窗口${if (wanted) "已启用" else "已撤销"}")
+    }
+
+    private fun screenIsInteractive(ctx: Context): Boolean =
+        runCatching {
+            (ctx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive ?: true
+        }.getOrDefault(true)
 
     // ---- 真·假息屏：SurfaceControl 层断/上物理屏电源（经 Shizuku UserService） ----
 
@@ -370,14 +441,20 @@ object ScreenDimmer {
                                 panelOffByUs = false
                                 Log.i(TAG, "系统真休眠——面板交还系统电源管理（假息屏标记已清）")
                             }
+                            handler?.removeCallbacks(showRunnable)
                             if (dimShown) {
-                                handler?.removeCallbacks(showRunnable)
                                 hideDim()
                                 Log.i(TAG, "真休眠——暗幕已撤（锁屏接管遮蔽职责）")
                             }
+                            updateKeepScreenOn()
+                        }
+
+                        Intent.ACTION_SCREEN_ON -> {
+                            updateKeepScreenOn()
                         }
 
                         Intent.ACTION_USER_PRESENT -> {
+                            updateKeepScreenOn()
                             if (enabled && sessionActive && isAttached()) {
                                 schedule()
                                 Log.i(TAG, "解锁——重新排程自动假息屏计时")
@@ -391,6 +468,7 @@ object ScreenDimmer {
             receiver,
             IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             },
         )

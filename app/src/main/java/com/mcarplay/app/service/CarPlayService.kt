@@ -4,10 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.mcarplay.app.MainActivity
 import com.mcarplay.app.R
@@ -33,6 +36,9 @@ import com.mcarplay.app.settings.VideoSourcePrefs
 import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 /**
  * 前台保活服务：连接建立期间以 connectedDevice 类型常驻，
@@ -40,7 +46,8 @@ import com.mcarplay.app.util.DebugFileLog
  * 连接逻辑仍运行在 MainActivity 派生的线程里——本服务负责保住进程。
  */
 class CarPlayService : Service() {
-    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var sessionWakeLock: SessionWakeLock? = null
 
     internal var contextForTest: Context? = null
 
@@ -50,22 +57,113 @@ class CarPlayService : Service() {
 
     /**
      * 息屏保活：CPU 唤醒锁维持编码/协议线程与 TCP 存活探测的响应。
+     * 只在真实熄屏时按需持限时租约（见 [SessionWakeLock]），亮屏/常亮或暗幕保持交互时
+     * 由屏幕本身维持 CPU 唤醒；避免 HyperOS MiResMonitor 清理长时后台唤醒锁。
      * Wi‑Fi 低延迟锁不在这里拿：它会让入网所需的扫描失败，见 [StreamingWifiLock]。
      */
     private fun acquireLocks() {
-        if (wakeLock?.isHeld == true) return
-        val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-        wakeLock =
-            power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "CarPlaySender:session").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
+        val controller =
+            sessionWakeLock ?: SessionWakeLock(createWakeLockPorts()).also { sessionWakeLock = it }
+        controller.start()
     }
 
     private fun releaseLocks() {
-        runCatching { wakeLock?.release() }
+        sessionWakeLock?.stop()
+        sessionWakeLock = null
         wakeLock = null
         StreamingWifiLock.release()
+    }
+
+    private fun createWakeLockPorts(): SessionWakeLockPorts =
+        object : SessionWakeLockPorts {
+            override fun isInteractive(): Boolean {
+                val ctx = effectiveContext()
+                return runCatching {
+                    (ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+                }.getOrDefault(true)
+            }
+
+            override fun acquire(timeoutMs: Long): Boolean {
+                val ctx = effectiveContext()
+                return runCatching {
+                    val power = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+                    val lock =
+                        wakeLock
+                            ?: power
+                                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, SessionWakeLock.WAKE_LOCK_TAG)
+                                .apply {
+                                    setReferenceCounted(false)
+                                }.also { wakeLock = it }
+                    lock.acquire(timeoutMs)
+                    true
+                }.getOrElse { error ->
+                    wakeLock = null
+                    wakeLockLog("POWER: CPU 唤醒锁获取失败（${error.javaClass.simpleName}）")
+                    false
+                }
+            }
+
+            override fun release() {
+                val lock = wakeLock
+                wakeLock = null
+                runCatching { lock?.release() }
+            }
+
+            override fun isHeld(): Boolean = wakeLock?.isHeld == true
+
+            override fun schedule(
+                delayMs: Long,
+                task: () -> Unit,
+            ): () -> Unit {
+                val future =
+                    wakeLockScheduler.schedule(
+                        { runCatching { task() } },
+                        delayMs,
+                        TimeUnit.MILLISECONDS,
+                    )
+                return { future.cancel(false) }
+            }
+
+            override fun registerScreenStateListener(onScreenStateChanged: () -> Unit): (() -> Unit)? {
+                val ctx = effectiveContext()
+                val receiver =
+                    object : BroadcastReceiver() {
+                        override fun onReceive(
+                            context: Context?,
+                            intent: Intent?,
+                        ) {
+                            when (intent?.action) {
+                                Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON -> onScreenStateChanged()
+                            }
+                        }
+                    }
+                val registered =
+                    runCatching {
+                        ctx.registerReceiver(
+                            receiver,
+                            IntentFilter().apply {
+                                addAction(Intent.ACTION_SCREEN_OFF)
+                                addAction(Intent.ACTION_SCREEN_ON)
+                            },
+                        )
+                    }.isSuccess
+                if (!registered) return null
+                return {
+                    runCatching { ctx.unregisterReceiver(receiver) }
+                }
+            }
+
+            override fun log(message: String) {
+                wakeLockLog(message)
+            }
+        }
+
+    private fun wakeLockLog(message: String) {
+        android.util.Log.i("CarPlayService", message)
+        val ctx = effectiveContext()
+        Bg.run("wake-lock-log") {
+            runCatching { DebugFileLog.append(ctx, message) }
+        }
     }
 
     override fun onStartCommand(
@@ -308,12 +406,13 @@ class CarPlayService : Service() {
      */
     private fun declareForeground(autoRequestId: Long? = null): Boolean {
         val fgsTypes =
-            if (mediaProjection != null) {
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                if (mediaProjection != null) {
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else {
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            }
+                } else {
+                    0
+                }
         return try {
             androidx.core.app.ServiceCompat.startForeground(
                 this,
@@ -432,6 +531,7 @@ class CarPlayService : Service() {
                 NOTIFICATION_ID,
                 buildNotification(),
                 android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
             )
         } catch (error: Exception) {
@@ -498,6 +598,12 @@ class CarPlayService : Service() {
         /** 授权结果暂存：由服务在前台类型升级后调用 getMediaProjection（Android 14+ 顺序要求）。 */
         @Volatile
         var pendingProjectionResult: Pair<Int, Intent>? = null
+
+        /** 唤醒锁续期调度（daemon 线程，进程退出不阻塞）。 */
+        private val wakeLockScheduler: ScheduledExecutorService =
+            Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "carplay-wake-lock").apply { isDaemon = true }
+            }
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, CarPlayService::class.java))
