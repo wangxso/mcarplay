@@ -318,9 +318,6 @@ object SessionController {
     @Volatile
     private var activePeerAddress: String? = null
 
-    @Volatile
-    private var genericReceiverIdentityWarningPeer: String? = null
-
     /**
      * [address] 是否属于本轮车机；任一方地址未知时按兼容处理（true）。
      * 自动收摊、迟到链路断开用它避免把另一台车机的动作算到当前会话上。
@@ -2166,27 +2163,6 @@ object SessionController {
 
     private fun finishUsbMediaJoinFailure(endpoint: UsbMediaEndpoint) = finishUsbMediaBench(endpoint, DiagnosticCode.WIFI_JOIN_FAILED)
 
-    internal fun hasGenericReceiverIdentityWarning(selectedPeer: String?): Boolean =
-        !connectCancelled &&
-            (selectedPeer ?: activePeerAddress)?.equals(genericReceiverIdentityWarningPeer, ignoreCase = true) == true
-
-    private fun updateGenericReceiverIdentityWarning(
-        context: Context,
-        client: AirPlayClient,
-        peerAddress: String?,
-        realScope: RealAttemptScope,
-    ) {
-        val identity = client.negotiatedReceiverIdentity()
-        val binding = ReceiverDetectionRuntime.binding(peerAddress)
-        val warning = identity != null && binding != null && CompatibilityPrefs.genericReceiverIdentityWarning(context, binding, identity)
-        synchronized(this) {
-            // 不让已取消或被替换的 SETUP 结果覆盖新一轮的提示。
-            if (!realScope.isActive || attemptRegistry.activeScope() !== realScope) return
-            genericReceiverIdentityWarningPeer = peerAddress.takeIf { warning }
-        }
-        if (warning) appendLog("AIRPLAY: 已识别的欧拉 03 返回 OEM MODEL / 0.0.1（车机界面可能无法切入）")
-    }
-
     /** ACL 广播与 RFCOMM 关闭共用策略，避免两条路径对网络交接做出相反判断。 */
     fun bluetoothDisconnectAction(): ReceiverCompatibility.BluetoothLossAction {
         if (ReceiverDetectionRuntime.awaitingProfileTrial) return ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION
@@ -2451,7 +2427,6 @@ object SessionController {
                 ReceiverDetectionRuntime.connectionStarted(diagnosticAttempt)
                 wifiRecoveries.clear()
                 attemptRegistry.supersedeAll()
-                genericReceiverIdentityWarningPeer = null
             }
             if (automatic) {
                 prepareAutomaticClaimLease(
@@ -2621,7 +2596,6 @@ object SessionController {
         connectCancelled = true
         sessionCancelSignal.cancel()
         attemptRegistry.cancelActive(reason)
-        genericReceiverIdentityWarningPeer = null
         synchronized(automaticClaimLeaseLock) { pendingAutomaticClaimLease.getAndSet(null) }
         explicitStartScreenClaim.terminalDisconnect()
         // 先读本轮 attempt：retireSession 后时间线仍保留结果，但这里尽早固定标识
@@ -4085,15 +4059,6 @@ object SessionController {
             gatewayCandidates = {
                 wifiConnector?.gatewayCandidates().orEmpty()
             },
-            directDiscoveryPolicy = { endpoint, discovered ->
-                ReceiverCompatibility.prefersOra03DirectDiscovery(
-                    endpoint.receiverSignals,
-                    txtValue(discovered, "model"),
-                    txtValue(discovered, "fv"),
-                    txtValue(discovered, "srcvers"),
-                    VehiclePresetRuntime.current,
-                )
-            },
             log = ::appendLog,
             resolveWaitMillis = ENDPOINT_RESOLVE_WAIT_MS,
         )
@@ -5052,11 +5017,6 @@ object SessionController {
         source: String,
     ): Iap2SenderSession.CarPlayEndpoint? = endpointResolver.enrichEndpointFromBrowser(endpoint, source)
 
-    private fun txtValue(
-        info: DiscoveredEndpoint,
-        key: String,
-    ): String? = EndpointResolver.txtValue(info, key)
-
     /**
      * 晚到端点优先：车机明确告知的端口/公钥优先于 mDNS 合成值，
      * 但 IP 列表取并集（0x4301 可能不带 IPv4，Audi MMI 9310 实测即如此）。
@@ -5364,9 +5324,6 @@ object SessionController {
                 ),
                 realScope,
             )
-        synchronized(this) {
-            if (attemptRegistry.activeScope() === realScope) genericReceiverIdentityWarningPeer = null
-        }
         val scope: AttemptScope = realScope
 
         ConnectionDiagnostics.timeline.note(
@@ -5670,18 +5627,6 @@ object SessionController {
 
                         override fun setBtSessionActive(active: Boolean) {
                             BtSessionGate.sessionActive = active
-                        }
-
-                        override fun updateIdentityWarning(
-                            attempt: Attempt,
-                            client: AirPlayClient,
-                        ) {
-                            updateGenericReceiverIdentityWarning(
-                                attempt.input.context,
-                                client,
-                                attempt.input.peerAddress,
-                                attempt.realScope,
-                            )
                         }
 
                         override fun scheduleInviteRetry(attempt: Attempt): Boolean = usb == null && scheduleInviteRetry(attempt, round)

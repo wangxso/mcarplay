@@ -147,19 +147,6 @@ class Phase3cSourceContractTest {
     }
 
     @Test
-    fun receiverIdentityWarningUsesScopeOnly() {
-        val body = functionBody(controllerCode, "private fun updateGenericReceiverIdentityWarning(")
-        assertTrue(body.contains("!realScope.isActive"))
-        assertFalse(body.contains("connectCancelled"))
-        requireOrder(
-            body,
-            "!realScope.isActive",
-            "attemptRegistry.activeScope() !== realScope",
-            "genericReceiverIdentityWarningPeer = peerAddress",
-        )
-    }
-
-    @Test
     fun realAttemptScopeKeepsGuardLiveAndOutsideResourceLeafLock() {
         assertTrue(realScopeCode.contains("private val isObservationCurrent: () -> Boolean = { true }"))
         assertTrue(realScopeCode.contains("get() = !supersededFlag.get() && isObservationCurrent()"))

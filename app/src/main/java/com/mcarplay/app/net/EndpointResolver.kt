@@ -41,7 +41,6 @@ internal class EndpointResolver(
     private val awaitEndpoint: (Long) -> DiscoveredEndpoint?,
     private val forceAnnounce: (String) -> Unit,
     private val gatewayCandidates: () -> List<String>,
-    private val directDiscoveryPolicy: (Iap2SenderSession.CarPlayEndpoint, DiscoveredEndpoint) -> Boolean,
     private val log: (String) -> Unit,
     private val resolveWaitMillis: Long,
 ) {
@@ -70,9 +69,6 @@ internal class EndpointResolver(
             val invites = advertiser?.inviteCount ?: 0
             val now = uptimeMillis()
             val discovered = awaitEndpoint(0)
-            val preferResolvedMdns =
-                discovered != null &&
-                    directDiscoveryPolicy(endpoint, discovered)
             when (
                 CtrlInviteGate.decide(
                     nowMillis = now,
@@ -81,7 +77,6 @@ internal class EndpointResolver(
                     mdnsEndpointFound = discovered != null,
                     advertisedAtMillis = advertiser?.advertisedAtMillis ?: 0L,
                     reannouncedAtMillis = reannouncedAt,
-                    preferResolvedMdns = preferResolvedMdns,
                 )
             ) {
                 CtrlInviteGate.Decision.INVITED -> {
@@ -94,11 +89,6 @@ internal class EndpointResolver(
                         "CTRL: 已发现 _airplay._tcp，广播可见/重公告后 ${CtrlInviteGate.MDNS_GRACE_MS}ms 内无新鲜邀请" +
                             "（旧邀请 $invites 次不算，共等 ${now - startedAt}ms）——按旧机型直接连接 AirPlay",
                     )
-                    return true
-                }
-
-                CtrlInviteGate.Decision.MDNS_DIRECT -> {
-                    log("CTRL: ORA 03 N220346.2 已解析且等待邀请超时（${now - startedAt}ms）——直接连接 AirPlay")
                     return true
                 }
 

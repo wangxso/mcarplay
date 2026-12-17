@@ -16,7 +16,6 @@ object CompatibilityPrefs {
 
     // 历史持久化键：中性化只改 Kotlin API，不改字符串，老安装的选择继续生效。
     private const val KEY_SCREEN_RETURN = "compat_passat_return_strategy"
-    private const val KEY_KNOWN_ORA03 = "compat_known_ora03_"
     private const val KEY_CHERY_DISABLE_BLUETOOTH = "compat_chery_disable_bluetooth"
     private const val KEY_TRANSCODE_ON_GEOMETRY_MISMATCH = "compat_transcode_geometry_mismatch"
 
@@ -93,20 +92,6 @@ object CompatibilityPrefs {
         credentialIdentityRuntime = credentialIdentity(context)
         streamGeometryExperimentRuntime = streamGeometryExperiment(context)
         temporaryWifiJoinRuntime = temporaryWifiJoin(context)
-    }
-
-    /** Recognize a generic identity only for a receiver previously confirmed by its normal identity. */
-    internal fun genericReceiverIdentityWarning(
-        context: Context,
-        binding: String,
-        identity: ReceiverCompatibility.ReceiverIdentity,
-    ): Boolean {
-        if (identity == ReceiverCompatibility.ReceiverIdentity.OTHER) return false
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val key = KEY_KNOWN_ORA03 + binding
-        val decision = ReceiverCompatibility.receiverIdentityDecision(prefs.getBoolean(key, false), identity)
-        if (decision.rememberExpected) prefs.edit().putBoolean(key, true).apply()
-        return decision.showWarning
     }
 
     /** 实验：USB 有线连接入口（需 root，默认关闭）。 */

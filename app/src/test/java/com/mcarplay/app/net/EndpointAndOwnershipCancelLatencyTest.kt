@@ -61,7 +61,6 @@ class EndpointAndOwnershipCancelLatencyTest {
                 awaitEndpoint = { null },
                 forceAnnounce = {},
                 gatewayCandidates = { emptyList() },
-                directDiscoveryPolicy = { _, _ -> false },
                 log = {},
                 resolveWaitMillis = 3_000L,
             )
@@ -102,7 +101,6 @@ class EndpointAndOwnershipCancelLatencyTest {
                 awaitEndpoint = { null },
                 forceAnnounce = {},
                 gatewayCandidates = { emptyList() },
-                directDiscoveryPolicy = { _, _ -> false },
                 log = {},
                 resolveWaitMillis = 3_000L,
             )

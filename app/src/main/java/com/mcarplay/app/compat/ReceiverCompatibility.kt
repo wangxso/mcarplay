@@ -611,63 +611,6 @@ object ReceiverCompatibility {
         return manufacturer.isEmpty() || manufacturer == "mercedes-benz"
     }
 
-    /**
-     * ORA 03 现场诊断：此固件通过 0x5703 提供热点凭据，未声明 0x4301，
-     * 有时不会及时发出 ctrl 邀请。蓝牙与 mDNS 身份均吻合时只需等待首个邀请窗口。
-     */
-    internal fun prefersOra03DirectDiscovery(
-        signals: ReceiverProfile.Signals,
-        mdnsModel: String?,
-        mdnsFirmware: String?,
-        mdnsSourceVersion: String?,
-        preset: VehiclePreset,
-    ): Boolean =
-        preset == VehiclePreset.AUTO &&
-            normalize(signals.manufacturer) == "gwm" &&
-            normalize(signals.model) == "ora es11" &&
-            signals.sendIds?.let { 0x5703 in it && 0x4301 !in it } == true &&
-            signals.receiveIds?.contains(0x5702) == true &&
-            isOra03Receiver(mdnsModel, mdnsFirmware, mdnsSourceVersion)
-
-    private fun isOra03Receiver(
-        model: String?,
-        firmware: String?,
-        sourceVersion: String?,
-    ): Boolean = normalize(model) == "ora es11" && normalize(firmware) == "n220346.2" && normalize(sourceVersion) == "365.10.2"
-
-    internal enum class ReceiverIdentity { EXPECTED, GENERIC, OTHER }
-
-    /** ORA 03, November 2026: one known firmware can advertise a generic identity after a failed handoff. */
-    internal fun classifyReceiverIdentity(
-        manufacturer: String?,
-        model: String?,
-        firmware: String?,
-        sourceVersion: String?,
-    ): ReceiverIdentity =
-        when {
-            normalize(manufacturer) == "gwm" && isOra03Receiver(model, firmware, sourceVersion) -> ReceiverIdentity.EXPECTED
-            normalize(manufacturer) == "oem" &&
-                normalize(model) == "oem model" &&
-                normalize(firmware) == "0.0.1" &&
-                normalize(sourceVersion) == "365.10.2" -> ReceiverIdentity.GENERIC
-            else -> ReceiverIdentity.OTHER
-        }
-
-    internal data class ReceiverIdentityDecision(
-        val showWarning: Boolean,
-        val rememberExpected: Boolean,
-    )
-
-    /** A missing or different identity clears the current warning, not the remembered confirmation. */
-    internal fun receiverIdentityDecision(
-        known: Boolean,
-        identity: ReceiverIdentity?,
-    ): ReceiverIdentityDecision =
-        ReceiverIdentityDecision(
-            showWarning = known && identity == ReceiverIdentity.GENERIC,
-            rememberExpected = !known && identity == ReceiverIdentity.EXPECTED,
-        )
-
     private fun resolveDetected(
         signals: ReceiverProfile.Signals,
         mediaCapabilities: String,

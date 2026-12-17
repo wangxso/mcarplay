@@ -56,11 +56,6 @@ class EndpointResolverTest {
             val timeoutMillis: Long,
         ) : Event
 
-        data class DirectDiscoveryPolicy(
-            val hostAddress: String?,
-            val result: Boolean,
-        ) : Event
-
         data class ForceAnnounce(
             val ssid: String,
             val advertiserLabel: String?,
@@ -166,11 +161,9 @@ class EndpointResolverTest {
         var zeroWaitDiscovered: DiscoveredEndpoint? = null
         var blockingDiscovered: DiscoveredEndpoint? = null
         var gateways: List<String> = emptyList()
-        var policyResult: Boolean = false
 
         var onIsCancelled: (() -> Boolean)? = null
         var onAwaitEndpoint: ((Long) -> DiscoveredEndpoint?)? = null
-        var onDirectDiscoveryPolicy: ((CarPlayEndpoint, DiscoveredEndpoint) -> Boolean)? = null
         var onForceAnnounce: ((String) -> Unit)? = null
         var onSleep: ((Long, Int) -> Unit)? = null
         var onGatewayCandidates: (() -> List<String>)? = null
@@ -231,11 +224,6 @@ class EndpointResolverTest {
                 gatewayCandidates = {
                     events += Event.GatewayCandidates
                     onGatewayCandidates?.invoke() ?: gateways
-                },
-                directDiscoveryPolicy = { ep, discovered ->
-                    val decision = onDirectDiscoveryPolicy?.invoke(ep, discovered) ?: policyResult
-                    events += Event.DirectDiscoveryPolicy(discovered.hostAddress, decision)
-                    decision
                 },
                 log = { message ->
                     logs += message
@@ -998,11 +986,11 @@ class EndpointResolverTest {
         assertEquals(listOf(">>> [BT] mDNS 解析到车机地址 10.174.189.1:7000"), harness.logs)
     }
 
-    // ---- §6.3 J：awaitCtrlInvite 循环与 #93 ----
+    // ---- §6.3 J：awaitCtrlInvite 循环 ----
 
     @Test
     fun jW1_awaitCtrlInviteFreshInviteAtEntryAndMidGraceWinsImmediately() {
-        // 1) 入口已有新鲜邀请：仍先读 inviteCount -> awaitEndpoint(0) -> directDiscoveryPolicy -> Gate -> L1
+        // 1) 入口已有新鲜邀请：仍先读 inviteCount -> awaitEndpoint(0) -> Gate -> L1
         val harness1 = Harness(initialClockMillis = 100_000L)
         harness1.activeAdvertiser!!.apply {
             currentInviteCount = 1
@@ -1010,7 +998,6 @@ class EndpointResolverTest {
             currentAdvertisedAtMillis = 99_500L
         }
         harness1.zeroWaitDiscovered = FakeDiscoveredEndpoint(hostAddress = "10.174.189.1", port = 7000)
-        harness1.policyResult = true
 
         assertTrue(harness1.resolver.awaitCtrlInvite(endpoint(), 9_000L))
         assertEquals(0, harness1.sleepCount)
@@ -1024,7 +1011,6 @@ class EndpointResolverTest {
                 Event.CheckCancelled(false),
                 Event.ReadInviteCount("A", 1),
                 Event.AwaitEndpoint(0L),
-                Event.DirectDiscoveryPolicy("10.174.189.1", true),
                 Event.ReadLastInviteAt("A", 93_000L),
                 Event.ReadAdvertisedAt("A", 99_500L),
                 Event.Log("CTRL: ✓ 收到车机邀请（0ms，第 1 次）——立即连接 AirPlay"),
@@ -1127,7 +1113,6 @@ class EndpointResolverTest {
         // 广播在等待开始后 800ms 才确认可见
         harness.activeAdvertiser!!.currentAdvertisedAtMillis = 100_800L
         harness.zeroWaitDiscovered = FakeDiscoveredEndpoint(hostAddress = "10.174.189.1", port = 7000)
-        harness.policyResult = false
         // 103_799（可见 2_999ms）仍 WAIT；103_800（可见 3_000ms）先 REANNOUNCE；随后 109_000 退出
         harness.clock.queueSleepTargets(103_799L, 103_800L)
         harness.onForceAnnounce = {
@@ -1172,29 +1157,13 @@ class EndpointResolverTest {
     }
 
     @Test
-    fun jW6_awaitCtrlInviteDirectDiscoveryPolicyConnectsAfterThreeSecondVisibleGraceWithoutReannounce() {
-        // 1) policy=true、mDNS 已解析、advertisedAt > 0：2_999ms 仍等待，3_000ms 走 MDNS_DIRECT（L3），零重公告
-        val harnessDirect = Harness(initialClockMillis = 100_000L)
-        harnessDirect.activeAdvertiser!!.currentAdvertisedAtMillis = 100_500L
-        harnessDirect.zeroWaitDiscovered = FakeDiscoveredEndpoint(hostAddress = "192.168.43.1", port = 7000)
-        harnessDirect.policyResult = true
-        harnessDirect.clock.queueSleepTargets(103_499L, 103_500L)
-
-        assertTrue(harnessDirect.resolver.awaitCtrlInvite(endpoint(), 9_000L))
-        assertFalse(harnessDirect.events.any { it is Event.ForceAnnounce })
-        assertEquals(
-            "CTRL: ORA 03 N220346.2 已解析且等待邀请超时（3500ms）——直接连接 AirPlay",
-            harnessDirect.logs.last(),
-        )
-
-        // 2) 同等条件下若在 3_000ms 前/当轮有新鲜邀请：INVITED（L1）优先于 MDNS_DIRECT
+    fun jW6_freshInviteAtGraceBoundaryWinsOverReannounce() {
         val harnessInvitedWins = Harness(initialClockMillis = 100_000L)
         harnessInvitedWins.activeAdvertiser!!.apply {
             currentInviteCount = 1
             currentAdvertisedAtMillis = 100_000L
         }
         harnessInvitedWins.zeroWaitDiscovered = FakeDiscoveredEndpoint(hostAddress = "192.168.43.1", port = 7000)
-        harnessInvitedWins.policyResult = true
         harnessInvitedWins.onSleep = { _, _ ->
             harnessInvitedWins.activeAdvertiser!!.currentLastInviteAtMillis = 102_900L
         }
@@ -1208,23 +1177,20 @@ class EndpointResolverTest {
     }
 
     @Test
-    fun jW7_awaitCtrlInviteDirectPolicyWithMissingMdnsOrInvisibleAdvertFallsBackToGeneric() {
-        // 1) discovered == null 时短路，不调用 directDiscoveryPolicy，按通用路径重公告
+    fun jW7_missingMdnsAndInvisibleAdvertStillReannounce() {
+        // 1) 没有已解析的端点时，重公告后继续等待。
         val harnessNoMdns = Harness(initialClockMillis = 100_000L)
         harnessNoMdns.activeAdvertiser!!.currentAdvertisedAtMillis = 100_000L
         harnessNoMdns.zeroWaitDiscovered = null
-        harnessNoMdns.policyResult = true
         harnessNoMdns.clock.queueSleepTargets(103_000L, 109_000L)
 
         assertFalse(harnessNoMdns.resolver.awaitCtrlInvite(endpoint(), 9_000L))
-        assertFalse(harnessNoMdns.events.any { it is Event.DirectDiscoveryPolicy })
         assertEquals(1, harnessNoMdns.events.count { it is Event.ForceAnnounce })
 
-        // 2) policy=true 且有 mDNS，但 advertisedAtMillis == 0：不触发 MDNS_DIRECT，2s 重公告后 5s 走 MDNS_FALLBACK（L2）
+        // 2) 已解析但公告不可见：2s 重公告，5s 走 MDNS_FALLBACK。
         val harnessInvisible = Harness(initialClockMillis = 100_000L)
         harnessInvisible.activeAdvertiser!!.currentAdvertisedAtMillis = 0L
         harnessInvisible.zeroWaitDiscovered = FakeDiscoveredEndpoint(hostAddress = "192.168.43.1", port = 7000)
-        harnessInvisible.policyResult = true
         harnessInvisible.clock.queueSleepTargets(102_000L, 105_000L)
 
         assertTrue(harnessInvisible.resolver.awaitCtrlInvite(endpoint(), 9_000L))
@@ -1233,55 +1199,45 @@ class EndpointResolverTest {
             "CTRL: 已发现 _airplay._tcp，广播可见/重公告后 3000ms 内无新鲜邀请（旧邀请 0 次不算，共等 5000ms）——按旧机型直接连接 AirPlay",
             harnessInvisible.logs.last(),
         )
-
-        // 3) policy=false：即使有 mDNS 且广播可见，3s 时仍走 REANNOUNCE 而非 MDNS_DIRECT
-        val harnessPolicyFalse = Harness(initialClockMillis = 100_000L)
-        harnessPolicyFalse.activeAdvertiser!!.currentAdvertisedAtMillis = 100_000L
-        harnessPolicyFalse.zeroWaitDiscovered = FakeDiscoveredEndpoint(hostAddress = "192.168.43.1", port = 7000)
-        harnessPolicyFalse.policyResult = false
-        harnessPolicyFalse.clock.queueSleepTargets(103_000L, 106_000L)
-
-        assertTrue(harnessPolicyFalse.resolver.awaitCtrlInvite(endpoint(), 9_000L))
-        assertEquals(1, harnessPolicyFalse.events.count { it is Event.ForceAnnounce })
-        assertFalse(harnessPolicyFalse.logs.any { it.contains("ORA 03") })
     }
 
     @Test
-    fun jW8_awaitCtrlInviteEvaluatesDirectDiscoveryPolicyDynamicallyEveryIteration() {
-        // 模拟 preset 或 TXT 在等待中途变化：前两轮返回 false，满 3s 当轮变为 true -> 触发 MDNS_DIRECT
-        val harnessFlipTrue = Harness(initialClockMillis = 100_000L)
-        harnessFlipTrue.activeAdvertiser!!.currentAdvertisedAtMillis = 100_000L
-        harnessFlipTrue.zeroWaitDiscovered = FakeDiscoveredEndpoint(hostAddress = "192.168.43.1", port = 7000)
-        val answers = ArrayDeque(listOf(false, false, true))
-        harnessFlipTrue.onDirectDiscoveryPolicy = { _, _ -> answers.removeFirst() }
-        harnessFlipTrue.clock.queueSleepTargets(101_000L, 103_000L)
-
-        assertTrue(harnessFlipTrue.resolver.awaitCtrlInvite(endpoint(), 9_000L))
-        assertEquals(
+    fun jW8_resolvedEndpointReannouncesBeforeFallbackRegardlessOfReceiver() {
+        val ora =
+            ReceiverProfile.Signals(
+                manufacturer = "GWM",
+                model = "ORA ES11",
+                sendIds = setOf(0xaa06, 0x5703),
+                receiveIds = setOf(0x5702),
+            )
+        val receivers =
             listOf(
-                Event.DirectDiscoveryPolicy("192.168.43.1", false),
-                Event.DirectDiscoveryPolicy("192.168.43.1", false),
-                Event.DirectDiscoveryPolicy("192.168.43.1", true),
-            ),
-            harnessFlipTrue.events.filterIsInstance<Event.DirectDiscoveryPolicy>(),
-        )
-        assertEquals(
-            "CTRL: ORA 03 N220346.2 已解析且等待邀请超时（3000ms）——直接连接 AirPlay",
-            harnessFlipTrue.logs.last(),
-        )
-
-        // 反向：前两轮为 true，到 3s 切为 false -> 3s 当轮按 false 走 REANNOUNCE
-        val harnessFlipFalse = Harness(initialClockMillis = 100_000L)
-        harnessFlipFalse.activeAdvertiser!!.currentAdvertisedAtMillis = 100_000L
-        harnessFlipFalse.zeroWaitDiscovered = FakeDiscoveredEndpoint(hostAddress = "192.168.43.1", port = 7000)
-        val answersReverse = ArrayDeque(listOf(true, true, false))
-        harnessFlipFalse.onDirectDiscoveryPolicy = { _, _ -> answersReverse.removeFirst() }
-        harnessFlipFalse.clock.queueSleepTargets(101_000L, 103_000L)
-        harnessFlipFalse.onForceAnnounce = { harnessFlipFalse.cancelled = true }
-
-        assertFalse(harnessFlipFalse.resolver.awaitCtrlInvite(endpoint(), 9_000L))
-        assertEquals(1, harnessFlipFalse.events.count { it is Event.ForceAnnounce })
-        assertFalse(harnessFlipFalse.logs.any { it.contains("ORA 03") })
+                ora,
+                ReceiverProfile.Signals(manufacturer = "Volkswagen", model = "VW4211"),
+                ReceiverProfile.Signals(),
+            )
+        for (signals in receivers) {
+            val harness = Harness(initialClockMillis = 100_000L)
+            harness.activeAdvertiser!!.currentAdvertisedAtMillis = 100_000L
+            val discovered =
+                FakeDiscoveredEndpoint(
+                    hostAddress = "192.168.43.1",
+                    port = 7000,
+                    attributes =
+                        mapOf(
+                            "model" to signals.model?.toByteArray(),
+                            "fv" to "N220346.2".toByteArray(),
+                            "srcvers" to "365.10.2".toByteArray(),
+                        ),
+                )
+            harness.zeroWaitDiscovered = discovered
+            harness.clock.queueSleepTargets(102_999L, 103_000L, 105_999L, 106_000L)
+            assertTrue(harness.resolver.awaitCtrlInvite(endpoint(receiverSignals = signals), 9_000L))
+            assertTrue(discovered.accessedKeys.isEmpty())
+            assertEquals(1, harness.events.count { it is Event.ForceAnnounce })
+            assertEquals(106_000L, harness.clock.now)
+            assertTrue(harness.logs.last().contains("共等 6000ms"))
+        }
     }
 
     @Test

@@ -159,7 +159,6 @@ class MainActivity : AppCompatActivity() {
 
     // ---- 英雄卡状态机（1s 轮询 SessionController 对账）----
     private var heroState: HeroState? = null
-    private var receiverIdentityWarningShown = false
 
     /** 首页是否正显示「自动重连已暂停」；熔断到期后需要恢复默认空闲文案。 */
     private var idleAutoPauseShown = false
@@ -1863,15 +1862,13 @@ class MainActivity : AppCompatActivity() {
                 sessionSnapshot.active -> HeroState.CONNECTING
                 else -> HeroState.IDLE
             }
-        val showReceiverIdentityWarning = s != HeroState.IDLE && SessionController.hasGenericReceiverIdentityWarning(selected?.address)
-        if (s != heroState || showReceiverIdentityWarning != receiverIdentityWarningShown) {
-            if (s == HeroState.CONNECTED && s != heroState) {
+        if (s != heroState) {
+            if (s == HeroState.CONNECTED) {
                 connectedAt = SystemClock.elapsedRealtime()
                 lastInternetCheckAt = connectedAt
                 internetHint = null
             }
             heroState = s
-            receiverIdentityWarningShown = showReceiverIdentityWarning
             applyHeroState(s, sessionSnapshot)
         }
         // 连接中：副标题跟随阶段提示（英雄卡内即可见，不必划到底部看日志）
@@ -1918,12 +1915,7 @@ class MainActivity : AppCompatActivity() {
             heroSubline.text = getString(R.string.ma_hero_checking_residual)
             heroProgress.visibility = View.VISIBLE
         }
-        if (showReceiverIdentityWarning) {
-            heroStateText.setText(R.string.ma_hero_ora03_identity_warning)
-            heroSubline.setText(R.string.ma_hero_ora03_identity_hint)
-        } else {
-            updateConnectedSubline(sessionSnapshot)
-        }
+        updateConnectedSubline(sessionSnapshot)
         updateHeroStats(sessionSnapshot)
         updateAudioTag(sessionSnapshot)
         updateReadyRow(sessionSnapshot)
@@ -2082,11 +2074,10 @@ class MainActivity : AppCompatActivity() {
     ) {
         heroDot.backgroundTintList =
             android.content.res.ColorStateList.valueOf(
-                when {
-                    receiverIdentityWarningShown -> getColor(R.color.m3_error)
-                    s == HeroState.IDLE -> getColor(R.color.ui_text_secondary)
-                    s == HeroState.CONNECTING -> getColor(R.color.m3_primary)
-                    else -> getColor(R.color.m3_ok_dot)
+                when (s) {
+                    HeroState.IDLE -> getColor(R.color.ui_text_secondary)
+                    HeroState.CONNECTING -> getColor(R.color.m3_primary)
+                    HeroState.CONNECTED -> getColor(R.color.m3_ok_dot)
                 },
             )
 
