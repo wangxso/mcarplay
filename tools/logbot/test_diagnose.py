@@ -146,6 +146,16 @@ class DiagnoseTest(unittest.TestCase):
         uncaught = next(f for f in d.findings if "未捕获异常" in f.title)
         self.assertIn("IllegalStateException", uncaught.evidence)
 
+    def test_manual_stop_entry_suspicion_rule_excludes_failed_auto_stop(self):
+        manual = (
+            "[10:00:00.000] CARLIFE-DIAG event=STOP schema=1 run=abcd1234 running=false failed=false "
+            "elapsedMs=20000 state=CONNECTING entry=REQUESTED route=CARWITH_ENTRY background=true "
+            "entryDeferred=false entryBlockedSuspected=true code=CARWITH_ENTRY_BLOCKED"
+        )
+        self.assertTrue(any("手动停止前" in t for t in titles(diagnose(report(log=manual)))))
+        auto = manual.replace("failed=false", "failed=true")
+        self.assertFalse(any("手动停止前" in t for t in titles(diagnose(report(log=auto)))))
+
     def test_raw_runtime_log_and_unknown_text(self):
         raw = diagnose("[10:00:00.000] VIDEO: 车机关闭了屏幕数据口（EOF，此前回传 0B，已发 3 帧）\n")
         self.assertEqual("runtime_log", raw.kind)

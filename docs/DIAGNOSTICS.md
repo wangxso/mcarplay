@@ -143,16 +143,22 @@ still-redacted recent runtime history.
   throttled to 3 s (a ready transition inside the throttle schedules one delayed
   background retry even if no later broadcast arrives) and capped at two
   ready-state requests per session. Connecting seven ports clears a still-pending
-  deferral and prevents later lock/unlock events from relaunching CarWith, while an
-  attached no-video fallback may still defer once. If the wake receiver cannot be
+  deferral, cancels any scheduled retry and prevents later lock/unlock events from
+  relaunching CarWith; a retry already decided by a wake/timer rechecks
+  `portsConnected` under the same lock before launching, while an attached no-video
+  fallback may still defer once. If the wake receiver cannot be
   registered, `event=ENTRY_WAKE_UNAVAILABLE reason=REGISTER_FAILED` is recorded and
   the old one-shot request path runs without the lock/Doze deferral. A timeout while
   the entry is still deferred ends as `CARWITH_ENTRY_DEFERRED`, never as
   `CARWITH_ENTRY_BLOCKED`. Only the explicit manual `USER_STOP` disconnect path
-  marks an in-flight background entry as suspicious: `entryBlockedSuspected=true`
-  (and `code=CARWITH_ENTRY_BLOCKED` in the STOP summary) while `entryDeferred=true`
-  is retained when no request was issued. Automatic teardown and video-end stops do
-  not set that suspicion. These records locate the phone-state deferral; they do
+  marks an in-flight background entry as suspicious: its STOP summary has
+  `failed=false`, `entryBlockedSuspected=true` and `code=CARWITH_ENTRY_BLOCKED`
+  (while `entryDeferred=true` is retained when no request was issued). An automatic
+  listener timeout instead emits `event=FAILED` and then a STOP summary with
+  `failed=true` and `code=CARWITH_ENTRY_BLOCKED`; the logbot early-stop rule matches
+  only `failed=false` STOP summaries, so it does not duplicate or mislabel the
+  timeout classification. Automatic teardown and video-end stops do not set
+  `entryBlockedSuspected`. These records locate the phone-state deferral; they do
   not claim that CarWith received the entry or that a vehicle displayed video.
 - `CARWITH_NOTIFICATION_PROBE` is a process-wide, read-only presence probe that
   reuses the existing notification-access grant. It records only whether a

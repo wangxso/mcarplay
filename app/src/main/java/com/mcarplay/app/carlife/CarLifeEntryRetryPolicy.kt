@@ -142,6 +142,10 @@ internal class CarLifeEntryRetryPolicy(
 
     fun pendingRetryDelayMs(nowMs: Long): Long? = pendingRetryAtMs?.let { (it - nowMs).coerceAtLeast(0L) }
 
+    /** 供请求执行阶段在锁内复核：决策后七口可能已就绪，不能再补发入口。 */
+    val isPortsConnected: Boolean
+        get() = portsConnected
+
     private fun request(nowMs: Long): Decision {
         readyRequests++
         lastRequestAtMs = nowMs

@@ -220,7 +220,7 @@ LOG_PATTERNS = [
     LogPattern(
         "carwith_entry_blocked_early_stop",
         "warn",
-        re.compile(r"CARLIFE-DIAG event=STOP .*entryBlockedSuspected=true"),
+        re.compile(r"CARLIFE-DIAG event=STOP .*\bfailed=false\b.*\bentryBlockedSuspected=true\b"),
         "手动停止前 CarWith 入口在后台发起且七口未就绪，疑似入口被系统拦截。",
         "小米手机请在应用权限里允许「后台弹出界面」，或保持 mcarplay 在前台后重连。",
     ),

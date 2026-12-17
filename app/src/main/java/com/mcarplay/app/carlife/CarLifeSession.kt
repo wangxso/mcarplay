@@ -392,10 +392,13 @@ class CarLifeSession internal constructor(
     }
 
     private fun markSevenPortsReady() {
-        synchronized(entryRequestLock) {
-            entryRetryPolicy.onPortsConnected()
-            entryDeferred = false
-        }
+        val retryHandle =
+            synchronized(entryRequestLock) {
+                entryRetryPolicy.onPortsConnected()
+                entryDeferred = false
+                entryRetryHandle.also { entryRetryHandle = null }
+            }
+        runCatching { retryHandle?.close() }
     }
 
     /**
@@ -455,8 +458,7 @@ class CarLifeSession internal constructor(
         when (decision) {
             CarLifeEntryRetryPolicy.Decision.REQUEST -> {
                 cancelScheduledEntryRetry()
-                ConnectionDiagnostics.runtimeLog("CARLIFE-DIAG run=$sourceRun event=ENTRY_RETRY reason=POWER_READY")
-                performCompatibleEntryRequest()
+                performCompatibleEntryRequest(fromRetry = true)
             }
             CarLifeEntryRetryPolicy.Decision.RETRY_LATER -> {
                 val delayMs =
@@ -497,10 +499,17 @@ class CarLifeSession internal constructor(
         runCatching { handle?.close() }
     }
 
-    private fun performCompatibleEntryRequest() {
+    private fun performCompatibleEntryRequest(fromRetry: Boolean = false) {
+        var claimed = false
         synchronized(entryRequestLock) {
-            if (!running.get()) return
-            entryDeferred = false
+            if (running.get() && !(fromRetry && entryRetryPolicy.isPortsConnected)) {
+                entryDeferred = false
+                claimed = true
+            }
+        }
+        if (!claimed) return
+        if (fromRetry) {
+            ConnectionDiagnostics.runtimeLog("CARLIFE-DIAG run=$sourceRun event=ENTRY_RETRY reason=POWER_READY")
         }
         entryLaunchedInBackground = !isAppInForeground()
         val carWithEntry = requestPublicEntry()
