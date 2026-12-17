@@ -77,14 +77,67 @@ class CarLifeEntryRetryPolicyTest {
     }
 
     @Test
+    fun portsConnectedPreventsLockUnlockWakeFromRelaunchingEntry() {
+        val policy = CarLifeEntryRetryPolicy(minRetryIntervalMs = 1_000L)
+
+        assertEquals(CarLifeEntryRetryPolicy.Decision.REQUEST, policy.onEntryNeeded(0, unlocked))
+        policy.onPortsConnected()
+        assertEquals(CarLifeEntryRetryPolicy.Decision.IGNORE, policy.onPowerStateChanged(100, lockedDoze))
+        assertEquals(
+            "Unlock long after the request must not relaunch CarWith once ports are connected",
+            CarLifeEntryRetryPolicy.Decision.IGNORE,
+            policy.onPowerStateChanged(10_000, unlocked),
+        )
+    }
+
+    @Test
+    fun attachedDeferredRequestStillReleasesOnceAndCannotRelaunchAfterPortsConnected() {
+        val policy = CarLifeEntryRetryPolicy(minRetryIntervalMs = 1_000L)
+
+        policy.onPortsConnected()
+        assertEquals(CarLifeEntryRetryPolicy.Decision.DEFER, policy.onEntryNeeded(0, lockedDoze))
+        assertEquals(CarLifeEntryRetryPolicy.Decision.REQUEST, policy.onPowerStateChanged(100, unlocked))
+        assertEquals(CarLifeEntryRetryPolicy.Decision.IGNORE, policy.onPowerStateChanged(200, lockedDoze))
+        assertEquals(CarLifeEntryRetryPolicy.Decision.IGNORE, policy.onPowerStateChanged(10_000, unlocked))
+    }
+
+    @Test
+    fun retryAfterLockInThrottleWindowSchedulesOneDelayedRetry() {
+        val policy = CarLifeEntryRetryPolicy(minRetryIntervalMs = 1_000L)
+
+        assertEquals(CarLifeEntryRetryPolicy.Decision.REQUEST, policy.onEntryNeeded(0, unlocked))
+        assertEquals(CarLifeEntryRetryPolicy.Decision.IGNORE, policy.onPowerStateChanged(100, lockedDoze))
+        assertEquals(
+            "Unlock inside the throttle window must schedule instead of dropping the only ready event",
+            CarLifeEntryRetryPolicy.Decision.RETRY_LATER,
+            policy.onPowerStateChanged(500, unlocked),
+        )
+        assertEquals(500L, policy.pendingRetryDelayMs(500))
+        assertEquals(
+            "A repeated broadcast while the retry is pending must not schedule another request",
+            CarLifeEntryRetryPolicy.Decision.IGNORE,
+            policy.onPowerStateChanged(600, unlocked),
+        )
+        assertEquals(
+            "The scheduled retry must fire even without a later power broadcast",
+            CarLifeEntryRetryPolicy.Decision.REQUEST,
+            policy.onRetryTimerFired(1_000, unlocked),
+        )
+        assertEquals(
+            "A duplicate timer callback must be ignored",
+            CarLifeEntryRetryPolicy.Decision.IGNORE,
+            policy.onRetryTimerFired(1_001, unlocked),
+        )
+    }
+
+    @Test
     fun retryAfterLockIsThrottledAndBoundedPerSession() {
         val policy = CarLifeEntryRetryPolicy(minRetryIntervalMs = 1_000L)
 
         assertEquals(CarLifeEntryRetryPolicy.Decision.REQUEST, policy.onEntryNeeded(0, unlocked))
         assertEquals(CarLifeEntryRetryPolicy.Decision.IGNORE, policy.onPowerStateChanged(100, lockedDoze))
         assertEquals(
-            "Unlock inside the throttle window must not relaunch CarWith",
-            CarLifeEntryRetryPolicy.Decision.IGNORE,
+            CarLifeEntryRetryPolicy.Decision.RETRY_LATER,
             policy.onPowerStateChanged(200, unlocked),
         )
         assertEquals(

@@ -140,13 +140,20 @@ still-redacted recent runtime history.
   reason=POWER_READY`. The runtime log line `CARLIFE: 手机处于锁屏/Doze，暂不请求
   CarWith 入口` has the same meaning. A wake event never launches CarWith on the
   broadcast thread; a deferred request is released once, and a post-lock retry is
-  throttled to 3 s and capped at two ready-state requests per session. Connecting
-  seven ports clears a still-pending deferral, and stopping the session cancels
-  it. A manual stop before seven ports connect retains `entryDeferred=true` or sets
-  `entryBlockedSuspected=true` when the entry was requested from the background, so
-  an early `USER_STOP` does not hide the entry-stage suspicion. These records locate
-  the phone-state deferral; they do not claim that CarWith received the entry or
-  that a vehicle displayed video.
+  throttled to 3 s (a ready transition inside the throttle schedules one delayed
+  background retry even if no later broadcast arrives) and capped at two
+  ready-state requests per session. Connecting seven ports clears a still-pending
+  deferral and prevents later lock/unlock events from relaunching CarWith, while an
+  attached no-video fallback may still defer once. If the wake receiver cannot be
+  registered, `event=ENTRY_WAKE_UNAVAILABLE reason=REGISTER_FAILED` is recorded and
+  the old one-shot request path runs without the lock/Doze deferral. A timeout while
+  the entry is still deferred ends as `CARWITH_ENTRY_DEFERRED`, never as
+  `CARWITH_ENTRY_BLOCKED`. Only the explicit manual `USER_STOP` disconnect path
+  marks an in-flight background entry as suspicious: `entryBlockedSuspected=true`
+  (and `code=CARWITH_ENTRY_BLOCKED` in the STOP summary) while `entryDeferred=true`
+  is retained when no request was issued. Automatic teardown and video-end stops do
+  not set that suspicion. These records locate the phone-state deferral; they do
+  not claim that CarWith received the entry or that a vehicle displayed video.
 - `CARWITH_NOTIFICATION_PROBE` is a process-wide, read-only presence probe that
   reuses the existing notification-access grant. It records only whether a
   notification from `com.miui.carlink` was observed, whether
@@ -480,6 +487,7 @@ vehicle compatibility; the affected user's phone/head unit must still be reteste
 | `SETUP_FAILED` | SETUP status and advertised capabilities. |
 | `CARWITH_FAILED` | Component versions, entry, original permissions, handshake and source video. |
 | `CARWITH_ENTRY_BLOCKED` | CarWith's seven listeners never appeared and the entry was requested while mcarplay was not in the foreground. Android/MIUI can drop such a background activity start without an error; on Xiaomi allow "Display pop-up windows while running in the background" (后台弹出界面) or keep mcarplay in front, then reconnect. When the Xiaomi permission is denied, mcarplay offers a shortcut to it before connecting. |
+| `CARWITH_ENTRY_DEFERRED` | The phone was locked or in Doze while the seven ports were not ready, so no CarWith entry request was issued during the wait; the listener wait timed out before unlock/Doze exit. Unlock the phone, leave Doze, and retry/reconnect. This is distinct from a background launch being intercepted. |
 | `CARWITH_ENTRY_NOT_OBSERVED` | The notification listener was bound, no CarWith notification was observed during the wait, and the seven ports stayed closed. This is not proof that CarWith's code never ran, but it points to entry/activation rather than the later protocol. Keep mcarplay in front and start Baidu CarLife wireless connection from CarWith settings. |
 | `CARWITH_ENTRY_STATUS_UNKNOWN` | The seven ports stayed closed and no notification listener was bound. The report cannot decide whether the CarWith entry ran. Use the CarWith settings entry manually; allowing notification access improves only future diagnostics. |
 | `CARWITH_LISTENERS_PENDING` | A CarWith notification was observed, but the seven ports stayed closed. CarWith reached at least its notification/service phase; check the CarWith and Xiaomi CarLife versions and restart the factory wireless connection. |

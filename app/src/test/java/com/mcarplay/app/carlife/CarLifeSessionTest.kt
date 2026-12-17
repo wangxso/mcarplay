@@ -405,26 +405,220 @@ class CarLifeSessionTest {
 
     @Test
     fun earlyManualStopAfterBackgroundEntryKeepsBlockedSuspicion() {
+        val session = backgroundEntrySession()
+        (field("running").get(session) as AtomicBoolean).set(true)
+        invokeCompatibleEntry(session)
+        assertFalse(session.entryBlockedSuspected)
+
+        session.markManualUserStop()
+        session.stop()
+        assertTrue(session.entryBlockedSuspected)
+        assertEquals(DiagnosticCode.CARWITH_ENTRY_BLOCKED, session.endDiagnosticCode)
+        assertTrue(session.diagnosticSummary().contains("entryBlockedSuspected=true"))
+    }
+
+    @Test
+    fun nonManualTeardownAfterBackgroundEntryDoesNotMarkBlockedSuspicion() {
+        val session = backgroundEntrySession()
+        (field("running").get(session) as AtomicBoolean).set(true)
+        invokeCompatibleEntry(session)
+        session.stop()
+        assertFalse(session.entryBlockedSuspected)
+        assertEquals(DiagnosticCode.CARWITH_FAILED, session.endDiagnosticCode)
+    }
+
+    @Test
+    fun timeoutWhileEntryDeferredEndsAsDeferredNotBlocked() {
+        var ended: String? = null
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = { ended = it },
+                log = {},
+                isAppInForeground = { false },
+                requestPublicEntry = { error("deferred entry must not request while locked") },
+                entryPowerState = {
+                    EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+                },
+                notificationSnapshot = { CarWithNotificationSnapshot() },
+            )
+        (field("running").get(session) as AtomicBoolean).set(true)
+        invokeCompatibleEntry(session)
+        assertTrue(field("entryDeferred").get(session) as Boolean)
+        invokeFail(session, CarLifeListenerTimeoutException("CarLife listener wait deadline: ECONNREFUSED"))
+
+        assertEquals(DiagnosticCode.CARWITH_ENTRY_DEFERRED, session.endDiagnosticCode)
+        assertFalse(session.entryBlockedSuspected)
+        assertTrue(ended.orEmpty().startsWith(CarLifeSession.ENTRY_DEFERRED_HINT))
+        val summary = session.diagnosticSummary()
+        assertTrue(summary, summary.contains("entry=NOT_REQUESTED"))
+        assertTrue(summary, summary.contains("entryDeferred=true"))
+        assertTrue(summary, summary.contains("code=CARWITH_ENTRY_DEFERRED"))
+    }
+
+    @Test
+    fun nullWakeRegistrarFallsBackToLegacyEntryRequestWhileLocked() {
+        var requests = 0
         val session =
             CarLifeSession(
                 Application(),
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
-                isAppInForeground = { false },
-                requestPublicEntry = { CarLifeLauncher.EntryLaunchResult.REQUESTED },
+                requestPublicEntry = {
+                    requests++
+                    CarLifeLauncher.EntryLaunchResult.REQUESTED
+                },
                 requestLegacyEntry = { error("public entry succeeded") },
                 requestSettingsEntry = { error("public entry succeeded") },
-                entryPowerState = { EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false) },
+                entryPowerState = {
+                    EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+                },
+                entryPowerWakeRegistrar = { null },
+            )
+        (field("running").get(session) as AtomicBoolean).set(true)
+        CarLifeSession::class.java
+            .getDeclaredMethod("startEntryWakeWatch")
+            .apply { isAccessible = true }
+            .invoke(session)
+        invokeCompatibleEntry(session)
+        invokeCompatibleEntry(session)
+        assertEquals(1, requests)
+        assertFalse(field("entryDeferred").get(session) as Boolean)
+    }
+
+    @Test
+    fun throwingWakeRegistrarFallsBackToLegacyEntryRequestWhileLocked() {
+        var requests = 0
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                requestPublicEntry = {
+                    requests++
+                    CarLifeLauncher.EntryLaunchResult.REQUESTED
+                },
+                requestLegacyEntry = { error("public entry succeeded") },
+                requestSettingsEntry = { error("public entry succeeded") },
+                entryPowerState = {
+                    EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+                },
+                entryPowerWakeRegistrar = { throw IllegalStateException("registration unavailable") },
+            )
+        (field("running").get(session) as AtomicBoolean).set(true)
+        CarLifeSession::class.java
+            .getDeclaredMethod("startEntryWakeWatch")
+            .apply { isAccessible = true }
+            .invoke(session)
+        invokeCompatibleEntry(session)
+        assertEquals(1, requests)
+        assertFalse(field("entryDeferred").get(session) as Boolean)
+    }
+
+    @Test
+    fun connectedSessionDoesNotRelaunchEntryAfterLockAndUnlock() {
+        var now = 0L
+        var power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
+        var requests = 0
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                requestPublicEntry = {
+                    requests++
+                    CarLifeLauncher.EntryLaunchResult.REQUESTED
+                },
+                requestLegacyEntry = { error("public entry succeeded") },
+                requestSettingsEntry = { error("public entry succeeded") },
+                entryPowerState = { power },
+                entryClockMs = { now },
             )
         (field("running").get(session) as AtomicBoolean).set(true)
         invokeCompatibleEntry(session)
-        assertFalse(session.entryBlockedSuspected)
-
-        session.stop()
-        assertTrue(session.entryBlockedSuspected)
-        assertTrue(session.diagnosticSummary().contains("entryBlockedSuspected=true"))
+        assertEquals(1, requests)
+        CarLifeSession::class.java
+            .getDeclaredMethod("markSevenPortsReady")
+            .apply { isAccessible = true }
+            .invoke(session)
+        now = 1_000L
+        power = EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+        session.retryCompatibleEntryOnPowerReady()
+        now = 10_000L
+        power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
+        session.retryCompatibleEntryOnPowerReady()
+        session.retryCompatibleEntryAfterThrottle()
+        assertEquals(1, requests)
     }
+
+    @Test
+    fun throttledWakeSchedulesSingleRetryWithoutAnotherBroadcast() {
+        var now = 0L
+        var power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
+        var requests = 0
+        var scheduledDelay: Long? = null
+        var scheduledWork: (() -> Unit)? = null
+        var scheduledCount = 0
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                requestPublicEntry = {
+                    requests++
+                    CarLifeLauncher.EntryLaunchResult.REQUESTED
+                },
+                requestLegacyEntry = { error("public entry succeeded") },
+                requestSettingsEntry = { error("public entry succeeded") },
+                entryPowerState = { power },
+                dispatchEntryWork = { it() },
+                scheduleEntryRetry = { delayMs, work ->
+                    scheduledCount++
+                    scheduledDelay = delayMs
+                    scheduledWork = work
+                    AutoCloseable { }
+                },
+                entryClockMs = { now },
+            )
+        (field("running").get(session) as AtomicBoolean).set(true)
+        invokeCompatibleEntry(session)
+        assertEquals(1, requests)
+
+        now = 100L
+        power = EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+        session.retryCompatibleEntryOnPowerReady()
+        now = 500L
+        power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
+        session.retryCompatibleEntryOnPowerReady()
+        assertEquals(1, requests)
+        assertEquals(1, scheduledCount)
+        assertEquals(2_500L, scheduledDelay)
+
+        val work = scheduledWork ?: error("throttled wake must schedule a retry")
+        now = 3_000L
+        work.invoke()
+        assertEquals(2, requests)
+        session.retryCompatibleEntryAfterThrottle()
+        assertEquals(2, requests)
+    }
+
+    private fun backgroundEntrySession(): CarLifeSession =
+        CarLifeSession(
+            Application(),
+            onAccessUnit = {},
+            onEnded = {},
+            log = {},
+            isAppInForeground = { false },
+            requestPublicEntry = { CarLifeLauncher.EntryLaunchResult.REQUESTED },
+            requestLegacyEntry = { error("public entry succeeded") },
+            requestSettingsEntry = { error("public entry succeeded") },
+            entryPowerState = { EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false) },
+        )
 
     @Test
     fun powerWakeDispatchesEntryWorkAndStopsWatchingOnTeardown() {

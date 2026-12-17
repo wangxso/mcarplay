@@ -28,6 +28,7 @@ class LogContractTest {
             "socket_lease_bind_failed" to listOf("NETWORK: socket lease bind_failed"),
             "socket_lease_vpn_active" to listOf("NETWORK: socket lease active vpn="),
             "carwith_entry_deferred" to listOf("CARLIFE: 手机处于锁屏/Doze，暂不请求 CarWith 入口"),
+            "carwith_entry_blocked_early_stop" to listOf("CARLIFE-DIAG event=STOP", "entryBlockedSuspected="),
         )
 
     /** 只匹配系统/运行时异常文本的规则，不受应用措辞影响。 */

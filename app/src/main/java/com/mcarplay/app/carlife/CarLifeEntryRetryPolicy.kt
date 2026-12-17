@@ -5,6 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 
 /** 当前影响 CarWith 入口能否生效的电源状态快照。 */
@@ -42,12 +44,14 @@ internal class CarLifeEntryRetryPolicy(
     private val minRetryIntervalMs: Long = DEFAULT_RETRY_INTERVAL_MS,
     private val maxReadyRequests: Int = MAX_READY_REQUESTS,
 ) {
-    enum class Decision { REQUEST, DEFER, IGNORE }
+    enum class Decision { REQUEST, DEFER, IGNORE, RETRY_LATER }
 
     private var deferred = false
     private var readyRequests = 0
     private var blockedAfterRequest = false
     private var lastRequestAtMs: Long? = null
+    private var pendingRetryAtMs: Long? = null
+    private var portsConnected = false
     private var finished = false
 
     /** 连接失败/附着无视频等入口需要信号；锁屏或 Doze 下仅记录延迟，不请求。 */
@@ -58,11 +62,12 @@ internal class CarLifeEntryRetryPolicy(
         if (finished) return Decision.IGNORE
         if (!state.canRequestEntry) {
             if (readyRequests > 0) {
-                blockedAfterRequest = true
+                if (!portsConnected) blockedAfterRequest = true
                 return Decision.IGNORE
             }
             if (deferred) return Decision.IGNORE
             deferred = true
+            pendingRetryAtMs = null
             return Decision.DEFER
         }
         if (readyRequests > 0) return Decision.IGNORE
@@ -76,31 +81,82 @@ internal class CarLifeEntryRetryPolicy(
     ): Decision {
         if (finished) return Decision.IGNORE
         if (!state.canRequestEntry) {
-            if (readyRequests > 0) blockedAfterRequest = true
+            pendingRetryAtMs = null
+            if (readyRequests > 0 && !portsConnected) blockedAfterRequest = true
             return Decision.IGNORE
         }
         if (deferred) {
+            pendingRetryAtMs = null
             if (readyRequests >= maxReadyRequests) return Decision.IGNORE
             return request(nowMs)
         }
-        if (!blockedAfterRequest || readyRequests >= maxReadyRequests) return Decision.IGNORE
+        // 七口已就绪后不再因普通电源迁移/补请求重试；附着无视频的新延迟请求由 deferred 分支处理。
+        if (portsConnected || !blockedAfterRequest) {
+            pendingRetryAtMs = null
+            return Decision.IGNORE
+        }
+        if (readyRequests >= maxReadyRequests) {
+            pendingRetryAtMs = null
+            blockedAfterRequest = false
+            return Decision.IGNORE
+        }
         val last = lastRequestAtMs
-        if (last != null && nowMs - last < minRetryIntervalMs) return Decision.IGNORE
+        if (last != null && nowMs - last < minRetryIntervalMs) {
+            if (pendingRetryAtMs == null) {
+                pendingRetryAtMs = last + minRetryIntervalMs
+                return Decision.RETRY_LATER
+            }
+            if (nowMs < (pendingRetryAtMs ?: nowMs)) return Decision.IGNORE
+            pendingRetryAtMs = null
+            return request(nowMs)
+        }
+        pendingRetryAtMs = null
         return request(nowMs)
     }
+
+    /** 节流定时器到期：即使期间没有新的电源广播，也补发这次 ready 重试。 */
+    fun onRetryTimerFired(
+        nowMs: Long,
+        state: EntryPowerState,
+    ): Decision {
+        if (finished) return Decision.IGNORE
+        if (!state.canRequestEntry) {
+            if (readyRequests > 0 && !portsConnected) blockedAfterRequest = true
+            return Decision.IGNORE
+        }
+        if (deferred) {
+            pendingRetryAtMs = null
+            if (readyRequests >= maxReadyRequests) return Decision.IGNORE
+            return request(nowMs)
+        }
+        val pending = pendingRetryAtMs
+        if (portsConnected || !blockedAfterRequest || pending == null) return Decision.IGNORE
+        if (nowMs < pending) return Decision.RETRY_LATER
+        pendingRetryAtMs = null
+        if (readyRequests >= maxReadyRequests) {
+            blockedAfterRequest = false
+            return Decision.IGNORE
+        }
+        return request(nowMs)
+    }
+
+    fun pendingRetryDelayMs(nowMs: Long): Long? = pendingRetryAtMs?.let { (it - nowMs).coerceAtLeast(0L) }
 
     private fun request(nowMs: Long): Decision {
         readyRequests++
         lastRequestAtMs = nowMs
         deferred = false
         blockedAfterRequest = false
+        pendingRetryAtMs = null
         return Decision.REQUEST
     }
 
     /** 七口已就绪：清除待发的入口请求；附着后无视频仍可按旧流程补请求一次。 */
     fun onPortsConnected() {
+        portsConnected = true
         deferred = false
         blockedAfterRequest = false
+        pendingRetryAtMs = null
     }
 
     /** 会话停止：本会话不再请求入口。 */
@@ -108,6 +164,7 @@ internal class CarLifeEntryRetryPolicy(
         finished = true
         deferred = false
         blockedAfterRequest = false
+        pendingRetryAtMs = null
     }
 
     companion object {
@@ -150,5 +207,16 @@ internal object CarLifeEntryPowerWatcher {
             )
             AutoCloseable { runCatching { app.unregisterReceiver(receiver) } }
         }.getOrNull()
+    }
+
+    /** 节流到期调度：主线程 Handler 只负责触发，调用方仍把入口请求转到后台。 */
+    fun scheduleRetry(
+        delayMs: Long,
+        work: () -> Unit,
+    ): AutoCloseable {
+        val handler = Handler(Looper.getMainLooper())
+        val runnable = Runnable { work() }
+        handler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+        return AutoCloseable { handler.removeCallbacks(runnable) }
     }
 }
