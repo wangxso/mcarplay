@@ -47,6 +47,11 @@ class CarLifeSession internal constructor(
     /** Experimental CarWith structured navigation forwarding (default off at the build layer). */
     enableCarLifeHud: Boolean = false,
     private val onHudGuidance: (CarLifeHudCue?) -> Unit = {},
+    private val entryPowerState: () -> EntryPowerState = { EntryPowerState.read(application) },
+    private val entryPowerWakeRegistrar: (() -> Unit) -> AutoCloseable? = { onWake ->
+        CarLifeEntryPowerWatcher.register(application, onWake)
+    },
+    private val dispatchEntryWork: (() -> Unit) -> Unit = { work -> Bg.run("carlife-entry-wake", work) },
 ) {
     private val appContext: Application = application
     internal val lease = CarLifeSessionLease()
@@ -90,9 +95,11 @@ class CarLifeSession internal constructor(
     private var entryRoute = EntryRoute.NONE
 
     private val entryRequestLock = Any()
+    private val entryRetryPolicy = CarLifeEntryRetryPolicy()
+    private var entryWakeRegistration: AutoCloseable? = null
 
     @Volatile
-    private var compatibleEntryRequested = false
+    private var entryDeferred = false
 
     @Volatile
     private var lastChannelSummary = "not_started"
@@ -157,7 +164,7 @@ class CarLifeSession internal constructor(
         return "schema=1 run=$sourceRun running=${running.get() && !endReported} failed=$endReported " +
             "elapsedMs=$elapsed state=${state.name} " +
             "entry=$entryResult route=$entryRoute background=$entryLaunchedInBackground " +
-            "entryBlockedSuspected=$entryBlockedSuspected code=${endDiagnosticCode.name} " +
+            "entryDeferred=$entryDeferred entryBlockedSuspected=$entryBlockedSuspected code=${endDiagnosticCode.name} " +
             "commandFrames=$commandFramesReceived carwithNotification=[${notificationProbeSummary()}] " +
             "listeners=[${connector?.diagnosticSummary() ?: lastChannelSummary}] video=${videoInfo()} ${stats.snapshot().summary()}"
     }
@@ -203,6 +210,7 @@ class CarLifeSession internal constructor(
                 log("CARLIFE: 附着已有 CarWith 会话，等待七路端口")
             }
         }
+        if (launchStrategy == CarLifeLaunchStrategy.COMPATIBLE) startEntryWakeWatch()
         sourceThread =
             thread(name = "carlife-client", isDaemon = true) {
                 connectAndRead()
@@ -257,6 +265,13 @@ class CarLifeSession internal constructor(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        val registration =
+            synchronized(entryRequestLock) {
+                entryRetryPolicy.finish()
+                entryWakeRegistration.also { entryWakeRegistration = null }
+            }
+        runCatching { registration?.close() }
+        markEntryBlockedOnEarlyStop()
         synchronized(hudLock) {
             if (hudSource != null) {
                 hudSource.close()
@@ -295,6 +310,7 @@ class CarLifeSession internal constructor(
         connector = activeConnector
         try {
             activeConnector.connectAll(LISTENER_WAIT_MS)
+            markSevenPortsReady()
             if (!running.get()) return
             if (entryResult == CarLifeLauncher.EntryLaunchResult.NOT_REQUESTED) {
                 entryResult = CarLifeLauncher.EntryLaunchResult.ATTACHED
@@ -331,14 +347,78 @@ class CarLifeSession internal constructor(
         }
     }
 
+    private fun startEntryWakeWatch() {
+        val registration =
+            runCatching {
+                entryPowerWakeRegistrar {
+                    dispatchEntryWork { retryCompatibleEntryOnPowerReady() }
+                }
+            }.getOrNull() ?: return
+        var closeNow = false
+        synchronized(entryRequestLock) {
+            if (!running.get() || entryWakeRegistration != null) {
+                closeNow = true
+            } else {
+                entryWakeRegistration = registration
+            }
+        }
+        if (closeNow) runCatching { registration.close() }
+    }
+
+    private fun markSevenPortsReady() {
+        synchronized(entryRequestLock) {
+            entryRetryPolicy.onPortsConnected()
+            entryDeferred = false
+        }
+    }
+
     /**
-     * 第一次连接失败才请求入口。旧版没有公开入口时依次尝试 root 服务和设置页；
-     * 不打开百度 CarLife 首页，因为它只启动七口，不能创建 CarWith 编码器。
+     * 第一次连接失败或入口需要补发时才请求入口。锁屏/Doze 下不消耗这唯一一次请求，
+     * 等亮屏解锁/退出 Doze 后由电源广播补发；旧版回退顺序不变。
      */
     private fun requestCompatibleEntry() {
+        var deferredState: EntryPowerState? = null
+        val decision =
+            synchronized(entryRequestLock) {
+                if (!running.get()) return
+                val state = entryPowerState()
+                val result = entryRetryPolicy.onEntryNeeded(monotonicMs(), state)
+                if (result == CarLifeEntryRetryPolicy.Decision.DEFER) {
+                    entryDeferred = true
+                    deferredState = state
+                }
+                result
+            }
+        when (decision) {
+            CarLifeEntryRetryPolicy.Decision.REQUEST -> performCompatibleEntryRequest()
+            CarLifeEntryRetryPolicy.Decision.DEFER -> {
+                val state = deferredState ?: return
+                ConnectionDiagnostics.runtimeLog(
+                    "CARLIFE-DIAG run=$sourceRun event=ENTRY_DEFERRED reason=LOCKED_OR_DOZE " +
+                        "interactive=${state.interactive} keyguard=${state.keyguardLocked} idle=${state.deviceIdle}",
+                )
+                log(ENTRY_DEFERRED_MESSAGE)
+            }
+            CarLifeEntryRetryPolicy.Decision.IGNORE -> Unit
+        }
+    }
+
+    /** 亮屏/解锁/Doze 变化后的后台补请求入口；只在七口未就绪且策略允许时发出。 */
+    internal fun retryCompatibleEntryOnPowerReady() {
+        val decision =
+            synchronized(entryRequestLock) {
+                if (!running.get()) return
+                entryRetryPolicy.onPowerStateChanged(monotonicMs(), entryPowerState())
+            }
+        if (decision != CarLifeEntryRetryPolicy.Decision.REQUEST) return
+        ConnectionDiagnostics.runtimeLog("CARLIFE-DIAG run=$sourceRun event=ENTRY_RETRY reason=POWER_READY")
+        performCompatibleEntryRequest()
+    }
+
+    private fun performCompatibleEntryRequest() {
         synchronized(entryRequestLock) {
-            if (compatibleEntryRequested || !running.get()) return
-            compatibleEntryRequested = true
+            if (!running.get()) return
+            entryDeferred = false
         }
         entryLaunchedInBackground = !isAppInForeground()
         val carWithEntry = requestPublicEntry()
@@ -797,6 +877,22 @@ class CarLifeSession internal constructor(
         stop()
     }
 
+    /**
+     * 用户在七口就绪前手动停止时保留入口疑点：后台入口请求未观察到七口，不能因 USER_STOP 掩盖入口阶段问题。
+     * 已延迟的入口由 summary 的 entryDeferred 字段标记。
+     */
+    private fun markEntryBlockedOnEarlyStop() {
+        if (endReported || entryDeferred) return
+        val connectedOnce = connector?.progressSnapshot()?.allConnectedOnce == true
+        if (
+            !connectedOnce &&
+            entryLaunchedInBackground &&
+            entryResult != CarLifeLauncher.EntryLaunchResult.NOT_REQUESTED
+        ) {
+            entryBlockedSuspected = true
+        }
+    }
+
     private fun classifyTerminalFailure(error: Exception?): DiagnosticCode {
         val listenerProgress = connector?.progressSnapshot()
         return CarWithEntryDiagnosis.classify(
@@ -871,6 +967,7 @@ class CarLifeSession internal constructor(
                 else -> base
             }
 
+        const val ENTRY_DEFERRED_MESSAGE = "CARLIFE: 手机处于锁屏/Doze，暂不请求 CarWith 入口，等待解锁或退出 Doze 后重试"
         const val ENTRY_BLOCKED_HINT = "CarWith 入口在后台发起，可能被系统拦截"
         const val ENTRY_NOT_OBSERVED_HINT = "七路未就绪，且通知使用权开启时未观察到 CarWith 通知"
         const val ENTRY_STATUS_UNKNOWN_HINT = "七路未就绪；通知使用权不足，无法判断 CarWith 入口是否执行"

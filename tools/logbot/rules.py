@@ -207,6 +207,13 @@ LOG_PATTERNS = [
         "锁屏后系统可能冻结 mcarplay 并断网：在系统电池设置里把 mcarplay 设为「无限制」。",
     ),
     LogPattern(
+        "carwith_entry_deferred",
+        "info",
+        re.compile(r"CARLIFE: 手机处于锁屏/Doze，暂不请求 CarWith 入口"),
+        "手机处于锁屏或 Doze，CarWith 入口请求已推迟。",
+        "解锁并退出 Doze 后会自动补请求一次；若仍无画面，请检查小米「后台弹出界面」权限后重连。",
+    ),
+    LogPattern(
         "transcode",
         "info",
         re.compile(r"VIDEO: 转码统计"),

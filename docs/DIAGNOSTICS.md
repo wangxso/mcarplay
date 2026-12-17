@@ -132,7 +132,21 @@ still-redacted recent runtime history.
   back. `allConnectedOnce` is historical, not a claim that sockets remain open.
   `CARLIFE-DIAG` lines carry a source-run ID and record entry, source environment,
   all-listeners-connected, stop and failure snapshots. No extra TCP probes are
-  made: a second connection can reset CarLife's session.
+  made: a second connection can reset CarLife's session. When the seven listeners
+  are not ready, a compatible entry request is not issued while the phone is
+  locked or in Doze: the summary sets `entryDeferred=true`, `event=ENTRY_DEFERRED
+  reason=LOCKED_OR_DOZE` records only fixed interactive/keyguard/idle flags, and
+  unlock or Doze exit releases it from background work with `event=ENTRY_RETRY
+  reason=POWER_READY`. The runtime log line `CARLIFE: 手机处于锁屏/Doze，暂不请求
+  CarWith 入口` has the same meaning. A wake event never launches CarWith on the
+  broadcast thread; a deferred request is released once, and a post-lock retry is
+  throttled to 3 s and capped at two ready-state requests per session. Connecting
+  seven ports clears a still-pending deferral, and stopping the session cancels
+  it. A manual stop before seven ports connect retains `entryDeferred=true` or sets
+  `entryBlockedSuspected=true` when the entry was requested from the background, so
+  an early `USER_STOP` does not hide the entry-stage suspicion. These records locate
+  the phone-state deferral; they do not claim that CarWith received the entry or
+  that a vehicle displayed video.
 - `CARWITH_NOTIFICATION_PROBE` is a process-wide, read-only presence probe that
   reuses the existing notification-access grant. It records only whether a
   notification from `com.miui.carlink` was observed, whether
