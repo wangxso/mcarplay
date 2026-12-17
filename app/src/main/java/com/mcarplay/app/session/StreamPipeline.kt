@@ -220,6 +220,7 @@ internal class StreamPipeline(
                 },
                 transcodeOnGeometryMismatch = plan.transcodeOnGeometryMismatch,
                 transcodeOnAspectMismatch = plan.transcodeOnAspectMismatch,
+                paceScreenBursts = plan.paceScreenBursts,
                 onEnded = {
                     if (sender === created) {
                         ports.currentClient()?.recordMediaStreamDisconnected("video_ended")
@@ -398,6 +399,7 @@ internal class StreamPipeline(
         requestedVideoSize: Pair<Int, Int>? = null,
         preferVehicleResolution: Boolean = false,
         enableCarLifeHud: Boolean = false,
+        preferPhoneMic: Boolean = false,
     ): CarLifeSession {
         val source =
             CarWithProjectionSource(
@@ -407,6 +409,7 @@ internal class StreamPipeline(
                 log = { line -> ports.log(line) },
                 enableCarLifeHud = enableCarLifeHud,
                 onHudGuidance = { sourceSession, cue -> handleHudGuidance(sourceSession, cue) },
+                preferPhoneMic = preferPhoneMic,
             )
         val session = source.session
         formalSources[session] = source
@@ -766,6 +769,7 @@ internal class ScreenSenderPlan(
     val transcodeOnAspectMismatch: Boolean = false,
     /** 初始 sender 与同一计划的所有恢复 replacement 共用，保证重建后 PTS 不重置。 */
     val frameTimestampAllocator: MonotonicVideoFrameTimestamp = MonotonicVideoFrameTimestamp(),
+    val paceScreenBursts: Boolean = false,
 )
 
 /**

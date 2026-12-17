@@ -79,6 +79,7 @@ class VideoSender(
     private val transcodeOnGeometryMismatch: Boolean = false,
     /** 自动宽高比转码：源画面明显宽于车机流时，首个源帧即启动手机端转码（由 Policy 门控）。 */
     private val transcodeOnAspectMismatch: Boolean = false,
+    private val paceScreenBursts: Boolean = false,
     private val uptimeMs: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val onPhysicalLayoutTranscodeFailed: (() -> Unit)? = null,
 ) {
@@ -580,6 +581,10 @@ class VideoSender(
         if (existing != null && !existing.isClosed) return true
         return try {
             val client = Socket()
+            if (paceScreenBursts) {
+                runCatching { client.sendBufferSize = 96 * 1024 }
+                    .onFailure { log("VIDEO: 无法缩小发送缓冲，保留系统默认值") }
+            }
             client.connect(InetSocketAddress(host, dataPort), 5_000)
             client.tcpNoDelay = true
             // 推流是长连接：车机熄火/走出热点时链路常不发 RST，写入会阻塞在满窗口上，
@@ -1554,10 +1559,17 @@ class VideoSender(
             // 写入开始前取快照：写入期间或之后到达的源输入/编码器输出都会大于它
             val sourceSeqBeforeWrite = sourceInputSeq.get()
             val encoderSeqBeforeWrite = encoderOutputSeq.get()
+            val writeStart = if (paceScreenBursts) uptimeMs() else 0L
             trackedWrite {
                 output.write(header)
-                output.write(sealed)
+                if (paceScreenBursts) ScreenBurstWriter.write(output, sealed) else output.write(sealed)
                 output.flush()
+            }
+            if (paceScreenBursts && keyFrame) {
+                val elapsed = uptimeMs() - writeStart
+                if (elapsed >= 60L || framesSent == 0L || framesSent % 400L == 0L) {
+                    log("VIDEO: 分段传输 关键帧=${plain.size}B 写入=${elapsed}ms")
+                }
             }
             markVideoWriteSucceeded(sourceSeqBeforeWrite, encoderSeqBeforeWrite)
             framesSent++

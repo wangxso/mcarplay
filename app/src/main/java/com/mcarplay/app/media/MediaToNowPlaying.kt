@@ -37,6 +37,10 @@ object MediaToNowPlaying {
             }
         val speedX100 = (source.playbackSpeed * 100f).toInt().coerceIn(0, 0xFFFF).toUShort()
         val pid = persistentIdFor(source.pkg, source.title, source.artist, source.album)
+        val validQueue =
+            source.queueCount > 0 &&
+                source.queueIndex >= 0 &&
+                source.queueIndex < source.queueCount
 
         val mediaItem =
             NowPlayingMediaItem(
@@ -55,6 +59,8 @@ object MediaToNowPlaying {
             NowPlayingPlayback(
                 status = status,
                 elapsedMs = elapsedMs,
+                queueIndex = source.queueIndex.takeIf { validQueue }?.toUInt(),
+                queueCount = source.queueCount.takeIf { validQueue }?.toUInt(),
                 appName = source.appName?.takeIf { it.isNotBlank() },
                 playbackSpeedX100 = speedX100,
                 canSetElapsedTime = source.canSetElapsedTime,

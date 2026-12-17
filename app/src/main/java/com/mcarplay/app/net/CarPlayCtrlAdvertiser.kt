@@ -156,7 +156,8 @@ class CarPlayCtrlAdvertiser(
         network: Network? = null,
     ): Boolean {
         val scope = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) network else null
-        val sameRegistration = registeredSsid == ssid && registeredNetwork == scope
+        val target = ctrlRegistrationNetwork(registeredSsid, ssid, registeredNetwork, scope)
+        val sameRegistration = registeredSsid == ssid && registeredNetwork == target
         // force 冷却：绑定后的一连串「确保」调用（bindCarWifiAndRegister → 端点交接）
         // 常在同一秒内发生，逐次 unregister+register 会撞 NsdManager 的
         // listener-already-in-use 并吃 1.2s 重试，反而拖慢连接。
@@ -179,7 +180,7 @@ class CarPlayCtrlAdvertiser(
             unregisterServiceOnly()
         }
         registeredSsid = ssid
-        registeredNetwork = scope
+        registeredNetwork = target
         var ok = start()
         if (!ok) {
             // 注销是异步的：极端情况下 registerService 会遇到 "listener already in use"，
@@ -217,14 +218,13 @@ class CarPlayCtrlAdvertiser(
                     "$TAG: 蓝牙 MAC 解析为占位值，已强制重试${if (mac == DeviceIdentity.PLACEHOLDER_MAC) "（仍未成功——车机可能不会邀请，请启动 Shizuku 或在「本机蓝牙地址」中手动填写）" else "成功"}",
                 )
             }
+            val scopedNetwork = if (Build.VERSION.SDK_INT >= 33) registeredNetwork else null
             val info =
                 NsdServiceInfo().apply {
                     serviceName = SERVICE_NAME
                     serviceType = SERVICE_TYPE
                     setPort(socket.localPort)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        registeredNetwork?.let(::setNetwork)
-                    }
+                    if (Build.VERSION.SDK_INT >= 33 && scopedNetwork != null) setNetwork(scopedNetwork)
                     // TXT id = 本机真实蓝牙 MAC（catplay CarPlayInviter 实证：车机按此
                     // 匹配待邀请的手机，占位值会导致车机永远不邀请 → 0x4301 永不到达）。
                     setAttribute("id", mac)
@@ -232,7 +232,7 @@ class CarPlayCtrlAdvertiser(
                 }
             // 每次注册用全新 listener：unregisterService 是异步的，复用同一个 listener
             // 会撞上 "listener already in use"（真车实测 10-11 卡住 ctrl 广播）
-            val freshListener = createListener()
+            val freshListener = createListener(scopedNetwork)
             activeListener = freshListener
             nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, freshListener)
             registered = true
@@ -413,20 +413,29 @@ class CarPlayCtrlAdvertiser(
     }
 
     /** 每次注册新建 listener（见 start() 注释；复用同一实例会触发 already in use）。 */
-    private fun createListener(): NsdManager.RegistrationListener =
+    private fun createListener(target: android.net.Network?): NsdManager.RegistrationListener =
         object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
                 synchronized(this@CarPlayCtrlAdvertiser) {
                     if (activeListener !== this) return
                     advertisedAtMillis = SystemClock.uptimeMillis()
                 }
-                log("$TAG: mDNS 注册成功 ${serviceInfo.serviceName}")
+                val reported = if (Build.VERSION.SDK_INT >= 33) serviceInfo.network else null
+                val scope =
+                    when {
+                        target == null -> "系统默认"
+                        reported == null -> "指定车机网络，系统未回显"
+                        reported == target -> "车机网络匹配"
+                        else -> "网络不匹配"
+                    }
+                log("$TAG: mDNS 注册成功 ${serviceInfo.serviceName} V5 范围=$scope")
             }
 
             override fun onRegistrationFailed(
                 serviceInfo: NsdServiceInfo,
                 errorCode: Int,
             ) {
+                // 重置状态：下一次 ensureForNetwork（新会话的 0x5703）会重新注册
                 synchronized(this@CarPlayCtrlAdvertiser) {
                     if (activeListener !== this) return
                     registered = false
@@ -444,3 +453,11 @@ class CarPlayCtrlAdvertiser(
             ) = Unit
         }
 }
+
+/** 仅同一个热点的重新公告可沿用上次网络。换热点时不得把服务发布到旧网络。 */
+internal fun <T : Any> ctrlRegistrationNetwork(
+    previousSsid: String?,
+    ssid: String,
+    previous: T?,
+    requested: T?,
+): T? = requested ?: previous?.takeIf { previousSsid == ssid }

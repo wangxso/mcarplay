@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.mcarplay.app.compat.CompatibilityMemory
 import com.mcarplay.app.compat.ReceiverCompatibility
+import com.mcarplay.app.iap2.EmptyMediaCatalog
 import com.mcarplay.app.iap2.FileTransferSender
 import com.mcarplay.app.iap2.Iap2ControlStream
 import com.mcarplay.app.iap2.Iap2Csm
@@ -123,6 +124,8 @@ class VirtualIap2Link(
     // ---- MIB3 路径状态 ----
     private var mib3Armed = false
     private var screenSetupCompleted = false
+    private var peerProbeSeen = false
+    private var pendingProbeReply: (() -> Unit)? = null
 
     /**
      * 车机链路代际（枚举与判定收口在 [ReceiverProfile]，判定依据随 PROFILE/IAPLINK
@@ -206,6 +209,10 @@ class VirtualIap2Link(
 
     /** 已打印的参数明细帧数（只打前几帧，之后按需打动作）。 */
     private var hidReportFrames = 0
+    private var acceptsLibraryInfo = false
+    private var acceptsLibraryUpdates = false
+    private var catalogAnnounced = false
+    private var mediaRequestsLogged = 0
 
     // ---- MIB3 隧道 MFi 挑战（按车机持久化记忆；与蓝牙链路**独立记**——同一台车
     // 两条链路的认证后端可能不同，实测 MMI 3315 蓝牙认 32B 而 Frida 隧道是 20B） ----
@@ -364,6 +371,25 @@ class VirtualIap2Link(
         }
     }
 
+    /** XT5 can send its first probe on either side of screen SETUP. */
+    fun replyWhenProbed(onArmed: () -> Unit) {
+        synchronized(lock) {
+            begin()
+            if (mib3Armed || pendingProbeReply != null || tunnelWriter() != null) return
+            screenSetupCompleted = true
+            pendingProbeReply = onArmed
+            if (peerProbeSeen) replyToProbeLocked()
+        }
+    }
+
+    private fun replyToProbeLocked() {
+        val onArmed = pendingProbeReply ?: return
+        pendingProbeReply = null
+        log("IAPLINK: XT5 V7 已收到车机探测，屏幕就绪，开始应答")
+        armMib3()
+        onArmed()
+    }
+
     /**
      * MIB3 布防（屏幕流 SETUP 成功后调用，且仅一次）：主动向**控制通道**发一次 DETECT。
      * 必须等 SETUP 完成后再发——早发会在 SETUP 交换期间被冲掉（Frida 结论）；此后
@@ -466,12 +492,18 @@ class VirtualIap2Link(
             }
             if (isMarker && tunnelWriter() == null) {
                 if (!screenSetupCompleted) {
+                    peerProbeSeen = true
                     // 屏幕 SETUP 前：不回应——真机在 SETUP 前不 detect，事件通道上的回显
                     // 对 MIB3 无意义（它只认控制通道）；旧明文接收端不走此链路语义。
                     if (mib3DeferredLogs < 2) {
                         mib3DeferredLogs++
                         log("IAPLINK: 屏幕 SETUP 前的车机 marker 暂不回应")
                     }
+                    return
+                }
+                if (pendingProbeReply != null) {
+                    peerProbeSeen = true
+                    replyToProbeLocked()
                     return
                 }
                 mib3MarkerIgnores++
@@ -630,6 +662,7 @@ class VirtualIap2Link(
                     handleFrameLocked(event.bytes, event.acknowledgement)
 
                 is Iap2LinkEngine.Event.Dead -> {
+                    catalogAnnounced = false
                     deferredCsms.clear()
                     val pendingLength = mfiCurrentLength
                     if (!mfiFinished && pendingLength > 0 && pinnedMfiLength == null && csmReassembly != CsmReassembly.PROBING) {
@@ -1088,6 +1121,10 @@ class VirtualIap2Link(
                     )
                 }
                 if (mib3) {
+                    acceptsLibraryInfo = receives?.contains(ids.LIBRARY_INFORMATION) == true
+                    acceptsLibraryUpdates = receives?.contains(ids.LIBRARY_UPDATE) == true &&
+                        sends?.contains(ids.START_LIBRARY_UPDATES) == true
+                    catalogAnnounced = false
                     mib3WifiConfigurationSupported =
                         receives?.contains(ids.REQUEST_ACCESSORY_WIFI_CONFIGURATION) == true &&
                         sends?.contains(ids.ACCESSORY_WIFI_CONFIGURATION) == true
@@ -1265,6 +1302,37 @@ class VirtualIap2Link(
                 if (sendCsmLocked(LIST_UPDATE, body, optional = true)) log("IAPLINK: MIB3 0x4170 → 0x4171（空列表）")
             }
 
+            ids.START_LIBRARY_INFORMATION -> {
+                if (!mib3 || !mib3BurstSent || !acceptsLibraryInfo || !compatibility().syncCarWithPlayback) return
+                if (frame.body.isNotEmpty()) return
+                val body = if (acceptsLibraryUpdates) EmptyMediaCatalog.description() else ByteArray(0)
+                val accepted = sendCsmLocked(ids.LIBRARY_INFORMATION, body, optional = true)
+                catalogAnnounced = accepted && acceptsLibraryUpdates
+                log("PLAYBACK: 0x4c00 → 0x4c01 入队=$accepted 空目录标识=$catalogAnnounced")
+            }
+
+            ids.START_LIBRARY_UPDATES -> {
+                if (!mib3 || !mib3BurstSent || !compatibility().syncCarWithPlayback || !catalogAnnounced) return
+                val responses = EmptyMediaCatalog.updates(frame.body)
+                val count = responses.takeWhile { sendCsmLocked(ids.LIBRARY_UPDATE, it, optional = true) }.size
+                if (mediaRequestsLogged++ < 20) {
+                    log(
+                        "PLAYBACK: 0x4c03 → 0x4c04 入队=$count/${responses.size} 请求字段=" +
+                            Iap2Csm.parseParams(frame.body).take(12).map { it.id },
+                    )
+                }
+            }
+
+            ids.STOP_LIBRARY_UPDATES, 0x4C07, 0x4C08 -> {
+                if (compatibility().syncCarWithPlayback && mediaRequestsLogged++ < 20) {
+                    log("PLAYBACK: 收到媒体库命令 0x${frame.messageId.toString(16)} 长度=${frame.body.size}")
+                }
+            }
+
+            ids.STOP_LIBRARY_INFORMATION -> {
+                if (compatibility().syncCarWithPlayback) log("PLAYBACK: 车机停止查询媒体库")
+            }
+
             Iap2MessageIds.START_NOW_PLAYING_UPDATES -> {
                 val out =
                     nowPlayingSession.onStartUpdates(
@@ -1273,6 +1341,7 @@ class VirtualIap2Link(
                         idleFallbackFrame = if (mib3) MIB3_NOW_PLAYING_UPDATE_IDLE else null,
                         fileTransferSupported = engine.fileTransferSessionId() != null,
                         fileTransferVersion = engine.fileTransferVersion(),
+                        suppressInitialNonPlaying = compatibility().syncCarWithPlayback,
                     )
                 val fallbackToIdle = mib3 && out.csmFrames.isEmpty()
                 val frames = if (fallbackToIdle) listOf(MIB3_NOW_PLAYING_UPDATE_IDLE) else out.csmFrames
@@ -1299,8 +1368,19 @@ class VirtualIap2Link(
             }
 
             Iap2MessageIds.SET_NOW_PLAYING_INFORMATION -> {
-                val out = nowPlayingSession.onSetInformation(frame.body)
+                val out =
+                    nowPlayingSession.onSetInformation(
+                        body = frame.body,
+                        queueStepEnabled = compatibility().syncCarWithPlayback && mib3 && mib3BurstSent,
+                    )
+                out.mediaKeyCode?.let { keyCode ->
+                    if (mib3 && mib3BurstSent) onMediaKey?.invoke(keyCode)
+                }
                 out.seekRequestMs?.let { pendingSeekMs = it }
+                if (compatibility().syncCarWithPlayback && mediaRequestsLogged++ < 20) {
+                    val fields = Iap2Csm.parseParams(frame.body).take(8).map { it.id }
+                    log("PLAYBACK: 0x5003 请求字段=$fields 相邻切歌=${out.mediaKeyCode != null}")
+                }
                 log("IAPLINK: 0x5003 SetNowPlayingInformation seekMs=${out.seekRequestMs ?: "ignored"}")
             }
 
@@ -1357,6 +1437,9 @@ class VirtualIap2Link(
                 val params = Iap2Csm.parseParams(frame.body)
                 val componentId = hidComponentIdFromParams(params)
                 val report = hidReportFromParams(params)
+                if (compatibility().syncCarWithPlayback && hidReportFrames < HID_REPORT_VERBOSE_FRAMES) {
+                    log("PLAYBACK: 收到按键报告 0x6802 长度=${report?.size ?: 0}")
+                }
                 val activeDescriptor =
                     when {
                         componentId != null && hidDescriptorsByComponent.containsKey(componentId) ->
@@ -1583,7 +1666,12 @@ class VirtualIap2Link(
         for (message in frames) {
             val frame = message.frame
             if (frame.messageId != LOCATION_INFORMATION && (frameCount <= 30 || frameCount % 100 == 0)) {
-                val hex = frame.body.take(54).joinToString(" ") { "%02x".format(it) }
+                val hex =
+                    if (frame.messageId in 0x4C00..0x4CFF || frame.messageId == 0x5003) {
+                        "(omitted)"
+                    } else {
+                        frame.body.take(54).joinToString(" ") { "%02x".format(it) }
+                    }
                 log(
                     "IAPLINK: rx 0x${frame.messageId.toString(16)} " +
                         "(${Iap2MessageIds.nameOf(frame.messageId)}) ${frame.body.size}B hex=${hex.take(160)}",

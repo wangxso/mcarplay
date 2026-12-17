@@ -3,6 +3,8 @@ package com.mcarplay.app.media
 import android.content.ComponentName
 import android.content.Context
 import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.SystemClock
@@ -68,6 +70,7 @@ class MediaListenerService : NotificationListenerService() {
         MediaSessionsState.publish(null)
         displayedSessionToken = null
         watched.clear()
+        queueKey = null
     }
 
     override fun onNotificationPosted(notification: StatusBarNotification?) {
@@ -90,6 +93,7 @@ class MediaListenerService : NotificationListenerService() {
         NavigationNotificationObserver.onListenerDisconnected()
         MediaSessionsState.publish(null)
         displayedSessionToken = null
+        queueKey = null
         super.onDestroy()
     }
 
@@ -107,6 +111,38 @@ class MediaListenerService : NotificationListenerService() {
     private var displayedSessionToken: android.media.session.MediaSession.Token? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private var queueKey: Pair<MediaSession.Token, Long>? = null
+    private var queueIndex = -1
+    private var queueCount = 0
+
+    // Read the active position once per change, off the UI and link threads. Never retain queue items.
+    private fun refreshQueue(
+        controller: MediaController,
+        activeId: Long,
+    ) {
+        val key = controller.sessionToken to activeId
+        if (key == queueKey) return
+        queueKey = key
+        queueIndex = -1
+        queueCount = 0
+        if (activeId == MediaSession.QueueItem.UNKNOWN_ID.toLong()) return
+        artExecutor.execute {
+            val position =
+                runCatching {
+                    val items = controller.queue ?: return@execute
+                    val index = items.indices.singleOrNull { items[it].queueId == activeId } ?: return@execute
+                    index to items.size
+                }.getOrNull() ?: return@execute
+            mainHandler.post {
+                if (queueKey === key && MediaSessionsState.accessGranted) {
+                    queueIndex = position.first
+                    queueCount = position.second
+                    refresh()
+                }
+            }
+        }
+    }
 
     /** 兜底轮询：部分播放器不触发回调/回调丢失时保证卡片信息更新。 */
     private val periodicRefresh =
@@ -155,6 +191,13 @@ class MediaListenerService : NotificationListenerService() {
                         override fun onMetadataChanged(metadata: MediaMetadata?) {
                             refresh()
                         }
+
+                        override fun onQueueChanged(queue: MutableList<MediaSession.QueueItem>?) {
+                            if (queueKey?.first == controller.sessionToken) {
+                                queueKey = null
+                                refresh()
+                            }
+                        }
                     },
                     android.os.Handler(android.os.Looper.getMainLooper()),
                 )
@@ -184,6 +227,7 @@ class MediaListenerService : NotificationListenerService() {
                 val state = controller.playbackState
                 val playbackStateCode = state?.state ?: PlaybackState.STATE_NONE
                 val playing = playbackStateCode == PlaybackState.STATE_PLAYING
+                refreshQueue(controller, state?.activeQueueItemId ?: MediaSession.QueueItem.UNKNOWN_ID.toLong())
                 val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
                 val packageName = controller.packageName
                 val positionMs = state?.position ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN
@@ -229,8 +273,11 @@ class MediaListenerService : NotificationListenerService() {
                     playbackStateCode = playbackStateCode,
                     artKey = artKey,
                     artJpeg = artJpeg,
+                    queueIndex = queueIndex,
+                    queueCount = queueCount,
                 )
             }
+        if (now == null) queueKey = null
         MediaSessionsState.publish(now)
     }
 
@@ -492,6 +539,8 @@ object MediaSessionsState {
         val playbackStateCode: Int = PlaybackState.STATE_NONE,
         val artKey: String? = null,
         val artJpeg: ByteArray? = null,
+        val queueIndex: Int = -1,
+        val queueCount: Int = 0,
     ) {
         /** 渲染时刻的推算播放位置（播放中按速度外推，钳制在时长内）。 */
         fun displayPositionAt(elapsedRealtimeMs: Long): Long {

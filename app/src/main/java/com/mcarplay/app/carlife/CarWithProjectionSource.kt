@@ -21,6 +21,7 @@ internal class CarWithProjectionSource(
     log: (String) -> Unit,
     enableCarLifeHud: Boolean = false,
     onHudGuidance: (CarLifeSession, CarLifeHudCue?) -> Unit = { _, _ -> },
+    preferPhoneMic: Boolean = false,
 ) : ProjectionSource {
     private val output = AtomicReference<ProjectionOutput?>()
 
@@ -41,6 +42,7 @@ internal class CarWithProjectionSource(
                 onReturnToCar = { output.get()?.onReturnToCar() },
                 enableCarLifeHud = enableCarLifeHud,
                 onHudGuidance = { cue -> onHudGuidance(session, cue) },
+                preferPhoneMic = preferPhoneMic,
             )
     }
 

@@ -74,6 +74,17 @@ class CarLifeProtocolTest {
     }
 
     @Test
+    fun phoneMicIsOptInAndPreservesVehicleGeometry() {
+        val payload = CarLifeProtocol.featureResponsePayload(preferVehicleResolution = true, preferPhoneMic = true)
+        assertEquals(
+            mapOf("CONTENT_ENCRYPTION" to 1, "VOICE_MIC" to 1, "DISABLE_RESOLUTION_OPTION" to 1),
+            CarLifeProtocol.parseFeatures(payload),
+        )
+        val defaults = CarLifeProtocol.featureResponsePayload(preferVehicleResolution = true)
+        assertFalse(CarLifeProtocol.parseFeatures(defaults).containsKey("VOICE_MIC"))
+    }
+
+    @Test
     fun featureResponseCanPreferVehicleResolution() {
         val payload = CarLifeProtocol.featureResponsePayload(preferVehicleResolution = true)
         assertEquals(2, CarLifeProtocol.firstIntField(payload, 1))

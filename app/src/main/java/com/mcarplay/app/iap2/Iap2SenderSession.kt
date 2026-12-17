@@ -689,9 +689,10 @@ class Iap2SenderSession(
         // 0x4300 同样发后不管：2026-10-11 12:52 轮实测车机曾对它停止 ACK
         // （事件通道 SYN 洪水把它打懵的时段），链路看门狗险些再次自杀。
         // 幂等：车机声明可收 0x4300 时，凭据窗口内已提前发过（见 #69 分支）。
+        val cadillacWifiHandoff = useCadillacWifiHandoff(receiverSignals, wifiFromExchange != null)
         sendBeforeHandoff(wifiFromExchange != null) {
-            sendDeviceStateGreetings()
-            sendCarPlayAvailability()
+            sendDeviceStateGreetings(force = cadillacWifiHandoff)
+            if (!cadillacWifiHandoff) sendCarPlayAvailability()
         }
 
         // 车机声明里没有 0x4301 就直接跳过等待（Audi 实测每轮白等 10s）：
