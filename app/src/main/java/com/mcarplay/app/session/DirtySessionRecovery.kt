@@ -56,6 +56,7 @@ internal class DirtySessionRecovery(
     // 只保存在本进程，后台与配对前的恢复竞争同一条记录，不重新写入脏标记。
     private var inspected = false
     private var pending: ActiveSessionRecord? = null
+    private var inFlight: ActiveSessionRecord? = null
     private val generation = AtomicLong(0L)
     private val cancelled = AtomicBoolean(false)
     private val activeSocket = AtomicReference<Socket?>(null)
@@ -90,6 +91,7 @@ internal class DirtySessionRecovery(
             synchronized(lifecycleLock) {
                 if (cancelled.get() || pending !== record) return@runBackground
                 pending = null
+                inFlight = record
             }
             val ok =
                 try {
@@ -115,6 +117,12 @@ internal class DirtySessionRecovery(
                 } finally {
                     activeSocket.getAndSet(null)?.let { socket -> runCatching { socket.close() } }
                 }
+            synchronized(lifecycleLock) {
+                if (inFlight === record) {
+                    inFlight = null
+                    if (ok && pending === record) pending = null
+                }
+            }
             if (!isTaskCancelled() && ok) {
                 ports.log("SESSION: 异常退出恢复 TEARDOWN 已确认（200 OK）")
             }
@@ -127,6 +135,7 @@ internal class DirtySessionRecovery(
         synchronized(lifecycleLock) {
             inspected = true
             pending = null
+            inFlight = null
         }
     }
 
@@ -156,7 +165,7 @@ internal class DirtySessionRecovery(
             key?.size != 32 ||
             port !in 1..65535 ||
             port != record.receiverPort ||
-            host !in endpoint.ipAddresses ||
+            endpoint.ipAddresses.none { EndpointHosts.sameAddress(host, it) } ||
             EndpointHosts.addressKey(host) == null ||
             EndpointHosts.isLinkLocalWithoutScope(host) ||
             (!peer.isNullOrBlank() && !record.peerBtAddress.isNullOrBlank() && !peer.equals(record.peerBtAddress, true))
@@ -167,6 +176,7 @@ internal class DirtySessionRecovery(
         // 复用已保存的接收端公钥做 pair-verify。即使另一台车使用同一网关，也不能仅凭 IP 拆会话。
         val socketRef = AtomicReference<Socket?>(null)
         val expired = AtomicBoolean(false)
+        var confirmed = false
         val stopped = { expired.get() || !scope.isActive || !stillBound() }
         val timer = Timer("deferred-teardown", true)
         try {
@@ -188,15 +198,18 @@ internal class DirtySessionRecovery(
                     },
                     onSocketClose = { socket -> socketRef.compareAndSet(socket, null) },
                 )
+            timer.cancel()
             if (!stopped()) {
+                confirmed = ok
                 ports.log(if (ok) "SESSION: 延迟 TEARDOWN 已确认（200 OK）" else "SESSION: 延迟 TEARDOWN 未确认，继续正常配对")
             }
         } catch (error: Exception) {
+            timer.cancel()
             if (!stopped()) ports.log("SESSION: 延迟 TEARDOWN 未完成（${error.javaClass.simpleName}），继续正常配对")
         } finally {
             timer.cancel()
             socketRef.getAndSet(null)?.let { runCatching { it.close() } }
-            if (expired.get()) ports.log("SESSION: 延迟 TEARDOWN 超时，结束恢复")
+            if (expired.get() && !confirmed) ports.log("SESSION: 延迟 TEARDOWN 超时，结束恢复")
         }
     }
 
@@ -206,6 +219,9 @@ internal class DirtySessionRecovery(
             synchronized(lifecycleLock) {
                 cancelled.set(true)
                 generation.incrementAndGet()
+                // 后台已认领但尚未确认 TEARDOWN 时，取消把该记录交还延迟路径，
+                // 让新连接在配对前补做一次清理；已确认的记录不会被恢复。
+                inFlight?.let { record -> if (pending == null) pending = record }
                 activeSocket.getAndSet(null)
             }
         socket?.let { runCatching { it.close() } }

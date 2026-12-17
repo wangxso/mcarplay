@@ -5597,7 +5597,8 @@ object SessionController {
                                         fallbackPeer = attempt.input.peerAddress,
                                         socketFactory = { network.socketFactory.createSocket() },
                                         stillBound = {
-                                            currentClient == null && wifiConnector?.currentNetwork == network &&
+                                            currentClient == null &&
+                                                wifiConnector?.currentNetwork == network &&
                                                 !connectionSession.handoffCancelled(attempt)
                                         },
                                     )

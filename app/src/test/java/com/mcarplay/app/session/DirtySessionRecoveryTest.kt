@@ -539,6 +539,7 @@ class DirtySessionRecoveryTest {
         encrypted: Boolean = true,
         key: String? = Base64.getEncoder().encodeToString(ByteArray(32)),
         timeout: Long = 2500,
+        host: String = "192.168.1.1",
     ) : DirtySessionRecoveryPorts {
         val store = ActiveSessionMarkerStore(InMemoryBacking())
         val recovery = DirtySessionRecovery(store, this, recoveryBudgetMs = timeout)
@@ -552,7 +553,7 @@ class DirtySessionRecoveryTest {
         init {
             store.markActive(
                 peerBtAddress = peer,
-                receiverHost = "192.168.1.1",
+                receiverHost = host,
                 receiverPort = 7000,
                 pairingId = "test",
                 receiverPublicKeyBase64 = key,
@@ -595,6 +596,31 @@ class DirtySessionRecoveryTest {
             target: Iap2SenderSession.CarPlayEndpoint = endpoint(),
             bound: Boolean = true,
         ) = recovery.recoverBeforePairing(scope, target, null, { Socket() }, { bound })
+    }
+
+    @Test
+    fun deferredRecoveryMatchesNormalizedLinkLocalIpv6Scope() {
+        val f = Fixture(host = "fe80::1%3")
+        f.join(endpoint(host = "fe80::1%wlan0"))
+        assertEquals(1, f.calls)
+        assertTrue(f.logs.none { it.contains("延迟恢复跳过") })
+    }
+
+    @Test
+    fun cancelingInFlightBackgroundRecoveryHandsRecordToDeferredPath() {
+        val f = Fixture()
+        f.reachable = true
+        f.onOpen = { f.recovery.cancel() }
+        assertTrue(f.recovery.inspectAndRecoverOnce())
+        f.queued!!.invoke()
+        assertEquals(1, f.calls)
+        assertTrue(f.logs.none { it.contains("延迟 TEARDOWN 已确认") })
+        f.onOpen = {}
+        f.join()
+        assertEquals(2, f.calls)
+        assertTrue(f.logs.any { it.contains("延迟 TEARDOWN 已确认") })
+        f.join()
+        assertEquals(2, f.calls)
     }
 
     @Test
