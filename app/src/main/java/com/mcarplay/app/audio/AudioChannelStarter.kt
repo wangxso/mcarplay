@@ -77,6 +77,43 @@ internal class AudioChannelStarter<C : Any, K : Any, P : Any, S : Any, B : Any>(
         startAudioAndRecord(ready.first, client, ready.second, ready.third, "AUDIO: 车机归还主音频后音频流已建立——检查会话激活")
     }
 
+    /**
+     * 车机借用主音频（例如通话）后归还时，结束旧发送器并重新协商主音频流。
+     *
+     * 新流沿用原档位重新 SETUP：新的 `streamConnectionID`/端口/密钥、新编码器，RTP 序号、
+     * 时间戳与 nonce 归零，首包重新打 marker；车机在借用期间暂停消费后不再沿用旧流。
+     * 只在发送端确实运行时重建；状态判断在控制器锁内，停止旧流与 SETUP 不占锁。
+     */
+    fun rebuildAudioAfterBorrowReturned(client: C) {
+        if (!audioStartGate.tryAcquire()) {
+            log("AUDIO: 车机归还主音频时已有音频通道正在建立——跳过本次重建")
+            return
+        }
+        try {
+            val ready =
+                session.withControllerLock {
+                    if (client !== session.currentClient || clients.isStopping(client) || !session.enabled) {
+                        return@withControllerLock null
+                    }
+                    val sender = session.sender ?: return@withControllerLock null
+                    if (!source.isRunning(sender)) return@withControllerLock null
+                    val context = session.context ?: return@withControllerLock null
+                    val secret = session.secret ?: return@withControllerLock null
+                    val bridge = session.bridge
+                    session.sender = null
+                    session.bridge = null
+                    active.clear()
+                    AudioRebuild(sender, bridge, context, secret, session.host)
+                } ?: return
+            ready.bridge?.let(source::stopBridge)
+            source.stopSender(ready.sender)
+            log("AUDIO: 旧音频流已结束——重建主音频流")
+            startAudioChannelLocked(ready.context, client, ready.secret, ready.host)
+        } finally {
+            audioStartGate.release()
+        }
+    }
+
     fun startAudioChannel(
         context: K,
         client: C,
@@ -327,6 +364,14 @@ internal class AudioChannelStarter<C : Any, K : Any, P : Any, S : Any, B : Any>(
             (preferred + alternate).toSet()
         }.getOrDefault(emptySet())
 }
+
+private data class AudioRebuild<K : Any, S : Any, B : Any>(
+    val sender: S,
+    val bridge: B?,
+    val context: K,
+    val secret: ByteArray?,
+    val host: String?,
+)
 
 internal class AudioStartGate {
     private val inFlight = AtomicBoolean(false)

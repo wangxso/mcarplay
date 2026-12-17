@@ -68,6 +68,7 @@ internal class ModeArbiter {
     private var screenRelinquished = false
     private var audioClaimPending = false
     private var initialScreenClaimed = false
+    private var mainAudioBorrowReturned = false
     private var speechEntity: Long = 0L
     private var speechMode: Long = -1L
     private var phoneCallEntity: Long = 0L
@@ -236,6 +237,20 @@ internal class ModeArbiter {
     }
 
     /**
+     * 主音频曾被车机占用或借用、随后归还给手机时返回 true（只消费一次）。
+     *
+     * 音频流建立后车机借用主音频（例如通话把主音频借走，`unborrowConstraint=1000`），
+     * 借用期间可能暂停消费；UNBORROW 归还后旧流的编码器/RTP 状态未必还能继续发声。
+     * 调用方据此结束旧流并重新协商 `SETUP`，只在发送端仍在运行时重建。
+     */
+    @Synchronized
+    fun consumeMainAudioBorrowReturned(): Boolean {
+        if (!mainAudioBorrowReturned) return false
+        mainAudioBorrowReturned = false
+        return true
+    }
+
+    /**
      * 首帧就绪后的一次性 `InitialCarPlayConnection` 主屏接管（对应 iOS `_central_TakeScreen`）。
      *
      * 每轮最多成功/消费一次；若车机在手机接管后再次以 `userInitiated(500)` 拿走主屏，
@@ -315,6 +330,7 @@ internal class ModeArbiter {
         val requests = container?.get("resources") as? List<*>
         val appStates = container?.get("appStates") as? List<*>
         if (requests == null && appStates == null) return "无资源请求，保持 ${describe()}"
+        val mainAudioOwnerBefore = resources.getValue(MAIN_AUDIO).owner
 
         requests?.forEach { entry ->
             val request = entry as? Map<*, *> ?: return@forEach
@@ -405,6 +421,12 @@ internal class ModeArbiter {
             ) {
                 screenRelinquished = true
             }
+        }
+        if (!initial &&
+            mainAudioOwnerBefore == Entity.ACCESSORY &&
+            resources.getValue(MAIN_AUDIO).owner == Entity.CONTROLLER
+        ) {
+            mainAudioBorrowReturned = true
         }
         syncAppStatesWithMainAudio()
         applyAppStates(appStates, initial)

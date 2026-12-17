@@ -1,5 +1,17 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-17：issue #305 0.1.9-test.5 通话后车机无声与仪表无导航（离线，未实车复测）
+
+- **来源：** `wangxso/mcarplay#305`，`0.1.9-test.5` 官方 standard/release（APK SHA-256 `5a13ce56e2a40bf9ab9298ebcccfc1c51a8a775885fe7ae04471f670941a42f3`），Xiaomi 24031PN0DC / Android 17 / SDK 37，CarWith `4.0.25-20261125`、CarLife `8.9.1 (279)`，接收端 Mercedes-Benz `MB_E-P-4`（固件 `E354.2_4221`，AirPlay `480.7.4`），主会话 `654fbe7f`。
+- **导航证据：** 车机 `0x1D01` 已声明导航显示组件 `ids=[1]` 并在 `16:02:02.209` 订阅 `0x5200`；App 于 `16:02:02.210` 只发了一帧 `0x5201`（17B，初始 `NO_ROUTE_SET`），整轮无 `0x5202`/`0x5204`、无 `NAV:`/`HUD:` 日志、无 `0x18043/0x10044/0x18045/0x10030`。核对官方包 `BuildConfig.CARWITH_ROUTE_GUIDANCE=false`（`app/build.gradle.kts` 默认关闭），`session/MediaNavigationBridge.kt` 不注册 CarWith 第三路监听，`CarLifeSession` 不创建 `CarLifeHudSource`。因此不是仪表或 `0x5201` 编解码故障；仪表通路本身通，但缺少数据源/构建开关。
+- **音频证据：** 车机在两轮通话（上一轮 `84a9339f` `16:01:04–16:01:12`、主会话 `654fbe7f` `16:03:04–16:03:18`）以 `changeModes` 借用主音频（`resourceID=2, transferType=3, unborrowConstraint=1000`），CarWith 媒体停止并补静音 508/621 帧；归还后 CarWith 音频重新初始化、车机 `feedback.stream[0].sampleTime` 恢复推进，但主音频只在 `16:02:01.708` 建过一次（`type=102 media AAC-LC`，原始 AAC 帧 + spf=1024），通话后无 `TEARDOWN`/重新 `SETUP`，RTP seq/ts/nonce 与编码器沿用旧流；`0x4155` 仅在 `16:02:02.217` 回答一次无通话，无 active/ended 更新。
+- **代码断点：** `changeModes` 只在 `ModeArbiter.consumeAudioClaimRetry()` 为真时重试音频，而该标志只在音频 SETUP 被拒、等待车机归还时置位；音频早已建立时 `AudioChannelStarter.retryAudioAfterClaimReturned()` 因发送器仍在运行直接返回，没有“归还主音频后拆旧流重建”路径。真 iPhone 对照记录（本文件 2026-11-02 艾瑞泽 8 条目）显示媒体停止即拆主音频、恢复播放再建。
+- **对应修改（仅离线）：**
+  - 音频：`ModeArbiter` 跟踪主音频从车机占用/借用归还给手机（`changeModes` 的 UNBORROW 等），`EventCommandRouter` 只在归还且发送端仍运行时后台调度重建；`AudioChannelStarter.rebuildAudioAfterBorrowReturned()` 在控制器锁内摘除旧 sender/bridge、锁外停止旧流，再重新 claim + 候选 SETUP（新 `streamConnectionID`/端口/密钥、新编码器、序号/时间戳/nonce 归零、首包 marker）。按**兼容策略 G2 行为驱动**放在默认关闭的用户开关 `compat_audio_rebuild_after_borrow` 后，关闭时行为不变，不按接收端身份分派。
+  - 导航：仍在默认关闭的构建开关 `mcarplay.carWithRouteGuidance` 后；为覆盖“同一转向静止两分钟”的接收端过期风险，仅在 CarWith 结构化来源存在时由 `MediaNavigationBridge` 每 4 秒经 #235 `RouteGuidanceSession.onGuidanceRefresh()` 重发当前快照（0x5201/0x5202，有车道时 0x5204），清空/取消/停止订阅后停止；不新增第二套发布器、不发送空闲心跳。
+- **检索与相似问题：** 已查 #296（音频断流/爆音/同步包 ECONNREFUSED，属 AAC 帧/断流修复，未覆盖通话借用后的主音频流重建）、#84（HUD 功能总项）、#227 前置发布器（4 秒重复发送的 WinPlay 台架通过记录，不适用于当前 #235 收敛版）、#230/#281（iAP2 协议修复，与本轮音频流生命周期无共享根因）。没有新增接收端专用例外。
+- **证据边界：** 未做 `compat_audio_force_pcm` 对照、未抓真 iPhone 通话报文、未在真车复测重建或 HUD 刷新；本次只有本地 JVM/架构测试（standard 单测 3,317 个、remote 过滤单测 115 个，均 0 失败 / 0 跳过；`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过；另以 `-Pmcarplay.carWithRouteGuidance=true` 构建 standardDebug APK 验证开关打开可编译）。修复是否让挂断后恢复声音、仪表是否显示 CarWith 导航及两分钟静止行为，仍取决于下一次实车复测。
+
 ## 2026-12-15：Shizuku 临时静默 Wi-Fi 实验与三态 `AUTO` 互联网偏好 WinPlay 台架证据（仅软件接收端，未实车）
 
 - **环境与构建：** Xiaomi `2509FPN0BC`（Xiaomi 17 Pro Max），Android 17，HyperOS `OS4.0.8.0.XPBCNXM`；接收端为 Windows 台架 `WinPlay 1.3.0` + Windows 移动热点（本地留档于台架证据目录 `REPORT-20261215.md` 与 `REPORT-20261215-offline.md`，原始日志不入库）。两轮测试分别使用 `com.mcarplay.app.rd` `0.1.9-rd-debug`：

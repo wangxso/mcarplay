@@ -14,4 +14,7 @@ interface MediaNavigationTarget {
     )
 
     fun updateRouteGuidance(guidance: RouteGuidance?)
+
+    /** Re-emits the active navigation snapshot unchanged so receivers that expire static guidance stay alive. */
+    fun refreshRouteGuidance() {}
 }

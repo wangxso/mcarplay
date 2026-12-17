@@ -2592,6 +2592,11 @@ class AirPlayClient(
         iapLink?.updateRouteGuidance(guidance)
     }
 
+    /** 内容未变时补发当前导航快照（仅 CarWith HUD 周期刷新入口调用）。 */
+    override fun refreshRouteGuidance() {
+        iapLink?.refreshRouteGuidance()
+    }
+
     /** 虚拟链路唯一实例（出站路由/三形态语义见 [VirtualIap2Link]）。 */
     private fun obtainIapLink(): VirtualIap2Link {
         val link =

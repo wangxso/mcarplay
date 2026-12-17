@@ -245,6 +245,54 @@ class ModeArbiterTest {
     }
 
     @Test
+    fun mainAudioBorrowReturnSignalsRecoveryOnce() {
+        val arbiter = ModeArbiter()
+        arbiter.applyInitial(mapOf("resources" to listOf(resource(2, 1, 100, 100))))
+        assertTrue(arbiter.phoneOwnsAudio)
+        assertFalse(arbiter.consumeMainAudioBorrowReturned())
+
+        // 通话等场景：车机以高 unborrowConstraint 借用主音频，手机不可抢
+        arbiter.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(resource(2, 3, 500, 100) + ("unborrowConstraint" to 1000L)),
+            ),
+        )
+        assertFalse(arbiter.phoneOwnsAudio)
+        assertFalse(arbiter.consumeMainAudioBorrowReturned())
+
+        arbiter.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(mapOf("resourceID" to 2L, "transferType" to 4L)),
+            ),
+        )
+        assertTrue(arbiter.phoneOwnsAudio)
+        assertTrue(arbiter.consumeMainAudioBorrowReturned())
+        assertFalse(arbiter.consumeMainAudioBorrowReturned())
+    }
+
+    @Test
+    fun mainAudioBorrowReturnIgnoresNormalChangesAndPermanentTakeRetake() {
+        val normal = ModeArbiter()
+        normal.applyInitial(mapOf("resources" to listOf(resource(2, 1, 100, 100))))
+        normal.onChangeModes(mapOf("resources" to listOf(mapOf("resourceID" to 1L, "transferType" to 4L))))
+        assertFalse(normal.consumeMainAudioBorrowReturned())
+
+        // 永久 TAKE 后 UNTAKE 仍归车机；requestUI 拿回不属于借用归还事件，不触发重建标记
+        val taken = ModeArbiter()
+        taken.onChangeModes(mapOf("resources" to listOf(resource(2, 1, 500, 1000))))
+        assertFalse(taken.phoneOwnsAudio)
+        taken.onChangeModes(mapOf("resources" to listOf(resource(2, 2, 0, 0))))
+        assertFalse(taken.phoneOwnsAudio)
+        assertFalse(taken.consumeMainAudioBorrowReturned())
+        val request = taken.onUserRequestedUi(takeAudio = true)
+        assertTrue(request.allowed)
+        assertTrue(taken.phoneOwnsAudio)
+        assertFalse(taken.consumeMainAudioBorrowReturned())
+    }
+
+    @Test
     fun describeReportsBorrowStateAndUnborrowConstraint() {
         val arbiter = ModeArbiter()
         arbiter.onChangeModes(
