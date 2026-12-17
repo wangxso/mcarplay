@@ -34,8 +34,8 @@
 | 自检 | 见下方「receiver_evidence_index 自检」：键唯一性、样本外键、规则引用、表格列数、本地链接锚点与脱敏占位检查 |
 
 本轮只修订三份允许文档（`VEHICLE-COVERAGE.md`、`RECEIVER-COMPATIBILITY.md`、`CARWITH-ENTRY-FINDINGS.md`），
-不修改生产代码、测试、Gradle 或 `app/lint-baseline.xml`；`observable_behavior_changes=0`。上轮 `KB-2026-12-07`
-与其后 `KB-2026-12-10/11/14` 的记录继续保留，不删除、不改写历史结论。
+不修改生产代码、测试、Gradle 或 `app/lint-baseline.xml`；`observable_behavior_changes=0`。2026-12-07 的基线段落已更新为 `KB-2026-12-17`；其后的
+`KB-2026-12-10/11/14` 段落与公开链接继续保留，不删除、不改写历史结论。
 
 ### KB-2026-12-14 — C4-3 几何/HID 实验（#214）：仅 L1/L2，未做设备验收
 
@@ -100,7 +100,7 @@
 本节是 #208 / TI-9 的可追溯索引。它沿用 [Issue #164](https://github.com/wangxso/mcarplay/issues/164)
 §10.2 的字段建议、§12 的评审边界和 §14 的 L0–L4 验证层级，不新增设备结论。当前索引快照为
 `KB-2026-12-17`，代码基线是 `origin/dev @ 4c40e1f6dcad42dcae212f2f26eb66be2b566141`
-（`v0.1.9-test.5`，2026-12-17 核对）；上一轮 `KB-2026-12-07` 的基线
+（`v0.1.9-test.5`，2026-12-17 核对）；上一轮 2026-12-07 快照的基线
 `dev @ 08d3d44d2973449bb5bcac6267f25bd9d30351ad`（2026-12-06）及历史条目保留在表中；
 #208 拆分基线 `dev @ f956ee6` 更早，不能代替实施时的精确基线。
 直接前置 #200 C3-G 由 #221 / `a3ac726f` 合入，#206 TI-8 由 #220 / `472843a3` 合入。
@@ -168,15 +168,15 @@ L1/L2 永远不是设备通过；软件接收端台架记为 L3，不等于车�
 | `RCV-UNKNOWN-HEADUNIT1` | 待定 | `HeadUnit-1`；具体 OEM/后装归属未记录 | `1.0.0`、AirPlay `450.14.1`、`800×480` | 报告级 | [2026-11-21–26](CARWITH-ENTRY-FINDINGS.md) |
 | `RCV-UNKNOWN-SIGNED37` | 缺项 | 未记录 | 未记录 | 缺项；所有者仅确认总体实车通过 | [2026-12-05](CARWITH-ENTRY-FINDINGS.md) |
 | `RCV-OEM-XIAOMI-SU7` | 原厂 | 小米 SU7 Max | 未取得 iAP2 协议指纹 | 缺项；不能判定无线 CarPlay 支持 | [2026-10-28](CARWITH-ENTRY-FINDINGS.md) |
-| `RCV-SW-WINPLAY-130` | 软件 | WinPlay / Roylyl / Windows（1.3.0；AirPlay `950.7.1`） | 应用 `1.3.0`；wire 固件字段未独立记录 | 报告级；Windows 台架 | [2026-12-15](CARWITH-ENTRY-FINDINGS.md)、[issue #298](https://github.com/wangxso/mcarplay/issues/298) |
+| `RCV-SW-WINPLAY-130` | 软件 | WinPlay / Roylyl / Windows（1.3.0；AirPlay 版本未记录） | 应用 `1.3.0`；wire 固件字段未独立记录 | 报告级；Windows 台架 | [2026-12-15](CARWITH-ENTRY-FINDINGS.md)、[issue #298](https://github.com/wangxso/mcarplay/issues/298) |
 | `RCV-OEM-VW-IDMEB-VW3161` | 原厂 | 大众 ID MEB；`Volkswagen / VW3161` | 固件字段未记录；AirPlay 主屏 `1354×666`；HID `0..1354×0..666` | 报告级；报告 `07a60595-…` | [2026-12-05](CARWITH-ENTRY-FINDINGS.md)、[issue #230](https://github.com/wangxso/mcarplay/issues/230) |
 | `RCV-OEM-VW-LAVIDA-OLD` | 待定 | 用户自报大众朗逸 Linux 车机；型号/固件未线上核验 | `0.1.9` 报告；收发清单与 `VW_PASSAT` 不同形 | 报告级；报告 `4f93d50b-…` | [2026-12-14](CARWITH-ENTRY-FINDINGS.md)、[issue #281](https://github.com/wangxso/mcarplay/issues/281) |
 | `RCV-OEM-VW-VW3106` | 原厂 | 大众 `Volkswagen / VW3106` | `srcvers=320.17.7`；`/info` 主屏 `1920×840@60` | 报告级；issue #55 评论中的脱敏报告 | [issue #55](https://github.com/wangxso/mcarplay/issues/55)、[issue #127](https://github.com/wangxso/mcarplay/issues/127) |
 | `RCV-OEM-BMW-IDRIVE8-MGU44` | 原厂 | 2023 款宝马 4 系 iDrive 8.0；`BMW Group / MGU-44` | 上报型号 `MGU-44`；固件/源版本未记录 | 报告级；实车观察来自 PR #241 | [2026-12-08](CARWITH-ENTRY-FINDINGS.md)、[PR #241](https://github.com/wangxso/mcarplay/pull/241) |
 | `RCV-OEM-BMW-F34-NBTEVO` | 原厂 | BMW F34 NBT Evo（3 系 GT）；`F34-NBTEvo-0716` | `fv=NBTevo_X20511I`、AirPlay `srcvers=280.33.8`、`features=0x44540380,0x61` | 报告级；报告 `08ba3866-…` | [issue #79](https://github.com/wangxso/mcarplay/issues/79) |
 | `RCV-OEM-HONDA-HFT-ALPINE` | 原厂 | Honda HFT / Alpine `8A250-30A`；Telechips tcc805x Android 10 | 固件未记录；`type=102` AAC-LC 44.1k 为实测媒体通路 | 历史代码注释与文档记录，未入日期条目 | [AUDIO-DUCKING](AUDIO-DUCKING.md)、`AudioProfile.kt`/`ConsumerKeys.kt` 注释（2026-10-19/20） |
-| `RCV-OEM-CADILLAC-CT5` | 原厂 | 凯迪拉克 CT5（myCadillac / GM Cinemo 新协议同族） | 固件未记录；无 0x5703、仅 0x4301 路径 | 历史代码注释记录（2026-10-21 日志），缺完整报告 | `Iap2SenderSession.kt`/`SessionController.kt` 注释、[2026-11-10](CARWITH-ENTRY-FINDINGS.md) |
-| `RCV-OEM-PORSCHE-MIB2P-ALPINE` | 原厂 | 保时捷 MIB2+；CarPlay 中间件指纹 ALPINE | 固件未记录；报告 `e8d08d37` | 报告级 | [issue #66](https://github.com/wangxso/mcarplay/issues/66)、[2026-11-14](CARWITH-ENTRY-FINDINGS.md) |
+| `RCV-OEM-CADILLAC-CT5` | 原厂 | 凯迪拉克 CT5（myCadillac / GM Cinemo 新协议同族） | 固件未记录；无 0x5703、仅 0x4301 路径 | 历史代码注释记录（2026-10-21 日志），缺完整报告 | `Iap2SenderSession.kt`/`SessionController.kt` 注释（历史观察，缺完整报告） |
+| `RCV-OEM-PORSCHE-MIB2P-ALPINE` | 原厂 | 保时捷 MIB2+；CarPlay 中间件指纹 ALPINE | 固件未记录；报告 `e8d08d37` | 报告级 | [issue #66](https://github.com/wangxso/mcarplay/issues/66) |
 | `RCV-OEM-MERCEDES-MBD-PP4` | 原厂 | 奔驰 S 级（用户描述 2023 年）；`Mercedes-Benz / MB_D-PP-4`（iAP2 model `MB_D-PP-3`） | `firmwareRevision=4.0.0`、`srcvers=320.17.7`、display `2570×1080@60` | 报告级；报告 `67c2d640-…` | [issue #55](https://github.com/wangxso/mcarplay/issues/55)、[2026-11-13](CARWITH-ENTRY-FINDINGS.md) |
 
 ### 场景证据
@@ -200,7 +200,7 @@ L1/L2 永远不是设备通过；软件接收端台架记为 L3，不等于车�
 | `EV-VW4211-20261101` | `RCV-OEM-VW-PASSAT-VW4211` / `fv=5739`、`320.17.3` | `0.1.3-rd-diag3-debug`；APK `2922543a…` | M098FE / Android 17 / HyperOS 未记录 / CarWith `4.0.23-20261016` / CarLife `8.8.5` | 实车：22:46 出画与触控；23:02 开启声音后拆链；回主界面再进失败 | ✓ | ✗ | ✓ | ✗ | L4 实车 / 待验（反例） | [2026-10-31–11-01](CARWITH-ENTRY-FINDINGS.md) |
 | `EV-VW4131-20261106` | `RCV-OEM-VW-ID7-VW4131` / `320.17.7` | `0.1.5` standard/release；APK/commit 未记录 | Xiaomi（型号脱敏）/ Android 17 / HyperOS 未记录 / CarWith `4.0.23-20261016` / CarLife `8.6.6` | 实车：画面持续、主音频归车机时三档音频 SETUP 全部 400 | ✓ | ✗ | ✓ | — | L4 实车 / 待验（音频反例） | [2026-11-06](CARWITH-ENTRY-FINDINGS.md) |
 | `EV-ORA03-20261215` | `RCV-OEM-GWM-ORA03` / `N220346.2`、`365.10.2` | 本地 standard/release `0.1.9.76`（`28bdaf5`，关闭提前直连） | Xiaomi 15 / Android 17 / HyperOS 4 / CarWith `4.0.25` / CarLife `8.8.5` | 实车连接、正常断开后重连；通用邀请流程 | △ | — | — | ✓ | L4 实车 / 待验（仅连接与重连；声触未验） | [2026-12-15](CARWITH-ENTRY-FINDINGS.md)、[issue #300](https://github.com/wangxso/mcarplay/issues/300) |
-| `EV-ORA03-20261117` | `RCV-OEM-GWM-ORA03` / `N220346.2`、`365.10.2` | `0.1.7-rd`；commit/APK 未记录 | Xiaomi 15 / Android 17 / HyperOS `OS4.0.4.0.XOCCNXM` / CarWith `4.0.23-20261016` / CarLife `8.8.5` | 实车多轮：首次连接、回主屏、断链后重连、音频加入 | ✓ | ✓ | — | ✓ | L4 实车 / 待验 | [2026-11-17](CARWITH-ENTRY-FINDINGS.md) |
+| `EV-ORA03-20261117` | `RCV-OEM-GWM-ORA03` / `N220346.2`、`365.10.2` | `0.1.7-rd`；commit/APK 未记录 | Xiaomi 15 / Android 17 / HyperOS `OS4.0.4.0.XOCCNXM` / CarWith `4.0.23-20261016` / CarLife `8.8.5` | 实车多轮：首次连接、回主屏、断链后重连、音频加入 | ✓ | ✓ | — | ✓ | L4 实车 / 过期（历史记录；A28/A29 已由 #300 移除） | [2026-11-17](CARWITH-ENTRY-FINDINGS.md) |
 | `EV-GS3-20261126` | `RCV-OEM-GAC-GS3` / 未记录 | `0.1.7-debug`；APK `3760c283…` | 小米（型号未记录）/ Android 17 / CarWith `4.0.23-20261016` / CarLife `8.8.5` | 实车：正常轮与偶发 0 帧白屏轮；声音仍在 | △ | ✓ | △ | — | L4 实车 / 待验（实验） | [2026-11-26](CARWITH-ENTRY-FINDINGS.md) |
 | `EV-BICV-20261124` | `RCV-OEM-BICV-EV3-MICA3A01` / `MICA3A01`、`475.8.3` | `0.1.7 (1070000)`；commit/APK 未记录 | Xiaomi 25113PN0EC / Android 17 / HyperOS 未记录 / CarWith `4.0.23-20261016` / CarLife `8.8.5` | 实车：链路全通但主屏归车机、`videoFramesSent=0` | ✗ | — | — | — | L4 实车 / 待验（反例） | [2026-11-24](CARWITH-ENTRY-FINDINGS.md) |
 | `EV-MBEP4-20261121` | `RCV-OEM-MERCEDES-MBE-P4` / `E354.2_4221`、`480.7.4` | `v0.1.7-test.7 @ 0168e99`；APK SHA 未记录 | Xiaomi 24031PN0DC / Android、HyperOS、CarWith、CarLife 均未记录 | 实车两轮仅视频：一轮无画面，一轮画面与触控正常 | △ | — | ✓ | — | L4 实车 / 待验（单轮） | [2026-11-21](CARWITH-ENTRY-FINDINGS.md) |
@@ -217,8 +217,8 @@ L1/L2 永远不是设备通过；软件接收端台架记为 L3，不等于车�
 | `EV-BMW-MGU44-20261208` | `RCV-OEM-BMW-IDRIVE8-MGU44` / `MGU-44` | PR #241 分支；拆分后的手动预设/单次确认流程未在实车复测 | 未记录 | 实车：首次连接、车机重启后 SDP 20 槽位调整恢复回连；当前通用/预设接线待复测 | — | — | — | △ | L4 实车 / 待验（拆分后待复测；不构成当前构建通过） | [2026-12-08](CARWITH-ENTRY-FINDINGS.md)、[PR #241](https://github.com/wangxso/mcarplay/pull/241) |
 | `EV-BMW-F34-20261116` | `RCV-OEM-BMW-F34-NBTEVO` / `NBTevo_X20511I`、`280.33.8` | `0.1.7 (1070000)` standard/release；APK `44e5b193…` | Xiaomi 23127PN0CC / Android 16 / SDK 36 / HyperOS；CarWith `4.0.21-20261016` / CarLife `8.8.4` | 实车：8 次到达 PAIRING，229 次 pair-verify 身份不符，`BLOCKED_AT PAIRING:HOMEKIT_PAIRING` | — | — | — | — | L4 实车 / 失败（反例；随后 iAP2 被车机 37–48s 拆链） | [issue #79](https://github.com/wangxso/mcarplay/issues/79) |
 | `EV-HONDA-HFT-20261020` | `RCV-OEM-HONDA-HFT-ALPINE` / 固件未记录 | 未记录 | 未记录 | 实车历史观察：默认 `type=100` 44.1k 音频通路数秒后拆整链；`type=102` AAC-LC 44.1k 真车出声；HID 位图媒体键 | — | △ | — | — | L3/L4 实车（历史观察）/ 待验（缺候选与完整报告） | [AUDIO-DUCKING](AUDIO-DUCKING.md)、`AudioProfile.kt`/`ConsumerKeys.kt` 注释（2026-10-19/20） |
-| `EV-CADILLAC-CT5-20261021` | `RCV-OEM-CADILLAC-CT5` / 固件未记录 | 未记录 | 未记录 | 实车历史观察：8s 端点窗口全空，拆链后 6 轮静默；手动连车机热点后确认路径 | — | — | — | — | L4 实车（旧记录）/ 缺项（无完整报告/候选） | `Iap2SenderSession.kt`/`SessionController.kt` 注释（2026-10-21）、[2026-11-10](CARWITH-ENTRY-FINDINGS.md) |
-| `EV-PORSCHE-MIB2P-20261114` | `RCV-OEM-PORSCHE-MIB2P-ALPINE` / 固件未记录 | `0.1.7-test.1`；报告 `e8d08d37` | Xiaomi 25113PN0EC（Android/HyperOS 同 #64）；CarWith/CarLife 同 #64 | 实车重连：退化 `0x1d01` 触发 iAP2 协商重启死循环，`BLOCKED_AT BLUETOOTH:WIFI_INFO` 224s+；画面/声音未到达 | — | — | — | ✗ | L4 实车 / 失败（重连反例） | [issue #66](https://github.com/wangxso/mcarplay/issues/66)、[2026-11-14](CARWITH-ENTRY-FINDINGS.md) |
+| `EV-CADILLAC-CT5-20261021` | `RCV-OEM-CADILLAC-CT5` / 固件未记录 | 未记录 | 未记录 | 实车历史观察：8s 端点窗口全空，拆链后 6 轮静默；手动连车机热点后确认路径 | — | — | — | — | L3/L4 实车（历史观察）/ 缺项（无完整报告/候选） | `Iap2SenderSession.kt`/`SessionController.kt` 注释（2026-10-21） |
+| `EV-PORSCHE-MIB2P-20261114` | `RCV-OEM-PORSCHE-MIB2P-ALPINE` / 固件未记录 | `0.1.7-test.1`；报告 `e8d08d37` | Xiaomi 25113PN0EC（Android/HyperOS 同 #64）；CarWith/CarLife 同 #64 | 实车重连：退化 `0x1d01` 触发 iAP2 协商重启死循环，`BLOCKED_AT BLUETOOTH:WIFI_INFO` 224s+；画面/声音未到达 | — | — | — | ✗ | L4 实车 / 失败（重连反例） | [issue #66](https://github.com/wangxso/mcarplay/issues/66) |
 | `EV-MBD-PP4-20261113` | `RCV-OEM-MERCEDES-MBD-PP4` / `4.0.0`、`320.17.7` | `0.1.6 (1060000)` standard/release；APK `908ebf04…b8a89` | Xiaomi 25102RKBEC / Android 17 / SDK 37 / HyperOS；CarWith `4.0.20-20260923` / CarLife `8.6.6` | 实车：不开声音视频 900 帧/45s；开声音后第二次 RECORD 16–559 ms 内车机拆链，音频 0 包 | ✗ | ✗ | — | — | L4 实车 / 失败（音频反例） | [issue #55](https://github.com/wangxso/mcarplay/issues/55)、[2026-11-13](CARWITH-ENTRY-FINDINGS.md) |
 | `EV-VW3106-20261125` | `RCV-OEM-VW-VW3106` / `320.17.7` | `0.1.7 (1070000)`（`v0.1.7-test.7`）；报告 `f599a0d2…` | 小米 15 Ultra / CarWith `4.0.20-20260923` | 实车：音频加入后第二次 RECORD 54 ms 拆链，视频 0 帧、音频 0 包，随后 6s 蓝牙断链 | ✗ | ✗ | — | — | L4 实车 / 失败（音频反例） | [issue #55 评论](https://github.com/wangxso/mcarplay/issues/55) |
 | `EV-VW-LAVIDA-20261214` | `RCV-OEM-VW-LAVIDA-OLD` / 固件未记录 | `0.1.9 (1090000)` standard/release；APK `297df819…` | Xiaomi 23049RAD8C / Android 13 / SDK 33；CarWith `4.0.4-20260522` / CarLife `8.6.6` | 实车 4 轮：0x5702 后、0x5703 前拆链；活链无 0x4300/0x4301/视频 | — | — | — | — | L4 实车 / 失败（反例；G0 #283 未实车复测） | [2026-12-14](CARWITH-ENTRY-FINDINGS.md)、[issue #281](https://github.com/wangxso/mcarplay/issues/281) |
@@ -258,8 +258,8 @@ C3-G 编号是 `docs/RECEIVER-COMPATIBILITY.md` 的稳定规则索引。CarLette
 | `C3G-GAP-BMW-MGU44` | `RCV-OEM-BMW-IDRIVE8-MGU44` | 规则缺口：自动策略只匹配 `manufacturer=BMW Group` + `model=MGU-44`，命中 `bmw.mgu-44.claim-screen-when-video-ready`、`bmw.mgu-44.reuse-wifi-configuration` 与 pinned 32B；尚未取得 C3-G A/M/P 编号。近似型号、缺厂商、`MGU21`、`iDrive 8` 不命中 | [ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `idrive8SdpPresetKeepsTheObservedAirPlayProfileScoped`；[2026-12-08](CARWITH-ENTRY-FINDINGS.md)；[PR #241](https://github.com/wangxso/mcarplay/pull/241) | 下一次 C3-G 盘点应收编并补未知/他牌/近似画像负例；当前按 G3 精确画像保守使用，回滚逐字段关闭 claim/reuse/pin |
 | `C3G-GAP-BMW-IDRIVE8-SDP` | `RCV-OEM-BMW-IDRIVE8-MGU44`、未知手动预设 | 规则缺口：手动 `BMW_IDRIVE_8` 预设只打开 `adjustSdpSlots`，规则标签 `manual.bmw-idrive-8.adjust-sdp-slots`；手动预设不是身份认证，未知接收端也可手动选择。尚未取得 C3-G M 编号 | [ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `sdpAdjustmentRequiresTheManualIdrive8Preset`、`idrive8SdpPresetKeepsTheObservedAirPlayProfileScoped`；[BmwSdpSlotPromoter.kt](../app/src/main/java/com/mcarplay/app/bt/BmwSdpSlotPromoter.kt) | 补进下一次 C3-G 手动预设台账；只在手动选择且 Shizuku 就绪时修改槽位，回滚为关闭 `adjustSdpSlots` 或切回 AUTO/Generic |
 | `C3G-GAP-VW-MFI20` | `RCV-OEM-VW-IDMEB-VW3161`、`RCV-OEM-VW-PASSAT-VW4211`、`RCV-OEM-VW-VW3106`、`RCV-OEM-VW-ID7-VW4131` | 规则缺口：`preferLegacyMfi20First` 对 `manufacturer=Volkswagen`、`VWdddd` 型号和 Audi/Delphi/Harman/Porsche 旧车项启用 20B 首试；#230 的记录尚未收编进 C3-G A 行。未知厂商、`VW41310`、`XVW3161` 不命中 | [ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `legacyMfi20FirstCoversVolkswagenIdentityWithoutLeakingToUnknownReceivers`；[2026-12-05](CARWITH-ENTRY-FINDINGS.md)；[issue #230](https://github.com/wangxso/mcarplay/issues/230) | 下一次 C3-G 盘点收编为独立规则并保留其他 VW/MEB 固件负例；回滚为 `preferLegacyMfi20First=false` 并依赖全静默轮换 |
-| 通用能力路径（无新增身份例外） | `RCV-OEM-HONDA-HFT-ALPINE`、`RCV-OEM-CADILLAC-CT5`、`RCV-OEM-PORSCHE-MIB2P-ALPINE`、`RCV-OEM-BMW-F34-NBTEVO` | Honda 的 `type=102` AAC-LC、HID bitmap、被动 marker 分别由 `C3G-P06`、`C3G-P18`、`C3G-P20`、`C3G-P23` 的能力/行为路径解释；Cadillac 空端点等待与 Audi/Saic 的稀疏清单对照由 `C3G-P01`/`C3G-P09`/`C3G-P19`/`C3G-P22` 覆盖；Porsche 重连退化与 BMW pair-verify 为失败反例，不新增品牌规则 | [StartHidDeclarationTest.kt](../app/src/test/java/com/mcarplay/app/iap2/StartHidDeclarationTest.kt)；[ConsumerKeysTest.kt](../app/src/test/java/com/mcarplay/app/input/ConsumerKeysTest.kt)；[ReceiverProfileTest.kt](../app/src/test/java/com/mcarplay/app/iap2/ReceiverProfileTest.kt)；[Iap2SenderSessionTest.kt](../app/src/test/java/com/mcarplay/app/iap2/Iap2SenderSessionTest.kt) | 保持能力/行为谓词；任何品牌专属分支出现前必须先补 C3-G 记录、未知/他牌/近似画像负例与回滚；不要按症状相似合并根因 |
-| 通用基线（无专用规则） | `RCV-SW-MACPLAY-124`、`RCV-OEM-CHERY-ARRIZO8-YA`、`RCV-UNKNOWN-HEADUNIT1`、`RCV-UNKNOWN-SIGNED37`、`RCV-OEM-XIAOMI-SU7` | 这些样本没有已核验的接收端专用分支；失败、缺项或平台限制不推导新身份规则。后续新增例外必须先补 C3-G 记录、未知/他牌/近似画像负例和回滚。 | [EndToEndVirtualCarPlayTest.kt](../app/src/test/java/com/mcarplay/app/replay/EndToEndVirtualCarPlayTest.kt)；[VirtualAirPlayRtspReceiverTest.kt](../app/src/test/java/com/mcarplay/app/replay/VirtualAirPlayRtspReceiverTest.kt)；[ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `liveMediaSurvivesBluetoothLossForEveryFamily` | 目前没有专用规则可回滚；若以后新增实验，仅删除该实验分支并保留通用路径 |
+| 通用能力路径（无新增身份例外） | `RCV-OEM-HONDA-HFT-ALPINE`、`RCV-OEM-CADILLAC-CT5`、`RCV-OEM-PORSCHE-MIB2P-ALPINE`、`RCV-OEM-BMW-F34-NBTEVO` | Honda 的 `type=102` AAC-LC、HID bitmap 分别由 `C3G-P06`、`C3G-P18` 的能力/行为路径解释；被动 marker 等待且不主动 detect 属 `RECEIVER-COMPATIBILITY.md`「事件通道 iAP2 探测」的 G0 默认（不是身份例外）。Cadillac 空端点等待与 Audi/Saic 的稀疏清单对照由 `C3G-P01`/`C3G-P09`/`C3G-P19`/`C3G-P22` 覆盖；Porsche 本样本的重连故障不新增身份分支（既有 20B MFi 标记见 `C3G-P03`，名称发现启发式见 `C3G-P11`），BMW pair-verify 为失败反例 | [StartHidDeclarationTest.kt](../app/src/test/java/com/mcarplay/app/iap2/StartHidDeclarationTest.kt)；[ConsumerKeysTest.kt](../app/src/test/java/com/mcarplay/app/input/ConsumerKeysTest.kt)；[ReceiverProfileTest.kt](../app/src/test/java/com/mcarplay/app/iap2/ReceiverProfileTest.kt)；[Iap2SenderSessionTest.kt](../app/src/test/java/com/mcarplay/app/iap2/Iap2SenderSessionTest.kt)；[VirtualIap2LinkTest.kt](../app/src/test/java/com/mcarplay/app/airplay/VirtualIap2LinkTest.kt) 的 `passiveReceiverMarkerTriggersWithoutAnUnsolicitedDetect` | 保持能力/行为谓词；任何品牌专属分支出现前必须先补 C3-G 记录、未知/他牌/近似画像负例与回滚；不要按症状相似合并根因 |
+| 通用基线（无专用规则） | `RCV-SW-MACPLAY-124`、`RCV-OEM-CHERY-ARRIZO8-YA`、`RCV-UNKNOWN-HEADUNIT1`、`RCV-UNKNOWN-SIGNED37`、`RCV-OEM-XIAOMI-SU7`、`RCV-OEM-MERCEDES-MBD-PP4` | 这些样本没有已核验的接收端专用分支；失败、缺项或平台限制不推导新身份规则。MB_D-PP4 开声后第二次 RECORD 拆链作为通用音频反例记入 `NEG-MBD-PP4-20261113`，不按品牌新增分支。后续新增例外必须先补 C3-G 记录、未知/他牌/近似画像负例和回滚。 | [EndToEndVirtualCarPlayTest.kt](../app/src/test/java/com/mcarplay/app/replay/EndToEndVirtualCarPlayTest.kt)；[VirtualAirPlayRtspReceiverTest.kt](../app/src/test/java/com/mcarplay/app/replay/VirtualAirPlayRtspReceiverTest.kt)；[ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `liveMediaSurvivesBluetoothLossForEveryFamily` | 目前没有专用规则可回滚；若以后新增实验，仅删除该实验分支并保留通用路径 |
 | `C3G-GAP-CARLETTER-47582` | `RCV-AM-CARLETTER-47582` | 现有 CarLetter 专用 G3 规则只在 `manufacturer=CarLetter` + `srcvers=475.8.2` 时跳过 type-130；近似版本、改名、未知厂商不得继承。“不主动 detect”是所有未核验 EVENT_LINK 的 G0 默认，不是 CarLetter 身份谓词的一部分。该 G3 规则尚无 C3-G A/M/P 编号。 | [ReceiverCompatibilityTest.kt](../app/src/test/java/com/mcarplay/app/compat/ReceiverCompatibilityTest.kt) 的 `carLetter4758SkipsOnlyItsVerifiedIapTunnelAndNeverProbesFirst` 同时断言 CarLetter 类型与未知接收端都不主动 detect；[ReceiverCompatibilityIntegrationTest.kt](../app/src/test/java/com/mcarplay/app/airplay/ReceiverCompatibilityIntegrationTest.kt) 的 `carLetter4758SkipsTheType130TunnelWithoutSendingARequest`；[VirtualIap2LinkTest.kt](../app/src/test/java/com/mcarplay/app/airplay/VirtualIap2LinkTest.kt) 的 `passiveReceiverMarkerTriggersWithoutAnUnsolicitedDetect` | 只删除 CarLetter 的 type-130 精确画像分支；保留所有未核验 EVENT_LINK 的被动等待 G0 默认，不把 G0 回滚绑定到 CarLetter |
 
 ### 结构化索引键（`receiver_evidence_index`）
@@ -287,8 +287,8 @@ C3-G 编号是 `docs/RECEIVER-COMPATIBILITY.md` 的稳定规则索引。CarLette
 | --- | --- | --- |
 | 固件 / 协议画像 | `rg -n -e '320\.17\.7' -e 'VW3161' -e 'MGU-44' -e 'N220346\.2' docs/VEHICLE-COVERAGE.md` | 样本表「固件与协议」→ `EV-*` 行「样本 / 固件」 |
 | 候选 SHA / APK | `rg -n -e '1543164' -e '8626e2a2' -e '297df819' -e '0a88efaa' docs/VEHICLE-COVERAGE.md` | `EV-*` 行「候选 APP」与「层级 / 状态」 |
-| 手机系统 / 源版本 | `rg -n -e 'Android 17' -e 'Android 13' -e 'CarWith 4\.0\.23' -e 'HyperOS' docs/VEHICLE-COVERAGE.md` | 「手机 / 系统 / 源」列 |
-| 场景 | `rg -n -e '冷启动' -e '立即重连' -e '回主屏' -e 'Wi-Fi 入网取消' -e '强停' docs/VEHICLE-COVERAGE.md` | 「场景」列 → 画/声/触/重连四列 |
+| 手机系统 / 源版本 | `rg -n -e 'Android 17' -e 'Android 13' -e '4\.0\.23-20261016' -e 'HyperOS' docs/VEHICLE-COVERAGE.md` | 「手机 / 系统 / 源」列 |
+| 场景 | `rg -n -e '冷启动' -e '立即重连' -e '回主屏' -e '入网取消' -e 'Wi-Fi 入网' -e '强停' docs/VEHICLE-COVERAGE.md` | 「场景」列 → 画/声/触/重连四列 |
 | 结果 / 反例 | `rg -n -e '✗' -e '失败（反例）' -e 'NEG-' docs/VEHICLE-COVERAGE.md` | 「层级 / 状态」与反例台账 |
 | 证据层级 / 状态 | `rg -n -e 'L1/L2' -e 'L3 台架' -e 'L3 实车' -e 'L4 实车' -e '待验' -e '实验' -e '缺项' -e '过期' docs/VEHICLE-COVERAGE.md` | 同一行「层级 / 状态」；L1/L2 不得当作设备通过 |
 | 规则命中 / 回滚 | `rg -n -e 'C3G-' -e 'C4-4~6' -e '回滚' docs/RECEIVER-COMPATIBILITY.md docs/VEHICLE-COVERAGE.md` | 规则表「规则事实与设备边界」「回滚线索」 |
@@ -321,12 +321,12 @@ C3-G 编号是 `docs/RECEIVER-COMPATIBILITY.md` 的稳定规则索引。CarLette
 | `NEG-AH4EM-20261115` | 反例 | `RCV-OEM-SAIC-AH4EM` / `EV-AH4EM-20261115` | 0x4300 未发出，23 轮 55–61 s 拆链；修复后未实车复测 | [2026-11-15](CARWITH-ENTRY-FINDINGS.md)、[issue #69](https://github.com/wangxso/mcarplay/issues/69)；`C3G-P01` |
 | `NEG-BMW-F34-20261116` | 反例 | `RCV-OEM-BMW-F34-NBTEVO` / `EV-BMW-F34-20261116` | 229 次 pair-verify 身份不符，8 次到达 PAIRING，车机 37–48 s 拆链；根因为旧配对记录不失效路径 | [issue #79](https://github.com/wangxso/mcarplay/issues/79) |
 | `NEG-HONDA-HFT-20261020` | 反例/缺项 | `RCV-OEM-HONDA-HFT-ALPINE` / `EV-HONDA-HFT-20261020` | 默认 44.1k 媒体通路数秒后拆整链；`type=102` AAC-LC 44.1k 真车出声；缺候选/完整报告 | [AUDIO-DUCKING](AUDIO-DUCKING.md)、`AudioProfile.kt` 注释；`C3G-P06` |
-| `NEG-CADILLAC-CT5-20261021` | 缺项 | `RCV-OEM-CADILLAC-CT5` / `EV-CADILLAC-CT5-20261021` | 8 s 端点窗口全空、拆链后 6 轮静默；手动热点确认路径；缺完整报告/候选 | `Iap2SenderSession.kt` 注释、[2026-11-10](CARWITH-ENTRY-FINDINGS.md)；不新增品牌分支 |
+| `NEG-CADILLAC-CT5-20261021` | 缺项 | `RCV-OEM-CADILLAC-CT5` / `EV-CADILLAC-CT5-20261021` | 8 s 端点窗口全空、拆链后 6 轮静默；手动热点确认路径；缺完整报告/候选 | `Iap2SenderSession.kt` 注释（2026-10-21）；不新增品牌分支 |
 | `NEG-PORSCHE-MIB2P-20261114` | 反例 | `RCV-OEM-PORSCHE-MIB2P-ALPINE` / `EV-PORSCHE-MIB2P-20261114` | 重连退化 0x1d01 触发 iAP2 重启死循环，卡在 `BLUETOOTH:WIFI_INFO` 224s+ | [issue #66](https://github.com/wangxso/mcarplay/issues/66)；`C3G-P20`/`P01` 反例 |
 | `NEG-VW-LAVIDA-20261214` | 反例 | `RCV-OEM-VW-LAVIDA-OLD` / `EV-VW-LAVIDA-20261214` | 纯旧协议清单 4 轮均在 0x5702 后拆链；G0 #283 修复后未实车复测；身份未线上核验 | [issue #281](https://github.com/wangxso/mcarplay/issues/281)、[2026-12-14](CARWITH-ENTRY-FINDINGS.md)；`C3G-P02` |
 | `NEG-MACPLAY-20261126` | 反例 | `RCV-SW-MACPLAY-124` / `EV-MACPLAY-20261126` | 冷启动通过、立即重连失败；无重连修复后复测 | [2026-11-26–27](CARWITH-ENTRY-FINDINGS.md) |
 | `EXP-ORA03-A28A29-20261215` | 过期 | `RCV-OEM-GWM-ORA03` | A28 提前直连与 A29 身份提示已由 #300 移除；旧 2026-11-17 记录保留，不得作为当前策略命中 | [2026-12-15](CARWITH-ENTRY-FINDINGS.md)、[issue #300](https://github.com/wangxso/mcarplay/issues/300) |
-| `EXP-KB-20261207-SNAPSHOT` | 过期 | 全库 | 上轮 `KB-2026-12-07` 快照基线被 `KB-2026-12-17` 取代，历史行保留；“过期”只指快照基线，不否定各行原候选证据 | 本文件 `KB-2026-12-07`/`KB-2026-12-17`；`2027-06-07` 前复核 |
+| `EXP-KB-20261207-SNAPSHOT` | 过期 | 全库 | 2026-12-07 基线段落已更新为 `KB-2026-12-17`；历史 `KB-2026-12-10/11/14` 段落与各行保留，“过期”只指旧基线不再作为当前快照 | 本文件 `KB-2026-12-17`；`CARWITH-ENTRY-FINDINGS.md` 2026-12-07 节；`2027-06-07` 前复核 |
 | `EXP-CHERY-M1E-OLD-CANDIDATES` | 过期（范围） | `RCV-OEM-CHERY-ARRIZO8-M1E` | `v0.1.3-test.4`、`0.1.3-rd-debug` 等旧候选只对其精确 SHA 成立，不能当作当前 `dev` 通过 | `EV-CHERY-M1E-20261031`/`-LONG`；新候选见 `EV-CHERY-M1E-20261210/11` |
 | `MISS-UNKNOWN-SIGNED37` | 缺项 | `RCV-UNKNOWN-SIGNED37` / `EV-SIGNED37-20261205` | 仅总体实车通过，无逐项手机、接收端、场景矩阵 | [2026-12-05](CARWITH-ENTRY-FINDINGS.md) |
 | `MISS-XIAOMI-SU7` | 缺项 | `RCV-OEM-XIAOMI-SU7` / `EV-XIAOMI-SU7-20261028` | iAP2 RFCOMM 未被接受、车机未回连；未取得协议指纹，不能判定不支持无线 CarPlay | [2026-10-28](CARWITH-ENTRY-FINDINGS.md) |
@@ -355,13 +355,13 @@ C3-G 编号是 `docs/RECEIVER-COMPATIBILITY.md` 的稳定规则索引。CarLette
 | 检查项 | 方法 | 结果 |
 | --- | --- | --- |
 | 允许文件范围 | `git diff --name-only` | 仅 `docs/VEHICLE-COVERAGE.md`、`docs/RECEIVER-COMPATIBILITY.md`、`docs/CARWITH-ENTRY-FINDINGS.md`；无生产代码、测试、Gradle 或 lint baseline |
-| 样本键唯一性 | 匹配「已知样本」表首列的 `RCV-*` | 30 行 / 30 个唯一键；正文引用的 `RCV-*` 0 个未解析 |
+| 样本键唯一性 | 匹配「已知样本」表首列的 `RCV-*` | 30 行 / 30 个唯一键；正文引用的 `RCV-*` 0 个未解析；30/30 样本均在规则/覆盖表被显式引用 |
 | 场景证据键唯一性 | 匹配「场景证据」表首列的 `EV-*` | 40 行 / 40 个唯一键；全部行的样本 ID 均存在；`EV-*` 0 个未解析 |
-| 规则命中与缺口 | 匹配规则表行与 `C3G-*` 引用 | 24 条规则/路径行；30 个唯一 C3G-A/M/P 引用全部存在于 `RECEIVER-COMPATIBILITY.md`；4 个 `C3G-GAP-*` 键均已定义 |
+| 规则命中与缺口 | 匹配规则表行与 `C3G-*` 引用 | 24 条规则/路径行；31 个唯一 C3G-A/M/P 引用全部存在于 `RECEIVER-COMPATIBILITY.md`；4 个 `C3G-GAP-*` 键均已定义 |
 | 反例 / 过期 / 缺项键 | 匹配台账首列 `NEG-*`、`EXP-*`、`MISS-*` | 31 行：`NEG-*` 19、`EXP-*` 3、`MISS-*` 9；0 个重复或未解析引用 |
 | 状态与层级分离 | 人工/脚本核对「层级 / 状态」列 | 每条设备行均带 L1–L4 或台架/实车层级；L1/L2、WinPlay 软件台架与虚拟接收端未标为车辆通过；实验/待验/失败/缺项/历史通过独立 |
 | 表格结构 | 逐表检查未转义竖线的列数 | 三份文档所有 Markdown 表格列数一致（0 处异常） |
-| 本地链接与锚点 | 检查相对路径文件存在与同文档锚点 | 三份文档本地链接/锚点 0 处失效（含 61 处 `../app/src/test/...` 测试引用） |
+| 本地链接与锚点 | 检查相对路径文件存在与同文档锚点 | 三份文档本地链接/锚点 0 处失效（含 62 处 `../app/src/test/...` 测试引用） |
 | 脱敏边界 | 检查新增文本与差异 | 未复制原始日志、SSID、MAC、序列号、VIN、凭据或配对密钥；沿用已有报告短哈希/日期链接与仓库既有占位；报告原文仍在仓库外 |
 | 无新增行为改动 | 差异范围与任务约束 | `observable_behavior_changes=0`；仅文档索引、一致性修正和自检 |
 
@@ -491,8 +491,8 @@ CarPlay 的座舱项目，但「提供 IVI」不等于 CarPlay 接收端协议�
 | BMW F34 NBT Evo（3 系 GT） | 待查 | 待查 / 待查 / 待查 | 未知 | ✓ | ✓ | ✓ | ✗ | · | · | · | · | [issue #79](https://github.com/wangxso/mcarplay/issues/79)：pair-verify 身份不符，8 次到达 PAIRING，车机 37–48s 拆链 | [EV-BMW-F34-20261116](#场景证据) |
 | Honda HFT / Alpine 8A250-30A | 待查 | Telechips tcc805x / Android 10 / 待查 | 未知 | · | · | · | · | · | △ | · | · | [AUDIO-DUCKING](AUDIO-DUCKING.md)、代码注释（2026-10-19/20）：默认 44.1k 通路拆链，`type=102` AAC-LC 44.1k 真车出声；缺候选/完整报告 | [EV-HONDA-HFT-20261020](#场景证据) |
 | 凯迪拉克 CT5（GM/Cinemo） | 待查 | 待查 / 待查 / 待查 | 未知 | · | · | · | · | · | · | · | · | 代码注释（2026-10-21）：8s 端点窗口空、拆链后 6 轮静默；手动热点确认路径；缺完整报告 | [EV-CADILLAC-CT5-20261021](#场景证据) |
-| 保时捷 MIB2+ / ALPINE | 待查 | 待查 / 待查 / 待查 | ALPINE（指纹） | ✓ | ✗ | · | · | · | · | · | · | [issue #66](https://github.com/wangxso/mcarplay/issues/66)、[2026-11-14](CARWITH-ENTRY-FINDINGS.md)：重连退化 0x1d01 触发 iAP2 重启死循环 | [EV-PORSCHE-MIB2P-20261114](#场景证据) |
-| 奔驰 S 级 2023（MB_D-PP-4） | 待查 | 待查 / 待查 / 待查 | 未知 | ✓ | ✓ | ✓ | ✓ | △ | ✗ | · | · | [issue #55](https://github.com/wangxso/mcarplay/issues/55)、[2026-11-13](CARWITH-ENTRY-FINDINGS.md)：开工声音后第二次 RECORD 内拆链（音频开启场景） | [EV-MBD-PP4-20261113](#场景证据) |
+| 保时捷 MIB2+ / ALPINE | 待查 | 待查 / 待查 / 待查 | ALPINE（指纹） | ✓ | ✗ | · | · | · | · | · | · | [issue #66](https://github.com/wangxso/mcarplay/issues/66)：重连退化 0x1d01 触发 iAP2 重启死循环 | [EV-PORSCHE-MIB2P-20261114](#场景证据) |
+| 奔驰 S 级 2023（MB_D-PP-4） | 待查 | 待查 / 待查 / 待查 | 未知 | ✓ | ✓ | ✓ | ✓ | △ | ✗ | · | · | [issue #55](https://github.com/wangxso/mcarplay/issues/55)、[2026-11-13](CARWITH-ENTRY-FINDINGS.md)：开启声音后第二次 RECORD 内拆链（音频开启场景） | [EV-MBD-PP4-20261113](#场景证据) |
 | 吉利 / 领克（车型待定） | `ECARX_CLOUDPEAK` 或 `NEUSOFT_NAGIVI` | 待查 | 未知 | · | · | · | · | · | · | · | · | — | — |
 | Volvo EX30 | `ECARX_CLOUDPEAK` | 亿咖通 / 待查 / 待查 | 未知 | · | · | · | · | · | · | · | · | — | — |
 | 华阳配套车型（待定） | `ADAYO` | 华阳 / 待查 / 待查 | 未知 | · | · | · | · | · | · | · | · | — | — |

@@ -216,8 +216,10 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 2026-12-08）和 `C3G-GAP-VW-MFI20`（`preferLegacyMfi20First` 对 Volkswagen/`VWdddd` 的 20B 首试，
 #230 / 2026-12-05）。它们目前只在 `VEHICLE-COVERAGE.md` 的「规则命中与 L1/L2 覆盖」按缺口键登记；
 下一次 C3-G 盘点应收编并补未知、他牌与近似画像负例，不能把缺口键当成稳定 A/M/P 编号。
-Honda HFT/Alpine、Cadillac CT5、Porsche MIB2+/ALPINE、BMW F34 NBT Evo 等历史样本没有独立身份分支：
-分别由 `C3G-P06`/`P18`/`P20`/`P23` 的能力行为、`C3G-P01`/`P09`/`P19`/`P22` 的通用路径与 `NEG-*` 反例记录覆盖。
+Honda HFT/Alpine、Cadillac CT5、Porsche MIB2+/ALPINE、BMW F34 NBT Evo 等历史样本的重连/媒体故障没有新增身份分支：
+Honda 的 `type=102`/HID 由 `C3G-P06`/`P18` 能力行为解释，被动 marker 等待属「事件通道 iAP2 探测」的 G0 默认；
+Cadillac 端点等待由 `C3G-P01`/`P09`/`P19`/`P22` 通用路径覆盖；Porsche 的既有 20B MFi 标记见 `C3G-P03`、名称发现启发式见 `C3G-P11`；
+其余失败以 `NEG-*` 反例记录，不推导新规则。
 
 ## 本轮离线验证范围
 
@@ -251,7 +253,7 @@ P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告
 - **知识库补全：** `VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」新增 `KB-2026-12-17`，在原有 20 个样本
   基础上补齐原厂、后装、软件与未知共 30 个样本及 40 条 `EV-*` 场景证据；分开保留「规则命中」和
   「设备实证」，新增 `C3G-GAP-*` 规则缺口、`NEG-*` 反例、`EXP-*` 过期、`MISS-*` 缺项台账与
-  `receiver_evidence_index` 自检。历史 `KB-2026-12-07/10/11/14` 段落和公开链接保留。
+  `receiver_evidence_index` 自检。2026-12-07 的基线段落已更新为 `KB-2026-12-17`，历史 `KB-2026-12-10/11/14` 段落和公开链接保留。
 - **样本与边界：** 新增/整理 WinPlay 1.3.0（仅 Windows 软件台架）、VW3161 ID MEB（实车两轮，修复后完整
   报告未附）、VW Lavida（用户自报、未线上核验、#283 未实车复测）、VW3106、BMW iDrive 8 MGU-44
   （PR #241，拆分后预设未复测）、BMW F34 NBT Evo（issue #79 pair-verify 反例）、Honda HFT/Alpine
@@ -261,8 +263,7 @@ P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告
 - **一致性修正：** 旧知识库把 `C3G-A31/A32` 写成默认提议 `mainBuffered`/HEVC，与本文件 2026-12-13 的
   C3-4A/C3-4V 结论矛盾；现改为两项线上提议均已按本端能力撤回（本端只有 UDP 100/102 实时音频与 H.264），
   并补 `MainBufferedAudioOfferTest`/`MainBufferedAudioCapabilityReplayTest`/`VideoCapabilityFallbackReplayTest`/
-  `VideoOfferWireGateTest` 的 L1/L2 引用。旧 `RCV-CHERY-ARRIZO8`/`RCV-OEM-MERCEDES-MB-E-P4` 简写统一到
-  样本表规范 ID，证据内容不变。
+  `VideoOfferWireGateTest` 的 L1/L2 引用。旧 `RCV-CHERY-ARRIZO8` 与旧 MB_E C4 别名统一到样本表规范 ID，证据内容不变。
 - **规则与通用路径：** `C3G-P02`（#283 撤回过早 `0x4E0E`，Lavida 为其修复前失败报告）补入覆盖表；
   BMW MGU-44/SDP、VW 20B 首试登记为待收编缺口，不新增身份谓词。Honda、Cadillac、Porsche、BMW F34
   只登记为现有通用能力/行为规则或失败反例，不推导新规则。
@@ -678,7 +679,7 @@ P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告
 | 3 | `RCV-SW-WINPLAY-125` / `-124` | WinPlay 台架 L2/L3（2026-11-26 S1–S5；`201-r4b-*` 6/6 `L2_PASS`） | 固定 WinPlay 显示配置与固件后做 C4-3 A/B；确认软件端自缩放与 HID 范围 | 显示面由用户配置，无稳定面板画像；C4-3 可能把自报几何变成不必要的编码尺寸 |
 | 4 | `RCV-SW-DIPLAY-010` | DiPlay L3 台架 S1–S5（2026-11-26；wire `0.1.0`） | 固定平板分辨率/主机版本；记录 HID 描述符范围；C4-3 A/B 与重连 | 软件端可自缩放；当前 DiPlay 重连本身仍待验 |
 | 5 | `RCV-SW-MACPLAY-124` | 2026-11-26 冷启动通过、立即重连失败 | 先解决重连失败，再做 C4-3 | 重连反例；不能作为启用候选 |
-| — | `RCV-OEM-MERCEDES-MB-E-P4` | 多个单轮/失败报告（issue #62）；面板冲突 | 仅在冲突消除并有同候选 L3 后重评 | 当前 C4-3 必然回退到基线；保留手动预设 |
+| — | `RCV-OEM-MERCEDES-MBE-P4` | 多个单轮/失败报告（issue #62）；面板冲突 | 仅在冲突消除并有同候选 L3 后重评 | 当前 C4-3 必然回退到基线；保留手动预设 |
 | — | 未知/其他品牌（`RCV-UNKNOWN-*`、BMW、VW、SAIC 等） | 无 C4-3 证据 | 负例：确认默认关闭和成对回退 | 不能按身份启用；不追求“全覆盖”而绕过 L3 |
 
 每个候选项的 L3 必须同时回答下列问题，缺一项即不能启用：
@@ -718,7 +719,7 @@ P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告
 | `RCV-SW-WINPLAY-125` / `-124` | 用户在 WinPlay 侧配置（台架曾用 `1920×1080`、`3000×2000`）；无稳定物理尺寸 | `dev @ 9ac1b4c` / `main @ df4c81d`（2026-11-26 S1–S5 L3 台架）；`201-r4b-*` 6/6 L2 | —（未测 C4-3） | —（未测） | —（未测） | —（L1/L2 预期：缺物理尺寸→原始像素；无设备记录） | C4-5 优先级 3；软件端自缩放，非精确匹配 |
 | `RCV-SW-DIPLAY-010` | 平板主机配置；HID 描述符与显示可不同 | `main @ df4c81d` / `dev @ 9ac1b4c`（2026-11-26 S1–S5 L3 台架，重连未验） | —（未测） | —（未测） | —（未测） | —（未测） | C4-5 优先级 4；重连本身待验 |
 | `RCV-SW-MACPLAY-124` | macOS `26.6.2`；无物理尺寸记录 | `main @ df4c81d`（2026-11-26 冷启动通过，立即重连失败） | —（未测） | —（未测） | —（未测） | —（未测） | 不进入 C4-5；先修重连 |
-| `RCV-OEM-MERCEDES-MB-E-P4` | `displays[0]=1624×1278`；同 UUID `displayPanels` `1728` | `0168e99`（test.7 单轮画面/触控）、`2ce09bb`（test.8 黑屏）等；均为 issue #62 实验 | —（未测） | —（未测） | —（未测） | L1/L2：同 UUID 面板冲突→`null`，视频+HID 成对基线 | 不进入 C4-4；保留手动 MB_E 预设；需冲突消除后的 L3 |
+| `RCV-OEM-MERCEDES-MBE-P4` | `displays[0]=1624×1278`；同 UUID `displayPanels` `1728` | `0168e99`（test.7 单轮画面/触控）、`2ce09bb`（test.8 黑屏）等；均为 issue #62 实验 | —（未测） | —（未测） | —（未测） | L1/L2：同 UUID 面板冲突→`null`，视频+HID 成对基线 | 不进入 C4-4；保留手动 MB_E 预设；需冲突消除后的 L3 |
 | 未知 / 其他品牌（如 `RCV-UNKNOWN-HEADUNIT1`、BMW、VW、SAIC） | 未知；只有部分 `displays`/HID 记录 | 无 C4-3 证据 | —（未测） | —（未测） | —（未测） | L1/L2：无合法几何→基线；未知身份不启用 | 负例；C4-5 的通用回退要求至少一台未知 + 一台他牌 L3 |
 
 历史证据的手机/系统/源版本沿用对应 `EV-*` 行，不在此表重复推断：
@@ -729,7 +730,7 @@ P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告
 - `RCV-SW-WINPLAY-125` / `-124`：Xiaomi（型号脱敏）/ Android 17 / HyperOS `V816` / CarWith `4.0.23-20261016` / CarLife `8.8.5`（`EV-WINPLAY125-20261126`）；1.2.4 轮的手机/系统未记录。
 - `RCV-SW-DIPLAY-010`：Xiaomi（型号脱敏）/ Android 17 / HyperOS `V816` / CarWith `4.0.23-20261016` / CarLife `8.8.5`；DiPlay 主机版本未记录（`EV-DIPLAY-20261126`）。
 - `RCV-SW-MACPLAY-124`：Xiaomi（型号脱敏）/ Android 17 / HyperOS `V816` / CarWith `4.0.23-20261016` / CarLife `8.8.5`；macOS `26.6.2`（`EV-MACPLAY-20261126`）。
-- `RCV-OEM-MERCEDES-MB-E-P4`：Xiaomi 24031PN0DC / Android 17 / CarWith `4.0.23-20261016` / CarLife `8.8.5`（`EV-MBEP4-20261201`）；更早轮次见对应 `EV-MBEP4-*`。
+- `RCV-OEM-MERCEDES-MBE-P4`：Xiaomi 24031PN0DC / Android 17 / CarWith `4.0.23-20261016` / CarLife `8.8.5`（`EV-MBEP4-20261201`）；更早轮次见对应 `EV-MBEP4-*`。
 - 未知/其他品牌：以各自 `EV-*` 或报告级记录为准；没有记录就不补推断。
 
 C4-3 本轮的候选 SHA 只到 `dev @ 7c1b9600` / C4-3 合入 `97489a84`，没有任何设备 APK；矩阵中的 `—` 不是“未发现问题”，而是“没有同候选设备记录”。
