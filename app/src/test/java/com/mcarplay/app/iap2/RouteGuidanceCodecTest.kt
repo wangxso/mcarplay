@@ -1,5 +1,6 @@
 package com.mcarplay.app.iap2
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -182,6 +183,63 @@ class RouteGuidanceCodecTest {
                 ).isEmpty(),
         )
         assertFalse(session.onStopUpdates(byteArrayOf(0x00)))
+    }
+
+    @Test
+    fun refreshReemitsUnchangedSnapshotOnlyWhileSubscribedWithActiveGuidance() {
+        val session = RouteGuidanceSession()
+        val identifyBody =
+            Iap2Csm.group(
+                RouteGuidanceCodec.IDENTIFY_TLV_ROUTE_GUIDANCE_DISPLAY_COMPONENT,
+                Iap2Csm.u16(RouteGuidanceCodec.COMP_ID, 1),
+                Iap2Csm.string(RouteGuidanceCodec.COMP_NAME, "Cluster"),
+            )
+        session.onIdentifyComponents(RouteGuidanceCodec.parseDisplayComponents(identifyBody))
+        assertTrue("unsubscribed session must not refresh", session.onGuidanceRefresh().isEmpty())
+
+        session.onStartUpdates(Iap2Csm.u16(RouteGuidanceCodec.START_RG_COMPONENT_IDS, 1))
+        assertTrue("idle NO_ROUTE_SET must not be refreshed", session.onGuidanceRefresh().isEmpty())
+
+        val guidance =
+            RouteGuidance(
+                componentIds = emptyList(),
+                state = RouteGuidanceStateCode.ROUTE_SET,
+                distanceToManeuver = 120u,
+                distanceToManeuverUnits = DistanceUnits.METERS,
+                maneuvers = listOf(Maneuver(emptyList(), 1u, ManeuverType.LEFT_TURN)),
+            )
+        val emitted = session.onGuidanceUpdate(guidance)
+        assertEquals(
+            listOf(Iap2MessageIds.ROUTE_GUIDANCE_UPDATE, Iap2MessageIds.ROUTE_GUIDANCE_MANEUVER_UPDATE),
+            emitted.map {
+                Iap2Csm
+                    .Parser()
+                    .offer(it)
+                    .single()
+                    .messageId
+            },
+        )
+
+        val refreshed = session.onGuidanceRefresh()
+        assertEquals(
+            listOf(Iap2MessageIds.ROUTE_GUIDANCE_UPDATE, Iap2MessageIds.ROUTE_GUIDANCE_MANEUVER_UPDATE),
+            refreshed.map {
+                Iap2Csm
+                    .Parser()
+                    .offer(it)
+                    .single()
+                    .messageId
+            },
+        )
+        assertArrayEquals(emitted[0], refreshed[0])
+        assertArrayEquals(emitted[1], refreshed[1])
+
+        session.onGuidanceUpdate(null)
+        assertTrue("cleared guidance stops refreshing", session.onGuidanceRefresh().isEmpty())
+
+        session.onGuidanceUpdate(guidance)
+        assertTrue(session.onStopUpdates(Iap2Csm.u16(RouteGuidanceCodec.START_RG_COMPONENT_IDS, 1)))
+        assertTrue("stopped component must not refresh", session.onGuidanceRefresh().isEmpty())
     }
 
     @Test

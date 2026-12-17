@@ -3123,6 +3123,15 @@ object SessionController {
         audioChannelStarter.retryAudioAfterClaimReturned(client)
     }
 
+    private fun rebuildAudioAfterBorrowReturned(client: AirPlayClient) {
+        if (appContext?.let(CompatibilityPrefs::audioRebuildAfterBorrow) != true) {
+            appendLog("AUDIO: 车机归还主音频——重建开关未开启，跳过重建")
+            return
+        }
+        appendLog("AUDIO: 车机归还主音频——结束旧音频流并重建")
+        audioChannelStarter.rebuildAudioAfterBorrowReturned(client)
+    }
+
     /**
      * 0x5703 到达（拿到车机热点凭据）立即执行——真车 0x4301 的前置条件：
      * 车机在 WiFi 网络上发现手机的 `_carplay-ctrl._tcp`（TXT id=真实蓝牙 MAC）后
@@ -5926,6 +5935,9 @@ object SessionController {
                                             runBackground = { name, task -> Bg.run(name, task) },
                                             retryAudioAfterClaimReturned = {
                                                 this@SessionController.retryAudioAfterClaimReturned(client)
+                                            },
+                                            rebuildAudioAfterBorrowReturned = {
+                                                this@SessionController.rebuildAudioAfterBorrowReturned(client)
                                             },
                                             onTouchSent = { ReceiverDetectionRuntime.touch(client.currentEndpoint.observation) },
                                             onNightModeChanged = { nightMode ->

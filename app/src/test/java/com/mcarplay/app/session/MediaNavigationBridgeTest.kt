@@ -18,6 +18,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 class MediaNavigationBridgeTest {
@@ -25,6 +26,7 @@ class MediaNavigationBridgeTest {
         override var onNowPlayingSeek: ((Long) -> Unit)? = null
         val updateThreads = CopyOnWriteArrayList<String>()
         val guidance = CopyOnWriteArrayList<RouteGuidance?>()
+        val refreshCount = AtomicInteger()
 
         override fun updateNowPlaying(
             state: NowPlayingState?,
@@ -37,6 +39,11 @@ class MediaNavigationBridgeTest {
         override fun updateRouteGuidance(guidance: RouteGuidance?) {
             updateThreads += Thread.currentThread().name
             this.guidance += guidance
+        }
+
+        override fun refreshRouteGuidance() {
+            updateThreads += Thread.currentThread().name
+            refreshCount.incrementAndGet()
         }
 
         fun awaitUpdates(count: Int) {
@@ -153,6 +160,44 @@ class MediaNavigationBridgeTest {
     }
 
     @Test
+    fun carLifeHudRefreshesUnchangedGuidanceAndStopsAfterClear() {
+        NavigationGuidanceState.clearAll()
+        CarLifeHudState.clear()
+        val app = RuntimeEnvironment.getApplication()
+        val target = RecordingTarget()
+        val bridge = MediaNavigationBridge(enableCarLifeHud = true, hudRefreshIntervalMillis = 30)
+        try {
+            bridge.attach(app, target)
+            target.awaitUpdates(2)
+            assertEquals(0, target.refreshCount.get())
+
+            CarLifeHudState.publish(CarLifeHudCue(turn = 7, meters = 35))
+            assertTrue(
+                target.awaitGuidance { guidance ->
+                    guidance?.maneuvers?.singleOrNull()?.type == ManeuverType.LEFT_TURN
+                },
+            )
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (target.refreshCount.get() == 0 && System.nanoTime() < deadline) {
+                Thread.sleep(5)
+            }
+            assertTrue("active CarWith cue must be refreshed", target.refreshCount.get() > 0)
+            assertEquals("media-nav-nav", target.updateThreads.last())
+
+            CarLifeHudState.clear()
+            assertTrue(target.awaitGuidance { it == null })
+            Thread.sleep(80)
+            val stable = target.refreshCount.get()
+            Thread.sleep(120)
+            assertEquals("no refresh may continue after clear", stable, target.refreshCount.get())
+        } finally {
+            bridge.detach()
+            NavigationGuidanceState.clearAll()
+            CarLifeHudState.clear()
+        }
+    }
+
+    @Test
     fun carLifeHudIsIgnoredWhenBuildGateIsDisabled() {
         NavigationGuidanceState.clearAll()
         CarLifeHudState.clear()
@@ -165,6 +210,7 @@ class MediaNavigationBridgeTest {
             CarLifeHudState.publish(CarLifeHudCue(turn = 7, meters = 35))
             Thread.sleep(100)
             assertEquals(listOf<RouteGuidance?>(null), target.guidance.toList())
+            assertEquals(0, target.refreshCount.get())
         } finally {
             bridge.detach()
             NavigationGuidanceState.clearAll()

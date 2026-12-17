@@ -345,9 +345,12 @@ internal class EventCommandRouter(
                 return AirPlayClient.EventReply(mapOf("status" to 0L, "params" to state)) {
                     if (!isStaleClient() && scope.isActive) {
                         output.onModesReplied("车机请求 changeModes（→ $note）")
+                        val audioReturned = client.modes.consumeMainAudioBorrowReturned()
                         if (client.modes.consumeAudioClaimRetry()) {
                             output.appendLog("AUDIO: 车机已归还主音频——后台重试建立音频流")
                             output.runBackground("audio-claim-retry") { output.retryAudioAfterClaimReturned() }
+                        } else if (audioReturned && audioStreamRunning()) {
+                            output.runBackground("audio-rebuild") { output.rebuildAudioAfterBorrowReturned() }
                         }
                     }
                 }
@@ -468,6 +471,8 @@ internal class EventCommandRouter(
         )
 
         fun retryAudioAfterClaimReturned()
+
+        fun rebuildAudioAfterBorrowReturned() {}
 
         fun onTouchSent()
 
