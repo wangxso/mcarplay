@@ -1,9 +1,10 @@
 # CarPlay 接收端兼容策略
 
-更新：2026-12-15。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
+更新：2026-12-17。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
 
 逐接收端实例、固件、候选 SHA、手机系统和场景的画面/声音/触控/重连结果、证据层级、反例与复核期限，
-统一见 [`VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」](VEHICLE-COVERAGE.md#接收端兼容证据知识库)。
+统一见 [`VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」](VEHICLE-COVERAGE.md#接收端兼容证据知识库)
+（当前快照 `KB-2026-12-17`，结构化键与查询见 `receiver_evidence_index` 自检）。
 下方 C3-G A/M/P 台账只登记规则命中和适用范围；规则命中不是设备通过，设备结果也不能反向扩大规则谓词。
 
 项目长期目标是建立基于能力识别、有界探测、回退和本地记忆的自适应兼容体系。本文的
@@ -198,6 +199,9 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 - WinPlay V1.2.4 的[身份声明](https://github.com/Roylyl/WinPlay/blob/V1.2.4/src/engine/iap.ts#L46-L51)、[设备过滤](https://github.com/Roylyl/WinPlay/blob/V1.2.4/src/engine/run.ts#L64)、[网络认证后释放蓝牙](https://github.com/Roylyl/WinPlay/blob/V1.2.4/src/engine/run.ts#L81-L93)，以及 2026-10-27 用户关闭自动连接后的对照，见 `CARWITH-ENTRY-FINDINGS.md`。
 - DiPlay v0.2.21 的[识别配置](https://github.com/shihabal3amri/DiPlay/blob/v0.2.21/common/src/main/java/com/shilapi/xcertplay/CarPlayHostActivity.kt#L194-L206)自报固件 `0.1.0`，实际型号与制造商可配置。该字段不能代表应用发行版本；规则编号因此使用 wire-0.1.0，不把所有 DiPlay 发布版本标为已验证。
 - MIB3、旧协议、HFT 的现有判据来自仓库协议记录与回放。当前 CarWith 桥接版本的实车覆盖仍须按 `AGENTS.md` 补齐独立设备证据。
+- Volkswagen ID MEB（`VW3161 / Volkswagen`，#230，2026-12-05）的 20B 首试与全静默轮换在该身份上取得修复后两轮实车结果，但修复后完整报告未附，不扩展到其他 MEB 车型；对应规则缺口见 `C3G-GAP-VW-MFI20`。
+- BMW iDrive 8（`BMW Group / MGU-44`）的 SDP 20 槽位调整与 `MGU-44` 主屏/热点策略来自 2026-12-08 的 PR #241 实车记录；拆分后的手动预设/单次确认流程尚未实车复测，且规则缺口 `C3G-GAP-BMW-IDRIVE8-SDP`/`C3G-GAP-BMW-MGU44` 待 C3-G 收编。
+- WinPlay 1.3.0（2026-12-15）只有 Windows 软件台架与 Shizuku/Wi-Fi 实验证据，不属于已验证固件名单 `1.2.4/1.2.5`，不代表声音、触控或实车通过。
 - CarLetter 475.8.2 的 G3 来自 issue #223：Xiaomi 18 Pro Max / HyperOS 4.0.31.0 / Android 17。修复前 mcarplay 0.1.7 的 Generic 轮在 10:10:07.611 发出 detect，CSeq=9 `POST /command` 与 CSeq=11 type-130 SETUP 随后失败；手动 CHERY 轮跳过 type-130，detect 后约 299 ms 控制通道仍关闭。修复后 2026-12-05 使用提交 `1543164` 的 debug APK 复测两轮：报告 `16e7bbfc…` 的 APK SHA 与附件一致，734 s / 10,405 帧与 105 s / 1,262 帧均无重启，`1200×1672` 画面、触控、日夜模式正常；两轮都没发 marker，仍未单独隔离 type-130，因此例外边界保持不变，但该固件画像的视频/触控/无重启已获实车证据。音频无声（接收端输出位图为 0）和替代视频源另列，不计入本修复。
 
 新增例外时，先补脱敏事实、版本范围和失败阶段，再在唯一策略文件登记并加入跨接收端回归。至少检查：未知身份、改名、版本变化、403、普通超时、首帧前后、旧回调、切换目标和记忆隔离。禁止在 Activity、Service 或音视频协议循环里新增零散品牌判断。
@@ -205,6 +209,15 @@ WinPlay 的“网络交接完成”必须同时满足 RECORD 成功和网络 iAP
 CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P 编号。证据索引暂以
 `C3G-GAP-CARLETTER-47582` 记录该缺口；下一次规则盘点应把它收编到稳定编号，并继续保留
 `manufacturer=CarLetter` + `srcvers=475.8.2` 的精确谓词，不能因一次实车复测扩大到近似版本或未知厂商。
+
+同样在 #221 盘点之后合入、尚未取得 A/M/P 编号的规则/记录还有：
+`C3G-GAP-BMW-MGU44`（`BMW Group` + `MGU-44` 的 claim-screen、reuse-wifi-configuration 与 pinned 32B，
+2026-12-08 记录）、`C3G-GAP-BMW-IDRIVE8-SDP`（手动 `BMW_IDRIVE_8` 预设的 SDP 20 槽位调整，
+2026-12-08）和 `C3G-GAP-VW-MFI20`（`preferLegacyMfi20First` 对 Volkswagen/`VWdddd` 的 20B 首试，
+#230 / 2026-12-05）。它们目前只在 `VEHICLE-COVERAGE.md` 的「规则命中与 L1/L2 覆盖」按缺口键登记；
+下一次 C3-G 盘点应收编并补未知、他牌与近似画像负例，不能把缺口键当成稳定 A/M/P 编号。
+Honda HFT/Alpine、Cadillac CT5、Porsche MIB2+/ALPINE、BMW F34 NBT Evo 等历史样本没有独立身份分支：
+分别由 `C3G-P06`/`P18`/`P20`/`P23` 的能力行为、`C3G-P01`/`P09`/`P19`/`P22` 的通用路径与 `NEG-*` 反例记录覆盖。
 
 ## 本轮离线验证范围
 
@@ -229,6 +242,35 @@ CarLetter 规则在 #200 / #221 的 C3-G 盘点之后合入，尚未取得 A/M/P
 P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告、mDNS 有界兜底的通用流程，阈值不变。
 `EndpointResolverTest.jW8_resolvedEndpointReannouncesBeforeFallbackRegardlessOfReceiver` 覆盖原欧拉画像、其他品牌及未知设备。
 实车记录见 [2026-12-15 欧拉 03 复测](CARWITH-ENTRY-FINDINGS.md)。下方 12 月 4 日盘点保留原基线描述。
+
+## 2026-12-17：TI-9 接收端兼容证据索引扩编（#208，文档汇总，无新增设备测试）
+
+- **任务与基线：** 本轮修订基线为 `origin/dev @ 4c40e1f6dcad42dcae212f2f26eb66be2b566141`
+  （`v0.1.9-test.5`，2026-12-17）；#200 C3-G 由 #221 / `a3ac726f` 合入，#206 TI-8 由 #220 / `472843a3`
+  合入。只更新允许的三份文档，不改生产代码、测试、Gradle 或 lint baseline，`observable_behavior_changes=0`。
+- **知识库补全：** `VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」新增 `KB-2026-12-17`，在原有 20 个样本
+  基础上补齐原厂、后装、软件与未知共 30 个样本及 40 条 `EV-*` 场景证据；分开保留「规则命中」和
+  「设备实证」，新增 `C3G-GAP-*` 规则缺口、`NEG-*` 反例、`EXP-*` 过期、`MISS-*` 缺项台账与
+  `receiver_evidence_index` 自检。历史 `KB-2026-12-07/10/11/14` 段落和公开链接保留。
+- **样本与边界：** 新增/整理 WinPlay 1.3.0（仅 Windows 软件台架）、VW3161 ID MEB（实车两轮，修复后完整
+  报告未附）、VW Lavida（用户自报、未线上核验、#283 未实车复测）、VW3106、BMW iDrive 8 MGU-44
+  （PR #241，拆分后预设未复测）、BMW F34 NBT Evo（issue #79 pair-verify 反例）、Honda HFT/Alpine
+  （历史音频与 HID 观察）、Cadillac CT5（历史端点观察，缺完整报告）、Porsche MIB2+/ALPINE（issue #66
+  重连反例）、Mercedes MB_D-PP-4（issue #55 音频反例）；同时把 `EV-ORA03` 拆出普通流程与 #299 恢复样本，
+  补录艾瑞泽 8 2026-12-04/10/11 与 MB_E-P-4 2026-12-06 场景。
+- **一致性修正：** 旧知识库把 `C3G-A31/A32` 写成默认提议 `mainBuffered`/HEVC，与本文件 2026-12-13 的
+  C3-4A/C3-4V 结论矛盾；现改为两项线上提议均已按本端能力撤回（本端只有 UDP 100/102 实时音频与 H.264），
+  并补 `MainBufferedAudioOfferTest`/`MainBufferedAudioCapabilityReplayTest`/`VideoCapabilityFallbackReplayTest`/
+  `VideoOfferWireGateTest` 的 L1/L2 引用。旧 `RCV-CHERY-ARRIZO8`/`RCV-OEM-MERCEDES-MB-E-P4` 简写统一到
+  样本表规范 ID，证据内容不变。
+- **规则与通用路径：** `C3G-P02`（#283 撤回过早 `0x4E0E`，Lavida 为其修复前失败报告）补入覆盖表；
+  BMW MGU-44/SDP、VW 20B 首试登记为待收编缺口，不新增身份谓词。Honda、Cadillac、Porsche、BMW F34
+  只登记为现有通用能力/行为规则或失败反例，不推导新规则。
+- **证据边界：** 本轮没有新增设备、车辆或台架测试，也没有把历史单次记录升级为当前构建通过；WinPlay
+  1.3.0、L1/L2 与虚拟接收端不得标成实车通过。所有样本只对精确候选、固件与场景成立，2027-06-07 前复核。
+- **验证与回滚：** 文档内 `receiver_evidence_index` 自检（键唯一性、样本外键、规则引用、表格列数、本地
+  链接与脱敏占位）随 PR 记录；回滚为修订/撤回对应索引行或恢复上轮措辞，保留原始公开 Issue/PR/报告链接；
+  规则本身的回滚仍使用各字段/能力开关，不能用整体“车型适配”撤销多项规则。
 
 ## 2026-12-04：C3-G 接收端规则盘点（#200；候选，不是设备验收）
 

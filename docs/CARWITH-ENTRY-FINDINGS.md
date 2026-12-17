@@ -1,5 +1,50 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-17：TI-9 接收端兼容证据索引扩编（#208，文档汇总，无新增设备测试）
+
+- **任务与基线：** #208 / TI-9 本轮实施基线为 `origin/dev @ 4c40e1f6dcad42dcae212f2f26eb66be2b566141`
+  （`v0.1.9-test.5`，2026-12-17 核对）。直接前置 #200 C3-G 由 #221 / `a3ac726f` 合入，#206 TI-8 由
+  #220 / `472843a3` 合入；#208 拆分基线 `dev @ f956ee6` 只用于任务拆分，不是本轮候选构建。
+- **本轮范围：** 只修改允许的三份文档：`docs/VEHICLE-COVERAGE.md`、`docs/RECEIVER-COMPATIBILITY.md`、
+  `docs/CARWITH-ENTRY-FINDINGS.md`；不改生产代码、测试、Gradle、Python/Node 工具或 `app/lint-baseline.xml`，
+  `observable_behavior_changes=0`。没有新增设备、车辆或台架测试，以下都是对已有带日期记录、公开 Issue/PR、
+  文档与历史代码注释的索引整理。
+- **知识库产出：** `VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」新增 `KB-2026-12-17`，样本表扩到 30 个
+  已知样本，场景证据表扩到 40 条 `EV-*` 行；分开保留「规则命中与 L1/L2 覆盖」和 L3/L4 设备结果，新增
+  `C3G-GAP-*` 规则缺口、`NEG-*` 反例、`EXP-*` 过期与 `MISS-*` 缺项台账，并加入 `receiver_evidence_index`
+  结构化键、固件/候选 SHA/手机系统/场景查询表、脱敏归档步骤与自检。上轮 `KB-2026-12-07` 及其后
+  `KB-2026-12-10/11/14` 段落保留。
+- **新增/整理的已知样本（不新增通过结论）：**
+  - `RCV-SW-WINPLAY-130`：2026-12-15 的 WinPlay 1.3.0 Windows 台架与 Shizuku/Wi-Fi `AUTO`/`PHONE` 实验；
+    仅 L3 软件台架与 L1/L2/文档证据，声音/触控/完整重连未记录，不代表实车。来源见下方 2026-12-15 节与
+    issue #298。
+  - `RCV-OEM-VW-IDMEB-VW3161`：issue #230 / 2026-12-05 大众 ID MEB 修复后两轮本地构建实车结果
+    （报告 `07a60595-…`），20B 首试取得 `0x5703`，画面/声音/触控通过；修复后完整脱敏报告未附，仍标待验。
+  - `RCV-OEM-VW-LAVIDA-OLD`：issue #281 / 2026-12-14 用户自报大众朗逸 Linux 车机的 0.1.9 四轮失败；
+    身份/固件未线上核验，#283 的 G0 修复未实车复测；`VW3106` 为 issue #55 评论中的同 320.17.7 音频反例。
+  - `RCV-OEM-BMW-IDRIVE8-MGU44`：2026-12-08 节与 PR #241 的 2023 款宝马 4 系 iDrive 8.0 `MGU-44` 实车
+    SDP 20 槽位调整恢复重启后回连；拆分后的手动预设/单次确认流程未实车复测。
+  - `RCV-OEM-BMW-F34-NBTEVO`：issue #79 的 0.1.7 实车 pair-verify 身份不符反例（229 次失败、8 次到达
+    PAIRING、车机 37–48 s 拆链），没有画/声/触结果。
+  - `RCV-OEM-HONDA-HFT-ALPINE`、`RCV-OEM-CADILLAC-CT5`：只整理仓库既有历史观察（2026-10-19/20/21 代码注释与
+    `AUDIO-DUCKING.md` 等），分别记录默认 44.1k 音频通路拆链与 `type=102` AAC-LC 44.1k 真车出声、HID 位图，
+    以及 8 s 端点窗口空/手动热点确认路径；两者缺候选 SHA、固件与完整报告，标待验/缺项，不新增品牌规则。
+  - `RCV-OEM-PORSCHE-MIB2P-ALPINE`（issue #66 / 2026-11-14 重连退化 `0x1d01` 反例）与
+    `RCV-OEM-MERCEDES-MBD-PP4`（issue #55 / 2026-11-13 开启声音后第二次 RECORD 拆链反例）按原文登记为失败/反例。
+  - 补录 `EV-CHERY-M1E-20261204/20261210/20261211`、`EV-MBEP4-20261206`、`EV-ORA03-20261215-RECOVERY`
+    （#299 强停后恢复 Wi-Fi 的延迟 TEARDOWN 样本，明确仅验证恢复与首帧、未验声音和触控）；`#300` 移除欧拉 03
+    专用直连/提示记入 `EXP-ORA03-A28A29-20261215`，旧 2026-11-17 记录保留为过期来源。
+- **一致性修正与边界：** 修正旧知识库中 `C3G-A31/A32` 仍“默认提议 mainBuffered/HEVC”的过时描述：两项线上
+  提议均已按本端能力撤回（本端仅 UDP 100/102 实时音频与 H.264），并补对应 L1/L2 测试引用。BMW MGU-44/SDP
+  与 VW 20B 首试登记为 `C3G-GAP-*` 待收编缺口；`C3G-P02` 补入 #283；Honda/Cadillac/Porsche/BMW F34 复用
+  现有通用能力/行为规则或反例，不推导新身份谓词。旧 `RCV-CHERY-ARRIZO8` 与 `RCV-OEM-MERCEDES-MB-E-P4`
+  简写统一为样本表规范 ID，证据不变。
+- **脱敏与回滚：** 不复制原始日志、SSID、MAC、序列号、VIN、凭据或配对密钥；新增数据继续走
+  `VEHICLE-COVERAGE.md` 的自愿 Beta 用户审阅脱敏提交步骤，报告原文留在仓库外。回滚为修订/撤回索引行或恢复
+  上轮措辞，保留原始公开 Issue/PR/报告链接；规则回滚仍按各字段/能力开关单独执行。
+- **验证：** 仅 L0 文档结构、ID/引用、表格列数与本地链接/锚点自检（结果见 PR 与本文件索引的
+  `receiver_evidence_index` 自检节）；无代码行为改动，不运行应用门禁，不构成本轮设备验收。
+
 ## 2026-12-15：Shizuku 临时静默 Wi-Fi 实验与三态 `AUTO` 互联网偏好 WinPlay 台架证据（仅软件接收端，未实车）
 
 - **环境与构建：** Xiaomi `2509FPN0BC`（Xiaomi 17 Pro Max），Android 17，HyperOS `OS4.0.8.0.XPBCNXM`；接收端为 Windows 台架 `WinPlay 1.3.0` + Windows 移动热点（本地留档于台架证据目录 `REPORT-20261215.md` 与 `REPORT-20261215-offline.md`，原始日志不入库）。两轮测试分别使用 `com.mcarplay.app.rd` `0.1.9-rd-debug`：
@@ -964,7 +1009,7 @@ standard lint 和 standard debug 构建通过。还没有小米 17、保时捷 A
 | `UCarScreenSettingsActivity` | Manifest `exported=true`；设备上可用显式 `am start` 打开 | 用户可进入 CarWith 的 CarLife 连接设置 |
 | `CarLifeConnectActivity`、`CarLifeWirelessConnectActivity`、`CastingActivity` | Manifest `exported=false` | 只能由 CarWith 自身的 UI 流程启动 |
 | `CarlifeAdbActivity` | Manifest `exported=true`；`onCreate()` 启动 `CarlinkService`，`startType=3` | 调试入口；已实测 10 秒投屏失败并清理 |
-| `CarlinkService` | Manifest 要求 `miui.carlink.permission.START_CARLINKSERVICE`；设备声明为 `signature|privileged` | 第三方 APK 不能直接启动正常服务 |
+| `CarlinkService` | Manifest 要求 `miui.carlink.permission.START_CARLINKSERVICE`；设备声明为 `signature\|privileged` | 第三方 APK 不能直接启动正常服务 |
 | `CarlifeConnService` | Manifest `exported=true`；`i()` 检查 Binder 调用 UID 对应包是否为 `com.baidu.carlife.xiaomi` 或 `com.baidu.carlife` | 第三方 APK 不能直接调用 `prepareCast()` |
 
 JADX 中的用户路径为 `UCarScreenSettingsActivity` 的 `carlife_connect` 项进入 `CarLifeConnectActivity`，再选无线模式。热点、车辆热点、WLAN 直连的正常流程在启动前检查蓝牙连接及网络状态，之后由 CarWith 内部以 `startType=4` 启动服务。静态代码说明设计意图，不等于当前设备已建立投屏。
