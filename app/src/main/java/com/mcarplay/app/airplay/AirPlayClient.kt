@@ -993,17 +993,20 @@ class AirPlayClient(
                     }
                 } catch (_: InterruptedException) {
                 } catch (error: IOException) {
-                    val errorRecorded =
-                        synchronized(this) {
-                            if (connectionEpoch == epoch && !sessionStopping) {
-                                livenessMonitor.recordUdpKeepAliveError(error.message)
-                                true
-                            } else {
-                                false
+                    // 租约 teardown 主动关闭本地 UDP Socket 不是链路错误；影子实验不应产生伪 liveness 故障。
+                    if (!(socketLease != null && udp?.isClosed == true)) {
+                        val errorRecorded =
+                            synchronized(this) {
+                                if (connectionEpoch == epoch && !sessionStopping) {
+                                    livenessMonitor.recordUdpKeepAliveError(error.message)
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                        }
-                    if (errorRecorded) logLivenessTransitionIfChanged()
-                    log("AIRPLAY: keepAlive 结束 - ${error.message}")
+                        if (errorRecorded) logLivenessTransitionIfChanged()
+                        log("AIRPLAY: keepAlive 结束 - ${error.message}")
+                    }
                 } finally {
                     udp?.close()
                     synchronized(this) {

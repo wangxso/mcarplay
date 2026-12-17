@@ -60,6 +60,7 @@ class SocketLeaseFactoryTest {
             assertSame(network, seenNetwork)
             assertSame(provider.udpSocket, lease.udp())
             assertTrue(logs.any { it == "NETWORK: socket lease active vpn=true" })
+            assertTrue("显式绑定成功时不得误报 bind_failed", logs.none { it.contains("bind_failed") })
         } finally {
             lease.close()
         }
@@ -84,6 +85,7 @@ class SocketLeaseFactoryTest {
 
         var resolved: Network? = null
         var seenNetwork: Network? = null
+        var providerFactoryCalls = 0
         val provider = RecordingProvider()
         val lease =
             SocketLeaseFactory.createResolving(
@@ -94,6 +96,7 @@ class SocketLeaseFactoryTest {
                     resolved
                 },
                 providerFactory = {
+                    providerFactoryCalls++
                     seenNetwork = it
                     provider
                 },
@@ -101,7 +104,7 @@ class SocketLeaseFactoryTest {
         try {
             val legacy = lease.udp()
             assertTrue(!legacy.isClosed)
-            assertEquals("首个 Socket 创建时解析一次网络", 1, resolveCalls)
+            assertEquals("未解析时每个 Socket 可重试解析一次", 1, resolveCalls)
             assertNull("网络尚未就绪时不得构造绑定 provider", seenNetwork)
             assertTrue("网络未就绪的回退不得输出实验日志", logs.isEmpty())
 
@@ -109,11 +112,44 @@ class SocketLeaseFactoryTest {
             assertSame(provider.udpSocket, lease.udp())
             assertEquals(2, resolveCalls)
             assertSame(resolved, seenNetwork)
+            assertSame(provider.udpSocket, lease.udp())
+            assertEquals("首个非 null provider 解析后缓存复用，不再查询网络", 2, resolveCalls)
+            assertEquals("provider 只构造一次", 1, providerFactoryCalls)
+            assertEquals(2, provider.udpCalls)
             assertTrue(logs.any { it == "NETWORK: socket lease active vpn=false" })
         } finally {
             lease.close()
         }
         assertTrue(provider.udpSocket.isClosed)
+    }
+
+    @Test
+    fun resolvingFactoryWithVpnActiveAndNoNetworkEmitsStableBindFailed() {
+        val logs = mutableListOf<String>()
+        var providerCalls = 0
+        val lease =
+            SocketLeaseFactory.createResolving(
+                experimentEnabled = true,
+                log = logs::add,
+                vpnActive = { true },
+                networkResolver = { null },
+                providerFactory = {
+                    providerCalls++
+                    RecordingProvider()
+                },
+            )!!
+        try {
+            val first = lease.udp()
+            val second = lease.udp()
+            assertFalse(first.isClosed)
+            assertFalse(second.isClosed)
+            assertEquals("VPN 活跃但拿不到已验证网络时必须产生稳定诊断", 1, logs.count { it.contains("bind_failed") })
+            assertTrue(logs.any { it.contains("kind=udp reason=network_unreachable vpn=true") })
+            assertTrue(logs.none { it.contains("socket lease active") })
+            assertEquals("未解析网络时不得构造绑定 provider", 0, providerCalls)
+        } finally {
+            lease.close()
+        }
     }
 
     @Test
@@ -138,10 +174,10 @@ class SocketLeaseFactoryTest {
         assertTrue(probe())
         shadow.active = null
 
-        bindProcess(bound)
+        shadow.bound = bound
         assertTrue("仅 boundNetworkForProcess 为 VPN 时也要记录 vpn=true", SocketLeaseFactory.isVpnActive(manager))
 
-        bindProcess(active)
+        shadow.bound = active
         shadow.setNetworkCapabilities(
             active,
             shadowOf(NetworkCapabilities()).addTransportType(NetworkCapabilities.TRANSPORT_WIFI),
@@ -151,30 +187,29 @@ class SocketLeaseFactoryTest {
         assertFalse(SocketLeaseFactory.vpnProbe(context)())
     }
 
-    private fun bindProcess(network: Network?) {
-        val field =
-            Class
-                .forName("org.robolectric.shadows.ShadowConnectivityManager")
-                .getDeclaredField("processBoundNetwork")
-        field.isAccessible = true
-        field.set(null, network)
-    }
-
     @Implements(ConnectivityManager::class)
     class VpnConnectivityShadow : ShadowConnectivityManager() {
         var active: Network? = null
+        var bound: Network? = null
 
         @Implementation
         override fun getActiveNetwork(): Network? = active
+
+        @Implementation
+        override fun getBoundNetworkForProcess(): Network? = bound
     }
 
     private class RecordingProvider : SocketProvider {
         val tcpSocket = Socket()
         val udpSocket = DatagramSocket(null)
+        var udpCalls = 0
 
         override fun tcp(): Socket = tcpSocket
 
-        override fun udp(): DatagramSocket = udpSocket
+        override fun udp(): DatagramSocket {
+            udpCalls++
+            return udpSocket
+        }
 
         override fun bind(socket: Socket) = Unit
 

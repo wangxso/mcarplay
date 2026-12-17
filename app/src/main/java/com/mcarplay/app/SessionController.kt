@@ -5319,27 +5319,26 @@ object SessionController {
                 },
             )
         val socketLease =
-            if (usb == null && endpoint.ssid.isNotEmpty()) {
-                val experimentEnabled = CompatibilityPrefs.socketLeaseExperiment(context)
+            if (!CompatibilityPrefs.socketLeaseExperiment(context) || usb != null || endpoint.ssid.isEmpty()) {
+                null
+            } else {
                 val log: (String) -> Unit = { line -> appendLog(line) }
                 val vpnActive = SocketLeaseFactory.vpnProbe(context)
                 if (verifiedCurrentNetwork != null) {
                     SocketLeaseFactory.create(
-                        experimentEnabled = experimentEnabled,
+                        experimentEnabled = true,
                         verifiedNetwork = verifiedCurrentNetwork,
                         log = log,
                         vpnActive = vpnActive,
                     )
                 } else {
                     SocketLeaseFactory.createResolving(
-                        experimentEnabled = experimentEnabled,
+                        experimentEnabled = true,
                         log = log,
                         vpnActive = vpnActive,
                         networkResolver = { wifiConnector?.currentNetwork },
                     )
                 }
-            } else {
-                null
             }
         val attempt =
             connectionSession.activateAttempt(

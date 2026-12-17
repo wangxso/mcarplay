@@ -1,8 +1,10 @@
 package com.mcarplay.app.audio
 
 import com.mcarplay.app.airplay.AirPlayCrypto
+import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.net.SocketProvider
+import com.mcarplay.app.session.RealAttemptScope
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -11,6 +13,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Socket
+import java.net.SocketAddress
 import java.net.SocketException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -390,6 +393,112 @@ class AudioSenderTest {
                     lease.close()
                 }
             }
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    fun leaseTeardownWhileExternalAudioRunsStopsWithoutSocketClosedErrorLogs() {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        DatagramSocket(0, loopback).use { dataReceiver ->
+            DatagramSocket(0, loopback).use { syncReceiver ->
+                dataReceiver.soTimeout = 2_000
+                val provider = RecordingProvider()
+                val logs = CopyOnWriteArrayList<String>()
+                val lease = SocketLease(provider, logs::add)
+                val scope = RealAttemptScope("audio-lease-teardown", null)
+                scope.own(lease)
+                val sender =
+                    AudioSender(
+                        host = "127.0.0.1",
+                        dataPort = dataReceiver.localPort,
+                        streamKey = key,
+                        log = logs::add,
+                        controlPort = syncReceiver.localPort,
+                        socketLease = lease,
+                    )
+                try {
+                    assertTrue(sender.startExternalSource())
+                    assertEquals(2, provider.udpCalls.get())
+                    sender.submitExternalPcm(ByteArray(AudioSender.PACKET_BYTES))
+                    dataReceiver.receive(DatagramPacket(ByteArray(4096), 4096))
+                    // 模拟 disconnect：cancelActive 先关闭 scope-owned 租约，早于 retireSession 的 stopAudio。
+                    scope.cancel(DiagnosticCode.USER_STOP)
+                    Thread.sleep(250L)
+                    assertTrue(
+                        "teardown 后不得产生伪 UDP 发送错误日志",
+                        logs.none { it.contains("AUDIO: UDP 发送失败") || it.contains("AUDIO: UDP 持续发送失败") },
+                    )
+                    assertTrue("teardown 后不得产生伪同步包错误日志", logs.none { it.contains("AUDIO: 同步包发送失败") })
+                } finally {
+                    scope.cancel(DiagnosticCode.USER_STOP)
+                    sender.stopExternalSource()
+                    sender.stopExternalSource()
+                    lease.close()
+                }
+                assertTrue(provider.sockets.all { it.isClosed })
+            }
+        }
+    }
+
+    @Test(timeout = 10_000L)
+    fun closedSyncSocketErrorIsIgnoredWhileLeaseIsActive() {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        DatagramSocket(0, loopback).use { dataReceiver ->
+            dataReceiver.soTimeout = 2_000
+            val logs = CopyOnWriteArrayList<String>()
+            val closeOnSend = CloseOnSendDatagramSocket()
+            var calls = 0
+            val provider =
+                object : SocketProvider {
+                    override fun tcp(): Socket = Socket()
+
+                    override fun udp(): DatagramSocket {
+                        calls++
+                        return if (calls == 1) DatagramSocket(0, loopback) else closeOnSend
+                    }
+
+                    override fun bind(socket: Socket) = Unit
+
+                    override fun bind(socket: DatagramSocket) = Unit
+                }
+            val lease = SocketLease(provider, logs::add)
+            val sender =
+                AudioSender(
+                    host = "127.0.0.1",
+                    dataPort = dataReceiver.localPort,
+                    streamKey = key,
+                    log = logs::add,
+                    controlPort = 40_001,
+                    socketLease = lease,
+                )
+            try {
+                assertTrue(sender.startExternalSource())
+                sender.submitExternalPcm(ByteArray(AudioSender.PACKET_BYTES))
+                dataReceiver.receive(DatagramPacket(ByteArray(4096), 4096))
+                Thread.sleep(150L)
+                assertTrue("同步 Socket 被本地关闭后不得记录伪发送失败", logs.none { it.contains("AUDIO: 同步包发送失败") })
+            } finally {
+                sender.stopExternalSource()
+                lease.close()
+            }
+            assertTrue(closeOnSend.isClosed)
+        }
+    }
+
+    private class CloseOnSendDatagramSocket : DatagramSocket(null as SocketAddress?) {
+        @Volatile
+        private var closedOnSend = false
+
+        override fun send(p: DatagramPacket) {
+            closedOnSend = true
+            throw SocketException("Socket closed")
+        }
+
+        override fun isClosed(): Boolean = closedOnSend || super.isClosed()
+
+        override fun close() {
+            closedOnSend = true
+            super.close()
         }
     }
 

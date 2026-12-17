@@ -123,6 +123,13 @@ class DiagnoseTest(unittest.TestCase):
         self.assertIn("VPN", finding.advice)
         self.assertIn("vpn=true", finding.evidence)
 
+    def test_socket_lease_vpn_active_is_recognized_without_claiming_bind_failure(self):
+        line = "[10:00:01.000] NETWORK: socket lease active vpn=true"
+        diagnosis = diagnose(report(log=line))
+        finding = next(f for f in diagnosis.findings if "VPN/分应用代理活跃" in f.title)
+        self.assertIn("不代表绑定失败", finding.advice)
+        self.assertTrue(any("bind_failed" not in f.title for f in diagnosis.findings))
+
     def test_enonet_with_unknown_binding(self):
         log = "\n".join(["[10:00:01.000] AIRPLAY: connect failed: ENONET"] * 3)
         d = diagnose(report(env={"network.bound": "unknown"}, log=log))

@@ -17,27 +17,52 @@ internal interface SocketProvider {
     fun bind(socket: DatagramSocket)
 }
 
+/** `Network` 工厂/绑定操作的测试缝；生产实现见 [AndroidNetworkSocketOps]。 */
+internal interface NetworkSocketOps {
+    fun createTcp(): Socket
+
+    fun bind(socket: Socket)
+
+    fun bind(socket: DatagramSocket)
+}
+
+private class AndroidNetworkSocketOps(
+    private val network: Network,
+) : NetworkSocketOps {
+    override fun createTcp(): Socket = network.socketFactory.createSocket()
+
+    override fun bind(socket: Socket) {
+        network.bindSocket(socket)
+    }
+
+    override fun bind(socket: DatagramSocket) {
+        network.bindSocket(socket)
+    }
+}
+
 /**
  * 把 Socket 显式绑定到本轮车机 `Network`。
  *
  * TCP 用 `Network.socketFactory` 创建即绑定；UDP 先 `bindSocket`，若 ROM 不允许对已绑定端口的
  * DatagramSocket 再绑网络，则退化为「先建未绑定 Socket → 绑网络 → 绑本地端口」。
  */
-internal class NetworkSocketProvider(
-    private val network: Network,
+internal class NetworkSocketProvider internal constructor(
+    private val ops: NetworkSocketOps,
 ) : SocketProvider {
-    override fun tcp(): Socket = network.socketFactory.createSocket()
+    constructor(network: Network) : this(AndroidNetworkSocketOps(network))
+
+    override fun tcp(): Socket = ops.createTcp()
 
     override fun udp(): DatagramSocket {
         val primary = DatagramSocket()
         try {
-            network.bindSocket(primary)
+            ops.bind(primary)
             return primary
         } catch (error: Exception) {
             runCatching { primary.close() }
             val deferred = DatagramSocket(null)
             try {
-                network.bindSocket(deferred)
+                ops.bind(deferred)
                 deferred.bind(InetSocketAddress(0))
                 return deferred
             } catch (fallback: Exception) {
@@ -49,11 +74,11 @@ internal class NetworkSocketProvider(
     }
 
     override fun bind(socket: Socket) {
-        network.bindSocket(socket)
+        ops.bind(socket)
     }
 
     override fun bind(socket: DatagramSocket) {
-        network.bindSocket(socket)
+        ops.bind(socket)
     }
 }
 
@@ -118,15 +143,10 @@ class SocketLease internal constructor(
     private val loggedReasons = HashSet<SocketBindReason>()
     private var closed = false
     private var activeLogged = false
+    private var resolvedProvider: SocketProvider? = null
 
     fun tcp(): Socket {
-        val source =
-            try {
-                sourceProvider()
-            } catch (error: Exception) {
-                report(SocketKind.TCP, error)
-                null
-            }
+        val source = sourceProvider(SocketKind.TCP)
         val socket =
             if (source == null) {
                 Socket()
@@ -142,13 +162,7 @@ class SocketLease internal constructor(
     }
 
     fun udp(): DatagramSocket {
-        val source =
-            try {
-                sourceProvider()
-            } catch (error: Exception) {
-                report(SocketKind.UDP, error)
-                null
-            }
+        val source = sourceProvider(SocketKind.UDP)
         val socket =
             if (source == null) {
                 DatagramSocket()
@@ -166,8 +180,8 @@ class SocketLease internal constructor(
     /** 供自行创建 Socket 的既有调用点使用；必须在 `connect()` 前调用。 */
     fun bind(socket: Socket): Boolean {
         if (isClosed()) return false
+        val source = sourceProvider(SocketKind.TCP) ?: return false
         return try {
-            val source = sourceProvider() ?: return false
             source.bind(socket)
             logActiveOnce()
             true
@@ -179,8 +193,8 @@ class SocketLease internal constructor(
 
     fun bind(socket: DatagramSocket): Boolean {
         if (isClosed()) return false
+        val source = sourceProvider(SocketKind.UDP) ?: return false
         return try {
-            val source = sourceProvider() ?: return false
             source.bind(socket)
             logActiveOnce()
             true
@@ -190,7 +204,37 @@ class SocketLease internal constructor(
         }
     }
 
-    private fun sourceProvider(): SocketProvider? = provider ?: providerResolver?.invoke()
+    /**
+     * 固定 provider 优先；延迟解析得到首个非 null provider 后缓存复用（否则每个 Socket 重复查询
+     * `currentNetwork`，且中途短暂缺失会把同一轮 Socket 拆到不同网络或静默未绑定）。
+     * 解析结果仍为 null 时允许后续重试；实验开启且 VPN 活跃导致无法解析时记一条稳定 `bind_failed`。
+     */
+    private fun sourceProvider(kind: SocketKind): SocketProvider? {
+        provider?.let { return it }
+        synchronized(lock) { resolvedProvider?.let { return it } }
+        val resolver = providerResolver ?: return null
+        val resolved =
+            try {
+                resolver()
+            } catch (error: Exception) {
+                // 解析异常已有具体 reason（如 EPERM），不再叠加 VPN 跳过诊断。
+                report(kind, error)
+                return null
+            }
+        if (resolved != null) {
+            return synchronized(lock) {
+                val existing = resolvedProvider
+                if (existing == null) {
+                    resolvedProvider = resolved
+                    resolved
+                } else {
+                    existing
+                }
+            }
+        }
+        if (vpnSnapshot()) reportReason(kind, SocketBindReason.NETWORK_UNREACHABLE)
+        return null
+    }
 
     override fun close() {
         val snapshot =
@@ -236,8 +280,12 @@ class SocketLease internal constructor(
     private fun report(
         kind: SocketKind,
         error: Throwable,
+    ) = reportReason(kind, SocketBindDiagnostics.reason(error))
+
+    private fun reportReason(
+        kind: SocketKind,
+        reason: SocketBindReason,
     ) {
-        val reason = SocketBindDiagnostics.reason(error)
         val shouldLog =
             synchronized(lock) {
                 !closed && loggedReasons.add(reason)

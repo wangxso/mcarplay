@@ -673,6 +673,7 @@ class AudioSender(
                                     else -> Unit
                                 }
                             } catch (error: IOException) {
+                                if (socketLease != null && client.isClosed) break
                                 val nowMillis = System.nanoTime() / 1_000_000L
                                 when (val outcome = policy.onFailure(error, nowMillis)) {
                                     is SyncSendPolicy.Outcome.TransientRetry -> {
@@ -884,6 +885,7 @@ class AudioSender(
             sendGate.onSuccess()?.let { log("AUDIO: UDP 发送已恢复（期间丢 $it 包）") }
             true
         } catch (error: IOException) {
+            if (socketLease != null && client.isClosed) return false
             val keepGoing = sendGate.onFailure()
             if (!keepGoing) {
                 log("AUDIO: UDP 持续发送失败 ${sendGate.failingMillis()}ms（丢 ${sendGate.dropped} 包）- ${error.message}")

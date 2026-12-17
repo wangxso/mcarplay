@@ -273,12 +273,18 @@ NETWORK: socket lease bind_failed kind=udp reason=network_unreachable vpn=false
   attempt 创建并交给 `attempt.scope.own(lease)` 兜底关闭；同一轮重建的 client 共享同一租约。
 - 网络句柄：已有显式 `verifiedCurrentNetwork`（邀请/当前网络路径）时直接使用；常规连接轮次在
   attempt 创建时尚未入网，租约在首个目标 Socket 创建时延迟读取本轮 `WifiCarPlayConnector.currentNetwork`
-  （经 SSID/绑定核验的进程绑定句柄），不读取 `ConnectivityManager.activeNetwork` 猜测。解析不到句柄时
-  回退普通未绑定 Socket 且不输出实验日志。
-- 开关关闭（默认）：不创建租约，目标路径直接使用原有 `DatagramSocket()` 表达式，不输出新日志。
+  （经 SSID/绑定核验的进程绑定句柄），不读取 `ConnectivityManager.activeNetwork` 猜测。首个成功解析的
+  provider 由租约缓存复用（解析为 null 时回退普通未绑定 Socket 并允许后续重试）；解析不到句柄且未检测到
+  VPN 时不输出实验日志。
+- 开关关闭（默认）：不创建租约、不构造日志/VPN/解析闭包，目标路径直接使用原有 `DatagramSocket()` 表达式，
+  不输出新日志。
 - 开关开启：绑定失败只输出一条稳定 `bind_failed` 诊断并回退未绑定 Socket（按 reason 每轮去重）；
-  `vpn` 读取系统 `activeNetwork` / `boundNetworkForProcess` 的 `TRANSPORT_VPN`。logbot 新增
+  `vpn` 读取系统 `activeNetwork` / `boundNetworkForProcess` 的 `TRANSPORT_VPN`。VPN 活跃且延迟解析拿不到
+  网络句柄时输出一条 `bind_failed reason=network_unreachable vpn=true`；VPN 活跃但显式绑定成功时保留
+  `active vpn=true`，由 logbot `socket_lease_vpn_active` 规则识别。logbot 同时登记
   `socket_lease_bind_failed` 规则，`LogContractTest` 与 `docs/DIAGNOSTICS.md` 同步登记。
+- teardown 语义：租约仍由 attempt scope 兜底关闭；开启租约时音频 data/sync 与 keepAlive 在本地 Socket
+  已被租约关闭时按有序停止处理，不记录发送失败或 liveness 错误，避免影子实验产生伪 teardown 日志。
 - 本阶段仅以 JVM 单测（含回环 UDP 与并发释放）验证开关关闭行为保持、目标 Socket 走租约、绑定失败
   单条诊断+回退、租约关闭幂等与重复释放；**尚未**完成 VPN 实机、热点切换/熄火、长稳 10 分钟或任何
   台架/实车验证，因此保持默认关闭。控制/事件/侧信道、候选探测与 `VideoSender` 仍留到阶段 C/D。
@@ -288,6 +294,8 @@ NETWORK: socket lease bind_failed kind=udp reason=network_unreachable vpn=false
 - 实验关闭：既有行为、日志、错误码、测试全部不变；`compare_diagnostics.py` 无差异。
 - 实验开启、无 VPN：车机控制/事件/视频/音频/时序 Socket 均显式绑定到本轮 Network；
   10 分钟视频/音频/触控稳定。
-- 实验开启、VPN 拦截：每轮至少一条可被 logbot 识别的 `bind_failed` 诊断；影子回退不破坏连接。
+- 实验开启、VPN 拦截：每轮至少一条可被 logbot 识别的稳定诊断——绑定失败（含 VPN 活跃且拿不到
+  网络句柄）为 `socket_lease_bind_failed`；VPN 活跃但绑定成功为 `socket_lease_vpn_active`；
+  影子回退不破坏连接。两种形态都只记录事实，不改变连接决策。
 - 取消/teardown：租约关闭幂等，无 Socket 泄漏，下一轮可连接。
 - 设备证据覆盖未知接收端、另一品牌和正常接收端负例；未达到证据前不默认开启。

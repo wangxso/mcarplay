@@ -500,11 +500,17 @@ explicitly to the attempt's verified `Network`. It logs `NETWORK: socket lease a
 once per attempt when a lease socket is used and, on a bind failure, one stable
 `NETWORK: socket lease bind_failed kind=<tcp|udp> reason=<eperm|security|network_unreachable|socket|other> vpn=<true|false>`
 line per reason; raw exception text, SSID, BSSID, IP and interface names are never included.
+If VPN is active and the deferred network handle cannot be resolved, the lease emits one
+`bind_failed` line with `reason=network_unreachable vpn=true` before falling back to an unbound
+socket. `NETWORK: socket lease active vpn=true` is recognized separately by the
+`socket_lease_vpn_active` logbot rule for VPN-only rounds where binding itself succeeded.
 A bind failure falls back to an unbound socket so the shadow experiment does not fail a session
-that could otherwise connect. The `socket_lease_bind_failed` logbot rule explains the VPN /
-per-app proxy hint. When the switch is off (the default), no lease is created and no new lines
-are emitted. This is JVM-verified only and has no vehicle or bench evidence yet; other sockets
-remain on the existing path until later stages.
+that could otherwise connect. During lease teardown (cancel/replacement), audio and keepAlive
+treat a locally closed socket as an orderly stop instead of logging send/liveness errors.
+The `socket_lease_bind_failed` logbot rule explains the VPN / per-app proxy hint. When the switch
+is off (the default), no lease is created and no new lines are emitted.
+This is JVM-verified only and has no vehicle or bench evidence yet; other sockets remain on the
+existing path until later stages.
 On Android 14+, a failed local-only `WifiNetworkSpecifier` request also logs
 `WiFi: 应用专属网络失败阶段=<association|authentication|ip_provisioning|not_found|no_response|unknown>`.
 The value records the platform's failure stage for diagnostics only; retry, fallback
