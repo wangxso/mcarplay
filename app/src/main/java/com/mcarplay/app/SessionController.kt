@@ -117,6 +117,8 @@ import com.mcarplay.app.net.DiscoveredEndpoint
 import com.mcarplay.app.net.EndpointHosts
 import com.mcarplay.app.net.EndpointResolver
 import com.mcarplay.app.net.InviteView
+import com.mcarplay.app.net.SocketLease
+import com.mcarplay.app.net.SocketLeaseFactory
 import com.mcarplay.app.net.WifiCarPlayConnector
 import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ScreenLockMonitor
@@ -3841,6 +3843,8 @@ object SessionController {
                         }
 
                     override fun record(client: AirPlayClient) = client.record()
+
+                    override fun socketLease(client: AirPlayClient): SocketLease? = client.socketLease
                 },
             source =
                 object : AudioSourcePort<Context, android.media.projection.MediaProjection, AudioSender, CarLifeAudioBridge> {
@@ -3878,6 +3882,7 @@ object SessionController {
                             navigationDucking = if (dashboard) AudioDuckingPrefs.config(context) else null,
                             onCaptureStarting = guard?.let { it::start },
                             onStopped = guard?.let { it::close },
+                            socketLease = spec.socketLease,
                         )
                     }
 
@@ -5049,6 +5054,7 @@ object SessionController {
             initialInfoRequest = ReceiverDetectionRuntime.infoRequest(effectiveEndpoint.observation),
             detecting = ReceiverDetectionRuntime.collecting(effectiveEndpoint.observation),
             explicitStartScreenClaim = attempt.input.claimLease,
+            socketLease = attempt.input.socketLease,
             retryTick =
                 if (usb == null) {
                     { attemptNumber ->
@@ -5312,6 +5318,29 @@ object SessionController {
                     }
                 },
             )
+        val socketLease =
+            if (usb == null && endpoint.ssid.isNotEmpty()) {
+                val experimentEnabled = CompatibilityPrefs.socketLeaseExperiment(context)
+                val log: (String) -> Unit = { line -> appendLog(line) }
+                val vpnActive = SocketLeaseFactory.vpnProbe(context)
+                if (verifiedCurrentNetwork != null) {
+                    SocketLeaseFactory.create(
+                        experimentEnabled = experimentEnabled,
+                        verifiedNetwork = verifiedCurrentNetwork,
+                        log = log,
+                        vpnActive = vpnActive,
+                    )
+                } else {
+                    SocketLeaseFactory.createResolving(
+                        experimentEnabled = experimentEnabled,
+                        log = log,
+                        vpnActive = vpnActive,
+                        networkResolver = { wifiConnector?.currentNetwork },
+                    )
+                }
+            } else {
+                null
+            }
         val attempt =
             connectionSession.activateAttempt(
                 AttemptInput(
@@ -5322,10 +5351,12 @@ object SessionController {
                     verifiedCurrentNetwork = verifiedCurrentNetwork,
                     requireCurrentBinding = requireCurrentBinding,
                     claimLease = explicitStartScreenClaimLease,
+                    socketLease = socketLease,
                 ),
                 realScope,
             )
         val scope: AttemptScope = realScope
+        socketLease?.let { lease -> attempt.scope.own(lease) }
 
         ConnectionDiagnostics.timeline.note(
             diagnosticAttempt,

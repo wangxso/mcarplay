@@ -106,10 +106,12 @@ internal object SocketBindDiagnostics {
  * - 绑定失败只记一次稳定诊断，随后回退未绑定 Socket（影子期不改变连接决策）；
  * - 本租约创建的 Socket 由 [close] 兜底关闭；调用方正常路径仍自行关闭（幂等）。
  */
-internal class SocketLease(
+class SocketLease internal constructor(
     private val provider: SocketProvider?,
     private val log: (String) -> Unit,
     private val vpnActive: () -> Boolean = { false },
+    /** 延迟解析 provider：用于 attempt 创建时尚未入网、首个 Socket 创建前才拿到已验证 Network 的轮次。 */
+    private val providerResolver: (() -> SocketProvider?)? = null,
 ) : AutoCloseable {
     private val lock = Any()
     private val sockets = ArrayList<AutoCloseable>()
@@ -118,7 +120,13 @@ internal class SocketLease(
     private var activeLogged = false
 
     fun tcp(): Socket {
-        val source = provider
+        val source =
+            try {
+                sourceProvider()
+            } catch (error: Exception) {
+                report(SocketKind.TCP, error)
+                null
+            }
         val socket =
             if (source == null) {
                 Socket()
@@ -134,7 +142,13 @@ internal class SocketLease(
     }
 
     fun udp(): DatagramSocket {
-        val source = provider
+        val source =
+            try {
+                sourceProvider()
+            } catch (error: Exception) {
+                report(SocketKind.UDP, error)
+                null
+            }
         val socket =
             if (source == null) {
                 DatagramSocket()
@@ -151,9 +165,9 @@ internal class SocketLease(
 
     /** 供自行创建 Socket 的既有调用点使用；必须在 `connect()` 前调用。 */
     fun bind(socket: Socket): Boolean {
-        val source = provider ?: return false
         if (isClosed()) return false
         return try {
+            val source = sourceProvider() ?: return false
             source.bind(socket)
             logActiveOnce()
             true
@@ -164,9 +178,9 @@ internal class SocketLease(
     }
 
     fun bind(socket: DatagramSocket): Boolean {
-        val source = provider ?: return false
         if (isClosed()) return false
         return try {
+            val source = sourceProvider() ?: return false
             source.bind(socket)
             logActiveOnce()
             true
@@ -175,6 +189,8 @@ internal class SocketLease(
             false
         }
     }
+
+    private fun sourceProvider(): SocketProvider? = provider ?: providerResolver?.invoke()
 
     override fun close() {
         val snapshot =

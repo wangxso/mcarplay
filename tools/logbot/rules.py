@@ -118,6 +118,17 @@ LOG_PATTERNS = [
         min_count=3,
     ),
     LogPattern(
+        "socket_lease_bind_failed",
+        "warn",
+        re.compile(
+            r"NETWORK: socket lease bind_failed kind=(?:tcp|udp) "
+            r"reason=(?:eperm|security|network_unreachable|socket|other) vpn=(?:true|false)"
+        ),
+        "车机 Socket 显式绑定到本轮网络失败，已回退未绑定 Socket。",
+        "若 vpn=true，VPN 或分应用代理可能拦截了车机私网流量：为 mcarplay 关闭 VPN 或加入直连例外后重连；"
+        "否则重启手机 WLAN 或车机热点后重试。该诊断来自默认关闭的 Socket 租约实验，不代表会话必然失败。",
+    ),
+    LogPattern(
         "refused",
         "warn",
         re.compile(r"ECONNREFUSED|Connection refused"),

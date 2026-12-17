@@ -9,6 +9,11 @@ import java.io.IOException
 import java.net.DatagramSocket
 import java.net.Socket
 import java.net.SocketException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class SocketLeaseTest {
     @Test
@@ -170,6 +175,170 @@ class SocketLeaseTest {
         assertTrue(logs.any { it.contains("reason=eperm") && it.contains("vpn=false") })
         lease.close()
         assertTrue(socket.isClosed)
+    }
+
+    @Test(timeout = 10_000L)
+    fun concurrentCreateAndCloseClosesEveryTrackedSocket() {
+        val provider = FreshSocketProvider()
+        val logs = CopyOnWriteArrayList<String>()
+        val lease = SocketLease(provider, logs::add)
+        val pool = Executors.newFixedThreadPool(4)
+        val start = CountDownLatch(1)
+        val created = CopyOnWriteArrayList<AutoCloseable>()
+        try {
+            repeat(4) {
+                pool.submit {
+                    start.await(2, TimeUnit.SECONDS)
+                    repeat(30) { index ->
+                        val socket: AutoCloseable =
+                            if (index % 2 == 0) lease.tcp() else lease.udp()
+                        created += socket
+                        if (index % 7 == 0) lease.close()
+                    }
+                }
+            }
+            start.countDown()
+            pool.shutdown()
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS))
+        } finally {
+            lease.close()
+            lease.close()
+            pool.shutdownNow()
+        }
+        assertEquals(120, created.size)
+        assertTrue(
+            "租约关闭后所有已创建 Socket 都必须关闭",
+            created.all { socket ->
+                when (socket) {
+                    is Socket -> socket.isClosed
+                    is DatagramSocket -> socket.isClosed
+                    else -> false
+                }
+            },
+        )
+        assertTrue("active 行每轮最多一条", logs.count { it == "NETWORK: socket lease active vpn=false" } <= 1)
+        lease.close()
+    }
+
+    @Test(timeout = 10_000L)
+    fun concurrentBindFailuresLogOnlyOneLinePerLeaseAndFallBackEveryTime() {
+        val logs = CopyOnWriteArrayList<String>()
+        val provider =
+            object : SocketProvider {
+                override fun tcp(): Socket = Socket()
+
+                override fun udp(): DatagramSocket = throw SocketException("Operation not permitted")
+
+                override fun bind(socket: Socket) = Unit
+
+                override fun bind(socket: DatagramSocket) = Unit
+            }
+        val lease = SocketLease(provider, logs::add, vpnActive = { true })
+        val pool = Executors.newFixedThreadPool(4)
+        val start = CountDownLatch(1)
+        val created = CopyOnWriteArrayList<DatagramSocket>()
+        try {
+            repeat(4) {
+                pool.submit {
+                    start.await(2, TimeUnit.SECONDS)
+                    repeat(15) {
+                        created += lease.udp()
+                    }
+                }
+            }
+            start.countDown()
+            pool.shutdown()
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS))
+        } finally {
+            pool.shutdownNow()
+            lease.close()
+        }
+        assertEquals(60, created.size)
+        assertTrue("回退 Socket 必须可用直到租约关闭后统一关闭", created.all { it.isClosed })
+        assertEquals(1, logs.count { it.contains("NETWORK: socket lease bind_failed") })
+        assertTrue(logs.any { it.contains("kind=udp reason=eperm vpn=true") })
+        assertTrue(logs.none { it.contains("socket lease active") })
+    }
+
+    @Test
+    fun deferredProviderFallsBackToRawSocketUntilNetworkIsVerified() {
+        val logs = mutableListOf<String>()
+        var delegate: SocketProvider? = null
+        val lease = SocketLease(provider = null, log = logs::add, providerResolver = { delegate })
+        val first = lease.udp()
+        assertFalse(first.isClosed)
+        assertTrue("解析不到已验证网络时不得输出实验日志", logs.isEmpty())
+
+        val fake = FakeProvider()
+        delegate = fake
+        assertSame(fake.udpSocket, lease.udp())
+        assertEquals(1, logs.count { it == "NETWORK: socket lease active vpn=false" })
+        lease.close()
+        assertTrue(first.isClosed)
+        assertTrue(fake.udpSocket.isClosed)
+    }
+
+    @Test
+    fun deferredProviderFailureLogsOnceAndFallsBackToRawSocket() {
+        val logs = mutableListOf<String>()
+        val lease =
+            SocketLease(
+                provider = null,
+                log = logs::add,
+                vpnActive = { true },
+                providerResolver = { throw SocketException("Operation not permitted") },
+            )
+        val first = lease.udp()
+        val second = lease.udp()
+        assertFalse(first.isClosed)
+        assertFalse(second.isClosed)
+        assertEquals(1, logs.count { it.contains("NETWORK: socket lease bind_failed") })
+        assertTrue(logs.any { it.contains("kind=udp reason=eperm vpn=true") })
+        lease.close()
+        assertTrue(first.isClosed)
+        assertTrue(second.isClosed)
+    }
+
+    @Test
+    fun bindAfterCloseIsRejectedWithoutCallingProviderOrLogging() {
+        val provider = FreshSocketProvider()
+        val logs = mutableListOf<String>()
+        val lease = SocketLease(provider, logs::add)
+        lease.close()
+        val tcp = Socket()
+        val udp = DatagramSocket(null)
+        try {
+            assertFalse(lease.bind(tcp))
+            assertFalse(lease.bind(udp))
+            assertEquals(0, provider.bindCalls.get())
+            assertTrue(logs.isEmpty())
+        } finally {
+            tcp.close()
+            udp.close()
+        }
+    }
+
+    private class FreshSocketProvider : SocketProvider {
+        val sockets = CopyOnWriteArrayList<AutoCloseable>()
+        val bindCalls = AtomicInteger()
+
+        override fun tcp(): Socket =
+            Socket().also {
+                sockets += it
+            }
+
+        override fun udp(): DatagramSocket =
+            DatagramSocket(null).also {
+                sockets += it
+            }
+
+        override fun bind(socket: Socket) {
+            bindCalls.incrementAndGet()
+        }
+
+        override fun bind(socket: DatagramSocket) {
+            bindCalls.incrementAndGet()
+        }
     }
 
     private class FakeProvider(

@@ -375,6 +375,16 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
 
+        bindSwitchRow(
+            view.findViewById(R.id.rowSocketLease),
+            view.findViewById(R.id.switchSocketLease),
+            CompatibilityPrefs.socketLeaseExperiment(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setSocketLeaseExperiment(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_socket_lease_on else R.string.sf_socket_lease_off))
+            refreshSummaryAndBadges()
+        }
+
         // 帕萨特「回主界面再进」实验策略：四选一
         val passatButtons =
             listOf(
@@ -490,6 +500,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             DisplayPrefs.hidRawLog(ctx),
             CompatibilityPrefs.experimentalWiredUsb(ctx),
             CompatibilityPrefs.temporaryWifiJoin(ctx),
+            CompatibilityPrefs.socketLeaseExperiment(ctx),
         ).count { it }
 
     private fun bindSwitchRow(

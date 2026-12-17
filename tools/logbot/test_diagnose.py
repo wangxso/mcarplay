@@ -115,6 +115,14 @@ class DiagnoseTest(unittest.TestCase):
         self.assertIn("2 次", finding.title)
         self.assertNotIn("BT-DIAG", finding.evidence)
 
+    def test_socket_lease_bind_failure_reports_vpn_advice(self):
+        line = "[10:00:01.000] NETWORK: socket lease bind_failed kind=udp reason=eperm vpn=true"
+        diagnosis = diagnose(report(log=line))
+        finding = next(f for f in diagnosis.findings if "Socket 显式绑定" in f.title)
+        self.assertIn("已回退未绑定 Socket", finding.title)
+        self.assertIn("VPN", finding.advice)
+        self.assertIn("vpn=true", finding.evidence)
+
     def test_enonet_with_unknown_binding(self):
         log = "\n".join(["[10:00:01.000] AIRPLAY: connect failed: ENONET"] * 3)
         d = diagnose(report(env={"network.bound": "unknown"}, log=log))
