@@ -3,6 +3,33 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.9-test.5] - 2026-12-17
+
+> Test prerelease for the post-test.4 fixes and experiments: Wi-Fi join lock/preemption fix, audio gap/sync
+> improvements, default-off Shizuku temporary silent Wi-Fi join with a 3-state internet selector, deferred
+> dirty-session recovery and removal of the ORA 03 special cases. Real-vehicle L3 validation is still required
+> per receiver and firmware.
+
+### English
+- **Wi-Fi join lock contention fix (#287):** cached-credential recovery and the `0x5703` join no longer hold `wifiBindLock` across the 12-second persistent-MAC suggestion wait. Join rounds carry a generation/cancellation token, so a new round, invitation or confirmed system-Wi-Fi switch preempts old waits immediately, stale dialogs/actions are rejected, and a successful external side effect still keeps its cleanup ownership. Hidden SSID, no-location specifier, no-Shizuku manual guidance and phone-data-first paths are preserved.
+- **Audio gaps, pops and diagnostics (#296):** silence-filled gaps use a 5 ms adaptive fade-out/fade-in at real↔silence boundaries (PCM and AAC paths) to avoid clicks; periodic audio logs now report clipping samples, silence segments, fade transitions and the maximum boundary jump. Repeated `controlPort` sync-packet refusals are detected as a degraded state with a single clear diagnostic and progressive 1/2/5/10/30 s backoff instead of per-second false recovery logs. Added a default-off compatibility switch **Force PCM (skip AAC)** for A/B testing receivers whose AAC path is suspected, preferring PCM 48 kHz and falling back to baseline PCM 48 kHz when only AAC is declared.
+- **Shizuku temporary silent Wi-Fi join and 3-state internet mode (experimental, default off) (#298):** the new `compat_temporary_wifi_join` switch uses Shizuku's privileged Wi-Fi configuration (`allowAutojoin=false`, verified persisted value, owned `netId` cleanup, keep-alive request) to join the car hotspot silently while another Wi-Fi is connected. The internet preference now has `PHONE` (default), `AUTO` (opt-in; frozen at session start from Shizuku readiness) and `CAR`; weather and status hints follow the session-frozen effective policy. The switch and snapshot are frozen per session and cleared with generation protection.
+- **Deferred dirty-session recovery (#299):** if the app was force-killed mid-session and car Wi-Fi returns only after the app restarts, the saved receiver identity/key is verified and one TEARDOWN is sent before a new pairing. The address check handles scoped IPv6 forms and an in-flight recovery cancelled by a new connection is handed to the deferred path.
+- **Removed ORA 03 special handling (#300):** retired the early direct-discovery path and the `OEM MODEL / 0.0.1` identity restart warning for ORA 03 after generic-flow retesting; other receivers keep the same behavior.
+- **Protocol and networking fixes:** stop sending iAP2 `0x4E0E` before the `0x5702` Wi-Fi request (G0 fix, restores the reference order after the Wi-Fi exchange); route update-check HTTP requests around projection Wi-Fi; add Android 14+ local-only Wi-Fi failure diagnostics; add the default-off `SocketLease` Stage A foundation (not wired) and retire the legacy `SessionShadow` dual-run code path while closing public mutable session fields (behavior-preserving).
+- **Validation:** standard JVM 3,309/3,309, filtered remote 115/115 and Python tools 136/136; `spotlessCheck`, `lintStandardDebug` and `assembleStandardDebug` passed. WinPlay L2 checks and contributor real-car retests for specific fixes are recorded separately; this candidate still requires per-receiver L3 validation.
+
+### 简体中文
+- **Wi-Fi 入网锁等待修复（#287）：** 缓存凭据恢复与 `0x5703` 入网不再在持有 `wifiBindLock` 时做 12 秒持久 MAC 建议等待。入网轮次带代次与取消令牌，新轮次、新邀请或用户确认切换 Wi-Fi 会立即抢占旧等待；过期弹窗/回调不再执行动作，已经成功的外部副作用仍保留清理责任。隐藏 SSID、无位置权限 specifier、无 Shizuku 手动引导与手机流量优先路径保持不变。
+- **音频断流、爆音与诊断（#296）：** 补静音边界加入 5ms 自适应淡出/淡入（PCM 与 AAC 通路），消除交界爆音；周期日志新增削波样本、补静音段数、淡入/淡出次数与静音边界最大跳变。同步包对 `controlPort` 的持续拒绝会识别为降级状态，只记录一次明确诊断并按 1/2/5/10/30 秒渐进退避，不再每秒误报恢复。新增默认关闭的兼容开关**强制 PCM（跳过 AAC）**，用于 A/B 验证，优先 PCM 48 kHz，仅声明 AAC 时回退基线 PCM 48 kHz。
+- **Shizuku 临时静默入网与三态网络偏好（实验，默认关闭）（#298）：** 新开关 `compat_temporary_wifi_join` 通过 Shizuku 特权 Wi-Fi 配置（`allowAutojoin=false` 并回读校验、自有 `netId` 精确清理、保活请求）在已连其他 Wi-Fi 时静默加入车机热点。上网偏好升级为 `PHONE`（默认）、`AUTO`（主动选择；会话开始按 Shizuku 就绪冻结解析）和 `CAR`；天气与状态提示按会话冻结后的有效模式处理。开关与快照随会话冻结，并带代次保护清除。
+- **延迟清理强退旧会话（#299）：** 投屏时强退应用、重启后车机 Wi-Fi 才恢复时，在新配对前验证已保存的接收端身份/公钥并补发一次 TEARDOWN。地址匹配支持带 scope 的 IPv6 形式；后台清理在途时被新连接取消，也会把未确认记录交给延迟路径。
+- **移除欧拉 03 专用处理（#300）：** 经通用流程复测后移除欧拉 03 的提前直连与 `OEM MODEL / 0.0.1` 异常提示，其他接收端行为不变。
+- **协议与网络修复：** 不再在 `0x5702` 前抢发 iAP2 `0x4E0E`（G0 修复，恢复 Wi-Fi 交换后的参考顺序）；更新检查 HTTP 绕过投屏 Wi-Fi；增加 Android 14+ local-only Wi-Fi 失败诊断；新增默认关闭、未接线的 `SocketLease` Stage A 基础与行为保持的 `SessionShadow` 双跑退役/公开可变字段收口。
+- **验证：** standard JVM 3,309/3,309，过滤后的 remote 115/115，Python 工具 136/136；`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。WinPlay L2 与贡献者在特定修复上的实车复测另行记录；本候选仍需按接收端/固件完成 L3 验证。
+
+完整变更： [v0.1.9-test.4...v0.1.9-test.5](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.4...v0.1.9-test.5)
+
 ## [v0.1.9-test.4] - 2026-12-14
 
 > Test prerelease for the C3/C4 architecture train and the Android 13+ Wi-Fi regression fix. Most policy changes are
