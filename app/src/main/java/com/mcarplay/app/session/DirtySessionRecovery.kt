@@ -6,14 +6,17 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import com.mcarplay.app.airplay.AirPlayRecoveryTeardown
 import com.mcarplay.app.diagnostics.DiagnosticRedactor
+import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.net.EndpointHosts
 import com.mcarplay.app.util.Bg
 import java.net.NetworkInterface
 import java.net.Socket
 import java.util.Base64
+import java.util.Timer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.schedule
 
 internal interface DirtySessionRecoveryPorts {
     fun isSessionBusy(): Boolean
@@ -41,25 +44,30 @@ internal interface DirtySessionRecoveryPorts {
  *
  * - 严格一次性：先原子消费持久化标记，再投递后台任务，永不循环恢复；
  * - 不阻塞 UI、不碰蓝牙或服务状态、不获取会话控制锁；
- * - 用户发起新连接时立即调用 [cancel]，关闭在途恢复 socket 并中止后续 `TEARDOWN`。
+ * - 用户发起新连接时立即调用 [cancel]，关闭启动恢复的在途 socket；
+ * - 尚未发起的清理可移交给 [recoverBeforePairing]。两条路径合计最多一次。
  */
 internal class DirtySessionRecovery(
     private val markerStore: ActiveSessionMarkerStore,
     private val ports: DirtySessionRecoveryPorts,
     private val nowMs: () -> Long = System::currentTimeMillis,
+    private val recoveryBudgetMs: Long = 2_500L,
 ) {
-    private val inspected = AtomicBoolean(false)
+    // 只保存在本进程，后台与配对前的恢复竞争同一条记录，不重新写入脏标记。
+    private var inspected = false
+    private var pending: ActiveSessionRecord? = null
+    private var inFlight: ActiveSessionRecord? = null
     private val generation = AtomicLong(0L)
     private val cancelled = AtomicBoolean(false)
     private val activeSocket = AtomicReference<Socket?>(null)
     private val lifecycleLock = Any()
 
     fun inspectAndRecoverOnce(): Boolean {
-        if (!inspected.compareAndSet(false, true)) return false
         val record =
             synchronized(lifecycleLock) {
-                if (cancelled.get()) return false
-                markerStore.consumeIfDirty()
+                if (cancelled.get() || inspected) return false
+                inspected = true
+                markerStore.consumeIfDirty()?.also { pending = it }
             } ?: return false
         ports.log(ActiveSessionMarkerStore.formatRedactedDirtyExitLog(record, nowMs()))
         val host = record.receiverHost?.takeIf { it.isNotBlank() }
@@ -75,11 +83,16 @@ internal class DirtySessionRecovery(
                     .getOrNull()
             if (socketFactory == null) {
                 if (!isTaskCancelled()) {
-                    ports.log("SESSION: 上次接收端当前不在活跃 Wi-Fi 网段内，跳过后台恢复 TEARDOWN")
+                    ports.log("SESSION: 上次接收端当前不在活跃 Wi-Fi 网段内，跳过后台恢复 TEARDOWN，待同一车机入网后核验")
                 }
                 return@runBackground
             }
             if (isTaskCancelled()) return@runBackground
+            synchronized(lifecycleLock) {
+                if (cancelled.get() || pending !== record) return@runBackground
+                pending = null
+                inFlight = record
+            }
             val ok =
                 try {
                     ports.runRecoveryTeardown(
@@ -104,6 +117,12 @@ internal class DirtySessionRecovery(
                 } finally {
                     activeSocket.getAndSet(null)?.let { socket -> runCatching { socket.close() } }
                 }
+            synchronized(lifecycleLock) {
+                if (inFlight === record) {
+                    inFlight = null
+                    if (ok && pending === record) pending = null
+                }
+            }
             if (!isTaskCancelled() && ok) {
                 ports.log("SESSION: 异常退出恢复 TEARDOWN 已确认（200 OK）")
             }
@@ -111,12 +130,98 @@ internal class DirtySessionRecovery(
         return true
     }
 
-    /** 用户开始新连接时立即取消任何在途恢复，防止误拆新一轮会话。 */
+    /** 新一轮 RECORD 成功后，绝不能再从标记中读取本轮会话作为恢复目标。 */
+    fun discardPending() {
+        synchronized(lifecycleLock) {
+            inspected = true
+            pending = null
+            inFlight = null
+        }
+    }
+
+    /** 已绑网、已解析端点、尚未发布新 client。只在交接线程内同步执行，不向新会话遗留后台任务。 */
+    fun recoverBeforePairing(
+        scope: AttemptScope,
+        endpoint: Iap2SenderSession.CarPlayEndpoint,
+        fallbackPeer: String?,
+        socketFactory: () -> Socket,
+        stillBound: () -> Boolean,
+    ) {
+        if (endpoint.portIsFallback || !scope.isActive || !stillBound()) return
+        val record =
+            synchronized(lifecycleLock) {
+                // 用户可能在启动检查前就发起连接；只在后台交接线程补读一次。
+                if (!inspected) {
+                    inspected = true
+                    pending = markerStore.consumeIfDirty()
+                }
+                pending.also { pending = null }
+            } ?: return
+        val host = record.receiverHost ?: return
+        val peer = endpoint.peerAddress ?: fallbackPeer
+        val port = endpoint.airPlayPort
+        val key = record.receiverPublicKeyBase64?.let { runCatching { Base64.getDecoder().decode(it) }.getOrNull() }
+        if (!record.controlEncrypted ||
+            key?.size != 32 ||
+            port !in 1..65535 ||
+            port != record.receiverPort ||
+            endpoint.ipAddresses.none { EndpointHosts.sameAddress(host, it) } ||
+            EndpointHosts.addressKey(host) == null ||
+            EndpointHosts.isLinkLocalWithoutScope(host) ||
+            (!peer.isNullOrBlank() && !record.peerBtAddress.isNullOrBlank() && !peer.equals(record.peerBtAddress, true))
+        ) {
+            ports.log("SESSION: 延迟恢复跳过（端点不匹配或缺少加密身份）")
+            return
+        }
+        // 复用已保存的接收端公钥做 pair-verify。即使另一台车使用同一网关，也不能仅凭 IP 拆会话。
+        val socketRef = AtomicReference<Socket?>(null)
+        val expired = AtomicBoolean(false)
+        var confirmed = false
+        val stopped = { expired.get() || !scope.isActive || !stillBound() }
+        val timer = Timer("deferred-teardown", true)
+        try {
+            timer.schedule(recoveryBudgetMs) {
+                expired.set(true)
+                socketRef.getAndSet(null)?.let { runCatching { it.close() } }
+            }
+            if (stopped()) return
+            ports.log("SESSION: 车机 Wi-Fi 已恢复，配对前尝试延迟 TEARDOWN")
+            val ok =
+                ports.runRecoveryTeardown(
+                    record = record,
+                    socketFactory = socketFactory,
+                    isCancelled = stopped,
+                    onSocketOpen = { socket ->
+                        socketRef.set(socket)
+                        scope.own(socket)
+                        if (stopped()) runCatching { socket.close() }
+                    },
+                    onSocketClose = { socket -> socketRef.compareAndSet(socket, null) },
+                )
+            timer.cancel()
+            if (!stopped()) {
+                confirmed = ok
+                ports.log(if (ok) "SESSION: 延迟 TEARDOWN 已确认（200 OK）" else "SESSION: 延迟 TEARDOWN 未确认，继续正常配对")
+            }
+        } catch (error: Exception) {
+            timer.cancel()
+            if (!stopped()) ports.log("SESSION: 延迟 TEARDOWN 未完成（${error.javaClass.simpleName}），继续正常配对")
+        } finally {
+            timer.cancel()
+            socketRef.getAndSet(null)?.let { runCatching { it.close() } }
+            if (expired.get() && !confirmed) ports.log("SESSION: 延迟 TEARDOWN 超时，结束恢复")
+        }
+    }
+
+    /** 用户开始新连接时立即取消在途的启动恢复。未发起的清理由新轮次在配对前接管。 */
     fun cancel() {
         val socket =
             synchronized(lifecycleLock) {
                 cancelled.set(true)
                 generation.incrementAndGet()
+                // 后台已认领但尚未确认 TEARDOWN 时，取消把该记录交还延迟路径，
+                // 让新连接在配对前补做一次清理；已确认的记录不会被恢复。
+                inFlight?.let { record -> if (pending == null) pending = record }
                 activeSocket.getAndSet(null)
             }
         socket?.let { runCatching { it.close() } }
