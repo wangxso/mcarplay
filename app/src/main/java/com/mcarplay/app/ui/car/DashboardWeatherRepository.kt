@@ -9,12 +9,15 @@ import android.location.Location
 import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.CancellationSignal
 import androidx.core.content.ContextCompat
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
+import com.mcarplay.app.net.AndroidInternetRoute
+import com.mcarplay.app.net.InternetNetworkCandidate
+import com.mcarplay.app.net.InternetRoutePreference
+import com.mcarplay.app.net.selectInternetNetwork
 import com.mcarplay.app.settings.InternetNetwork
 import com.mcarplay.app.util.Bg
 import org.json.JSONObject
@@ -63,15 +66,7 @@ internal sealed interface DashboardWeatherLoadResult {
     ) : DashboardWeatherLoadResult
 }
 
-internal data class WeatherNetworkCandidate<T>(
-    val token: T,
-    val isBoundProjectionWifi: Boolean,
-    val isSystemDefault: Boolean,
-    val hasInternet: Boolean,
-    val isValidated: Boolean,
-    val isCellular: Boolean,
-    val isWifi: Boolean,
-)
+internal typealias WeatherNetworkCandidate<T> = InternetNetworkCandidate<T>
 
 internal fun <T> pickWeatherNetwork(
     preference: InternetNetwork,
@@ -80,28 +75,13 @@ internal fun <T> pickWeatherNetwork(
     require(preference != InternetNetwork.AUTO) {
         "AUTO must be resolved to the session-frozen effective PHONE/CAR preference before weather network selection"
     }
-    val internet = candidates.filter { it.hasInternet }
-    if (internet.isEmpty()) return null
-    val picked =
+    val routePreference =
         when (preference) {
-            InternetNetwork.PHONE ->
-                internet.firstOrNull { !it.isBoundProjectionWifi && it.isSystemDefault && it.isValidated }
-                    ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isCellular && it.isValidated }
-                    ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isValidated }
-                    ?: internet.firstOrNull { !it.isBoundProjectionWifi && it.isCellular }
-                    ?: internet.firstOrNull { !it.isBoundProjectionWifi }
-                    ?: internet.firstOrNull { it.isValidated }
-
-            InternetNetwork.CAR ->
-                internet.firstOrNull { it.isBoundProjectionWifi && it.isValidated }
-                    ?: internet.firstOrNull { it.isWifi && it.isValidated }
-                    ?: internet.firstOrNull { it.isSystemDefault && it.isValidated }
-                    ?: internet.firstOrNull { it.isValidated }
-                    ?: internet.firstOrNull { it.isBoundProjectionWifi }
-
+            InternetNetwork.PHONE -> InternetRoutePreference.PHONE
+            InternetNetwork.CAR -> InternetRoutePreference.CAR
             InternetNetwork.AUTO -> error("unreachable: AUTO was rejected above")
         }
-    return (picked ?: internet.firstOrNull())?.token
+    return selectInternetNetwork(routePreference, candidates)
 }
 
 internal fun weatherKindForWmoCode(code: Int): DashboardWeatherKind =
@@ -353,39 +333,7 @@ internal class DashboardWeatherRepository(
             "weather effective preference must be session-frozen PHONE/CAR, got AUTO"
         }
         val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
-        val active =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                runCatching { manager.activeNetwork }.getOrNull()
-            } else {
-                null
-            }
-        val bound =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                runCatching { manager.boundNetworkForProcess }.getOrNull()
-            } else {
-                null
-            }
-        val networks = LinkedHashSet<Network>()
-        active?.let { networks += it }
-        bound?.let { networks += it }
-        @Suppress("DEPRECATION")
-        runCatching { manager.allNetworks }.getOrNull()?.forEach { networks += it }
-
-        val candidates =
-            networks.mapNotNull { network ->
-                val caps = runCatching { manager.getNetworkCapabilities(network) }.getOrNull() ?: return@mapNotNull null
-                val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                WeatherNetworkCandidate(
-                    token = network,
-                    isBoundProjectionWifi = network == bound && isWifi,
-                    isSystemDefault = network == active,
-                    hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-                    isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                    isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
-                    isWifi = isWifi,
-                )
-            }
-        return pickWeatherNetwork(preference, candidates)
+        return pickWeatherNetwork(preference, AndroidInternetRoute.snapshot(manager).candidates)
     }
 
     private fun resolveCityName(
