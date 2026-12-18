@@ -3315,3 +3315,32 @@ iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复�
 
 回归模型按公告顺序填满 20 个 UUID 槽位，模拟后台服务重注册后 iAP2 与 CarPlay UUID 进入缓存窗口。
 当前手动预设及单次确认流程尚未实车复测。
+
+## 2026-12-15 issue #301：小米 15 熄屏约 21 分钟后被 `MiResMonitor:wakelock` 结束（用户报告，代码修正未上车复测）
+
+- **来源与版本：** `wangxso/mcarplay#301` 附带的脱敏报告 `f4f83e69`（不入库）。手机小米 15，HyperOS /
+  Android 17，CarWith `4.0.25`，小米 CarLife `8.8.5`；接收端为用户确认的欧拉 03 原厂车机（无线 CarPlay，
+  固件未提供）；应用为本地 standard release `0.1.9.78`（基于 dev `28bdaf5`，含 #299/#300 改动，
+  CarWith HUD 关闭）。用户当天只遇到一次，未稳定复现。
+- **时序（本地 UTC−3，退出记录为 UTC）：** 18:24:53 正常出画；18:26:11 手机熄屏，日志 `batteryExempt=1`；
+  18:47:09.467 仍在发送视频帧（`VIDEO: CarWith 帧 #39781`），约 0.3 秒后系统记录进程退出
+  `reason=13(OTHER_SYSTEM_REASON) status=0 importance=125 pssKb=64046 rssKb=199420
+  description=UserDefined:MiResMonitor:wakelock`；18:47:29 新进程启动并在 18:47:29.146 完成异常退出恢复
+  TEARDOWN，18:47:37 手动重连恢复出画。用户确认画面恢复，但未记录音频与触控状态。
+- **判断：** 旧实现从 `CarPlayService` 启动到销毁持续持有无超时的 `CarPlaySender:session`
+  `PARTIAL_WAKE_LOCK`。息屏后该锁持续不释放，与同一形态的另一应用在 HyperOS 上被 MiResMonitor 按
+  `UserDefined:MiResMonitor:wakelock` 清理的记录一致（资源监控针对后台长时持锁，FGS 优先级、电池优化豁免
+  与最近任务锁定均不能阻止）。此前 2026-10-31 艾瑞泽 8 的熄屏冻结证据是“未豁免电池优化 + 约 9 秒冻结”；
+  本次为“已豁免 + 约 21 分钟被清理”，属于不同的 HyperOS 路径。
+- **代码修正（未上车验证）：**
+  1. `CarPlayService` 的 CPU 唤醒锁改为 `SessionWakeLock` 限时租约：仅服务活跃且系统非交互（真实熄屏）时持有，
+     超时 10 分钟、每 5 分钟释放并重新建立新锁；亮屏、恢复交互或服务销毁时释放，并输出
+     `POWER: CPU 唤醒锁…` 诊断行。
+  2. 推流开始时真正调用 `ScreenDimmer.setSessionActive(true)`（此前 `常亮+暗幕` 只被关闭、从未被开启），
+     并在 1px 探针窗口上按会话持 `FLAG_KEEP_SCREEN_ON`，即使 Shizuku 不可用也能阻止系统自动息屏；系统交互态下
+     屏幕本身保持 CPU 唤醒，不再依赖应用长时唤醒锁。
+  3. `CarPlayService` 前台服务类型增加 `mediaPlayback`（附带 `FOREGROUND_SERVICE_MEDIA_PLAYBACK` 权限），
+     使 HyperOS 按用户可感知的音视频前台服务处理，而不是按后台普通前台服务管控。
+- **验证边界：** 以上为根因假设与代码修正，没有在小米 15 上复测；不能由此宣称熄屏长时投屏已修复，需用户用
+  新构建观察：正常会话是否保持交互/暗幕、息屏后是否还出现 `MiResMonitor:wakelock`、`POWER: CPU 唤醒锁…`
+  与 `POWER SCREEN_OFF` 的先后，以及实际出画、声音与触控。

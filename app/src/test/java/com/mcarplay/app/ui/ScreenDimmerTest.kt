@@ -38,6 +38,15 @@ class ScreenDimmerTest {
     }
 
     @Test
+    fun keepScreenOnRequiresEnabledActiveAttachedAndInteractive() {
+        assertTrue(ScreenDimmer.shouldKeepScreenOn(enabled = true, sessionActive = true, attached = true, interactive = true))
+        assertFalse(ScreenDimmer.shouldKeepScreenOn(enabled = false, sessionActive = true, attached = true, interactive = true))
+        assertFalse(ScreenDimmer.shouldKeepScreenOn(enabled = true, sessionActive = false, attached = true, interactive = true))
+        assertFalse(ScreenDimmer.shouldKeepScreenOn(enabled = true, sessionActive = true, attached = false, interactive = true))
+        assertFalse(ScreenDimmer.shouldKeepScreenOn(enabled = true, sessionActive = true, attached = true, interactive = false))
+    }
+
+    @Test
     fun allConditionsMustHold() {
         val cases =
             listOf(

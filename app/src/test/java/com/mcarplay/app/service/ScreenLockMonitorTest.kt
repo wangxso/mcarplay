@@ -35,6 +35,7 @@ class ScreenLockMonitorTest {
     fun screenOffWithExemptionPointsAtWifiLock() {
         val line = ScreenLockMonitor.describe("SCREEN_OFF", lockedNotExempt.copy(batteryExempt = true))
         assertTrue(line, line.contains("低延迟锁"))
+        assertTrue(line, line.contains("MiResMonitor:wakelock"))
     }
 
     @Test
