@@ -578,11 +578,54 @@ class CarLifeSessionTest {
             .apply { isAccessible = true }
             .invoke(session)
         CarLifeSession::class.java
-            .getDeclaredMethod("performCompatibleEntryRequest", Boolean::class.javaPrimitiveType)
-            .apply { isAccessible = true }
-            .invoke(session, true)
+            .getDeclaredMethod(
+                "performCompatibleEntryRequest",
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+            .invoke(session, true, false)
         assertEquals(0, requests)
         assertTrue(session.diagnosticSummary().contains("entry=NOT_REQUESTED"))
+    }
+
+    @Test
+    fun attachedDeferredEntryReleasesOnceAfterUnlockAndClearsDeferredFlag() {
+        var now = 0L
+        var power = EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+        var requests = 0
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                requestPublicEntry = {
+                    requests++
+                    CarLifeLauncher.EntryLaunchResult.REQUESTED
+                },
+                requestLegacyEntry = { error("public entry succeeded") },
+                requestSettingsEntry = { error("public entry succeeded") },
+                entryPowerState = { power },
+                entryClockMs = { now },
+            )
+        (field("running").get(session) as AtomicBoolean).set(true)
+        CarLifeSession::class.java
+            .getDeclaredMethod("markSevenPortsReady")
+            .apply { isAccessible = true }
+            .invoke(session)
+        invokeCompatibleEntry(session)
+        assertEquals(0, requests)
+        assertEquals(true, field("entryDeferred").get(session))
+
+        now = 100L
+        power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
+        session.retryCompatibleEntryOnPowerReady()
+        assertEquals(1, requests)
+        assertEquals(false, field("entryDeferred").get(session))
+        assertEquals(CarLifeSession.EntryRoute.CARWITH_ENTRY, field("entryRoute").get(session))
+
+        session.retryCompatibleEntryOnPowerReady()
+        assertEquals(1, requests)
     }
 
     @Test

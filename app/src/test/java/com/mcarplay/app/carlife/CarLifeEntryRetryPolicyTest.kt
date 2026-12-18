@@ -96,7 +96,11 @@ class CarLifeEntryRetryPolicyTest {
 
         policy.onPortsConnected()
         assertEquals(CarLifeEntryRetryPolicy.Decision.DEFER, policy.onEntryNeeded(0, lockedDoze))
-        assertEquals(CarLifeEntryRetryPolicy.Decision.REQUEST, policy.onPowerStateChanged(100, unlocked))
+        assertEquals(
+            "An attached-session deferred request survives the portsConnected retry guard",
+            CarLifeEntryRetryPolicy.Decision.REQUEST_ATTACHED_DEFERRED,
+            policy.onPowerStateChanged(100, unlocked),
+        )
         assertEquals(CarLifeEntryRetryPolicy.Decision.IGNORE, policy.onPowerStateChanged(200, lockedDoze))
         assertEquals(CarLifeEntryRetryPolicy.Decision.IGNORE, policy.onPowerStateChanged(10_000, unlocked))
     }

@@ -144,9 +144,10 @@ still-redacted recent runtime history.
   background retry even if no later broadcast arrives) and capped at two
   ready-state requests per session. Connecting seven ports clears a still-pending
   deferral, cancels any scheduled retry and prevents later lock/unlock events from
-  relaunching CarWith; a retry already decided by a wake/timer rechecks
+  relaunching CarWith; an ordinary retry already decided by a wake/timer rechecks
   `portsConnected` under the same lock before launching, while an attached no-video
-  fallback may still defer once. If the wake receiver cannot be
+  fallback that deferred once under lock/Doze is still released once after unlock or
+  Doze exit and clears `entryDeferred` when claimed. If the wake receiver cannot be
   registered, `event=ENTRY_WAKE_UNAVAILABLE reason=REGISTER_FAILED` is recorded and
   the old one-shot request path runs without the lock/Doze deferral. A timeout while
   the entry is still deferred ends as `CARWITH_ENTRY_DEFERRED`, never as

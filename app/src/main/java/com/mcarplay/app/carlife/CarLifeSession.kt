@@ -421,7 +421,9 @@ class CarLifeSession internal constructor(
                 result
             }
         when (decision) {
-            CarLifeEntryRetryPolicy.Decision.REQUEST -> performCompatibleEntryRequest()
+            CarLifeEntryRetryPolicy.Decision.REQUEST,
+            CarLifeEntryRetryPolicy.Decision.REQUEST_ATTACHED_DEFERRED,
+            -> performCompatibleEntryRequest()
             CarLifeEntryRetryPolicy.Decision.DEFER -> {
                 val state = deferredState ?: return
                 ConnectionDiagnostics.runtimeLog(
@@ -456,9 +458,12 @@ class CarLifeSession internal constructor(
 
     private fun applyEntryRetryDecision(decision: CarLifeEntryRetryPolicy.Decision) {
         when (decision) {
-            CarLifeEntryRetryPolicy.Decision.REQUEST -> {
+            CarLifeEntryRetryPolicy.Decision.REQUEST,
+            CarLifeEntryRetryPolicy.Decision.REQUEST_ATTACHED_DEFERRED,
+            -> {
+                val attachedDeferred = decision == CarLifeEntryRetryPolicy.Decision.REQUEST_ATTACHED_DEFERRED
                 cancelScheduledEntryRetry()
-                performCompatibleEntryRequest(fromRetry = true)
+                performCompatibleEntryRequest(fromRetry = true, allowAttachedDeferred = attachedDeferred)
             }
             CarLifeEntryRetryPolicy.Decision.RETRY_LATER -> {
                 val delayMs =
@@ -499,10 +504,14 @@ class CarLifeSession internal constructor(
         runCatching { handle?.close() }
     }
 
-    private fun performCompatibleEntryRequest(fromRetry: Boolean = false) {
+    private fun performCompatibleEntryRequest(
+        fromRetry: Boolean = false,
+        allowAttachedDeferred: Boolean = false,
+    ) {
         var claimed = false
         synchronized(entryRequestLock) {
-            if (running.get() && !(fromRetry && entryRetryPolicy.isPortsConnected)) {
+            // 普通重试在决策后若七口已就绪则放弃；附着无视频的延迟补请求仍允许发出一次并清掉延迟标记。
+            if (running.get() && !(fromRetry && entryRetryPolicy.isPortsConnected && !allowAttachedDeferred)) {
                 entryDeferred = false
                 claimed = true
             }

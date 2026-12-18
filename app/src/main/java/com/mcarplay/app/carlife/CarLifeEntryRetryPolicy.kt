@@ -44,7 +44,15 @@ internal class CarLifeEntryRetryPolicy(
     private val minRetryIntervalMs: Long = DEFAULT_RETRY_INTERVAL_MS,
     private val maxReadyRequests: Int = MAX_READY_REQUESTS,
 ) {
-    enum class Decision { REQUEST, DEFER, IGNORE, RETRY_LATER }
+    enum class Decision {
+        REQUEST,
+
+        /** 已附着七口但无视频的延迟补请求在解锁/退出 Doze 后仍允许发出一次，不受 portsConnected 复核拦截。 */
+        REQUEST_ATTACHED_DEFERRED,
+        DEFER,
+        IGNORE,
+        RETRY_LATER,
+    }
 
     private var deferred = false
     private var readyRequests = 0
@@ -88,7 +96,7 @@ internal class CarLifeEntryRetryPolicy(
         if (deferred) {
             pendingRetryAtMs = null
             if (readyRequests >= maxReadyRequests) return Decision.IGNORE
-            return request(nowMs)
+            return request(nowMs, attachedDeferred = portsConnected)
         }
         // 七口已就绪后不再因普通电源迁移/补请求重试；附着无视频的新延迟请求由 deferred 分支处理。
         if (portsConnected || !blockedAfterRequest) {
@@ -127,7 +135,7 @@ internal class CarLifeEntryRetryPolicy(
         if (deferred) {
             pendingRetryAtMs = null
             if (readyRequests >= maxReadyRequests) return Decision.IGNORE
-            return request(nowMs)
+            return request(nowMs, attachedDeferred = portsConnected)
         }
         val pending = pendingRetryAtMs
         if (portsConnected || !blockedAfterRequest || pending == null) return Decision.IGNORE
@@ -142,17 +150,20 @@ internal class CarLifeEntryRetryPolicy(
 
     fun pendingRetryDelayMs(nowMs: Long): Long? = pendingRetryAtMs?.let { (it - nowMs).coerceAtLeast(0L) }
 
-    /** 供请求执行阶段在锁内复核：决策后七口可能已就绪，不能再补发入口。 */
+    /** 供请求执行阶段在锁内复核：决策后七口可能已就绪，普通重试不能再补发入口。 */
     val isPortsConnected: Boolean
         get() = portsConnected
 
-    private fun request(nowMs: Long): Decision {
+    private fun request(
+        nowMs: Long,
+        attachedDeferred: Boolean = false,
+    ): Decision {
         readyRequests++
         lastRequestAtMs = nowMs
         deferred = false
         blockedAfterRequest = false
         pendingRetryAtMs = null
-        return Decision.REQUEST
+        return if (attachedDeferred) Decision.REQUEST_ATTACHED_DEFERRED else Decision.REQUEST
     }
 
     /** 七口已就绪：清除待发的入口请求；附着后无视频仍可按旧流程补请求一次。 */
