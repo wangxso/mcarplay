@@ -18,6 +18,8 @@
     <string name="sf_transcode_mismatch_off">Off: transcode only on a key-frame storm or a clearly wider source (applies on the next connection)</string>
     <string name="sf_temporary_wifi_on">On: try dialog-free temporary Wi-Fi join in phone-data mode, or Automatic with Shizuku ready (applies on the next connection)</string>
     <string name="sf_temporary_wifi_off">Off: keep the existing join flow</string>
+    <string name="sf_socket_lease_on">On: bind head-unit sockets to this attempt\'s network (applies on the next connection; not vehicle-verified)</string>
+    <string name="sf_socket_lease_off">Off: keep the existing socket creation path</string>
     <string name="sf_scale_running">Applies on the next connection; the current one runs at %1$d%%</string>
     <string name="sf_scale_saved">Resolution %1$d%% saved; applies on the next connection</string>
     <string name="sf_duck_saved">Music lowered to %1$d dB during navigation</string>

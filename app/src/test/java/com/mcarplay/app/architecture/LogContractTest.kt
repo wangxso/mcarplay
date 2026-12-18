@@ -25,6 +25,8 @@ class LogContractTest {
             "phone_hotspot_conflict" to listOf("NETWORK: phone-private-join-failed systemOnCar=true"),
             "wifi_local_only_failure" to listOf("WiFi: 应用专属网络失败阶段="),
             "transcode" to listOf("VIDEO: 转码统计"),
+            "socket_lease_bind_failed" to listOf("NETWORK: socket lease bind_failed"),
+            "socket_lease_vpn_active" to listOf("NETWORK: socket lease active vpn="),
         )
 
     /** 只匹配系统/运行时异常文本的规则，不受应用措辞影响。 */

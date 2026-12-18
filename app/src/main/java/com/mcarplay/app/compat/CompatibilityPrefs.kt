@@ -137,7 +137,10 @@ object CompatibilityPrefs {
      * 实验（默认关）：主会话的车机 Socket 使用本轮已核验 `Network` 的显式租约，
      * 并在绑定失败时记录 VPN/EPERM 诊断。关闭时保持进程级 `bindProcessToNetwork` 路径。
      *
-     * 阶段 A 只提供开关与租约接口，尚未接线；回滚方式是保持或写回本开关为 `false`。
+     * 阶段 B 已接 `TimingServer`（timesync UDP）、`AudioSender`（主音频与同步包 UDP）与
+     * `AirPlayClient` keepAlive UDP：开启后这些目标 Socket 绑定本轮已验证 `Network`，绑定失败
+     * 只记一条稳定诊断并回退未绑定 Socket；控制/事件/侧信道与视频仍走既有路径。默认关闭时不创建
+     * 租约、不记录新日志。回滚方式是保持或写回本开关为 `false`。
      */
     fun socketLeaseExperiment(context: Context): Boolean =
         context
