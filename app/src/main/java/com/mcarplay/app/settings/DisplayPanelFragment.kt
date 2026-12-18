@@ -385,6 +385,16 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
 
+        bindSwitchRow(
+            view.findViewById(R.id.rowCarwithEntryRetry),
+            view.findViewById(R.id.switchCarwithEntryRetry),
+            CompatibilityPrefs.carwithEntryRetryExperiment(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setCarwithEntryRetryExperiment(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_carwith_entry_retry_on else R.string.sf_carwith_entry_retry_off))
+            refreshSummaryAndBadges()
+        }
+
         // 帕萨特「回主界面再进」实验策略：四选一
         val passatButtons =
             listOf(
@@ -501,6 +511,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             CompatibilityPrefs.experimentalWiredUsb(ctx),
             CompatibilityPrefs.temporaryWifiJoin(ctx),
             CompatibilityPrefs.socketLeaseExperiment(ctx),
+            CompatibilityPrefs.carwithEntryRetryExperiment(ctx),
         ).count { it }
 
     private fun bindSwitchRow(

@@ -2608,6 +2608,7 @@ object SessionController {
             AutoConnectPrefs.recordManualStop(context)
             // 用户主动断开：自动重连熔断一并清零
             clearReconnectGuard(context)
+            streamPipeline.currentFormalSession()?.markManualUserStop()
         }
         if (disconnectCompletion != null) return
         val completed = java.util.concurrent.CountDownLatch(1)

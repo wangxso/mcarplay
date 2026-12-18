@@ -132,7 +132,41 @@ still-redacted recent runtime history.
   back. `allConnectedOnce` is historical, not a claim that sockets remain open.
   `CARLIFE-DIAG` lines carry a source-run ID and record entry, source environment,
   all-listeners-connected, stop and failure snapshots. No extra TCP probes are
-  made: a second connection can reset CarLife's session.
+  made: a second connection can reset CarLife's session. With the default-off
+  `compat_carwith_entry_retry` experiment enabled, when the seven listeners are
+  not ready, a compatible entry request is not issued while the phone is
+  locked or in Doze: the summary sets `entryDeferred=true`, `event=ENTRY_DEFERRED
+  reason=LOCKED_OR_DOZE` records only fixed interactive/keyguard/idle flags, and
+  unlock or Doze exit releases it from background work with `event=ENTRY_RETRY
+  reason=POWER_READY`. The runtime log line `CARLIFE: 手机处于锁屏/Doze，暂不请求
+  CarWith 入口` has the same meaning. A wake event never launches CarWith on the
+  broadcast thread; a deferred request is released once, and a post-lock retry is
+  throttled to 3 s (a ready transition inside the throttle schedules one delayed
+  background retry even if no later broadcast arrives) and capped at two
+  ready-state requests per session. Connecting seven ports clears a still-pending
+  deferral, cancels any scheduled retry and prevents later lock/unlock events from
+  relaunching CarWith; an ordinary retry already decided by a wake/timer rechecks
+  `portsConnected` under the same lock before launching, while an attached no-video
+  fallback that deferred once under lock/Doze is still released once after unlock or
+  Doze exit and clears `entryDeferred` when claimed. If the wake receiver cannot be
+  registered, `event=ENTRY_WAKE_UNAVAILABLE reason=REGISTER_FAILED` is recorded and
+  the old one-shot request path runs without the lock/Doze deferral. Video arrival
+  clears a still-deferred attached fallback and the launcher rechecks the frame count
+  before acting, so an unlock after video started does not open the entry. With the
+  experiment off (the default) none of these deferral lines appear: the first 7240
+  failure requests the entry once immediately, no power receiver is registered,
+  `entryDeferred` stays false and the summary keeps its old fields. A timeout while
+  the entry is still deferred ends as `CARWITH_ENTRY_DEFERRED`, never as
+  `CARWITH_ENTRY_BLOCKED`. With the experiment on, only the explicit manual `USER_STOP`
+  disconnect path marks an in-flight background entry as suspicious: its STOP summary has
+  `failed=false`, `entryBlockedSuspected=true` and `code=CARWITH_ENTRY_BLOCKED`
+  (while `entryDeferred=true` is retained when no request was issued). An automatic
+  listener timeout instead emits `event=FAILED` and then a STOP summary with
+  `failed=true` and `code=CARWITH_ENTRY_BLOCKED`; the logbot early-stop rule matches
+  only `failed=false` STOP summaries, so it does not duplicate or mislabel the
+  timeout classification. Automatic teardown and video-end stops do not set
+  `entryBlockedSuspected`. These records locate the phone-state deferral; they do
+  not claim that CarWith received the entry or that a vehicle displayed video.
 - `CARWITH_NOTIFICATION_PROBE` is a process-wide, read-only presence probe that
   reuses the existing notification-access grant. It records only whether a
   notification from `com.miui.carlink` was observed, whether
@@ -466,6 +500,7 @@ vehicle compatibility; the affected user's phone/head unit must still be reteste
 | `SETUP_FAILED` | SETUP status and advertised capabilities. |
 | `CARWITH_FAILED` | Component versions, entry, original permissions, handshake and source video. |
 | `CARWITH_ENTRY_BLOCKED` | CarWith's seven listeners never appeared and the entry was requested while mcarplay was not in the foreground. Android/MIUI can drop such a background activity start without an error; on Xiaomi allow "Display pop-up windows while running in the background" (后台弹出界面) or keep mcarplay in front, then reconnect. When the Xiaomi permission is denied, mcarplay offers a shortcut to it before connecting. |
+| `CARWITH_ENTRY_DEFERRED` | Only with `compat_carwith_entry_retry` enabled. The phone was locked or in Doze while the seven ports were not ready, so no CarWith entry request was issued during the wait; the listener wait timed out before unlock/Doze exit. Unlock the phone, leave Doze, and retry/reconnect. This is distinct from a background launch being intercepted. |
 | `CARWITH_ENTRY_NOT_OBSERVED` | The notification listener was bound, no CarWith notification was observed during the wait, and the seven ports stayed closed. This is not proof that CarWith's code never ran, but it points to entry/activation rather than the later protocol. Keep mcarplay in front and start Baidu CarLife wireless connection from CarWith settings. |
 | `CARWITH_ENTRY_STATUS_UNKNOWN` | The seven ports stayed closed and no notification listener was bound. The report cannot decide whether the CarWith entry ran. Use the CarWith settings entry manually; allowing notification access improves only future diagnostics. |
 | `CARWITH_LISTENERS_PENDING` | A CarWith notification was observed, but the seven ports stayed closed. CarWith reached at least its notification/service phase; check the CarWith and Xiaomi CarLife versions and restart the factory wireless connection. |
