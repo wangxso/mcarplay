@@ -24,6 +24,7 @@ object CompatibilityPrefs {
     private const val KEY_CREDENTIAL_IDENTITY = "compat_credential_identity"
     private const val KEY_STREAM_GEOMETRY_EXPERIMENT = "compat_stream_geometry_experiment"
     private const val KEY_SOCKET_LEASE = "compat_socket_lease"
+    private const val KEY_CARWITH_ENTRY_RETRY = "compat_carwith_entry_retry"
     private const val KEY_TEMPORARY_WIFI_JOIN = "compat_temporary_wifi_join"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
@@ -36,6 +37,7 @@ object CompatibilityPrefs {
     const val CREDENTIAL_IDENTITY_DEFAULT = false
     const val STREAM_GEOMETRY_EXPERIMENT_DEFAULT = false
     const val SOCKET_LEASE_DEFAULT = false
+    const val CARWITH_ENTRY_RETRY_DEFAULT = false
     const val TEMPORARY_WIFI_JOIN_DEFAULT = false
 
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 在无 Context 调用处读取；启动与设置变更时同步。 */
@@ -155,6 +157,29 @@ object CompatibilityPrefs {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_SOCKET_LEASE, enabled)
+            .apply()
+    }
+
+    /**
+     * 实验（默认关）：锁屏/Doze 下推迟 CarWith 入口请求，解锁或退出 Doze 后由电源广播补发一次。
+     *
+     * 关闭时保持 #251 之前的一次性入口行为：第一次 7240 失败就立即请求入口，不注册电源广播，
+     * 不产生 ENTRY_DEFERRED / ENTRY_RETRY / ENTRY_WAKE_UNAVAILABLE 诊断，`entryDeferred` 恒为 false。
+     * 该路径尚无真机证据，因此默认关闭；回滚方式是保持或写回本开关为 `false`。
+     */
+    fun carwithEntryRetryExperiment(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CARWITH_ENTRY_RETRY, CARWITH_ENTRY_RETRY_DEFAULT)
+
+    fun setCarwithEntryRetryExperiment(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_CARWITH_ENTRY_RETRY, enabled)
             .apply()
     }
 

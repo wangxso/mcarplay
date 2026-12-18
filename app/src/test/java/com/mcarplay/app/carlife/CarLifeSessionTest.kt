@@ -30,7 +30,7 @@ class CarLifeSessionTest {
                 nowMs = { now },
             )
         org.junit.Assert.assertThrows(CarLifeListenerTimeoutException::class.java) { connector.connectAll(timeoutMs = 1) }
-        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {}, entryRetryExperiment = true)
         field("connector").set(session, connector)
         (field("running").get(session) as AtomicBoolean).set(true)
         session.stop()
@@ -43,7 +43,7 @@ class CarLifeSessionTest {
     @Test
     fun stoppingSleepingHeartbeatDoesNotReachUncaughtHandler() {
         repeat(20) {
-            val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+            val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {}, entryRetryExperiment = true)
             val running = field("running").get(session) as AtomicBoolean
             running.set(true)
             CarLifeSession::class.java
@@ -73,7 +73,7 @@ class CarLifeSessionTest {
 
     @Test
     fun heartbeatStartedAfterStopExitsWithoutSending() {
-        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {}, entryRetryExperiment = true)
         CarLifeSession::class.java
             .getDeclaredMethod("startHeartbeat")
             .apply { isAccessible = true }
@@ -119,6 +119,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = { ended = it },
                 log = {},
@@ -144,7 +145,7 @@ class CarLifeSessionTest {
     fun allPortsWithoutCommandFramesEndsAsProtocolSilent() {
         val connector = CarLifeChannelConnector(connect = { java.net.Socket() })
         connector.connectAll(timeoutMs = 100)
-        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {}, entryRetryExperiment = true)
         field("connector").set(session, connector)
         (field("running").get(session) as AtomicBoolean).set(true)
         invokeFail(session, "CarLife 关键通道 VIDEO 已断开")
@@ -154,7 +155,7 @@ class CarLifeSessionTest {
 
     @Test
     fun newSessionEndsWithGenericCarWithCode() {
-        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {}, entryRetryExperiment = true)
         assertEquals(DiagnosticCode.CARWITH_FAILED, session.endDiagnosticCode)
     }
 
@@ -164,6 +165,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -182,6 +184,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -298,6 +301,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = { lines += it },
@@ -346,6 +350,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = { lines += it },
@@ -381,6 +386,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -433,6 +439,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = { ended = it },
                 log = {},
@@ -463,6 +470,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -494,6 +502,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -526,6 +535,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -561,6 +571,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -589,6 +600,53 @@ class CarLifeSessionTest {
     }
 
     @Test
+    fun experimentDisabledKeepsLegacyOneShotEntryWhileLocked() {
+        var requests = 0
+        var registered = false
+        var powerReads = 0
+        val lines = mutableListOf<String>()
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = { lines += it },
+                requestPublicEntry = {
+                    requests++
+                    CarLifeLauncher.EntryLaunchResult.REQUESTED
+                },
+                requestLegacyEntry = { error("public entry succeeded") },
+                requestSettingsEntry = { error("public entry succeeded") },
+                entryPowerState = {
+                    powerReads++
+                    EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+                },
+                entryPowerWakeRegistrar = {
+                    registered = true
+                    AutoCloseable { }
+                },
+                entryRetryExperiment = false,
+            )
+        (field("running").get(session) as AtomicBoolean).set(true)
+        CarLifeSession::class.java
+            .getDeclaredMethod("startEntryWakeWatch")
+            .apply { isAccessible = true }
+            .invoke(session)
+        invokeCompatibleEntry(session)
+        invokeCompatibleEntry(session)
+        session.retryCompatibleEntryOnPowerReady()
+        session.retryCompatibleEntryAfterThrottle()
+
+        assertEquals("The old path requests once even while locked", 1, requests)
+        assertFalse("The experiment must not register a power receiver", registered)
+        assertFalse(field("entryDeferred").get(session) as Boolean)
+        assertTrue(lines.none { CarLifeSession.ENTRY_DEFERRED_MESSAGE in it })
+        assertEquals("The disabled experiment must not read the power state at all", 0, powerReads)
+        assertFalse("Disabled experiment keeps the old summary fields", session.diagnosticSummary().contains("entryDeferred="))
+        session.stop()
+    }
+
+    @Test
     fun attachedDeferredEntryReleasesOnceAfterUnlockAndClearsDeferredFlag() {
         var now = 0L
         var power = EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
@@ -596,6 +654,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -629,6 +688,123 @@ class CarLifeSessionTest {
     }
 
     @Test
+    fun videoArrivalCancelsAttachedDeferredEntryBeforeUnlock() {
+        var now = 0L
+        var power = EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+        var requests = 0
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                requestPublicEntry = {
+                    requests++
+                    CarLifeLauncher.EntryLaunchResult.REQUESTED
+                },
+                requestLegacyEntry = { error("public entry succeeded") },
+                requestSettingsEntry = { error("public entry succeeded") },
+                entryPowerState = { power },
+                entryClockMs = { now },
+                entryRetryExperiment = true,
+            )
+        (field("running").get(session) as AtomicBoolean).set(true)
+        CarLifeSession::class.java
+            .getDeclaredMethod("markSevenPortsReady")
+            .apply { isAccessible = true }
+            .invoke(session)
+        invokeCompatibleEntry(session)
+        assertEquals(true, field("entryDeferred").get(session))
+
+        // 视频在解锁前到达：附着无视频的补请求前提消失。
+        session.handleVideo(
+            CarLifeFrame(
+                channel = CarLifeChannel.VIDEO.port,
+                kind = CarLifeProtocol.VIDEO_FRAME,
+                timestamp = 1,
+                reserved = 0,
+                payload = byteArrayOf(0, 0, 0, 1, 0x65, 0x80.toByte(), 1, 2),
+            ),
+        )
+        session.handleVideo(
+            CarLifeFrame(
+                channel = CarLifeChannel.VIDEO.port,
+                kind = CarLifeProtocol.VIDEO_FRAME,
+                timestamp = 2,
+                reserved = 0,
+                payload = byteArrayOf(0, 0, 0, 1, 0x41, 0x80.toByte(), 3, 4),
+            ),
+        )
+        assertTrue("Video arrival clears the deferred flag", !(field("entryDeferred").get(session) as Boolean))
+
+        now = 100L
+        power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
+        session.retryCompatibleEntryOnPowerReady()
+        assertEquals("Unlock after video must not open the entry", 0, requests)
+
+        // 纵深防御：即便策略层仍给了附着补请求，执行阶段看到已有视频也会放弃。
+        CarLifeSession::class.java
+            .getDeclaredMethod(
+                "performCompatibleEntryRequest",
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+            .invoke(session, true, true)
+        assertEquals(0, requests)
+        assertFalse(field("entryDeferred").get(session) as Boolean)
+    }
+
+    @Test
+    fun ordinaryRetryRejectedAfterPortsReadyRefundsRequestBudget() {
+        var requests = 0
+        var power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
+        var now = 0L
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                requestPublicEntry = {
+                    requests++
+                    CarLifeLauncher.EntryLaunchResult.REQUESTED
+                },
+                requestLegacyEntry = { error("public entry succeeded") },
+                requestSettingsEntry = { error("public entry succeeded") },
+                entryPowerState = { power },
+                entryClockMs = { now },
+                entryRetryExperiment = true,
+            )
+        (field("running").get(session) as AtomicBoolean).set(true)
+        invokeCompatibleEntry(session)
+        assertEquals(1, requests)
+        val policy = field("entryRetryPolicy").get(session) as CarLifeEntryRetryPolicy
+        assertEquals(1, policy.readyRequestCount)
+
+        // 决策已返回 REQUEST 并消耗预算后，七口恰好就绪——执行阶段的 claim 必须拒绝该普通重试。
+        now = 1_000L
+        power = EntryPowerState(interactive = false, keyguardLocked = true, deviceIdle = true)
+        session.retryCompatibleEntryOnPowerReady()
+        now = 10_000L
+        power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
+        assertEquals(CarLifeEntryRetryPolicy.Decision.REQUEST, policy.onPowerStateChanged(10_000L, power))
+        assertEquals(2, policy.readyRequestCount)
+        CarLifeSession::class.java
+            .getDeclaredMethod("markSevenPortsReady")
+            .apply { isAccessible = true }
+            .invoke(session)
+        CarLifeSession::class.java
+            .getDeclaredMethod(
+                "performCompatibleEntryRequest",
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+            .invoke(session, true, false)
+        assertEquals(1, requests)
+        assertEquals("A rejected ordinary retry refunds the consumed request budget", 1, policy.readyRequestCount)
+    }
+
+    @Test
     fun connectedPortsCancelScheduledRetryWork() {
         var now = 0L
         var power = EntryPowerState(interactive = true, keyguardLocked = false, deviceIdle = false)
@@ -638,6 +814,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -687,6 +864,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -731,6 +909,7 @@ class CarLifeSessionTest {
     private fun backgroundEntrySession(): CarLifeSession =
         CarLifeSession(
             Application(),
+            entryRetryExperiment = true,
             onAccessUnit = {},
             onEnded = {},
             log = {},
@@ -756,6 +935,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -798,6 +978,7 @@ class CarLifeSessionTest {
         session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -822,6 +1003,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -846,6 +1028,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 log = {},
@@ -896,7 +1079,7 @@ class CarLifeSessionTest {
 
     @Test
     fun defaultLaunchStrategyAttachesBeforeRequestingAnEntry() {
-        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {}, entryRetryExperiment = true)
         assertEquals(CarLifeLaunchStrategy.COMPATIBLE, field("launchStrategy").get(session))
     }
 
@@ -986,6 +1169,7 @@ class CarLifeSessionTest {
         val session =
             CarLifeSession(
                 Application(),
+                entryRetryExperiment = true,
                 onAccessUnit = {},
                 onEnded = {},
                 onAudioEvent = { _, event -> events += event },
@@ -1009,7 +1193,7 @@ class CarLifeSessionTest {
     @Test
     fun malformedAudioInitLogsDecodedFields() {
         val lines = mutableListOf<String>()
-        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = { lines += it })
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = { lines += it }, entryRetryExperiment = true)
         session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_INIT, byteArrayOf(0x08, 0x05)))
         assertTrue(lines.any { "INIT 字段 rate=5 channels=null format=null" in it })
     }
@@ -1029,6 +1213,7 @@ class CarLifeSessionTest {
     private fun hudSession(cues: MutableList<CarLifeHudCue?> = mutableListOf()): CarLifeSession =
         CarLifeSession(
             Application(),
+            entryRetryExperiment = true,
             onAccessUnit = {},
             onEnded = {},
             log = {},

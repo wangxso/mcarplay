@@ -25,6 +25,8 @@
     <string name="lay_transcode_mismatch">实验：源画面尺寸不符时直接转码</string>
     <string name="lay_transcode_mismatch_desc">默认关。当已拿到车机主屏几何，但 CarWith 实际输出的 H.264 SPS 尺寸仍与流尺寸不符时，不等车机连续要关键帧，首个画面帧即切换手机端转码。仅用于排查车机黑屏或画面比例拉伸且不发要帧请求的情形；手机端转码会增加发热与耗电，下次连接起效。</string>
     <string name="lay_socket_lease">实验：车机 Socket 显式绑定本轮网络</string>
+    <string name="lay_carwith_entry_retry">实验：锁屏或 Doze 下推迟 CarWith 入口</string>
+    <string name="lay_carwith_entry_retry_desc">默认关。开启后若首次连接时手机处于锁屏或 Doze，不再发出会被系统吞掉的一次性入口请求，而在解锁或退出 Doze 后由电源广播在后台补请求一次；若七路等待窗口内仍未解锁，本轮以 CARWITH_ENTRY_DEFERRED 结束。七口就绪或视频到达后不再补请求。关闭时保持旧行为：首次连接失败立即请求一次入口，不注册电源广播。尚未实车验证。</string>
     <string name="lay_socket_lease_desc">默认关。开启后本轮时序服务、主音频/同步包与 keepAlive 的 UDP Socket 显式绑定到已验证的车机网络；绑定失败只记一条稳定诊断并回退未绑定 Socket，不改变连接成败。用于收集 VPN/分应用代理拦截证据；尚未经过台架或实车验证，下次连接起效。</string>
     <string name="lay_duck_level">导航时音乐音量</string>
     <string name="lay_duck_level_desc">导航或语音提示播报时，在平时音乐音量的基础上临时压低，播报结束后再淡回。往右拖压得更低，最左为不压低。默认 -15 dB。连接中调整立即生效。</string>

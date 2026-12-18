@@ -2,6 +2,7 @@ package com.mcarplay.app.carlife
 
 import android.app.Application
 import android.os.SystemClock
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.DiagnosticExportPolicy
@@ -56,6 +57,9 @@ class CarLifeSession internal constructor(
         CarLifeEntryPowerWatcher.scheduleRetry(delayMs, work)
     },
     private val entryClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    /** 实验（默认关）：锁屏/Doze 下推迟 CarWith 入口并在电源恢复后补发。关闭时保持旧的一次性请求。 */
+    private val entryRetryExperiment: Boolean =
+        runCatching { CompatibilityPrefs.carwithEntryRetryExperiment(application) }.getOrDefault(false),
 ) {
     private val appContext: Application = application
     internal val lease = CarLifeSessionLease()
@@ -100,6 +104,12 @@ class CarLifeSession internal constructor(
 
     private val entryRequestLock = Any()
     private val entryRetryPolicy = CarLifeEntryRetryPolicy()
+
+    /** 实验关闭时沿用旧的一次性入口请求语义。 */
+    private var compatibleEntryRequested = false
+
+    /** 首个视频 access unit 只清一次延迟补请求，避免每帧抢锁。 */
+    private val entryVideoSeen = AtomicBoolean(false)
     private var entryWakeRegistration: AutoCloseable? = null
     private var entryRetryHandle: AutoCloseable? = null
 
@@ -172,10 +182,12 @@ class CarLifeSession internal constructor(
     /** 固定状态和计数；可在阻塞 connectAll() 时由报告/remote 只读观察。 */
     fun diagnosticSummary(): String {
         val elapsed = startedAtMs?.let { ((endedAtMs ?: monotonicMs()) - it).coerceAtLeast(0) } ?: 0
+        val deferredField = if (entryRetryExperiment) "entryDeferred=$entryDeferred " else ""
         return "schema=1 run=$sourceRun running=${running.get() && !endReported} failed=$endReported " +
             "elapsedMs=$elapsed state=${state.name} " +
             "entry=$entryResult route=$entryRoute background=$entryLaunchedInBackground " +
-            "entryDeferred=$entryDeferred entryBlockedSuspected=$entryBlockedSuspected code=${endDiagnosticCode.name} " +
+            deferredField +
+            "entryBlockedSuspected=$entryBlockedSuspected code=${endDiagnosticCode.name} " +
             "commandFrames=$commandFramesReceived carwithNotification=[${notificationProbeSummary()}] " +
             "listeners=[${connector?.diagnosticSummary() ?: lastChannelSummary}] video=${videoInfo()} ${stats.snapshot().summary()}"
     }
@@ -220,7 +232,7 @@ class CarLifeSession internal constructor(
                 log("CARLIFE: 附着已有 CarWith 会话，等待七路端口")
             }
         }
-        if (launchStrategy == CarLifeLaunchStrategy.COMPATIBLE) startEntryWakeWatch()
+        if (launchStrategy == CarLifeLaunchStrategy.COMPATIBLE && entryRetryExperiment) startEntryWakeWatch()
         sourceThread =
             thread(name = "carlife-client", isDaemon = true) {
                 connectAndRead()
@@ -366,6 +378,7 @@ class CarLifeSession internal constructor(
     }
 
     private fun startEntryWakeWatch() {
+        if (!entryRetryExperiment) return
         val registration =
             runCatching {
                 entryPowerWakeRegistrar {
@@ -391,6 +404,18 @@ class CarLifeSession internal constructor(
         if (closeNow) runCatching { registration.close() }
     }
 
+    /** 视频已到达：附着无视频的延迟补请求不再成立；每个会话只清一次，避免每帧抢锁。 */
+    private fun markVideoArrivedOnce() {
+        if (!entryRetryExperiment || !entryVideoSeen.compareAndSet(false, true)) return
+        val retryHandle =
+            synchronized(entryRequestLock) {
+                entryRetryPolicy.onVideoArrived()
+                entryDeferred = false
+                entryRetryHandle.also { entryRetryHandle = null }
+            }
+        runCatching { retryHandle?.close() }
+    }
+
     private fun markSevenPortsReady() {
         val retryHandle =
             synchronized(entryRequestLock) {
@@ -406,13 +431,20 @@ class CarLifeSession internal constructor(
      * 等亮屏解锁/退出 Doze 后由电源广播补发；旧版回退顺序不变。
      */
     private fun requestCompatibleEntry() {
+        if (!entryRetryExperiment) {
+            // 实验关闭：保持 #251 之前的一次性入口请求，不检查锁屏/Doze，也不产生延迟诊断。
+            performCompatibleEntryRequest()
+            return
+        }
         var deferredState: EntryPowerState? = null
+        // binder 读取放在锁外，锁内只做决策。
+        val state = entryPowerState()
+        val wakeAvailable = entryWakeAvailable
         val decision =
             synchronized(entryRequestLock) {
                 if (!running.get()) return
-                val state = entryPowerState()
                 // 无法注册电源广播时 fail-open：绕过锁屏/Doze 延迟，仍按旧的一次性入口请求。
-                val policyState = if (entryWakeAvailable) state else ENTRY_READY_POWER_STATE
+                val policyState = if (wakeAvailable) state else ENTRY_READY_POWER_STATE
                 val result = entryRetryPolicy.onEntryNeeded(entryClockMs(), policyState)
                 if (result == CarLifeEntryRetryPolicy.Decision.DEFER) {
                     entryDeferred = true
@@ -438,20 +470,24 @@ class CarLifeSession internal constructor(
 
     /** 亮屏/解锁/Doze 变化后的后台补请求入口；只在七口未就绪且策略允许时发出。 */
     internal fun retryCompatibleEntryOnPowerReady() {
+        if (!entryRetryExperiment) return
+        val state = entryPowerState()
         val decision =
             synchronized(entryRequestLock) {
                 if (!running.get() || !entryWakeAvailable) return
-                entryRetryPolicy.onPowerStateChanged(entryClockMs(), entryPowerState())
+                entryRetryPolicy.onPowerStateChanged(entryClockMs(), state)
             }
         applyEntryRetryDecision(decision)
     }
 
     /** 3 秒节流定时器到期后补发被节流挡住的 ready 重试。 */
     internal fun retryCompatibleEntryAfterThrottle() {
+        if (!entryRetryExperiment) return
+        val state = entryPowerState()
         val decision =
             synchronized(entryRequestLock) {
                 if (!running.get() || !entryWakeAvailable) return
-                entryRetryPolicy.onRetryTimerFired(entryClockMs(), entryPowerState())
+                entryRetryPolicy.onRetryTimerFired(entryClockMs(), state)
             }
         applyEntryRetryDecision(decision)
     }
@@ -509,14 +545,34 @@ class CarLifeSession internal constructor(
         allowAttachedDeferred: Boolean = false,
     ) {
         var claimed = false
+        var refundRetry = false
         synchronized(entryRequestLock) {
-            // 普通重试在决策后若七口已就绪则放弃；附着无视频的延迟补请求仍允许发出一次并清掉延迟标记。
-            if (running.get() && !(fromRetry && entryRetryPolicy.isPortsConnected && !allowAttachedDeferred)) {
-                entryDeferred = false
-                claimed = true
+            if (!entryRetryExperiment) {
+                if (running.get() && !compatibleEntryRequested) {
+                    compatibleEntryRequested = true
+                    claimed = true
+                }
+            } else {
+                // 普通重试在决策后若七口已就绪则放弃；附着无视频的延迟补请求仍允许发出一次。
+                val ordinaryRetryBlocked = fromRetry && entryRetryPolicy.isPortsConnected && !allowAttachedDeferred
+                // 纵深防御：附着补请求只针对「无视频」；视频已到时放弃并清掉延迟标记。
+                val videoAlreadyRunning = allowAttachedDeferred && stats.snapshot().frames > 0L
+                if (running.get() && !ordinaryRetryBlocked && !videoAlreadyRunning) {
+                    entryDeferred = false
+                    claimed = true
+                } else {
+                    entryDeferred = false
+                    // 被拒绝的重试没有真正发出入口：退回已消耗的预算，避免占用每会话上限。
+                    refundRetry = fromRetry
+                }
             }
         }
-        if (!claimed) return
+        if (!claimed) {
+            if (refundRetry) {
+                synchronized(entryRequestLock) { entryRetryPolicy.refundReadyRequest() }
+            }
+            return
+        }
         if (fromRetry) {
             ConnectionDiagnostics.runtimeLog("CARLIFE-DIAG run=$sourceRun event=ENTRY_RETRY reason=POWER_READY")
         }
@@ -726,6 +782,7 @@ class CarLifeSession internal constructor(
             }
         videoParser.push(frame.timestamp.toLong() and 0xFFFF_FFFFL, payload).forEach { accessUnit ->
             stats.record(accessUnit)
+            markVideoArrivedOnce()
             accessUnit.dimensions()?.let { (width, height) ->
                 videoWidth = width
                 videoHeight = height
@@ -982,7 +1039,8 @@ class CarLifeSession internal constructor(
      * 已延迟的入口由 summary 的 entryDeferred 字段标记；自动 teardown/视频结束不在此列。
      */
     private fun markEntryBlockedOnManualStop() {
-        if (!manualUserStopRequested || endReported || entryDeferred) return
+        // 实验关闭时不新增入口疑点字段，保持 #251 之前的 summary 与错误码。
+        if (!entryRetryExperiment || !manualUserStopRequested || endReported || entryDeferred) return
         val connectedOnce = connector?.progressSnapshot()?.allConnectedOnce == true
         if (
             !connectedOnce &&

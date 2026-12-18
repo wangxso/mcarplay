@@ -106,6 +106,33 @@ class CarLifeEntryRetryPolicyTest {
     }
 
     @Test
+    fun videoArrivalCancelsAttachedDeferredRelease() {
+        val policy = CarLifeEntryRetryPolicy(minRetryIntervalMs = 1_000L)
+
+        policy.onPortsConnected()
+        assertEquals(CarLifeEntryRetryPolicy.Decision.DEFER, policy.onEntryNeeded(0, lockedDoze))
+        policy.onVideoArrived()
+        assertEquals(
+            "Video already arrived, so unlocking must not release the attached fallback",
+            CarLifeEntryRetryPolicy.Decision.IGNORE,
+            policy.onPowerStateChanged(100, unlocked),
+        )
+        assertEquals(CarLifeEntryRetryPolicy.Decision.IGNORE, policy.onRetryTimerFired(200, unlocked))
+    }
+
+    @Test
+    fun rejectedRetryRefundsTheRequestBudget() {
+        val policy = CarLifeEntryRetryPolicy(minRetryIntervalMs = 1_000L)
+
+        assertEquals(CarLifeEntryRetryPolicy.Decision.REQUEST, policy.onEntryNeeded(0, unlocked))
+        assertEquals(1, policy.readyRequestCount)
+        policy.refundReadyRequest()
+        assertEquals("Refunding restores the per-session request budget", 0, policy.readyRequestCount)
+        policy.refundReadyRequest()
+        assertEquals("Refunding an empty budget must not underflow", 0, policy.readyRequestCount)
+    }
+
+    @Test
     fun retryAfterLockInThrottleWindowSchedulesOneDelayedRetry() {
         val policy = CarLifeEntryRetryPolicy(minRetryIntervalMs = 1_000L)
 

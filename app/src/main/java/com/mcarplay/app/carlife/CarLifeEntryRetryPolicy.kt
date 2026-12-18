@@ -58,6 +58,7 @@ internal class CarLifeEntryRetryPolicy(
     private var readyRequests = 0
     private var blockedAfterRequest = false
     private var lastRequestAtMs: Long? = null
+    private var previousRequestAtMs: Long? = null
     private var pendingRetryAtMs: Long? = null
     private var portsConnected = false
     private var finished = false
@@ -154,11 +155,16 @@ internal class CarLifeEntryRetryPolicy(
     val isPortsConnected: Boolean
         get() = portsConnected
 
+    /** 已消耗的 ready 请求预算，供拒绝路径的退回逻辑测试。 */
+    internal val readyRequestCount: Int
+        get() = readyRequests
+
     private fun request(
         nowMs: Long,
         attachedDeferred: Boolean = false,
     ): Decision {
         readyRequests++
+        previousRequestAtMs = lastRequestAtMs
         lastRequestAtMs = nowMs
         deferred = false
         blockedAfterRequest = false
@@ -174,12 +180,30 @@ internal class CarLifeEntryRetryPolicy(
         pendingRetryAtMs = null
     }
 
+    /** 视频已到达：附着无视频的延迟补请求不再成立，之后解锁/退出 Doze 不应再补请求。 */
+    fun onVideoArrived() {
+        deferred = false
+        pendingRetryAtMs = null
+        blockedAfterRequest = false
+    }
+
+    /**
+     * 决策已消耗一次预算但在执行阶段被拒绝（决策后七口恰好就绪）：
+     * 退回预算与上一次请求时间，避免无谓占用每会话上限。
+     */
+    fun refundReadyRequest() {
+        if (readyRequests <= 0) return
+        readyRequests--
+        lastRequestAtMs = previousRequestAtMs
+    }
+
     /** 会话停止：本会话不再请求入口。 */
     fun finish() {
         finished = true
         deferred = false
         blockedAfterRequest = false
         pendingRetryAtMs = null
+        previousRequestAtMs = null
     }
 
     companion object {
