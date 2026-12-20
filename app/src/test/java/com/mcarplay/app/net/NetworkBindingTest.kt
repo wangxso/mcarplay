@@ -18,8 +18,12 @@ class NetworkBindingTest {
         assertNotSame(available, lost)
         environment.binding.replaceRequest(owner)
         assertTrue(environment.binding.bind(owner, available))
+        assertSame(available, environment.binding.claim("discovery"))
 
-        assertTrue(environment.binding.lost(owner, lost))
+        var affected: String? = null
+        assertTrue(environment.binding.lost(owner, lost) { affected = it })
+        assertEquals("discovery", affected)
+        assertNull(environment.binding.claim("next"))
         assertNull(environment.binding.current())
         assertEquals(listOf(available, null), environment.bindings)
     }
@@ -31,11 +35,33 @@ class NetworkBindingTest {
         val network = environment.liveNetwork(111)
         environment.binding.replaceRequest(owner)
         assertTrue(environment.binding.bind(owner, network))
+        assertSame(network, environment.binding.claim("discovery"))
         environment.liveIds.clear()
 
-        assertNull(environment.binding.current())
+        assertNull(environment.binding.currentFor("discovery"))
         assertNull(environment.binding.current())
         assertEquals(listOf(network, null), environment.bindings)
+    }
+
+    @Test
+    fun sameRequestReplacementRetainsConsumerUntilLossIsDelivered() {
+        val environment = Environment()
+        val owner = Any()
+        val first = environment.liveNetwork(111)
+        val second = environment.liveNetwork(112)
+        val losses = mutableListOf<String?>()
+        environment.binding.replaceRequest(owner)
+        assertTrue(environment.binding.bind(owner, first))
+        assertSame(first, environment.binding.claim("discovery"))
+        assertTrue(environment.binding.bind(owner, second))
+
+        assertFalse(environment.binding.lost(owner, first) { losses += it })
+        assertSame(second, environment.binding.currentFor("discovery"))
+        assertTrue(environment.binding.lost(owner, second) { losses += it })
+        assertTrue(environment.binding.bind(owner, second))
+        assertNull(environment.binding.currentFor("discovery"))
+        assertTrue(environment.binding.lost(owner, second) { losses += it })
+        assertEquals(listOf("discovery", null), losses)
     }
 
     @Test
@@ -47,8 +73,13 @@ class NetworkBindingTest {
         val newNetwork = environment.liveNetwork(112)
         environment.binding.replaceRequest(oldOwner)
         assertTrue(environment.binding.bind(oldOwner, oldNetwork))
+        assertSame(oldNetwork, environment.binding.claim("old"))
         assertSame(oldOwner, environment.binding.replaceRequest(newOwner))
         assertTrue(environment.binding.bind(newOwner, newNetwork))
+        assertNull(environment.binding.currentFor("old"))
+        assertSame(newNetwork, environment.binding.claim("new"))
+        assertNull(environment.binding.currentFor("old"))
+        assertSame(newNetwork, environment.binding.currentFor("new"))
 
         assertFalse(environment.binding.bind(oldOwner, oldNetwork))
         assertFalse(environment.binding.lost(oldOwner, TestNetwork(112)))
@@ -97,16 +128,39 @@ class NetworkBindingTest {
     }
 
     @Test
+    fun delayedLossCannotChangeItsOwnerAfterRebindingTheSameNetwork() {
+        val environment = Environment()
+        val owner = Any()
+        val network = environment.liveNetwork(111)
+        environment.binding.replaceRequest(owner)
+        assertTrue(environment.binding.bind(owner, network))
+        environment.binding.claim("old")
+        val losses = mutableListOf<String?>()
+
+        environment.binding.lost(owner, network) { affected ->
+            assertTrue(environment.binding.bind(owner, network))
+            assertSame(network, environment.binding.claim("new"))
+            losses += affected
+        }
+        environment.binding.lost(owner, network) { losses += it }
+
+        assertEquals(listOf("old", "new"), losses)
+    }
+
+    @Test
     fun lossAfterProactiveInvalidationIsStillReportedOnce() {
         val environment = Environment()
         val owner = Any()
         val network = environment.liveNetwork(111)
         environment.binding.replaceRequest(owner)
         assertTrue(environment.binding.bind(owner, network))
+        environment.binding.claim("discovery")
         environment.liveIds.clear()
         assertNull(environment.binding.current())
 
-        assertTrue("Async onLost after current() must still notify", environment.binding.lost(owner, TestNetwork(111)))
+        var affected: String? = null
+        assertTrue("Async onLost after current() must still notify", environment.binding.lost(owner, TestNetwork(111)) { affected = it })
+        assertEquals("discovery", affected)
         assertFalse("Notification is one-shot", environment.binding.lost(owner, TestNetwork(111)))
         assertEquals(listOf(network, null), environment.bindings)
     }

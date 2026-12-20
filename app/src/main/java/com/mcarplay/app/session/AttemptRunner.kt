@@ -88,7 +88,7 @@ internal interface AttemptClientPort {
         attempt: Attempt,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         onMilestone: (ConnectionMilestone, String) -> Unit,
-    ): AirPlayClient
+    ): AirPlayClient?
 
     fun runPairing(client: AirPlayClient): PairVerifyClient.ControlKeys?
 
@@ -225,6 +225,7 @@ internal class AttemptRunner(
         output.milestone(attempt.diagnosticAttempt, ConnectionMilestone.WIFI_JOINED, "")
         output.stage(attempt.diagnosticAttempt, ConnectionStage.DISCOVERY)
         if (!join.prepareDiscovery(attempt)) {
+            if (scope.cancelReason == DiagnosticCode.WIFI_LOST) join.recoverHandoff(attempt, DiagnosticCode.WIFI_LOST)
             lifecycle.releaseHandoff(attempt)
             join.cancelClaim(attempt)
             return
@@ -246,8 +247,7 @@ internal class AttemptRunner(
         val input = attempt.input
         val endpoint = input.endpoint
         if (!scope.isActive) {
-            output.log("AIRPLAY: 用户已取消——中止配对")
-            lifecycle.releaseHandoff(attempt)
+            handleCancellation(attempt)
             return null
         }
         val endpointSelfContained = network.endpointSelfContained(endpoint)
@@ -261,12 +261,14 @@ internal class AttemptRunner(
             } else {
                 network.awaitInvite(attempt, ctrlInviteWaitMs)
             }
+        if (scope.cancelReason == DiagnosticCode.WIFI_LOST) return null
         val detachedWithoutInvite = !endpointReady && network.wifiDetached(attempt)
         var effectiveEndpoint =
             network.resolve(
                 attempt,
                 allowGatewayFallback = !detachedWithoutInvite,
             )
+        if (scope.cancelReason == DiagnosticCode.WIFI_LOST) return null
         effectiveEndpoint = network.mergePending(attempt, effectiveEndpoint)
         if (detachedWithoutInvite &&
             (
@@ -285,11 +287,16 @@ internal class AttemptRunner(
             )
         }
         if (!scope.isActive) {
-            output.log("AIRPLAY: 用户已取消——中止配对")
-            lifecycle.releaseHandoff(attempt)
+            handleCancellation(attempt)
             return null
         }
         return DiscoveredAttempt(effectiveEndpoint)
+    }
+
+    private fun handleCancellation(attempt: Attempt) {
+        if (attempt.scope.cancelReason == DiagnosticCode.WIFI_LOST) return
+        output.log("AIRPLAY: 用户已取消——中止配对")
+        lifecycle.releaseHandoff(attempt)
     }
 
     private fun pair(
@@ -299,6 +306,13 @@ internal class AttemptRunner(
     ): PairedAttempt? {
         val scope = attempt.scope
         val input = attempt.input
+
+        fun lostDuringPublication(client: AirPlayClient): Boolean {
+            if (scope.cancelReason != DiagnosticCode.WIFI_LOST) return false
+            if (session.isCurrentClient(client)) lifecycle.retireRound() else clients.close(client)
+            return true
+        }
+
         val onMilestone: (ConnectionMilestone, String) -> Unit = { reached, detail ->
             if (reached == ConnectionMilestone.AIRPLAY_CONNECTED) {
                 facts.airPlayConnected.set(true)
@@ -312,12 +326,13 @@ internal class AttemptRunner(
         if (scope.isCurrent) lifecycle.retireRound()
         lifecycle.setBtSessionActive(true)
         output.ui.phase(output.text(com.mcarplay.app.R.string.sc_pairing))
-        var client = clients.create(attempt, discovered.endpoint, onMilestone)
+        var client = clients.create(attempt, discovered.endpoint, onMilestone) ?: return null
         if (!scope.isActive) {
             clients.close(client)
             return null
         }
         session.publishClient(attempt, client)
+        if (lostDuringPublication(client)) return null
         network.drainPending(client)
         val compatibility = ReceiverCompatibility.describe(client.receiverCompatibility())
         output.log(compatibility)
@@ -333,8 +348,7 @@ internal class AttemptRunner(
             }
         if (!scope.isActive) {
             if (scope.isCurrent) lifecycle.retireRound()
-            output.log("AIRPLAY: 用户已取消——中止配对")
-            lifecycle.releaseHandoff(attempt)
+            handleCancellation(attempt)
             return null
         }
         val fallbackAfterFirstRound =
@@ -349,18 +363,18 @@ internal class AttemptRunner(
             )
         if (fallbackAfterFirstRound.useBtRetireHack) {
             session.retireBluetoothForPairingRetry()
-            client = clients.create(attempt, discovered.endpoint, onMilestone)
+            client = clients.create(attempt, discovered.endpoint, onMilestone) ?: return null
             if (!scope.isActive) {
                 clients.close(client)
                 return null
             }
             session.publishClient(attempt, client)
+            if (lostDuringPublication(client)) return null
             network.drainPending(client)
             keys = clients.runPairing(client)
             if (!scope.isActive) {
                 if (scope.isCurrent) lifecycle.retireRound()
-                output.log("AIRPLAY: 用户已取消——中止配对")
-                lifecycle.releaseHandoff(attempt)
+                handleCancellation(attempt)
                 return null
             }
         }

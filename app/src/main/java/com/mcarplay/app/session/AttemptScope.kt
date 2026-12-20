@@ -1,6 +1,7 @@
 package com.mcarplay.app.session
 
 import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.diagnostics.ConnectionTimeline
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -117,3 +118,12 @@ internal fun attemptHandoffCancelled(
     scope: AttemptScope,
     ownsHandoff: () -> Boolean,
 ): Boolean = !scope.isActive || !ownsHandoff()
+
+internal fun AttemptScope.stopDiscoveryOnWifiLoss(timeline: ConnectionTimeline) {
+    if (!isActive || !timeline.wifiLostDuringDiscovery(id)) return
+    cancel(DiagnosticCode.WIFI_LOST)
+    if (cancelReason == DiagnosticCode.WIFI_LOST) timeline.finish(id, DiagnosticCode.WIFI_LOST, failed = true)
+}
+
+internal val AttemptScope.canRecoverWifiLoss: Boolean
+    get() = cancelReason == DiagnosticCode.WIFI_LOST && isCurrent

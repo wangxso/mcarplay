@@ -101,6 +101,10 @@ internal class WifiCarPlayConnector(
 
     override val currentNetwork: Network? get() = binding.current()
 
+    fun claimNetwork(attemptId: String): Network? = binding.claim(attemptId)
+
+    fun networkFor(attemptId: String): Network? = binding.currentFor(attemptId)
+
     private val localOnlyFailureExecutor = Executor { command -> command.run() }
     private val localOnlyFailureRegistrationFailureLogged = AtomicBoolean(false)
 
@@ -333,7 +337,7 @@ internal class WifiCarPlayConnector(
      * 空实现 = 不关心（例如手动绑定路径）。
      */
     @Volatile
-    var onNetworkLost: ((ssid: String) -> Unit)? = null
+    var onNetworkLost: ((ssid: String, attemptId: String?) -> Unit)? = null
 
     /**
      * 当前绑定网络的默认路由网关（车机热点场景 = 车机 IP），按 IPv4 → 全局 IPv6 →
@@ -997,9 +1001,9 @@ internal class WifiCarPlayConnector(
                 }
 
                 override fun onLost(network: Network) {
-                    if (binding.lost(this, network)) {
+                    binding.lost(this, network) { attemptId ->
                         log("WiFi: 应用专属网络 \"$ssid\" 已断开（$network），最近信号=$lastSignal")
-                        onNetworkLost?.invoke(ssid)
+                        onNetworkLost?.invoke(ssid, attemptId)
                     }
                 }
             }
@@ -1215,14 +1219,14 @@ internal class WifiCarPlayConnector(
                 }
 
                 override fun onLost(network: Network) {
-                    if (binding.lost(this, network)) {
+                    binding.lost(this, network) { attemptId ->
                         // 熄火/离开范围：解绑进程网络，否则所有 socket 继续指向死网络；
                         // 并通知会话层（英雄卡不能停在「已连接」）。
                         // 与 specifier 路径同语义：兜底入网（bindCurrentWifi）是奥迪 3315
                         // 的主路径，不转发 onLost 会停在假「已连接」拖到心跳超时才死
                         // （2026-10-23 审阅定谳）。
                         log("WiFi: 绑定的 WiFi 网络已断开（$network）")
-                        ssidHint?.let { onNetworkLost?.invoke(it) }
+                        ssidHint?.let { onNetworkLost?.invoke(it, attemptId) }
                     }
                 }
 
@@ -1298,21 +1302,21 @@ internal class WifiCarPlayConnector(
         }
         val request = wifiRequest(requireTrusted = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
 
-        releaseBinding()
+        verifiedKeepAlive.releaseAll()
         val keepAliveToken = AtomicLong(VerifiedWifiKeepAlive.NO_TOKEN)
         val lostBeforeKeepAlive = AtomicBoolean(false)
         val callback =
             object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onLost(lost: Network) {
-                    if (binding.lost(this, lost)) {
+                    binding.lost(this, lost) { attemptId ->
                         lostBeforeKeepAlive.set(true)
                         verifiedKeepAlive.release(keepAliveToken.get())
                         log("WiFi: 已绑定的网络已断开（$lost）")
-                        ssidHint?.let { onNetworkLost?.invoke(it) }
+                        ssidHint?.let { onNetworkLost?.invoke(it, attemptId) }
                     }
                 }
             }
-        binding.replaceRequest(callback)?.let {
+        binding.replaceRequest(callback, verifiedNetwork = network)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
         if (!binding.bind(callback, network)) {

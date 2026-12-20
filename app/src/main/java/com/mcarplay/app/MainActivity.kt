@@ -253,7 +253,7 @@ class MainActivity : AppCompatActivity() {
      * 挂屏注册：日志续显（含划掉界面重进时已有会话的历史日志）+ SSID 回填。
      */
     private val uiHintSinkRef: (String) -> Unit = { message ->
-        runOnUiThread { if (!isFinishing && !isDestroyed) snack(message, 6_000L) }
+        runOnUiThread { if (!isFinishing && !isDestroyed) snack(message, 6_000L, showCheck = false) }
     }
 
     /** 当前打开的「加入热点」确认弹窗：取消连接时联动关闭（触发流程中止）。 */
@@ -1891,11 +1891,17 @@ class MainActivity : AppCompatActivity() {
         }
         // 连接中：副标题跟随阶段提示（英雄卡内即可见，不必划到底部看日志）
         if (s == HeroState.CONNECTING) {
-            heroSubline.text = sessionSnapshot.phaseHint ?: getString(R.string.ma_connecting_hint)
-        }
-        if (s != HeroState.CONNECTED && diagnosis?.status == "failed") {
-            heroStateText.text =
-                getString(if (s == HeroState.CONNECTING) R.string.ma_hero_waiting_reconnect else R.string.ma_hero_incomplete)
+            val waitingForReconnect = diagnosis?.status == "failed"
+            heroProgress.visibility = if (waitingForReconnect) View.GONE else View.VISIBLE
+            heroStateText.text = getString(if (waitingForReconnect) R.string.ma_hero_waiting_reconnect else R.string.ma_hero_connecting)
+            heroSubline.text =
+                if (waitingForReconnect) {
+                    diagnosis?.code?.let { DiagnosticText.advice(this, it) }
+                } else {
+                    sessionSnapshot.phaseHint ?: getString(R.string.ma_connecting_hint)
+                }
+        } else if (s == HeroState.IDLE && diagnosis?.status == "failed") {
+            heroStateText.text = getString(R.string.ma_hero_incomplete)
             heroSubline.text = diagnosis.code?.let { DiagnosticText.advice(this, it) }
         }
         // 自动重连熔断：空闲时明确告诉用户「不是没连上，是暂缓自动重连」，并给出剩余时间。
@@ -2459,7 +2465,9 @@ class MainActivity : AppCompatActivity() {
     private fun snack(
         message: String,
         durationMs: Long = 2_400L,
+        showCheck: Boolean = true,
     ) {
+        snackbar.setCompoundDrawablesRelativeWithIntrinsicBounds(if (showCheck) R.drawable.ic_check_circle_small else 0, 0, 0, 0)
         snackbar.text = message
         snackbar.visibility = View.VISIBLE
         snackbar.translationY = snackbar.height + 60f

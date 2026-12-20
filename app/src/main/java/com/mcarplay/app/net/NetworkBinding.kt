@@ -7,15 +7,22 @@ internal class NetworkBinding<N : Any, R : Any>(
 ) {
     private var request: R? = null
     private var network: N? = null
+    private var consumer: String? = null
 
     /** current() 主动清掉、但同一请求的 onLost 尚未到达的网络；onLost 到达时仍需通知一次。 */
     private var invalidated: N? = null
 
     @Synchronized
-    fun replaceRequest(next: R?): R? {
+    fun replaceRequest(
+        next: R?,
+        verifiedNetwork: N? = null,
+    ): R? {
         val previous = request
         request = next
-        clearNetwork()
+        if (next == null || verifiedNetwork == null || network != verifiedNetwork) {
+            clearNetwork()
+            consumer = null
+        }
         invalidated = null
         return previous
     }
@@ -24,31 +31,41 @@ internal class NetworkBinding<N : Any, R : Any>(
     fun isCurrent(owner: R): Boolean = request === owner
 
     @Synchronized
+    fun claim(id: String): N? = current()?.also { consumer = id }
+
+    @Synchronized
+    fun currentFor(id: String): N? = if (consumer == id) current() else null
+
+    @Synchronized
     fun bind(
         owner: R,
         candidate: N,
     ): Boolean {
-        if (request !== owner || !bindProcess(candidate)) return false
+        if (request !== owner) return false
+        if (network == candidate) return true
+        if (!bindProcess(candidate)) return false
         network = candidate
         invalidated = null
         return true
     }
 
-    @Synchronized
     fun lost(
         owner: R,
         lost: N,
+        notify: (String?) -> Unit = {},
     ): Boolean {
-        if (request !== owner) return false
-        if (network == lost) {
-            clearNetwork()
-            return true
-        }
-        if (invalidated == lost) {
-            invalidated = null
-            return true
-        }
-        return false
+        val affected =
+            synchronized(this) {
+                if (request !== owner) return false
+                when (lost) {
+                    network -> clearNetwork()
+                    invalidated -> invalidated = null
+                    else -> return false
+                }
+                consumer.also { consumer = null }
+            }
+        notify(affected)
+        return true
     }
 
     @Synchronized

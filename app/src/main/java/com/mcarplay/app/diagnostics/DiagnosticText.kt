@@ -112,6 +112,7 @@ object DiagnosticText {
                 ConnectionProgress.Blocker.IAP2_AUTH -> R.string.blocker_iap2_auth
                 ConnectionProgress.Blocker.WIFI_INFO -> R.string.blocker_wifi_info
                 ConnectionProgress.Blocker.WIFI_JOIN -> R.string.blocker_wifi_join
+                ConnectionProgress.Blocker.WIFI_LOST -> R.string.blocker_wifi_lost
                 ConnectionProgress.Blocker.RECEIVER_DISCOVERY -> R.string.blocker_receiver_discovery
                 ConnectionProgress.Blocker.RECEIVER_ADDRESS -> R.string.blocker_receiver_address
                 ConnectionProgress.Blocker.AIRPLAY_PORT -> R.string.blocker_airplay_port

@@ -98,6 +98,35 @@ class Phase4a2a2SourceContractTest {
     }
 
     @Test
+    fun callbackAndProactiveWifiLossClearInviteEvidenceBeforeWakingTheAttempt() {
+        requireOrder(
+            functionBody(controller, "private fun ensureSessionObjects("),
+            "connector.onNetworkLost",
+            "it.id == attemptId",
+            "stopOnWifiLoss(affected)",
+        )
+        requireOrder(
+            functionBody(controller, "private fun prepareAttemptDiscovery("),
+            "claimNetwork(attempt.diagnosticAttempt)",
+            "if (network == null)",
+            "stopOnWifiLoss(attempt.scope)",
+        )
+        requireOrder(
+            functionBody(controller, "private fun networkForPairing("),
+            "networkFor(attempt.diagnosticAttempt)",
+            "if (network == null) stopOnWifiLoss(attempt.scope)",
+        )
+        requireOrder(
+            functionBody(controller, "private fun stopOnWifiLoss("),
+            "attemptRegistry.activeScope() !== affected",
+            "ctrlAdvertiser?.resetInviteCount()",
+            "ctrlInviteEvidence = null",
+            "endpointBrowser?.resetCache()",
+            "affected.stopDiscoveryOnWifiLoss(",
+        )
+    }
+
+    @Test
     fun runnerOwnsProtocolJoinCallbacksAndSynchronousReturn() {
         val join = functionBody(runner, "fun joinWifi(")
         requireOrder(

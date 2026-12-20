@@ -84,6 +84,7 @@
     <string name="blocker_iap2_auth">蓝牙已连，iAP2 识别/认证未完成</string>
     <string name="blocker_wifi_info">iAP2 已认证，等待车机下发热点信息</string>
     <string name="blocker_wifi_join">正在加入车机热点</string>
+    <string name="blocker_wifi_lost">已与车机网络断开</string>
     <string name="blocker_receiver_discovery">已入网，等待车机 ctrl 邀请或 AirPlay 公告</string>
     <string name="blocker_receiver_address">已收到车机邀请，正在确定 AirPlay 地址</string>
     <string name="blocker_airplay_port">尚未连上车机 AirPlay 端口</string>

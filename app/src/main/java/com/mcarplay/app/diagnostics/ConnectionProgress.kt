@@ -42,6 +42,7 @@ object ConnectionProgress {
         IAP2_AUTH,
         WIFI_INFO,
         WIFI_JOIN,
+        WIFI_LOST,
         RECEIVER_DISCOVERY,
         RECEIVER_ADDRESS,
         AIRPLAY_PORT,
@@ -81,9 +82,14 @@ object ConnectionProgress {
                 Step(stage, state, snapshot.stageDurations[stage])
             }
         val reached = snapshot.milestones
-        val latest = reached.entries.maxByOrNull { it.value }?.toPair()
+        val wifiLost = snapshot.code == DiagnosticCode.WIFI_LOST
+        val latest = if (wifiLost) null else reached.entries.maxByOrNull { it.value }?.toPair()
         val blocker =
-            if (snapshot.status == "waiting" || snapshot.status == "failed") blocker(snapshot.stage, reached.keys) else null
+            when {
+                snapshot.status != "waiting" && snapshot.status != "failed" -> null
+                wifiLost -> Blocker.WIFI_LOST
+                else -> blocker(snapshot.stage, reached.keys)
+            }
         val sinceBluetooth =
             reached[ConnectionMilestone.BT_LINK]
                 ?.takeIf { ConnectionMilestone.RECORD !in reached && running }
