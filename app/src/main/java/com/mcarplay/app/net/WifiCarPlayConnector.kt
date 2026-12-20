@@ -671,9 +671,8 @@ internal class WifiCarPlayConnector(
      * `networkSuggestions` / `removeNetworkSuggestions` 只操作本应用自己的建议，不会删除
      * 其它应用的建议；同时仅释放目标 SSID 对应的本地 `suggestionRequest`。
      *
-     * 注意：普通 suggestion 路径（含临时路径失败后的回退）提交的持久 MAC 建议按既有设计保留，
-     * 不属于临时 owned netId 的会话末清理范围；其系统侧配置项（creatorUid 为本应用）可能持续
-     * 到下次提交/移除建议或用户手动忘记，不能把它当作临时路径泄漏。
+     * [clearPhoneModeCarPlayNetworkSuggestions] 在手机流量优先会话末调用，处理按既有设计保留的
+     * 普通 suggestion 路径：它不再是“跨会话保留”，而是按本应用提交的 SSID 精确清理。
      */
     override fun clearCarPlayNetworkSuggestions(ssid: String) {
         clearCarPlayNetworkSuggestions(ssid) { true }
@@ -685,6 +684,48 @@ internal class WifiCarPlayConnector(
     ) {
         if (ssid.isBlank()) return
         suggestionMutationGate.runIf(shouldProceed) { clearCarPlayNetworkSuggestionsLocked(ssid) }
+    }
+
+    /**
+     * 手机流量优先会话末清除本应用提交的全部持久 MAC 建议（issue #312）。
+     *
+     * 只按本进程 `suggestionLocalOnly` 记录过的 SSID 移除：这些 SSID 全部是本应用为车机热点
+     * 提交的建议，`removeNetworkSuggestions` 也只作用于本应用，不会删除其它应用的建议或用户
+     * 保存的网络。移除成功后释放对应本地建议请求并删除标记；移除失败保留标记，交由下次会话末
+     * 重试，避免系统凭旧建议继续自动加入车机热点。
+     */
+    override fun clearPhoneModeCarPlayNetworkSuggestions(): Int {
+        if (suggestionLocalOnly.isEmpty()) return 0
+        return suggestionMutationGate.run {
+            // 锁内重读：提交/清除建议共用同一把锁，等待期间标记可能已变化。
+            val submittedSsids = suggestionLocalOnly.keys.toList()
+            val wifi = wifiManager ?: return@run 0
+            val suggestions = runCatching { wifi.networkSuggestions }.getOrNull().orEmpty()
+            val cleanup =
+                cleanupSubmittedSuggestions(
+                    submittedSsids = submittedSsids,
+                    existing = suggestions,
+                    suggestionSsid = { it.ssid },
+                    remove = { matches ->
+                        val status = runCatching { wifi.removeNetworkSuggestions(matches) }.getOrDefault(-1)
+                        if (status != WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) {
+                            log("WiFi: 会话末清除手机流量优先的持久 MAC 网络建议失败（status=$status）")
+                            false
+                        } else {
+                            true
+                        }
+                    },
+                )
+            for (ssid in cleanup.clearedSsids) {
+                releaseSuggestionForSsid(ssid)
+                suggestionLocalOnly.remove(ssid)
+            }
+            if (cleanup.removed > 0) {
+                log("WiFi: 会话末已清除本应用以手机流量优先提交的 ${cleanup.removed} 条持久 MAC 网络建议（不改用户保存网络）")
+            }
+            if (cleanup.failed) log("WiFi: 仍有手机流量优先的持久 MAC 网络建议未能清除——将在下次会话末重试")
+            cleanup.removed
+        }
     }
 
     private fun clearCarPlayNetworkSuggestionsLocked(ssid: String) {
@@ -1504,6 +1545,54 @@ internal class WifiCarPlayConnector(
             val matches = existing.filter { WifiIdentity.matches(ssid, suggestionSsid(it)) }
             if (matches.isEmpty()) return 0
             return if (runCatching { remove(matches) }.getOrDefault(false)) matches.size else 0
+        }
+
+        /** 手机流量优先会话末建议清理的结果（纯逻辑，单测覆盖）。 */
+        internal data class SubmittedSuggestionCleanup(
+            /** 已成功移除的条数。 */
+            val removed: Int,
+            /** 系统侧已无该 SSID、可以删除本地标记的 SSID。 */
+            val clearedSsids: Set<String>,
+            /** 系统侧仍有该 SSID 但移除失败：保留标记待下次会话末重试。 */
+            val failed: Boolean,
+        )
+
+        /**
+         * 逐个移除本应用提交过的车机热点建议，只匹配这些 SSID。
+         *
+         * 移除成功 → 计入 [SubmittedSuggestionCleanup.removed] 并允许删除本地标记；
+         * 系统侧已无该 SSID（用户忘记/ROM 清理）→ 只删除本地标记；
+         * 系统侧仍在但移除失败 → 保留标记并标记 [SubmittedSuggestionCleanup.failed]。
+         * 不按 SSID 猜测其它应用的配置，也不会触碰用户保存的网络。
+         */
+        internal fun <S> cleanupSubmittedSuggestions(
+            submittedSsids: Collection<String>,
+            existing: List<S>,
+            suggestionSsid: (S) -> String?,
+            remove: (List<S>) -> Boolean,
+        ): SubmittedSuggestionCleanup {
+            var removed = 0
+            var failed = false
+            val clearedSsids = LinkedHashSet<String>()
+            for (ssid in submittedSsids) {
+                if (existing.isEmpty()) break
+                val count =
+                    removeMatchingSuggestionEntries(
+                        ssid = ssid,
+                        existing = existing,
+                        suggestionSsid = suggestionSsid,
+                        remove = remove,
+                    )
+                if (count > 0) {
+                    removed += count
+                    clearedSsids += ssid
+                } else if (existing.any { WifiIdentity.matches(ssid, suggestionSsid(it)) }) {
+                    failed = true
+                } else {
+                    clearedSsids += ssid
+                }
+            }
+            return SubmittedSuggestionCleanup(removed, clearedSsids, failed)
         }
 
         /** 仅当本地建议请求目标为同一 SSID 时从槽位摘除并释放；其它 SSID 保持不动。 */

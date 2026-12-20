@@ -224,6 +224,9 @@ Qualcomm vendor、接收端解码、声音、触控或长时间稳定性。
    - **始终系统 WLAN（车机网络）**：允许 Android 把车机热点作为系统网络使用。
    热点有保存记录或没有外网都不阻断投屏。只有本地热点加入失败，且系统已连上车机热点时，
    才建议到 WLAN 设置检查、按需手动忘记该热点，或改用「始终系统 WLAN（车机网络）」（或无 Shizuku 的自动模式）再连。
+   手机流量优先模式下，mcarplay 不会把系统里同名的已保存热点采纳为本轮网络；会话结束时清除本应用提交的
+   持久 MAC 建议和自建的 `connect-network` 配置（不会删除用户自己保存的网络）；若系统仍把车机热点当默认网，
+   首页会说明原因并提供「去 WLAN 设置」入口。
 4. 按需开启声音。mcarplay 的 CarWith 原生音频无需额外录屏授权。
 5. 桌面测试可用另一台 Android 设备运行 [DiPlay](https://github.com/shihabal3amri/DiPlay)，
    或在 Windows 电脑上运行 [WinPlay](https://github.com/Roylyl/WinPlay)。

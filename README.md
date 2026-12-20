@@ -244,7 +244,11 @@ These are planned validation steps, not compatibility guarantees.
    A saved hotspot or missing Internet does not block projection. If the local Wi-Fi
    join itself fails while Android is already on the car hotspot, check system Wi-Fi,
    forget that hotspot manually if needed, or choose **Always car Wi-Fi** (or
-   Automatic without Shizuku) and reconnect.
+   Automatic without Shizuku) and reconnect. In phone-data mode mcarplay never adopts
+   a saved same-name hotspot as its Internet connection, removes the persistent-MAC
+   suggestions and `connect-network` configurations it created when the session ends
+   (never your own saved networks), and if Android still uses the car hotspot as its
+   default route the home screen names the cause and offers **Open WLAN settings**.
 4. Choose whether to enable sound. Native CarWith audio requires no separate
    screen-recording grant in mcarplay.
 5. For bench testing, use a second Android device running [DiPlay](https://github.com/shihabal3amri/DiPlay),

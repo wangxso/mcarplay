@@ -170,6 +170,23 @@
                     android:textColor="@color/m3_on_var"
                     android:textSize="12.5sp" />
 
+                <!-- 手机流量优先但系统仍用车机热点上网：直接给出「去 WLAN 设置」入口（issue #312） -->
+                <TextView
+                    android:id="@+id/heroWlanEntry"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_btn_tonal_warn"
+                    android:paddingStart="11dp"
+                    android:paddingTop="5dp"
+                    android:paddingEnd="11dp"
+                    android:paddingBottom="5dp"
+                    android:text="@string/main_internet_open_wlan"
+                    android:textColor="@color/ui_error_text"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
                 <TextView
                     android:id="@+id/reconnectGuidance"
                     android:layout_width="match_parent"

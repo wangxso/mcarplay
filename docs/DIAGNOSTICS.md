@@ -527,8 +527,19 @@ means the private join failed and the system was observed on the car hotspot;
 `NETWORK: phone-private-join-failed systemOnCar=unknown systemWifiPresent=true`
 means the private join failed while another system Wi-Fi network was present whose
 SSID could not be confirmed (for example without location permission); neither
-establishes that the system connection caused the failure. The application
-does not forget saved Wi-Fi or adopt that system connection from this failure prompt.
+establishes that the system connection caused the failure. In phone mode the app
+never adopts a saved same-name hotspot as its Internet connection and never forgets
+saved Wi-Fi on its own. When phone mode is active while the car hotspot is still
+Android's default route (normally because that hotspot is saved in system WLAN), the
+connected homepage explains the cause and offers an **Open WLAN settings** entry so
+the user can forget the hotspot or switch modes; it logs
+`NETWORK: 手机流量优先但系统仍用车机热点上网——系统 WLAN 里保存了该热点…` (recognized by the
+`phone_car_default` logbot rule). At the end of each phone-mode session the app also
+removes the persistent-MAC `WifiNetworkSuggestion` entries it submitted for the car
+hotspot, and removes `cmd wifi connect-network` configurations it created at a netId
+it registered from a pre-command `list-networks` difference — user-saved networks and
+configurations that existed before the command are left alone. Car-mode sessions keep
+their saved hotspot for automatic rejoin.
 With the default-off experimental `compat_socket_lease` switch enabled (Stage B currently
 covers the timing server, audio data/sync UDP and keepAlive UDP), those sockets try to bind
 explicitly to the attempt's verified `Network`. It logs `NETWORK: socket lease active vpn=<true|false>`

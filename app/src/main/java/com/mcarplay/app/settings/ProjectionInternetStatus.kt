@@ -59,14 +59,24 @@ internal data class ProjectionInternetStatus(
     val preferenceMatches: Boolean?
         get() = carIsDefault?.let { it == (effectiveMode == InternetNetwork.CAR) }
 
+    /**
+     * 手机流量优先（PHONE）下系统默认仍是车机热点。
+     *
+     * 本模式只提交不可作为互联网网络的应用专属/本地建议，因此系统默认仍落在车机热点
+     * 只可能来自系统 WLAN 里保存的同名热点（用户保存或其它应用建议，issue #312）。
+     * 用户界面据此给出原因与「去 WLAN 设置」入口；App 不自动删除用户保存的网络。
+     */
+    val phoneModeCarHotspotDefault: Boolean
+        get() = effectiveMode == InternetNetwork.PHONE && carIsDefault == true
+
     @get:StringRes
     val hint: Int?
         get() =
             when (effectiveMode) {
                 InternetNetwork.PHONE ->
                     when {
-                        carIsDefault == true && !validated -> R.string.main_internet_car_default_offline
-                        carIsDefault == true -> R.string.main_internet_car_default
+                        carIsDefault == true && !validated -> R.string.main_internet_phone_car_default_offline
+                        carIsDefault == true -> R.string.main_internet_phone_car_default
                         validated -> null
                         transport == Transport.CELLULAR -> R.string.main_internet_cellular_offline
                         else -> R.string.main_internet_default_offline

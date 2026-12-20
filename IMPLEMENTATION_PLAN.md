@@ -84,6 +84,19 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 ## 实施记录（倒序）
 
+- **12 月 20 日 #312 第二份用户报告：同一 G0 缺陷在修复前发布版上复现（无代码改动）：** 报告
+  `8ed60403-0840-4a32-b782-1a93e43417a5`（`Xiaomi 2509FPN0BC` / Android 17、CarWith
+  `4.0.25-20261125`、CHERY Tiggo `srcvers=320.17.7`），APK SHA-256 `5a13ce56…a42f3` 与
+  `v0.1.9-test.5` 发布资产一致，即含修复的分支尚未发布。关键差异：本次偏好是 **`AUTO` 在 Shizuku
+  就绪时解析为 PHONE**（`NETWORK: 互联网优先=自动（Shizuku 就绪→手机流量优先）`），随后仍出现
+  `已绑定当前连接的同名用户保存网络` 与 `NETWORK: default-route transport=WIFI validated=true
+  preference=AUTO matches=false`；两轮会话结束均无建议清除/`forget-network` 日志。这验证了修复按
+  **冻结有效模式**（而不是只看原始 `preference=PHONE`）判定是必要的，也说明缺陷不需要接收端身份
+  谓词。已把该报告作为带日期证据补入 `docs/CARWITH-ENTRY-FINDINGS.md`（2026-12-20 节）；不影响
+  上条修复的代码与测试状态，3–5 轮实机复测仍待用含修复的构建完成。
+
+- **12 月 18 日手机流量优先的热点残留修复（#312，G0）：** 按 issue 的四项修复方向处理，不增加接收端身份谓词。(1) PHONE 模式的 local-only 建议路径不再采纳系统里已保存的同名车机热点，只接受建议请求/应用专属网络核验过的句柄；(2) 会话开始时按冻结的有效模式记录 PHONE 标志，会话末同步清除本应用提交的全部持久 MAC 建议，失败保留标记待下次重试；(3) `cmd wifi connect-network`（深度兜底、legacy 兜底与用户确认的「切换并继续」）统一以命令前 `list-networks` 为差集基线，按新建 netId 登记会话末清理，不再依赖 `compat_credential_identity`；命令前已存在的同名配置、读不到列表或 security 变化的行一律不动；(4) `preference=PHONE` 且 `matches=false` 时首页给出“系统 WLAN 里保存了该热点”的原因与「去 WLAN 设置」入口，App 不自动删除用户保存的网络。CAR 静默路径仍按设计保存热点供下次重连。验证：standard net/settings/architecture 子集 679 个 JVM 测试、Python 工具 139 个通过；未在 #312 的 Xiaomi 2210132C / Android 17 报告设备上复测 3–5 轮会话，不构成该组合已修复的声明。
+
 - **12 月 17 日 test.5 候选（#279/#282/#283/#285/#294/#295/#296/#297/#298/#299/#300）：** post-test.4 修复与实验汇总：#283 不再在 `0x5702` 前抢发 `0x4E0E`（G0）；#279 更新检查绕开投屏 Wi-Fi、#282 Android 14+ local-only Wi-Fi 诊断；#287/#295 入网轮次与锁等待修复；#296/#297 音频静音边界淡化、同步包端口拒绝退避、诊断计数与强制 PCM 开关；#298 默认关闭 Shizuku 临时静默入网 + 三态 `InternetNetwork`；#299 强退后延迟清理旧会话；#300 移除欧拉 03 专用直连/异常提示；#285 SocketLease Stage A（默认关闭、未接线）、#294 退役 SessionShadow 双跑并收口公开可变字段（行为保持）。验证：standard JVM 3,309/3,309、过滤 remote 115/115、Python 136/136，`spotlessCheck`/`lintStandardDebug`/`assembleStandardDebug` 通过；L3 仍需按接收端/固件验证。
 
 - **12 月 15 日 v0.1.9-test.4 L2 台架与后 test.4 加固合入：**

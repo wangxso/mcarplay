@@ -1057,7 +1057,11 @@ class CarWifiJoinerTest {
         val resDeep = hDeep.joiner.joinCarWifiSpecifier(wifi, allowExistingSystemWifi = false)
         assertEquals(CarWifiLink.JoinResult.Joined(netDeep), resDeep)
         assertEquals(wifi.ssid, hDeep.state.boundCarSsid)
-        assertEquals(wifi.ssid, hDeep.state.shellFallbackCleanupSsid)
+        // 深度兜底改用 netId 差集登记会话末清理，不再写 SSID 级 shellFallbackCleanupSsid（issue #312）。
+        // 本用例的系统列表没有新增行（FakeShell 不模拟副作用），因此不得登记任何清理，
+        // 更不能退化为按 SSID 删除。
+        assertNull(hDeep.state.shellFallbackCleanupSsid)
+        assertFalse(hDeep.joiner.usesOwnedNetworkCleanup())
         val connectCmd =
             hDeep.trace
                 .filterIsInstance<Trace.ShellExec>()
@@ -1274,14 +1278,29 @@ class CarWifiJoinerTest {
     @Test
     fun j12_specifierDeepFallbackSavedNetworkThreeStateRegistration() {
         val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
 
-        // 1) 此前未保存（空列表）+ connect-network 成功 -> 立即登记 shellFallbackCleanupSsid，即使随后超时/取消也保留登记
+        // 1) 此前未保存（空列表）+ connect-network 成功 -> 立即按选择结果登记会话末 netId 清理，
+        //    即使随后超时/取消也保留登记；不再使用 SSID 级 shellFallbackCleanupSsid（issue #312）。
         val hNewSaved = Harness()
-        hNewSaved.shell.listNetworksOutput = "Network Id      SSID      Security type\n"
+        hNewSaved.shell.listNetworksOutput = header
+        hNewSaved.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                hNewSaved.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
         assertNull(hNewSaved.joiner.specifierDeepFallback(wifi))
         assertEquals(30, hNewSaved.sleepCount)
-        assertEquals(wifi.ssid, hNewSaved.state.shellFallbackCleanupSsid)
-        assertTrue(hNewSaved.logs.contains("WIFI: connect-network 已执行（新存系统网络，已登记会话末自动清除）"))
+        assertNull("deep 兜底改用 netId 登记，不再设置 SSID 级清理", hNewSaved.state.shellFallbackCleanupSsid)
+        assertTrue(hNewSaved.joiner.usesOwnedNetworkCleanup())
+        assertTrue(
+            hNewSaved.logs.contains(
+                "WIFI: connect-network 已执行（新增系统网络已登记会话末按 netId 清除）",
+            ),
+        )
         assertTrue(hNewSaved.logs.contains("WIFI: connect-network 后 9s 未切到车机热点——按失败返回（系统网络已登记，会话末清除）"))
 
         // 2) 此前已保存（非空列表）+ connect-network 成功 -> 不登记清理
@@ -1292,6 +1311,7 @@ class CarWifiJoinerTest {
         hPreExisting.onSleep = { _, _ -> hPreExisting.globalCancelled = true }
         assertNull(hPreExisting.joiner.specifierDeepFallback(wifi))
         assertNull(hPreExisting.state.shellFallbackCleanupSsid)
+        assertFalse("用户已保存的同名网络不得进入会话末清理", hPreExisting.joiner.usesOwnedNetworkCleanup())
         assertTrue(hPreExisting.logs.contains("WIFI: \"${wifi.ssid}\" 此前已保存在系统（用户选过保留）——不作会话末清除"))
 
         // 3) 保存状态读取失败（null）+ connect-network 成功 -> 为防误删不登记清理
@@ -1300,8 +1320,43 @@ class CarWifiJoinerTest {
         hUnknownSaved.onSleep = { _, _ -> hUnknownSaved.globalCancelled = true }
         assertNull(hUnknownSaved.joiner.specifierDeepFallback(wifi))
         assertNull(hUnknownSaved.state.shellFallbackCleanupSsid)
-        assertTrue(hUnknownSaved.logs.contains("WIFI: 无法读取系统已保存网络（exit=2）——跳过检查"))
+        assertFalse("读不到保存状态时不得登记清理", hUnknownSaved.joiner.usesOwnedNetworkCleanup())
         assertTrue(hUnknownSaved.logs.contains("WIFI: 无法读取 \"${wifi.ssid}\" 的系统保存状态——为防误删，不作会话末清除"))
+    }
+
+    @Test
+    fun phoneModeConfirmedSwitchRegistersSessionEndCleanupWhileCarSilentPathKeepsSavedHotspot() {
+        val wifi = wifiConfig()
+        val header = "Network Id      SSID      Security type\n"
+
+        // 1) CAR 静默路径（默认 trackSessionEnd=false）：按设计保存热点供下次自动重连，
+        //    会话末不得删除（issue #312 只清理手机流量优先路径）。
+        val carSilent = Harness()
+        carSilent.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-car")
+        carSilent.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        carSilent.shell.onConnect = { carSilent.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n" }
+        val carResult = carSilent.joiner.joinCarWifiSilently(wifi)
+        assertTrue("car logs=${carSilent.logs}", carResult is CarWifiLink.JoinResult.Joined)
+        assertFalse("CAR 静默路径按设计保存热点，不得登记会话末清理", carSilent.joiner.usesOwnedNetworkCleanup())
+
+        // 2) PHONE「切换并继续」（trackSessionEnd=true）：同一新建 netId 必须登记会话末清理。
+        val phoneSwitch = Harness()
+        phoneSwitch.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-phone")
+        phoneSwitch.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        phoneSwitch.shell.onConnect = { phoneSwitch.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n" }
+        assertTrue(phoneSwitch.joiner.joinCarWifiSilently(wifi, trackSessionEnd = true) is CarWifiLink.JoinResult.Joined)
+        assertTrue("PHONE 用户确认切换后必须登记会话末清理", phoneSwitch.joiner.usesOwnedNetworkCleanup())
+        assertTrue(phoneSwitch.logs.contains("WIFI: connect-network 已执行（新增系统网络已登记会话末按 netId 清除）"))
+
+        // 3) 负例（G0 不误删用户网络）：命令前已存在同名保存项时，即使 trackSessionEnd=true
+        //    也无法证明是本应用新建，不得登记清理。与接收端身份无关，未知/其它品牌接收端同样适用。
+        val userSaved = Harness()
+        userSaved.verifiedNetworkBySsid[wifi.ssid] = WifiId("net-user")
+        userSaved.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        userSaved.shell.listNetworksOutput = header + "5  ${wifi.ssid}  wpa2-psk\n"
+        assertTrue(userSaved.joiner.joinCarWifiSilently(wifi, trackSessionEnd = true) is CarWifiLink.JoinResult.Joined)
+        assertFalse("用户已保存的同名网络不得登记会话末清理", userSaved.joiner.usesOwnedNetworkCleanup())
+        assertTrue(userSaved.logs.none { it.contains("已登记会话末按 netId 清除") })
     }
 
     @Test
@@ -3018,8 +3073,18 @@ class CarWifiJoinerTest {
         CompatibilityPrefs.credentialIdentityRuntime = false
         val off = Harness()
         off.shell.listNetworksOutput = header
+        off.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network")) {
+                off.shell.listNetworksOutput = header + "9  ${wifi.ssid}  wpa2-psk\n"
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
         assertNull(off.joiner.specifierDeepFallback(wifi))
-        assertEquals(wifi.ssid, off.state.shellFallbackCleanupSsid)
+        assertNull("实验关闭时也按 netId 登记，不再写 SSID 级清理", off.state.shellFallbackCleanupSsid)
+        assertTrue("实验关闭时 deep 兜底也必须登记会话末 netId 清理（issue #312）", off.joiner.usesOwnedNetworkCleanup())
+        assertTrue(off.logs.contains("WIFI: connect-network 已执行（新增系统网络已登记会话末按 netId 清除）"))
         assertTrue(off.logs.none { it.contains("[身份]") })
 
         CompatibilityPrefs.credentialIdentityRuntime = true
@@ -4185,20 +4250,31 @@ class CarWifiJoinerTest {
     }
 
     @Test
-    fun phoneModeBindsAlreadyConnectedTrustedSavedNetworkWithoutForgettingIt() {
+    fun phoneModeNeverAdoptsTrustedSavedHotspotAndFallsThroughToAppPrivateJoin() {
         val h = Harness()
         h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
         h.link.suggestResult = true
         val savedNetwork = WifiId("saved-trusted")
         h.link.trustedBySsid["CarHotspot-5G"] = savedNetwork
         h.link.frequencies[savedNetwork] = 5180
+        val car = WifiId("car-untrusted")
+        h.link.verifiedBySsid["CarHotspot-5G"] = car
 
         val result = h.joiner.joinCarWifi(wifiConfig(), shellReady = false)
 
-        assertEquals(CarWifiLink.JoinResult.Joined(savedNetwork), result)
+        // 系统里同名的 trusted 保存网络会让系统把车机热点当作默认互联网网络（issue #312）：
+        // PHONE 模式绝不采用它，只接受 local-only 建议/应用专属网络核验过的句柄。
+        assertEquals(CarWifiLink.JoinResult.Joined(car), result)
         assertEquals(listOf(true), h.link.suggestedLocalOnly)
-        assertEquals(savedNetwork, h.link.currentNetwork)
-        assertTrue(h.logs.any { it.contains("已绑定当前连接的同名用户保存网络") })
+        assertEquals(car, h.link.currentNetwork)
+        assertTrue(
+            h.logs.contains(
+                "NETWORK: 手机流量优先——系统保存的同名车机热点不采用为互联网网络（等待本地建议或应用专属网络）",
+            ),
+        )
+        assertTrue(h.logs.none { it.contains("已绑定当前连接的同名用户保存网络") })
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().all { it.network != savedNetwork })
         assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") })
     }
 

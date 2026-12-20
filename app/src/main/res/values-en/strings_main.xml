@@ -109,6 +109,10 @@
     <string name="vehicle_preset_bmw_idrive_8">BMW iDrive 8 (experimental Bluetooth reconnection)</string>
     <string name="main_internet_car_default_offline">The car hotspot is the default with no verified Internet. Offline maps still work.</string>
     <string name="main_internet_car_default">Android is using the car hotspot for Internet instead of mobile data.</string>
+    <string name="main_internet_phone_car_default">Android uses the car hotspot for Internet because that hotspot is saved in Android WLAN. Forget it in WLAN settings, or switch to \"Always car Wi-Fi\".</string>
+    <string name="main_internet_phone_car_default_offline">Android uses the car hotspot (no verified Internet) because that hotspot is saved in Android WLAN. Forget it in WLAN settings; offline maps still work.</string>
+    <string name="main_internet_open_wlan">Open WLAN settings</string>
+    <string name="ma_wlan_settings_failed">Could not open WLAN settings; open Settings &gt; WLAN manually</string>
     <string name="main_internet_cellular_offline">Mobile data has no verified Internet yet. Offline maps still work.</string>
     <string name="main_internet_default_offline">The default network has no verified Internet yet. Offline maps still work.</string>
     <string name="main_internet_car_using_cellular">Car network preferred, but Android still uses mobile data.</string>

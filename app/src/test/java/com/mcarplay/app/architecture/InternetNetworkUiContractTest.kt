@@ -13,6 +13,42 @@ class InternetNetworkUiContractTest {
     private val en by lazy { File(repo, "app/src/main/res/values-en/strings_main.xml").readText() }
 
     @Test
+    fun phoneModeCarHotspotDefaultOffersWlanEntryWithoutDeletingSavedNetworks() {
+        // issue #312：手机流量优先但系统仍用车机热点上网时，首页给出原因与「去 WLAN 设置」入口。
+        assertTrue("activity_main 必须有 heroWlanEntry 入口", layout.contains("""android:id="@+id/heroWlanEntry""""))
+        assertTrue(
+            "入口文案必须是「去 WLAN 设置」",
+            layout.contains("""android:text="@string/main_internet_open_wlan""""),
+        )
+        assertTrue(
+            "入口初始必须隐藏，避免非 PHONE 模式下出现",
+            Regex("""<TextView\s+android:id="@\+id/heroWlanEntry"(?s).*?/>""")
+                .find(layout)
+                ?.value
+                ?.contains("""android:visibility="gone"""") == true,
+        )
+        assertTrue("入口点击必须打开系统 WLAN 设置", activity.contains("Settings.ACTION_WIFI_SETTINGS"))
+        assertTrue("显示状态必须由 ProjectionInternetStatus 判定", activity.contains("status.phoneModeCarHotspotDefault"))
+        assertTrue("离开连接态必须收起入口", activity.contains("updateInternetWlanAction(false)"))
+        listOf(
+            "main_internet_phone_car_default",
+            "main_internet_phone_car_default_offline",
+            "main_internet_open_wlan",
+            "ma_wlan_settings_failed",
+        ).forEach { key ->
+            assertTrue("中文缺少 $key", string(zh, key).isNotBlank())
+            assertTrue("English missing $key", string(en, key).isNotBlank())
+        }
+        assertTrue("中文提示必须说明热点被系统 WLAN 保存", string(zh, "main_internet_phone_car_default").contains("系统 WLAN 里保存"))
+        assertTrue("中文提示必须给出忘记入口", string(zh, "main_internet_phone_car_default").contains("忘记"))
+        assertTrue(
+            "English hint must name the saved system WLAN",
+            string(en, "main_internet_phone_car_default").contains("saved in Android WLAN"),
+        )
+        assertTrue("English hint must offer forgetting", string(en, "main_internet_phone_car_default").contains("Forget"))
+    }
+
+    @Test
     fun internetNetworkUsesThreeStatePickerInsteadOfTwoStateSwitch() {
         assertTrue(layout.contains("""android:id="@+id/rowInternetNetwork""""))
         assertTrue(layout.contains("""android:id="@+id/networkPrefDesc""""))
