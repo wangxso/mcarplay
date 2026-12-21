@@ -299,6 +299,14 @@ object ReceiverCompatibility {
         val transcodeOnAspectMismatch: Boolean = true,
         /** 在取得车机协议身份前，由手动车型预设提供调整 SDP 槽位的资格。 */
         val adjustSdpSlots: Boolean = false,
+        /**
+         * 长名 CarPlay 热点 `Smartphone_connect_*` 强制按 WPA3-SAE 入网。
+         *
+         * 2024 款锋兰达的 0x5703 security=2，但实际 AP 为 WPA2/WPA3 过渡 + MFPC；WPA2 关联会被
+         * 车机回 `statusCode=31`，改用 `wpa3` 后 1~2 s 内入网成功。仅手动 [VehiclePreset.FENGLANDA_2024]
+         * 开启，且只作用于 `Smartphone_connect_*`，不影响短名 WPA2 热点和其它车型。
+         */
+        val forceWpa3ForLongName: Boolean = false,
     )
 
     data class PairingFallback(
@@ -446,6 +454,11 @@ object ReceiverCompatibility {
                     adjustSdpSlots = true,
                     rules = policy.rules + "manual.bmw-idrive-8.adjust-sdp-slots",
                 )
+            VehiclePreset.FENGLANDA_2024 ->
+                policy.copy(
+                    forceWpa3ForLongName = true,
+                    rules = policy.rules + "manual.fenglanda-2024.long-name-wpa3",
+                )
             // 通用：关闭所有按车机登记的例外，走协议基线
             VehiclePreset.GENERIC ->
                 policy.copy(
@@ -479,6 +492,7 @@ object ReceiverCompatibility {
                     transcodeOnGeometryMismatch = false,
                     transcodeOnAspectMismatch = false,
                     screenReturn = ScreenReturnStrategy.OFF,
+                    forceWpa3ForLongName = false,
                     rules =
                         policy.rules.filterNot {
                             it == "behavior.explicit-start-screen-claim" ||

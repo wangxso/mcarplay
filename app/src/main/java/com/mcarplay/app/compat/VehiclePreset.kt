@@ -36,6 +36,13 @@ enum class VehiclePreset {
 
     /** 允许对选定的 iDrive 8 车机在手动连接时询问是否调整 SDP 槽位。 */
     BMW_IDRIVE_8,
+
+    /**
+     * 2024 款丰田锋兰达：车机 CarPlay 热点 `Smartphone_connect_*` 为 WPA2/WPA3 过渡 AP，
+     * 且 iAP2 `0x5703` 仍报 security=2。首次入网强制按 WPA3-SAE 加入，避免 WPA2 关联被
+     * 车机以 `statusCode=31` 拒绝；不涉及 CarWith 强停。仅在手动选择本预设时生效。
+     */
+    FENGLANDA_2024,
     ;
 
     companion object {

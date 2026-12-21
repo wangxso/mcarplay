@@ -3315,3 +3315,37 @@ iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复�
 
 回归模型按公告顺序填满 20 个 UUID 槽位，模拟后台服务重注册后 iAP2 与 CarPlay UUID 进入缓存窗口。
 当前手动预设及单次确认流程尚未实车复测。
+
+## 2024 款丰田锋兰达：长名 CarPlay 热点需 WPA3-SAE（2026-12-21，实验包实车）
+
+- **来源与版本：** 本地未入库的 v15.1 实验包诊断报告（`mcarplay-log-20261221-152845-…-diagnostics-raw.txt`，
+  `schema=1`）。手机 `Xiaomi 25113PN0EC`，Android 17（SDK 37）；CarWith `4.0.23-20261016 (104000023)`；
+  小米 CarLife `8.8.5 (274)`；应用 `0.1.8-debug (1080000)` standard/debug。接收端为 2024 款丰田锋兰达，
+  AirPlay `/info` 自报 `name=CarPlay / model=CAR MULTIMEDIA / srcvers=450.14`，主屏 `1920x720@30`。
+- **现象与根因：** 车机 `0x5703` 下发的热点名为长名 `Smartphone_connect_<后缀>`，`security=2`。
+  该 AP 实际是 WPA2/WPA3 过渡 + `MFPC`；同类 iPhone sysdiagnose 以 `WPA3 Personal` 加入同一长名。
+  之前各版按 `security=2` 执行 `cmd wifi connect-network … wpa2`，长期在关联层失败（常见
+  `statusCode=31`）；短名 `Smartphone_<后缀>` 是纯 WPA2，恰好能连，因此历史上只有短名窗口成功。
+- **v15.1 实测：** 长名首次静默入网改用 `cmd wifi connect-network '<长名>' wpa3 '<psk>' -r none`
+  后，`15:24:49.720` 发起、`15:24:51.265` 报 `wpa3 入网成功`，`cmd wifi list-networks` 为
+  `wpa3-sae`、绑定 `netId 519`；`15:26:59.916` 再成功一次并绑定 `netId 520`。AirPlay SETUP、RECORD
+  与视频数据端口均连通，说明长名入网卡点已经解除。
+- **同轮暴露的独立问题：** v15.1 在拨号前额外 `am force-stop com.miui.carlink`，导致 CarWith
+  进程虽被公开入口拉起，但七路本地端口（首先 `7240`）在 13 s 内始终未打开，`sourceVideoFrames=0`、
+  `videoFramesSent=0`，车机黑屏。官方预设不应强停 CarWith。
+- **对应修改（G3，手动预设隔离）：** 新增 `VehiclePreset.FENGLANDA_2024` 与
+  `Policy.forceWpa3ForLongName`；仅该手动预设对 `Smartphone_connect_*` + `security=2/3` 使用 WPA3-SAE，
+  覆盖静默 `connect-network`、携带默认网络请求和 `WifiNetworkSpecifier`/`WifiNetworkSuggestion`，
+  短名、开放热点和其它车型保持原行为；保持上游“手机流量优先”策略，不把车机热点强制保存为系统
+  默认网络（避免车机热点无外网时手机与 CarWith 断网），且不加入任何 CarWith 强停逻辑。
+- **验证边界：** 官方 `0.1.9-debug` 底包加本预设后已于 2026-12-22 实车复测：通过持久 MAC 网络建议以
+  WPA3 加入长名热点（约 4 s），AirPlay SETUP/RECORD 与 CarWith 七路端口正常，连续出画 382 帧、约
+  25 s；同轮 `default-route transport=CELLULAR validated=true preference=PHONE matches=true`，手机
+  默认互联网保持在蜂窝网络。车机侧在 25 s 后关闭了该轮 AirPlay 连接，随后自动重绑定成功但被用户手动
+  停止。声音未验证（自动起播未成功，`audioPacketsSent=0`），触控未单独验证。手机侧实验包日志里的
+  黑屏不作为 CarWith 入口修复的验证。
+- **2026-12-22 补充：** v16 实验包在长名热点上以系统级 `connect-network` 入网时，即使选择
+  “手机流量优先”，日志仍出现 `default-route transport=WIFI preference=PHONE matches=false`，车机
+  热点成为系统默认网络后无外网，导致有画面但手机/CarWith 无网络。官版预设因此不覆盖流量策略，
+  让默认/AUTO 走不保存系统网络的应用专属/建议路径，并由 `setWpa3Passphrase` 携带 WPA3-SAE；
+  该路径尚未实车复测。
