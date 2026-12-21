@@ -6227,7 +6227,7 @@ object SessionController {
                                             }
                                             StreamingWifiLock.acquire(context)
                                             // 会话推流期间启用「常亮+暗幕」：保持系统交互态，
-                                            // 避免息屏后的长时 CPU 唤醒锁被 HyperOS 资源监控清理
+                                            // 避免自动息屏后依赖后台 CPU 唤醒锁
                                             ScreenDimmer.setSessionActive(true)
                                             onStreamingBtCoexStarted(context)
                                             streamingDiagnosticAttempt = diagnosticAttempt
@@ -6271,7 +6271,7 @@ object SessionController {
                                     ) {
                                         // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
                                         StreamingWifiLock.acquire(context)
-                                        // 会话推流期间启用「常亮+暗幕」，保持系统交互态（同 startDashboardVideo）
+                                        // 会话推流期间启用「常亮+暗幕」，保持系统交互态，避免自动息屏（同 startDashboardVideo）
                                         ScreenDimmer.setSessionActive(true)
                                         onStreamingBtCoexStarted(context)
                                         streamingDiagnosticAttempt = diagnosticAttempt

@@ -27,8 +27,8 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <!-- 投屏会话持续发送/播放车机音视频；HyperOS 将 mediaPlayback 前台服务视为用户可感知媒体服务，
-         不按后台长期持锁清理（issue #301 的 MiResMonitor:wakelock）。 -->
+    <!-- 投屏会话持续发送/播放车机音视频，声明 mediaPlayback 前台服务类型供系统识别为可感知媒体服务。
+         注意：本地 .82 实测仅声明该类型仍会被 HyperOS 以 MiResMonitor:wakelock 清理（issue #301）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />

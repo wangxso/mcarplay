@@ -164,12 +164,13 @@ still-redacted recent runtime history.
   streaming: interactive, keyguard locked/secure, Doze and battery-optimization
   exemption flags only. `STREAM_END_SCREEN_OFF afterScreenOffMs=…` marks a stream
   that ended while the screen was off. They locate lock-screen exits; they do not
-  change any system state. Runtime `POWER: CPU 唤醒锁…` lines record the bounded
-  `CarPlaySender:session` lease: it is held only while the service is active with the
-  screen off, renewed before its finite timeout, and released when the screen is
-  interactive or the service stops. The screen-off hint names
-  HyperOS `MiResMonitor:wakelock` because long-held background CPU wake locks can be
-  killed by that resource monitor even with battery-optimization exemption.
+  change any system state. `POWER: 实验策略生效——息屏不持 CPU 唤醒锁…` marks the
+  default-off experimental switch `compat_no_session_wake_lock`: the foreground service and
+  Wi‑Fi streaming lock stay, but `CarPlayService` skips its session
+  `CarPlaySender:session` CPU wake lock; when the switch is off the established wake-lock
+  baseline remains. The screen-off hint names HyperOS `MiResMonitor:wakelock` and points at
+  the switch because long-held background CPU wake locks can be killed by that resource
+  monitor even with battery-optimization exemption (issue #301).
 - Streaming runtime-log lines (numbers and codec parameters only):
   - `VIDEO: CarWith 参数集` and the phone encoder's `参数集` lines: SPS/PPS traits (profile, constraint flags, level, POC
     type, reference frames, VUI timing and reorder depth, CABAC, 8×8 transform) plus the avcC and config-header bytes;

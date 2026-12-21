@@ -4,10 +4,8 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -25,6 +23,7 @@ import com.mcarplay.app.carlife.CarLifeDiagnosticsHost
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.diagnostics.AutoConnectTraceResult
 import com.mcarplay.app.diagnostics.AutoConnectTraceStage
@@ -36,9 +35,6 @@ import com.mcarplay.app.settings.VideoSourcePrefs
 import com.mcarplay.app.shizuku.ShizukuGate
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.TimeUnit
 
 /**
  * 前台保活服务：连接建立期间以 connectedDevice 类型常驻，
@@ -47,7 +43,8 @@ import java.util.concurrent.TimeUnit
  */
 class CarPlayService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
-    private var sessionWakeLock: SessionWakeLock? = null
+    private var wakeLockPolicyInitialized = false
+    private var noSessionWakeLock = false
 
     internal var contextForTest: Context? = null
 
@@ -56,112 +53,46 @@ class CarPlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     /**
-     * 息屏保活：CPU 唤醒锁维持编码/协议线程与 TCP 存活探测的响应。
-     * 只在真实熄屏时按需持限时租约（见 [SessionWakeLock]），亮屏/常亮或暗幕保持交互时
-     * 由屏幕本身维持 CPU 唤醒；避免 HyperOS MiResMonitor 清理长时后台唤醒锁。
+     * 息屏保活：既有基线在连接期间持 CPU 唤醒锁，维持编码/协议线程与 TCP 存活探测的响应。
+     *
+     * 实验开关 [CompatibilityPrefs.experimentalNoSessionWakeLock]（默认关）开启时不申请 CPU
+     * 唤醒锁，只保留前台服务通知与 Wi‑Fi 推流锁，由 CarWith 链路和网络包唤醒 CPU，避免
+     * HyperOS 对后台长时持锁的 `MiResMonitor:wakelock` 清理（issue #301）。开关在服务首次
+     * 取锁时冻结，下次连接起效。
      * Wi‑Fi 低延迟锁不在这里拿：它会让入网所需的扫描失败，见 [StreamingWifiLock]。
      */
     private fun acquireLocks() {
-        val controller =
-            sessionWakeLock ?: SessionWakeLock(createWakeLockPorts()).also { sessionWakeLock = it }
-        controller.start()
+        val ctx = effectiveContext()
+        if (!wakeLockPolicyInitialized) {
+            wakeLockPolicyInitialized = true
+            noSessionWakeLock = CompatibilityPrefs.experimentalNoSessionWakeLock(ctx)
+            if (noSessionWakeLock) {
+                powerLog("POWER: 实验策略生效——息屏不持 CPU 唤醒锁（前台服务与 Wi‑Fi 锁保持）")
+            }
+        }
+        if (noSessionWakeLock || wakeLock?.isHeld == true) return
+        val power =
+            runCatching { ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+                ?: return
+        wakeLock =
+            power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
     }
 
     private fun releaseLocks() {
-        sessionWakeLock?.stop()
-        sessionWakeLock = null
+        runCatching { wakeLock?.release() }
         wakeLock = null
+        wakeLockPolicyInitialized = false
+        noSessionWakeLock = false
         StreamingWifiLock.release()
     }
 
-    private fun createWakeLockPorts(): SessionWakeLockPorts =
-        object : SessionWakeLockPorts {
-            override fun isInteractive(): Boolean {
-                val ctx = effectiveContext()
-                return runCatching {
-                    (ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
-                }.getOrDefault(true)
-            }
-
-            override fun acquire(timeoutMs: Long): Boolean {
-                val ctx = effectiveContext()
-                return runCatching {
-                    val power = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
-                    val lock =
-                        wakeLock
-                            ?: power
-                                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, SessionWakeLock.WAKE_LOCK_TAG)
-                                .apply {
-                                    setReferenceCounted(false)
-                                }.also { wakeLock = it }
-                    lock.acquire(timeoutMs)
-                    true
-                }.getOrElse { error ->
-                    wakeLock = null
-                    wakeLockLog("POWER: CPU 唤醒锁获取失败（${error.javaClass.simpleName}）")
-                    false
-                }
-            }
-
-            override fun release() {
-                val lock = wakeLock
-                wakeLock = null
-                runCatching { lock?.release() }
-            }
-
-            override fun isHeld(): Boolean = wakeLock?.isHeld == true
-
-            override fun schedule(
-                delayMs: Long,
-                task: () -> Unit,
-            ): () -> Unit {
-                val future =
-                    wakeLockScheduler.schedule(
-                        { runCatching { task() } },
-                        delayMs,
-                        TimeUnit.MILLISECONDS,
-                    )
-                return { future.cancel(false) }
-            }
-
-            override fun registerScreenStateListener(onScreenStateChanged: () -> Unit): (() -> Unit)? {
-                val ctx = effectiveContext()
-                val receiver =
-                    object : BroadcastReceiver() {
-                        override fun onReceive(
-                            context: Context?,
-                            intent: Intent?,
-                        ) {
-                            when (intent?.action) {
-                                Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON -> onScreenStateChanged()
-                            }
-                        }
-                    }
-                val registered =
-                    runCatching {
-                        ctx.registerReceiver(
-                            receiver,
-                            IntentFilter().apply {
-                                addAction(Intent.ACTION_SCREEN_OFF)
-                                addAction(Intent.ACTION_SCREEN_ON)
-                            },
-                        )
-                    }.isSuccess
-                if (!registered) return null
-                return {
-                    runCatching { ctx.unregisterReceiver(receiver) }
-                }
-            }
-
-            override fun log(message: String) {
-                wakeLockLog(message)
-            }
-        }
-
-    private fun wakeLockLog(message: String) {
+    private fun powerLog(message: String) {
         android.util.Log.i("CarPlayService", message)
         val ctx = effectiveContext()
-        Bg.run("wake-lock-log") {
+        Bg.run("power-log") {
             runCatching { DebugFileLog.append(ctx, message) }
         }
     }
@@ -568,6 +499,7 @@ class CarPlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "carplay_connection"
         private const val NOTIFICATION_ID = 1
+        private const val WAKE_LOCK_TAG = "CarPlaySender:session"
 
         /** 上车自动连接：车机蓝牙 ACL 连上时由 CarBluetoothReceiver 投递。 */
         const val ACTION_AUTO_START_SESSION = "com.mcarplay.app.action.AUTO_START"
@@ -598,12 +530,6 @@ class CarPlayService : Service() {
         /** 授权结果暂存：由服务在前台类型升级后调用 getMediaProjection（Android 14+ 顺序要求）。 */
         @Volatile
         var pendingProjectionResult: Pair<Int, Intent>? = null
-
-        /** 唤醒锁续期调度（daemon 线程，进程退出不阻塞）。 */
-        private val wakeLockScheduler: ScheduledExecutorService =
-            Executors.newSingleThreadScheduledExecutor { runnable ->
-                Thread(runnable, "carplay-wake-lock").apply { isDaemon = true }
-            }
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, CarPlayService::class.java))

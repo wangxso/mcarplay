@@ -3291,7 +3291,7 @@ iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复�
 - **代码修正（未上车验证）：**
   1. `CarPlayService` 的 CPU 唤醒锁改为 `SessionWakeLock` 限时租约：仅服务活跃且系统非交互（真实熄屏）时持有，
      超时 10 分钟、每 5 分钟释放并重新建立新锁；亮屏、恢复交互或服务销毁时释放，并输出
-     `POWER: CPU 唤醒锁…` 诊断行。
+     `POWER: CPU 唤醒锁…` 诊断行。**该租约方案在 2026-12-19 实车复测中仍被清理，已移除；见下条。**
   2. 推流开始时真正调用 `ScreenDimmer.setSessionActive(true)`（此前 `常亮+暗幕` 只被关闭、从未被开启），
      并在 1px 探针窗口上按会话持 `FLAG_KEEP_SCREEN_ON`，即使 Shizuku 不可用也能阻止系统自动息屏；系统交互态下
      屏幕本身保持 CPU 唤醒，不再依赖应用长时唤醒锁。
@@ -3300,3 +3300,45 @@ iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复�
 - **验证边界：** 以上为根因假设与代码修正，没有在小米 15 上复测；不能由此宣称熄屏长时投屏已修复，需用户用
   新构建观察：正常会话是否保持交互/暗幕、息屏后是否还出现 `MiResMonitor:wakelock`、`POWER: CPU 唤醒锁…`
   与 `POWER SCREEN_OFF` 的先后，以及实际出画、声音与触控。
+
+
+## 2026-12-19/20 issue #301 复测：5 分钟续期仍被 `MiResMonitor:wakelock` 清理，"去 WakeLock" 连续熄屏 1 小时 10 分未断（用户报告）
+
+- **来源与版本：** PR #304 下用户 BaiWolf 的两条实车评论（2026-12-19、2026-12-20，脱敏日志节选仅见评论，
+  不入库）。手机与接收端同 2026-12-15 记录：小米 15（HyperOS / Android 17）+ 欧拉 03 原厂车机（无线 CarPlay，
+  固件未提供）；评论未重述 CarWith / CarLife 版本，沿用前条 `4.0.25` / `8.8.5` 仅供参考。两次本地测试包：
+  - `.82`：基于本 PR `5b6d5b1d`（5 分钟释放再续期），另带未改动唤醒锁逻辑的本地 Wi-Fi 连接/重连改动；
+  - `.83`：基于 `.82`，保留前台服务与 Wi-Fi 锁，不再申请或续期 mcarplay 自身会话 CPU 唤醒锁，并合入 #309
+    （因此不是严格单变量对照）。
+- **`.82` 两次复现时序（本地 UTC−3）：** 脱敏报告 `53c360ca`：14:53:15.977 `POWER SCREEN_OFF interactive=0
+  keyguard=1 secure=1 idle=0 batteryExempt=1`；15:08:15.979/981 电池记录 `-wake_lock`/`+wake_lock
+  "CarPlaySender:session"`（间隔 2 ms），15:13:15.980 输出 `POWER: CPU 唤醒锁已续期（…timeoutMs=600000）`；
+  15:16:57.401 仍在发送视频帧 #59581，15:16:57.759 系统记录 `reason=13 (OTHER KILLS BY SYSTEM)
+  description=UserDefined:MiResMonitor:wakelock`，15:16:57.807 `FRAMEWORK_DISCONNECT reason=DISCONNECT_UNWANTED
+  lastRssi=-41 lastFreq=5765 lastLinkSpeed=866 screenOn=false`；连续熄屏约 23 分 42 秒。脱敏报告 `fd9c484b`：
+  15:27:23.703 熄屏；此后每 5 分钟成对出现 `-wake_lock`/`+wake_lock`（间隔 1 ms），15:42:23.706、15:47:23.708
+  续期；15:49:15.203 仍在发送帧 #39211，15:49:15.371 被同一 `MiResMonitor:wakelock` 结束，15:49:15.438 断开
+  Wi-Fi（`screenOn=false`）；连续熄屏约 21 分 52 秒。两次都是系统先结束进程、随后 Wi-Fi 才断开。
+- **`.83` 对照时序（本地 UTC−3，脱敏报告 `4a1bdbb7`）：** 09:12:47.397 熄屏（`-screen`），09:15:24.884 与
+  10:15:57.985 进入 `device_idle=full`（中间 10:15:24.870 退出），持续投屏；10:22:56.310 `POWER SCREEN_ON`，
+  11:19:52.651 `POWER USER_PRESENT`；11:19:54.338 用户主动停止 `END code=USER_STOP videoFrames=228857
+  audioPacketsSent=359144`，11:19:54.728 `FRAMEWORK_DISCONNECT reason=DISCONNECT_UNWANTED`。用户汇总：连续
+  投屏 2 小时 8 分 34 秒、连续熄屏 1 小时 10 分 8 秒，未出现投屏意外中断，进入深度 Doze；本次会话电池历史
+  无 `CarPlaySender:session` 持锁记录，系统最新应用退出仍是安装 `.83` 时的 `PACKAGE UPDATED`，Wi-Fi 在用户
+  主动停止后才断开。节选只给出视频帧/音频包计数，音频与触控的主观状态未单独记录。
+- **判断：** 5 分钟释放再申请、间隔仅 1–2 毫秒仍连续三次（含 `.78`）在连续熄屏约 21–24 分钟被
+  `MiResMonitor:wakelock` 结束，说明 HyperOS 不会因极短释放把后台持锁计时清零，或按累计时长/采样判断。
+  `.83` 不持会话 CPU 唤醒锁后在同一手机与车机上撑过原复现时长并进入深度 Doze 仍持续推流，支持“CarWith 链路 +
+  Wi-Fi 推流 + 前台服务通知/Wi-Fi 锁足以让该场景保持连接”的方向；但仍是单台手机、单次运行且混入 #309，不能
+  推断所有机型都不需要 CPU 唤醒锁。
+- **代码调整（等待多机型验证）：**
+  1. 移除 `SessionWakeLock` 限时租约；在 `CompatibilityPrefs` 增加默认关闭的实验开关
+     `compat_no_session_wake_lock`（设置 → 车机设置 → 显示 →「实验：息屏不持 CPU 唤醒锁」）。开启后
+     `CarPlayService` 跳过会话 CPU 唤醒锁，只保留前台服务通知与 Wi-Fi 推流锁，并输出
+     `POWER: 实验策略生效——息屏不持 CPU 唤醒锁（前台服务与 Wi‑Fi 锁保持）`；关闭时保留既有
+     `CarPlaySender:session` 唤醒锁基线。开关在下次连接起效。
+  2. 保留 2026-12-15 的 `ScreenDimmer.setSessionActive(true)` 接入与 `FLAG_KEEP_SCREEN_ON` 修复；
+     `mediaPlayback` 前台服务类型保留，但实测 `.82` 表明它不能单独避免 `MiResMonitor:wakelock`。
+- **验证边界：** 实验策略尚未在更多机型、更多车机及长时间音频/触控场景下复测；不要据此默认移除所有机型的
+  会话 CPU 唤醒锁。需要在开启该开关后观察长时间熄屏是否仍被 `MiResMonitor:wakelock` 结束、是否出现
+  `POWER: 实验策略生效——息屏不持 CPU 唤醒锁…`、以及实际出画、声音、触控和 Doze 下的断连情况。

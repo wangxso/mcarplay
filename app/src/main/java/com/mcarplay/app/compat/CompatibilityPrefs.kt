@@ -25,6 +25,7 @@ object CompatibilityPrefs {
     private const val KEY_STREAM_GEOMETRY_EXPERIMENT = "compat_stream_geometry_experiment"
     private const val KEY_SOCKET_LEASE = "compat_socket_lease"
     private const val KEY_TEMPORARY_WIFI_JOIN = "compat_temporary_wifi_join"
+    private const val KEY_EXPERIMENTAL_NO_SESSION_WAKE_LOCK = "compat_no_session_wake_lock"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
     const val ENDPOINT_CANDIDATE_RACE_DEFAULT = false
@@ -37,6 +38,7 @@ object CompatibilityPrefs {
     const val STREAM_GEOMETRY_EXPERIMENT_DEFAULT = false
     const val SOCKET_LEASE_DEFAULT = false
     const val TEMPORARY_WIFI_JOIN_DEFAULT = false
+    const val EXPERIMENTAL_NO_SESSION_WAKE_LOCK_DEFAULT = false
 
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 在无 Context 调用处读取；启动与设置变更时同步。 */
     @Volatile
@@ -356,5 +358,30 @@ object CompatibilityPrefs {
             .putBoolean(KEY_TEMPORARY_WIFI_JOIN, enabled)
             .apply()
         temporaryWifiJoinRuntime = enabled
+    }
+
+    /**
+     * 实验（默认关，issue #301）：会话期间不申请 `CarPlayService` 的 CPU 唤醒锁，
+     * 只保留前台服务通知与 Wi‑Fi 推流锁，由 CarWith 链路和网络唤醒 CPU。
+     *
+     * 关闭时保持既有基线（服务启动后持 `CarPlaySender:session` 唤醒锁）。
+     * 小米 15 的本地测试（.82/.83）显示：5 分钟释放再续期仍会在连续熄屏约 21–24 分钟后被
+     * `MiResMonitor:wakelock` 结束，而不持该锁连续熄屏 1 小时 10 分未断；但仍是单台手机单次
+     * 结果且混入了 #309，需继续在多机型验证后再决定是否默认化。下次连接起效。
+     */
+    fun experimentalNoSessionWakeLock(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_EXPERIMENTAL_NO_SESSION_WAKE_LOCK, EXPERIMENTAL_NO_SESSION_WAKE_LOCK_DEFAULT)
+
+    fun setExperimentalNoSessionWakeLock(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_EXPERIMENTAL_NO_SESSION_WAKE_LOCK, enabled)
+            .apply()
     }
 }

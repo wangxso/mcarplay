@@ -375,6 +375,16 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
 
+        bindSwitchRow(
+            view.findViewById(R.id.rowNoSessionWakeLock),
+            view.findViewById(R.id.switchNoSessionWakeLock),
+            CompatibilityPrefs.experimentalNoSessionWakeLock(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setExperimentalNoSessionWakeLock(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_no_session_wake_lock_on else R.string.sf_no_session_wake_lock_off))
+            refreshSummaryAndBadges()
+        }
+
         // 帕萨特「回主界面再进」实验策略：四选一
         val passatButtons =
             listOf(
@@ -490,6 +500,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             DisplayPrefs.hidRawLog(ctx),
             CompatibilityPrefs.experimentalWiredUsb(ctx),
             CompatibilityPrefs.temporaryWifiJoin(ctx),
+            CompatibilityPrefs.experimentalNoSessionWakeLock(ctx),
         ).count { it }
 
     private fun bindSwitchRow(
