@@ -37,6 +37,35 @@ object WifiConnectCommand {
     ): Boolean = enabled && securityType in 2..3 && passphrase.isNotEmpty() && isLongHotspotName(ssid)
 
     /**
+     * live 身份校验使用的有效安全类型候选：启用预设且命中长名强制 WPA3 时按 SAE
+     *（iAP2 3/4，对应 `securityTypesOf(SECURITY_TYPE_SAE) = {3, 4}`）校验，其余场景保持
+     * 原 [securityType]；非法类型返回空集（调用方按未知处理，不据此判冲突）。
+     */
+    internal fun effectiveSecurityTypes(
+        ssid: String,
+        passphrase: String,
+        securityType: Int,
+        forceWpa3ForLongName: Boolean,
+    ): Set<Int> =
+        when {
+            shouldForceWpa3ForLongName(ssid, passphrase, securityType, forceWpa3ForLongName) -> setOf(3, 4)
+            securityType in 0..4 -> setOf(securityType)
+            else -> emptySet()
+        }
+
+    /**
+     * 系统已保存网络行匹配与所有权候选使用的有效 iAP2 安全类型：强制长名 WPA3 时按纯
+     * SAE(4)（与实际下发的 `wpa3` 命令一致），否则保持原 [securityType]，保留
+     * `WifiSavedNetworks.securityMatches(2, "sae") == false` 的严格语义。
+     */
+    internal fun effectiveSavedSecurityType(
+        ssid: String,
+        passphrase: String,
+        securityType: Int,
+        forceWpa3ForLongName: Boolean,
+    ): Int = if (shouldForceWpa3ForLongName(ssid, passphrase, securityType, forceWpa3ForLongName)) 4 else securityType
+
+    /**
      * 完整命令行。仅 [securityType]=0=NONE 且密码为空时按开放热点处理；
      * 安全类型但空密码返回 null，调用方不得合成开放热点。
      *

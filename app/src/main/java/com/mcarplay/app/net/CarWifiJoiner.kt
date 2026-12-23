@@ -502,8 +502,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             }
             return
         }
+        val effectiveSecurityType = effectiveSavedSecurityTypeOf(wifi)
         val matchingSecurityRows =
-            newRows.filter { WifiSavedNetworks.securityMatches(wifi.securityType, it.security) }
+            newRows.filter { WifiSavedNetworks.securityMatches(effectiveSecurityType, it.security) }
         if (matchingSecurityRows.isEmpty()) {
             appendLog("WIFI: [身份] 新增配置的 security 与本轮目标不一致——不登记所有权")
             return
@@ -720,8 +721,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         val live = probe.currentWifiLinkIdentity() ?: return false
         val targetChannel = target.channel.takeIf { it in 1..WIFI_CHANNEL_MAX }
         if (targetChannel != null && live.channel != null && targetChannel != live.channel) return true
-        val targetSecurity = target.securityType.takeIf { it in 0..4 }
-        return targetSecurity != null && live.securityTypes.isNotEmpty() && targetSecurity !in live.securityTypes
+        val targetSecurityTypes = effectiveLiveSecurityTypesOf(target)
+        return targetSecurityTypes.isNotEmpty() &&
+            live.securityTypes.isNotEmpty() &&
+            targetSecurityTypes.none { it in live.securityTypes }
     }
 
     /** 仅当 live security/channel 完整可读且与目标兼容时返回 true；不可读返回 null。 */
@@ -734,10 +737,31 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         val live = probe.currentWifiLinkIdentity() ?: return null
         val targetChannel = target.channel.takeIf { it in 1..WIFI_CHANNEL_MAX }
         if (targetChannel != null && live.channel != null && targetChannel != live.channel) return false
-        val targetSecurity = target.securityType.takeIf { it in 0..4 }
-        if (targetSecurity != null && live.securityTypes.isNotEmpty() && targetSecurity !in live.securityTypes) return false
+        val targetSecurityTypes = effectiveLiveSecurityTypesOf(target)
+        if (targetSecurityTypes.isNotEmpty() &&
+            live.securityTypes.isNotEmpty() &&
+            targetSecurityTypes.none { it in live.securityTypes }
+        ) {
+            return false
+        }
         return true
     }
+
+    private fun effectiveLiveSecurityTypesOf(target: Iap2SenderSession.WifiConfiguration): Set<Int> =
+        WifiConnectCommand.effectiveSecurityTypes(
+            target.ssid,
+            target.passphrase,
+            target.securityType,
+            forceWpa3LongName(),
+        )
+
+    private fun effectiveSavedSecurityTypeOf(wifi: Iap2SenderSession.WifiConfiguration): Int =
+        WifiConnectCommand.effectiveSavedSecurityType(
+            wifi.ssid,
+            wifi.passphrase,
+            wifi.securityType,
+            forceWpa3LongName(),
+        )
 
     private fun networkHandleChanged(
         beforeBound: N?,
@@ -1446,8 +1470,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             }
             return null
         }
+        val effectiveSecurityType = effectiveSavedSecurityTypeOf(wifi)
         val matchingSecurityRows =
-            newRows.filter { WifiSavedNetworks.securityMatches(wifi.securityType, it.security) }
+            newRows.filter { WifiSavedNetworks.securityMatches(effectiveSecurityType, it.security) }
         if (matchingSecurityRows.isEmpty()) {
             appendLog("WIFI: [临时静默] cmd 兜底新增配置的 security 与本轮目标不一致——不登记自动清理")
             return null
@@ -1471,7 +1496,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         source: String,
         securityOverride: Set<String>? = null,
     ) {
-        val security = securityOverride ?: WifiSavedNetworks.securityCandidates(wifi.securityType)
+        val security =
+            securityOverride ?: WifiSavedNetworks.securityCandidates(effectiveSavedSecurityTypeOf(wifi))
         if (security.isEmpty()) {
             appendLog("WIFI: [临时静默] 无法确定新增配置的 security——不登记自动清理")
             return

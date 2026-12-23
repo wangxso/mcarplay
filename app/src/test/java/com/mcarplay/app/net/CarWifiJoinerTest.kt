@@ -6,9 +6,12 @@ import com.mcarplay.app.WifiNetworkToken
 import com.mcarplay.app.architecture.KotlinSource
 import com.mcarplay.app.architecture.SourceTree
 import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.compat.VehiclePreset
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.Iap2SenderSession.WifiConfiguration
+import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.WifiCredentialCache
 import com.mcarplay.app.iap2.WifiCredentialLookup
 import com.mcarplay.app.iap2.WifiCredentialSource
@@ -448,6 +451,7 @@ class CarWifiJoinerTest {
         val temporaryForgetCalls = ArrayList<Int>()
         val releasedTemporaryTracking = ArrayList<Int>()
         var supportsHiddenSsidFlag: Boolean = false
+        var forceWpa3LongName: Boolean = false
 
         val dialogAnswers = ArrayDeque<Boolean?>()
         var onAskChoice: ((CarWifiDialogPrompt, WifiNetworkToken<WifiId>?, () -> Boolean) -> Boolean?)? = null
@@ -606,6 +610,7 @@ class CarWifiJoinerTest {
                     recordBind(ssid, verifiedNetwork, isCancelled, requiredCurrent, keepAlive = true)
                 },
                 supportsHiddenSsidCommand = { supportsHiddenSsidFlag },
+                forceWpa3LongName = { forceWpa3LongName },
                 verifiedNetworkFor = { ssid ->
                     if (verifiedNetworkBySsid.containsKey(ssid)) {
                         verifiedNetworkBySsid[ssid]
@@ -5969,5 +5974,341 @@ class CarWifiJoinerTest {
         )
         assertEquals("presentOwnedIds prune 临时条目时必须释放 token 跟踪", listOf(107), h.releasedTemporaryTracking)
         assertFalse(h.joiner.usesOwnedNetworkCleanup())
+    }
+
+    @Test
+    fun mca316_forcedWpa3LiveIdentityAcceptsSaeForSilentRejoinAndSuggestion() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val forceWpa3 =
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.FENGLANDA_2024).forceWpa3ForLongName
+        assertTrue("FENGLANDA_2024 预设必须启用长名 WPA3 强制策略", forceWpa3)
+        val wifi = wifiConfig(ssid = "Smartphone_connect_FENGLANDA", channel = 36, securityType = 2)
+        val netA = WifiId("net-fenglanda-a")
+        val netB = WifiId("net-fenglanda-b")
+
+        val silent = Harness()
+        silent.forceWpa3LongName = forceWpa3
+        silent.shell.statusSsid = "Office-WiFi"
+        silent.link.liveIdentity = LiveWifiIdentity(setOf(3, 4), 36)
+        silent.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        silent.shell.onConnect = { silent.verifiedNetworkBySsid[wifi.ssid] = netA }
+        assertTrue(
+            silent.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a") is CarWifiLink.JoinResult.Joined,
+        )
+        val firstConnect =
+            silent.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .single { it.command.startsWith("cmd wifi connect-network ") }
+        assertTrue("强制长名热点必须下发 wpa3: ${firstConnect.command}", firstConnect.command.contains(" wpa3 "))
+
+        // live 已切到 SAE {3,4}：boundIdentityConflict/liveIdentityConflicts 不得再把 security=2 误判为冲突。
+        val connectsBeforeShortcut =
+            silent.trace.filterIsInstance<Trace.ShellExec>().count {
+                it.command.startsWith("cmd wifi connect-network ")
+            }
+        assertTrue(
+            silent.joiner.joinCarWifiSilently(wifi, targetBinding = "car-a") is CarWifiLink.JoinResult.Joined,
+        )
+        assertEquals(
+            "live 已是 SAE {3,4} 时不得把强制 WPA3 长名热点误判为冲突并重连",
+            connectsBeforeShortcut,
+            silent.trace.filterIsInstance<Trace.ShellExec>().count {
+                it.command.startsWith("cmd wifi connect-network ")
+            },
+        )
+
+        // 强制重入网后 live 句柄切换到新 Network：liveIdentityMatches 必须接受 SAE {3,4}。
+        silent.link.currentNetwork = netA
+        silent.state.boundCarSsid = wifi.ssid
+        silent.shell.onConnect = { silent.verifiedNetworkBySsid[wifi.ssid] = netB }
+        assertEquals(
+            CarWifiLink.JoinResult.Joined(netB),
+            silent.joiner.joinCarWifiSilently(
+                wifi,
+                targetBinding = "car-a",
+                forceRejoin = true,
+                endpointFingerprint = "fp-fenglanda",
+            ),
+        )
+        assertTrue(silent.logs.none { it.contains("无法证明本轮已关联到新网络") })
+
+        // 持久 MAC 建议（forceRejoin）路径同样必须接受 SAE {3,4} 的新句柄。
+        val suggestion = Harness()
+        suggestion.preference = CarWifiInternetPreference.PHONE
+        suggestion.shellReady = true
+        suggestion.forceWpa3LongName = forceWpa3
+        suggestion.link.currentNetwork = netA
+        suggestion.verifiedNetworkBySsid[wifi.ssid] = netA
+        suggestion.link.liveIdentity = LiveWifiIdentity(setOf(3, 4), 36)
+        suggestion.link.onSuggestCarPlayNetwork = { _, _, _, _ ->
+            suggestion.verifiedNetworkBySsid[wifi.ssid] = netB
+            suggestion.link.verifiedBySsid[wifi.ssid] = netB
+            true
+        }
+        assertEquals(
+            CarWifiLink.JoinResult.Joined(netB),
+            suggestion.joiner.joinCarWifi(
+                wifi,
+                shellReady = true,
+                targetBinding = "car-a",
+                forceRejoin = true,
+                endpointFingerprint = "fp-fenglanda-suggestion",
+            ),
+        )
+        assertTrue(suggestion.logs.none { it.contains("持久 MAC 建议未能证明本轮切到目标网络") })
+        assertTrue(
+            "PHONE suggestion 路径不得走 cmd connect-network",
+            suggestion.trace.filterIsInstance<Trace.ShellExec>().none {
+                it.command.startsWith("cmd wifi connect-network")
+            },
+        )
+    }
+
+    @Test
+    fun mca316_forcedWpa3LiveIdentityRejectsSaeForShortOrUnforcedHotspots() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val cases =
+            listOf(
+                "Smartphone_connect_FENGLANDA" to false,
+                "Smartphone_FENGLANDA" to true,
+            )
+        for ((ssid, forceWpa3) in cases) {
+            val wifi = wifiConfig(ssid = ssid, channel = 36, securityType = 2)
+            val old = WifiId("net-old-$ssid-$forceWpa3")
+            val fresh = WifiId("net-fresh-$ssid-$forceWpa3")
+            val h = Harness()
+            h.forceWpa3LongName = forceWpa3
+            h.state.boundCarSsid = wifi.ssid
+            h.link.currentNetwork = old
+            h.link.apiSsid = wifi.ssid
+            h.link.liveIdentity = LiveWifiIdentity(setOf(3, 4), 36)
+            h.verifiedNetworkBySsid[wifi.ssid] = old
+            h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+            h.shell.onConnect = { h.verifiedNetworkBySsid[wifi.ssid] = fresh }
+            assertEquals(
+                CarWifiLink.JoinResult.Unavailable,
+                h.joiner.joinCarWifiSilently(
+                    wifi,
+                    targetBinding = "car-a",
+                    forceRejoin = true,
+                    endpointFingerprint = "fp",
+                ),
+            )
+            val connectCommand =
+                h.trace
+                    .filterIsInstance<Trace.ShellExec>()
+                    .first { it.command.startsWith("cmd wifi connect-network ") }
+            assertTrue(
+                "ssid=$ssid force=$forceWpa3 必须保持 wpa2: ${connectCommand.command}",
+                connectCommand.command.contains(" wpa2 "),
+            )
+            assertTrue(h.logs.any { it.contains("无法证明本轮已关联到新网络") })
+            assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
+        }
+    }
+
+    @Test
+    fun mca316_forcedWpa3TemporaryCmdFallbackRegistersSaeRowAndCleansUp() {
+        val forceWpa3 =
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.FENGLANDA_2024).forceWpa3ForLongName
+        assertTrue(forceWpa3)
+        val wifi = wifiConfig(ssid = "Smartphone_connect_FENGLANDA", channel = 36, securityType = 2)
+        val net = WifiId("net-fenglanda-temp")
+        val header = "Network Id      SSID      Security type\n"
+        val saeToken = WifiSavedNetworks.securityCandidates(4).first()
+        assertEquals("wpa3-sae", saeToken)
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.supportsHiddenSsidFlag = true
+        h.forceWpa3LongName = forceWpa3
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("configured_networks_unavailable"))
+        var connectCalls = 0
+        h.shell.customHandler = { command, _ ->
+            when {
+                command.startsWith("cmd wifi connect-network ") -> {
+                    connectCalls++
+                    h.shell.listNetworksOutput = header + "86  ${wifi.ssid}  $saeToken\n"
+                    h.shell.statusSsid = wifi.ssid
+                    CarWifiShellResult(0, "")
+                }
+
+                else -> null
+            }
+        }
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue("logs=${h.logs}", joined)
+        assertEquals(1, connectCalls)
+        val connectCommand =
+            h.trace
+                .filterIsInstance<Trace.ShellExec>()
+                .map { it.command }
+                .first { it.startsWith("cmd wifi connect-network ") }
+        assertTrue("强制长名必须使用 wpa3: $connectCommand", connectCommand.contains(" wpa3 "))
+        assertTrue(
+            "SAE 行必须登记为自有临时配置: logs=${h.logs}",
+            h.logs.any { it.contains("已登记本应用创建的临时 Wi-Fi（netId=86") },
+        )
+        assertTrue(h.logs.none { it.contains("cmd 兜底新增配置的 security 与本轮目标不一致") })
+
+        // 后续临时入网尝试不得把已登记的自有 SAE 配置当成用户保存网络而拒绝回退。
+        h.state.boundCarSsid = null
+        h.link.currentNetwork = null
+        h.shell.statusSsid = "Office-WiFi"
+        h.link.apiSsid = null
+        h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("configured_networks_unavailable"))
+        var secondJoined = false
+        h.joiner.autoJoinCarWifi(wifi) { secondJoined = it }
+        assertTrue("第二次临时入网应继续走 cmd 兜底并成功: logs=${h.logs}", secondJoined)
+        assertEquals(2, connectCalls)
+        assertTrue(
+            "自有临时配置不得被当成用户保存网络",
+            h.logs.none { it.contains("系统已存在用户保存的同名配置") },
+        )
+
+        // 会话末按 netId 清理临时配置。
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(
+            1,
+            h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 86" },
+        )
+        assertTrue(h.logs.any { it.contains("会话末已通过 cmd forget-network 兜底忘记临时 Wi-Fi（netId=86") })
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(
+            1,
+            h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 86" },
+        )
+    }
+
+    @Test
+    fun mca316_forcedWpa3OwnershipRejectsSaeForShortOrUnforcedHotspots() {
+        val cases =
+            listOf(
+                "Smartphone_connect_FENGLANDA" to false,
+                "Smartphone_FENGLANDA" to true,
+            )
+        val header = "Network Id      SSID      Security type\n"
+        val saeToken = WifiSavedNetworks.securityCandidates(4).first()
+        for ((ssid, forceWpa3) in cases) {
+            val wifi = wifiConfig(ssid = ssid, channel = 36, securityType = 2)
+            val net = WifiId("net-$ssid-$forceWpa3")
+            val h = Harness()
+            h.preference = CarWifiInternetPreference.PHONE
+            h.shellReady = true
+            h.temporaryExperimentEnabled = true
+            h.supportsHiddenSsidFlag = true
+            h.forceWpa3LongName = forceWpa3
+            h.shell.statusSsid = "Office-WiFi"
+            h.shell.listNetworksOutput = header
+            h.verifiedNetworkBySsid[wifi.ssid] = net
+            h.temporaryWifiJoinResults.add(CarWifiTemporaryJoinResult.Unavailable("configured_networks_unavailable"))
+            h.shell.customHandler = { command, _ ->
+                if (command.startsWith("cmd wifi connect-network ")) {
+                    h.shell.listNetworksOutput = header + "86  ${wifi.ssid}  $saeToken\n"
+                    h.shell.statusSsid = wifi.ssid
+                    CarWifiShellResult(0, "")
+                } else {
+                    null
+                }
+            }
+            var joined = false
+            h.joiner.autoJoinCarWifi(wifi) { joined = it }
+            assertTrue("ssid=$ssid force=$forceWpa3 logs=${h.logs}", joined)
+            val connectCommand =
+                h.trace
+                    .filterIsInstance<Trace.ShellExec>()
+                    .map { it.command }
+                    .first { it.startsWith("cmd wifi connect-network ") }
+            assertTrue(
+                "ssid=$ssid force=$forceWpa3 必须保持 wpa2: $connectCommand",
+                connectCommand.contains(" wpa2 "),
+            )
+            assertTrue(
+                "ssid=$ssid force=$forceWpa3 的 sae 行不得被登记为自有配置",
+                h.logs.any { it.contains("cmd 兜底新增配置的 security 与本轮目标不一致——不登记自动清理") },
+            )
+            assertTrue(h.logs.none { it.contains("已登记本应用创建的临时 Wi-Fi（netId=86") })
+            assertFalse("ssid=$ssid force=$forceWpa3 不得登记所有权", h.joiner.usesOwnedNetworkCleanup())
+            h.joiner.cleanupOwnedNetworksAtSessionEnd()
+            assertTrue(
+                "ssid=$ssid force=$forceWpa3 不得误删 sae 行",
+                h.trace.filterIsInstance<Trace.ShellExec>().none { it.command == "cmd wifi forget-network 86" },
+            )
+        }
+    }
+
+    @Test
+    fun mca316_forcedWpa3SilentTrackSessionEndAcceptsSaeRow() {
+        val forceWpa3 =
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.FENGLANDA_2024).forceWpa3ForLongName
+        val wifi = wifiConfig(ssid = "Smartphone_connect_FENGLANDA", channel = 36, securityType = 2)
+        val net = WifiId("net-fenglanda-session-end")
+        val header = "Network Id      SSID      Security type\n"
+        val saeToken = WifiSavedNetworks.securityCandidates(4).first()
+        val h = Harness()
+        h.forceWpa3LongName = forceWpa3
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        h.shell.connectUpdatesStatusSsidTo = wifi.ssid
+        h.shell.customHandler = { command, _ ->
+            if (command.startsWith("cmd wifi connect-network ")) {
+                h.shell.listNetworksOutput = header + "9  ${wifi.ssid}  $saeToken\n"
+                h.shell.statusSsid = wifi.ssid
+                CarWifiShellResult(0, "")
+            } else {
+                null
+            }
+        }
+        assertTrue(h.joiner.joinCarWifiSilently(wifi, trackSessionEnd = true) is CarWifiLink.JoinResult.Joined)
+        assertTrue(
+            "SAE 行必须登记会话末清理: logs=${h.logs}",
+            h.logs.any { it.contains("已登记会话末按 netId 清除") },
+        )
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(
+            1,
+            h.trace.filterIsInstance<Trace.ShellExec>().count { it.command == "cmd wifi forget-network 9" },
+        )
+    }
+
+    @Test
+    fun mca316_forcedWpa3UserServiceTemporaryOwnershipUsesSaeCandidates() {
+        val forceWpa3 =
+            ReceiverCompatibility.resolve(ReceiverProfile.Signals(), preset = VehiclePreset.FENGLANDA_2024).forceWpa3ForLongName
+        val wifi = wifiConfig(ssid = "Smartphone_connect_FENGLANDA", channel = 36, securityType = 2)
+        val net = WifiId("net-fenglanda-service")
+        val header = "Network Id      SSID      Security type\n"
+        val saeToken = WifiSavedNetworks.securityCandidates(4).first()
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = true
+        h.temporaryExperimentEnabled = true
+        h.forceWpa3LongName = forceWpa3
+        h.shell.statusSsid = "Office-WiFi"
+        h.shell.listNetworksOutput = header + "42  ${wifi.ssid}  $saeToken\n"
+        h.temporaryJoinHandler = { _, _, _, _ ->
+            h.shell.statusSsid = wifi.ssid
+            CarWifiTemporaryJoinResult.Created(42)
+        }
+        h.verifiedNetworkBySsid[wifi.ssid] = net
+        var joined = false
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+        assertTrue("logs=${h.logs}", joined)
+        assertTrue(
+            "UserService 创建的 SAE 临时配置必须按候选登记: logs=${h.logs}",
+            h.logs.any { it.contains("已登记本应用创建的临时 Wi-Fi（netId=42") },
+        )
+        h.joiner.cleanupOwnedNetworksAtSessionEnd()
+        assertEquals(listOf(42), h.temporaryForgetCalls)
+        assertTrue(
+            "会话末 stillOwned 复核不得因候选仍是 wpa2 而放弃清理: logs=${h.logs}",
+            h.logs.any { it.contains("会话末已通过 Shizuku 忘记本应用创建的临时 Wi-Fi（netId=42）") },
+        )
     }
 }
