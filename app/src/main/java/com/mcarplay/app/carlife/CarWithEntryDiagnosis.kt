@@ -14,6 +14,8 @@ object CarWithEntryDiagnosis {
         val entryLaunchedInBackground: Boolean,
         val notification: CarWithNotificationSnapshot,
         val notificationBaseline: CarWithNotificationSnapshot?,
+        /** 入口因锁屏/Doze 被延迟且尚未真正请求：不能归类为后台拦截。 */
+        val entryDeferred: Boolean = false,
     ) {
         val notificationSeenDuringRun: Boolean =
             notification.activeNotifications > 0 ||
@@ -23,6 +25,9 @@ object CarWithEntryDiagnosis {
 
     fun classify(evidence: Evidence): DiagnosticCode =
         when {
+            evidence.listenersTimedOut && evidence.entryDeferred ->
+                DiagnosticCode.CARWITH_ENTRY_DEFERRED
+
             evidence.listenersTimedOut && evidence.notificationSeenDuringRun ->
                 DiagnosticCode.CARWITH_LISTENERS_PENDING
 

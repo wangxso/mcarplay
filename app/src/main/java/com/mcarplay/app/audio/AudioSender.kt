@@ -7,6 +7,7 @@ import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import com.mcarplay.app.airplay.AirPlayCrypto
 import com.mcarplay.app.airplay.TimingServer
+import com.mcarplay.app.net.SocketLease
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -70,6 +71,8 @@ class AudioSender(
     /** 真实 PCM 与补静音边界的淡入/淡出时长；默认 5ms，0 = 关闭（测试/诊断用）。 */
     private val silenceFadeMs: Int = PcmSilenceFader.DEFAULT_FADE_MS,
     private val bufferExternalPcm: Boolean = false,
+    /** 本轮车机网络 Socket 租约；null 表示实验关闭或本轮无已验证网络，保持既有未绑定路径。 */
+    private val socketLease: SocketLease? = null,
 ) {
     companion object {
         const val CHANNELS = 2
@@ -269,7 +272,7 @@ class AudioSender(
         if (running.get()) return true
         if (stopped.get()) return false
         return try {
-            val client = DatagramSocket()
+            val client = socketLease?.udp() ?: DatagramSocket()
             client.connect(InetAddress.getByName(host), dataPort)
             socket = client
 
@@ -385,7 +388,7 @@ class AudioSender(
         if (!externalRunning.compareAndSet(false, true)) return true
         stopped.set(false)
         return try {
-            val client = DatagramSocket()
+            val client = socketLease?.udp() ?: DatagramSocket()
             if (bufferExternalPcm && codec == AudioCodec.PCM) {
                 // EF 仅为队列优先级提示，系统不接受时仍正常发包。
                 val qos =
@@ -673,7 +676,7 @@ class AudioSender(
         }
         val client =
             try {
-                DatagramSocket().apply { connect(InetAddress.getByName(host), controlPort) }
+                (socketLease?.udp() ?: DatagramSocket()).apply { connect(InetAddress.getByName(host), controlPort) }
             } catch (error: Exception) {
                 log("AUDIO: 同步包套接字创建失败 - ${error.message}")
                 return
@@ -709,6 +712,7 @@ class AudioSender(
                                 }
                             } catch (error: IOException) {
                                 syncFailures++
+                                if (socketLease != null && client.isClosed) break
                                 val nowMillis = System.nanoTime() / 1_000_000L
                                 when (val outcome = policy.onFailure(error, nowMillis)) {
                                     is SyncSendPolicy.Outcome.TransientRetry -> {
@@ -920,6 +924,7 @@ class AudioSender(
             sendGate.onSuccess()?.let { log("AUDIO: UDP 发送已恢复（期间丢 $it 包）") }
             true
         } catch (error: IOException) {
+            if (socketLease != null && client.isClosed) return false
             val keepGoing = sendGate.onFailure()
             if (!keepGoing) {
                 log("AUDIO: UDP 持续发送失败 ${sendGate.failingMillis()}ms（丢 ${sendGate.dropped} 包）- ${error.message}")

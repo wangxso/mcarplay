@@ -115,6 +115,21 @@ class DiagnoseTest(unittest.TestCase):
         self.assertIn("2 次", finding.title)
         self.assertNotIn("BT-DIAG", finding.evidence)
 
+    def test_socket_lease_bind_failure_reports_vpn_advice(self):
+        line = "[10:00:01.000] NETWORK: socket lease bind_failed kind=udp reason=eperm vpn=true"
+        diagnosis = diagnose(report(log=line))
+        finding = next(f for f in diagnosis.findings if "Socket 显式绑定" in f.title)
+        self.assertIn("已回退未绑定 Socket", finding.title)
+        self.assertIn("VPN", finding.advice)
+        self.assertIn("vpn=true", finding.evidence)
+
+    def test_socket_lease_vpn_active_is_recognized_without_claiming_bind_failure(self):
+        line = "[10:00:01.000] NETWORK: socket lease active vpn=true"
+        diagnosis = diagnose(report(log=line))
+        finding = next(f for f in diagnosis.findings if "VPN/分应用代理活跃" in f.title)
+        self.assertIn("不代表绑定失败", finding.advice)
+        self.assertTrue(any("bind_failed" not in f.title for f in diagnosis.findings))
+
     def test_enonet_with_unknown_binding(self):
         log = "\n".join(["[10:00:01.000] AIRPLAY: connect failed: ENONET"] * 3)
         d = diagnose(report(env={"network.bound": "unknown"}, log=log))
@@ -130,6 +145,16 @@ class DiagnoseTest(unittest.TestCase):
         self.assertTrue(any("内存不足" in t for t in titles(d)))
         uncaught = next(f for f in d.findings if "未捕获异常" in f.title)
         self.assertIn("IllegalStateException", uncaught.evidence)
+
+    def test_manual_stop_entry_suspicion_rule_excludes_failed_auto_stop(self):
+        manual = (
+            "[10:00:00.000] CARLIFE-DIAG event=STOP schema=1 run=abcd1234 running=false failed=false "
+            "elapsedMs=20000 state=CONNECTING entry=REQUESTED route=CARWITH_ENTRY background=true "
+            "entryDeferred=false entryBlockedSuspected=true code=CARWITH_ENTRY_BLOCKED"
+        )
+        self.assertTrue(any("手动停止前" in t for t in titles(diagnose(report(log=manual)))))
+        auto = manual.replace("failed=false", "failed=true")
+        self.assertFalse(any("手动停止前" in t for t in titles(diagnose(report(log=auto)))))
 
     def test_raw_runtime_log_and_unknown_text(self):
         raw = diagnose("[10:00:00.000] VIDEO: 车机关闭了屏幕数据口（EOF，此前回传 0B，已发 3 帧）\n")

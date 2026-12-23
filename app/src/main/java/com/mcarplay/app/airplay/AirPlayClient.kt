@@ -47,6 +47,7 @@ import com.mcarplay.app.net.EndpointCandidateRaceResult
 import com.mcarplay.app.net.EndpointCandidateReport
 import com.mcarplay.app.net.EndpointCandidateVerifiedEndpoint
 import com.mcarplay.app.net.EndpointHosts
+import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.net.TcpLiveness
 import com.mcarplay.app.net.WifiMacResolver
 import com.mcarplay.app.util.DeviceIdentity
@@ -153,6 +154,8 @@ class AirPlayClient(
     private val detecting: Boolean = false,
     /** 用户明确启动所形成的一次性主屏接管意图租约；首个 modesChanged 成功后才确认消费。 */
     private val explicitStartScreenClaim: ExplicitStartScreenClaim.Lease? = null,
+    /** 本轮车机网络 Socket 租约；null 表示实验关闭或本轮无已验证网络，保持既有未绑定路径。 */
+    internal val socketLease: SocketLease? = null,
 ) : MediaNavigationTarget {
     internal val explicitStartScreenClaimLease: ExplicitStartScreenClaim.Lease?
         get() = explicitStartScreenClaim
@@ -229,7 +232,7 @@ class AirPlayClient(
      * 计时服务（初始 SETUP 通告端口；车机 NTP ping 它同步媒体时钟）。
      * 懒启动、跨重试常驻（close() 不停它——UDP socket 无会话状态）。
      */
-    private val timingServer = TimingServer(log)
+    private val timingServer = TimingServer(log, socketLease)
 
     /** pair-verify 之后启用：所有后续 RTSP 报文整体加密封装。 */
     private var cipher: ControlCipher? = null
@@ -962,7 +965,7 @@ class AirPlayClient(
             Thread({
                 var udp: java.net.DatagramSocket? = null
                 try {
-                    udp = java.net.DatagramSocket()
+                    udp = socketLease?.udp() ?: java.net.DatagramSocket()
                     val address = java.net.InetAddress.getByName(host)
                     var sent = 0
                     var lastSentAt = 0L
@@ -990,17 +993,20 @@ class AirPlayClient(
                     }
                 } catch (_: InterruptedException) {
                 } catch (error: IOException) {
-                    val errorRecorded =
-                        synchronized(this) {
-                            if (connectionEpoch == epoch && !sessionStopping) {
-                                livenessMonitor.recordUdpKeepAliveError(error.message)
-                                true
-                            } else {
-                                false
+                    // 租约 teardown 主动关闭本地 UDP Socket 不是链路错误；影子实验不应产生伪 liveness 故障。
+                    if (!(socketLease != null && udp?.isClosed == true)) {
+                        val errorRecorded =
+                            synchronized(this) {
+                                if (connectionEpoch == epoch && !sessionStopping) {
+                                    livenessMonitor.recordUdpKeepAliveError(error.message)
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                        }
-                    if (errorRecorded) logLivenessTransitionIfChanged()
-                    log("AIRPLAY: keepAlive 结束 - ${error.message}")
+                        if (errorRecorded) logLivenessTransitionIfChanged()
+                        log("AIRPLAY: keepAlive 结束 - ${error.message}")
+                    }
                 } finally {
                     udp?.close()
                     synchronized(this) {

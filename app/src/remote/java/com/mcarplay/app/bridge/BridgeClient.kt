@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.diagnostics.DeviceEnvironment
+import com.mcarplay.app.net.InternetRouteMonitor
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
 import org.json.JSONObject
@@ -87,7 +88,7 @@ object BridgeClient {
 
     /** 蜂窝互联网通道：车机会话期间进程网络被绑到车机热点，调试桥必须走它。 */
     @Volatile
-    private var route: InternetRoute? = null
+    private var route: InternetRouteMonitor? = null
 
     /** 当前连接尝试走的是否默认网络（welcome 成功时用于复位路由失败判定）。 */
     @Volatile
@@ -122,7 +123,7 @@ object BridgeClient {
             running = true
             val gen = ++generation
             // 蜂窝通道必须先就位：首次连接就可能发生在车机会话里（进程网络已被绑走）
-            route = InternetRoute(context.applicationContext).also { it.start() }
+            route = InternetRouteMonitor(context.applicationContext).also { it.start() }
             loopThread =
                 Thread({ runLoop(gen) }, "bridge-client").apply {
                     isDaemon = true
