@@ -82,6 +82,15 @@ internal interface CarWifiLink<N : Any> {
     fun clearCarPlayNetworkSuggestions(ssid: String) {}
 
     /**
+     * 清除本应用为车机热点提交的**全部**持久 MAC 建议，返回实际移除条数。
+     * 只在手机流量优先（PHONE）会话末调用：本应用的全部建议都只针对车机热点，
+     * 跨会话保留会让系统凭旧建议自动加入车机热点（issue #312）；CAR 模式会话末不调用。
+     * `networkSuggestions`/`removeNetworkSuggestions` 只操作本应用自己的建议，
+     * 不触碰其它应用或用户保存的网络；默认无操作。
+     */
+    fun clearPhoneModeCarPlayNetworkSuggestions(): Int = 0
+
+    /**
      * 带轮次复核的清除入口：实现方与 `suggestCarPlayNetwork` 共用一个短锁，持锁后调用
      * [shouldProceed]；旧轮次被抢占时返回 false 并跳过删除新轮次刚提交的建议。
      */

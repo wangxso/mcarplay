@@ -1,5 +1,59 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-20：同一 #312 现象在 Xiaomi 17 Pro Max + CHERY Tiggo 上复现（修复前发布版，自动模式）
+
+- **报告环境（用户自报，报告已脱敏）：** 报告 `8ed60403-0840-4a32-b782-1a93e43417a5`，生成于
+  2026-12-20T08:37Z；`Xiaomi 2509FPN0BC`（17 Pro Max）/ Android 17（SDK=37，
+  build `CP2A.260605.016`），CarWith `4.0.25-20261125 (104000025)`，CarLife `8.8.5 (274)`；接收端
+  mDNS `srcvers=320.17.7 model=Tiggo`（CHERY）。App 为官方 `standard/release`，`app.version=0.1.9
+  (1090000)`，`app.apk.sha256=5a13ce56…a42f3` —— 与 `v0.1.9-test.5` 发布 APK 的 SHA-256 完全一致
+  （含 #312 修复的分支尚未发布）。导出时 `network.active=WIFI validated=true`、`network.bound=none`。
+- **互联网偏好是 `AUTO`（非显式 PHONE）：** `NETWORK: 互联网网络 自动（按 Shizuku 切换）` 之后
+  `NETWORK: 互联网优先=自动（Shizuku 就绪→手机流量优先）`，即 AUTO 在 Shizuku 就绪时解析为 PHONE。
+- **复现链与修复前代码一一对应：**
+  1. `WiFi: 车机信道 149（5745 MHz）暂未扫到唯一接入点，按 SSID 提交持久 MAC 建议` →
+     `WiFi: 提交持久 MAC 网络建议 "<NAME-1>"（无需 Shizuku）status=0 ok=true`。此时 `AUTO→PHONE`，
+     `localOnly=true`，建议本应不可作为互联网网络。
+  2. `WIFI: 交接决策=JOIN_ACCESSORY` → `WiFi: 已按已核验 Network 绑定 302` →
+     `WIFI: 已绑定当前连接的同名用户保存网络（不修改或删除系统保存项）`。这是修复前
+     `joinCarWifiBySuggestion` 的 `trustedWifiNetwork()` 采纳分支（`git show v0.1.9-test.5:app/src/main/java/com/mcarplay/app/net/CarWifiJoiner.kt`
+     第 2059–2076 行）：系统里已保存同名热点时，AUTO/PHONE 仍直接绑定该 trusted 网络。
+  3. `[16:08:09.927] NETWORK: default-route transport=WIFI validated=true preference=AUTO
+     matches=false` —— 系统默认网络确实切到车机热点（`preference` 记录的是原始偏好 `AUTO`）。
+  4. 两轮会话（`c6cea847` 138,483 帧 / 4,721 s；`d7f540d4` 11,111 帧 / 470 s，均 USER_STOP）结束后
+     没有出现任何会话末建议清除或 `forget-network`/`connect-network` 清理日志，与修复前代码
+     （建议跨会话保留、`connect-network` 仅在身份实验下登记）一致。运行日志窗口从 `16:02:05`
+     开始，首轮会话此前已运行约 4,340 s，因此**看不到该保存网络最初由谁写入**（本应用此前的
+     `connect-network`、建议被系统转存，或用户手动保存均无法由本报告区分）；日志窗口在
+     `16:15:46` 第二轮 teardown 后结束，也未覆盖“忘记热点后重连”的复发段落。
+- **与 2026-12-18 报告的关系：** 同一 G0 根因、不同手机（2210132C → 17 Pro Max）、不同 CarWith
+  版本（4.0.23 → 4.0.25）、不同偏好记录（显式 PHONE → AUTO 解析为 PHONE），接收端同为 CHERY
+  Tiggo 320.17.7。说明 #312 不限于显式 PHONE，也不需要接收端身份谓词。这是该缺陷第一份完整脱敏
+  原始报告（2026-12-18 节只有 issue 摘录），但仍是修复前构建，不构成修复验证。
+- **证据边界：** 该报告来自修复前发布版，只证明缺陷在第二台手机/更高 CarWith 版本上复现；
+  工作树修复仍需在同一手机/车机上复测（#312 的“忘记热点后 3–5 轮 `matches=true`”验收未完成）。
+
+## 2026-12-18：手机流量优先下系统仍以车机热点为默认网（#312，用户报告；本地修复未实车复测）
+
+- **报告环境（用户自报，报告已脱敏）：** Xiaomi 2210132C / Android 17（SDK=37），CarWith
+  `4.0.23-20261016 (104000023)`，CarLife `8.8.5 (274)`，CHERY Tiggo 车机；四轮手机流量优先会话中两轮
+  以 `NETWORK: default-route transport=WIFI validated=true preference=PHONE matches=false` 结束。用户称从未
+  点过「切换并继续」，也未手动保存车机热点；在系统 WLAN 删除该热点条目后短暂恢复，之后又复发。
+- **根因（G0，公共实现缺陷，不涉及接收端身份）：**
+  1. PHONE 模式的 local-only 建议路径把系统里已保存的同名车机热点 `trustedWifiNetwork` 直接采纳为本轮
+     网络，等于让系统继续用该热点上网；
+  2. 本应用提交的持久 MAC `WifiNetworkSuggestion` 跨会话保留，系统凭旧建议自动加入车机热点；
+  3. `cmd wifi connect-network` 创建的配置只在 `compat_credential_identity` 实验开启时登记，默认配置下
+     深度/legacy 兜底的系统网络会残留；
+  4. `preference=PHONE matches=false` 只有静态副标题，没有原因和可操作入口。
+- **修复（详见 `RECEIVER-COMPATIBILITY.md` 2026-12-18 与 issue #312）：** 不再采纳同名受信任网络；
+  会话开始按冻结模式记录 PHONE 标志，会话末清除本应用提交的全部持久 MAC 建议；`connect-network`
+  统一以命令前 `list-networks` 为差集基线按新建 netId 登记会话末清理；首页在 PHONE 且 `matches=false`
+  时显示“系统 WLAN 里保存了该热点”并提供「去 WLAN 设置」入口，不自动删除用户保存的网络。
+- **证据边界：** 本次只有 JVM 回归与日志/文案契约测试，**没有**在同一手机/车机上复测；#312 的
+  “忘记热点后 3–5 轮会话保持 `matches=true`”验收仍待报告用户或台架验证。报告未附原始日志，以上
+  行为归因来自报告中的 `NETWORK: default-route` 行与代码审查，不外推为其它 ROM/车机的共同根因。
+
 ## 2026-12-17：TI-9 接收端兼容证据索引扩编（#208，文档汇总，无新增设备测试）
 
 - **任务与基线：** #208 / TI-9 本轮实施基线为 `origin/dev @ 4c40e1f6dcad42dcae212f2f26eb66be2b566141`

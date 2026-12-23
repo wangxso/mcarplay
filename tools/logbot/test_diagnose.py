@@ -80,6 +80,14 @@ class DiagnoseTest(unittest.TestCase):
         self.assertIn("持久 MAC", advice)
         self.assertIn("精确位置", advice)
 
+    def test_phone_car_default_points_to_wlan_settings_without_claiming_deletion(self):
+        line = "[10:00:00.000] NETWORK: 手机流量优先但系统仍用车机热点上网——系统 WLAN 里保存了该热点"
+        diagnosis = diagnose(report(log=line))
+        finding = next(f for f in diagnosis.findings if "系统默认上网网络仍是车机热点" in f.title)
+        self.assertIn("忘记", finding.advice)
+        self.assertIn("不会自动删除", finding.advice)
+        self.assertIn("系统 WLAN", finding.evidence)
+
     def test_local_only_failure_stage_is_explained(self):
         log = "[10:00:00.000] WiFi: 应用专属网络失败阶段=authentication"
         d = diagnose(report(log=log))

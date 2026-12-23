@@ -732,6 +732,9 @@ class CarWifiJoinerJoinRoundTest {
         rig.shell.onConnectNetwork = {
             connectStarted.countDown()
             releaseConnect.await(2, TimeUnit.SECONDS)
+            // 模拟 connect-network 的真实副作用：命令返回时系统列表已有新建配置。
+            rig.shell.listNetworksOutput =
+                "Network Id      SSID      Security type\n9  ${wifi.ssid}  wpa2-psk\n"
         }
         val result = AtomicReference<WifiId?>()
         val oldDone = CountDownLatch(1)
@@ -751,11 +754,13 @@ class CarWifiJoinerJoinRoundTest {
         assertTrue(oldDone.await(2, TimeUnit.SECONDS))
         assertNull(result.get())
         assertEquals(
-            "connect-network 已成功后即使被抢占也必须登记会话末清理",
-            wifi.ssid,
+            "connect-network 已成功后即使被抢占也必须登记会话末 netId 清理，且不再写 SSID 级清理（issue #312）",
+            null,
             rig.state.shellFallbackCleanupSsid,
         )
-        assertTrue(rig.logs.any { it.contains("connect-network 已执行（新存系统网络，已登记会话末自动清除）") })
+        assertTrue("登记证据：日志须说明已按 netId 登记会话末清除", rig.logs.any { it.contains("会话末按 netId 清除") })
+        assertTrue(rig.joiner.usesOwnedNetworkCleanup())
+        assertTrue(rig.logs.any { it.contains("connect-network 已执行（新增系统网络已登记会话末按 netId 清除）") })
         assertEquals("被抢占后不应继续轮询成功", 0, rig.sleeper.entryCount())
     }
 

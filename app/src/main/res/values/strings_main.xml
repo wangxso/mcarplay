@@ -110,6 +110,10 @@
     <string name="vehicle_preset_fenglanda_2024">丰田锋兰达24版(车机热点WPA3入网)</string>
     <string name="main_internet_car_default_offline">系统默认使用无外网的车机热点，仍可使用离线地图。</string>
     <string name="main_internet_car_default">系统目前用车机热点上网，而不是手机流量。</string>
+    <string name="main_internet_phone_car_default">系统目前用车机热点上网：系统 WLAN 里保存了该热点。可在 WLAN 设置中忘记它，或改用「始终系统 WLAN（车机网络）」。</string>
+    <string name="main_internet_phone_car_default_offline">系统目前用无外网的车机热点上网：系统 WLAN 里保存了该热点。可在 WLAN 设置中忘记它；离线地图仍可用。</string>
+    <string name="main_internet_open_wlan">去 WLAN 设置</string>
+    <string name="ma_wlan_settings_failed">无法打开 WLAN 设置，请手动前往 设置 &gt; WLAN</string>
     <string name="main_internet_cellular_offline">手机流量暂时未验证可上网，仍可使用离线地图。</string>
     <string name="main_internet_default_offline">当前默认网络未验证可上网，仍可使用离线地图。</string>
     <string name="main_internet_car_using_cellular">已选择车机网络，但系统目前仍用手机流量上网。</string>

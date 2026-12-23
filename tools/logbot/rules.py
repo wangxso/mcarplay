@@ -179,6 +179,14 @@ LOG_PATTERNS = [
         "在系统 WLAN 检查该热点，可手动忘记后重试，或改用「始终系统 WLAN（车机网络）」再连接。",
     ),
     LogPattern(
+        "phone_car_default",
+        "warn",
+        re.compile(r"NETWORK: 手机流量优先但系统仍用车机热点上网"),
+        "手机流量优先，但系统默认上网网络仍是车机热点。",
+        "系统 WLAN 里保存了该热点，Android 因此仍会把它当默认网络。到系统 WLAN 设置里「忘记」该热点，"
+        "或改用「始终系统 WLAN（车机网络）」；mcarplay 不会自动删除你保存的网络。",
+    ),
+    LogPattern(
         "wifi_local_only_failure",
         "warn",
         re.compile(

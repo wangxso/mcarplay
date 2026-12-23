@@ -140,6 +140,37 @@ internal class WifiOwnedNetworks(
     }
 
     /**
+     * 会话末清理登记（`connect-network` 新建、已用 before/after netId 差集与 security 复核证明）。
+     *
+     * 与 [record] 不同，不要求车机 binding：普通 `connect-network` 兜底可能没有绑定身份，
+     * 但系统配置副作用确实由本应用创建，必须能在会话末按 netId 清除。不设置临时来源，
+     * 清理走 `cmd wifi forget-network`（与临时静默配置的 UserService 通道分开）。
+     */
+    @Synchronized
+    fun recordSessionEnd(
+        netId: Int,
+        ssid: String,
+        security: Set<String>,
+    ) {
+        val normalized = normalizeSecurity(security)
+        if (netId < 0 || ssid.isBlank() || normalized.isEmpty()) return
+        entries[netId] =
+            Owned(
+                netId,
+                WifiNetworkIdentity(
+                    targetBinding = null,
+                    ssid = ssid,
+                    securityType = null,
+                    channel = null,
+                    credentialDigest = null,
+                    endpointFingerprint = null,
+                ),
+                normalized,
+                sessionEndCleanup = true,
+            )
+    }
+
+    /**
      * 临时静默入网（手机流量优先实验）由 UserService 或 cmd 兜底精确返回的新建 netId。
      * 该配置可能没有车机 binding，仍只按 netId + SSID + security 复核。
      * [source] 决定清理通道：CMD 来源直接 stillOwned 复核后执行 cmd forget，不先询问

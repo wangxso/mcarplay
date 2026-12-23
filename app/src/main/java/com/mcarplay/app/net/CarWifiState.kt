@@ -38,7 +38,12 @@ internal class CarWifiState {
     /** 本次进程内已就「是否清除系统保存热点」询问过的 SSID（进程寿命，避免重试重复弹窗）。 */
     val forgetPromptHandled: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
-    /** 本轮 shell 兜底把热点新存成系统网络时记录的 SSID，供会话终态读取并清空后异步 forget。 */
+    /**
+     * 旧 SSID 级会话末清理通道。`connect-network` 新建的配置已改为按 netId 登记
+     * （`WifiOwnedNetworks.recordSessionEnd`，issue #312），当前生产代码不再写入；保留字段供
+     * [SessionController] 门面契约与未知写入方兜底。SSID 级删除无法区分用户保存的网络，
+     * 不得作为新路径的登记方式。
+     */
     @Volatile
     var shellFallbackCleanupSsid: String? = null
 
