@@ -12,6 +12,7 @@ import com.mcarplay.app.media.NavigationGuidanceState
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionHandler
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -57,7 +58,7 @@ internal class MediaNavigationBridge(
             client.onNowPlayingSeek = { posMs -> MediaSessionsState.requestSeek(posMs) }
 
             val mediaDispatcher = newDispatcher("media-nav-media")
-            val navDispatcher = newDispatcher("media-nav-nav")
+            val navDispatcher = newDispatcher("media-nav-nav", navRejectedExecutionHandler)
             mediaExecutor = mediaDispatcher
             navExecutor = navDispatcher
             mListener = { mediaDispatcher.executePush("媒体") { pushMedia(client) } }
@@ -74,7 +75,7 @@ internal class MediaNavigationBridge(
                     }
                 hudRefresh = refresh
                 refresh.scheduleWithFixedDelay(
-                    { navDispatcher.executePush("导航刷新") { refreshCarLifeHud(client) } },
+                    { navDispatcher.executePush("导航刷新", refresh = true) { refreshCarLifeHud(client) } },
                     hudRefreshIntervalMillis,
                     hudRefreshIntervalMillis,
                     TimeUnit.MILLISECONDS,
@@ -155,7 +156,10 @@ internal class MediaNavigationBridge(
         client.refreshRouteGuidance()
     }
 
-    private fun newDispatcher(name: String): ExecutorService =
+    private fun newDispatcher(
+        name: String,
+        rejectedExecutionHandler: RejectedExecutionHandler = ThreadPoolExecutor.DiscardOldestPolicy(),
+    ): ExecutorService =
         ThreadPoolExecutor(
             1,
             1,
@@ -163,25 +167,53 @@ internal class MediaNavigationBridge(
             TimeUnit.MILLISECONDS,
             ArrayBlockingQueue(1),
             { runnable -> Thread(runnable, name).apply { isDaemon = true } },
-            ThreadPoolExecutor.DiscardOldestPolicy(),
+            rejectedExecutionHandler,
         )
 
     private fun ExecutorService.executePush(
         kind: String,
+        refresh: Boolean = false,
         task: () -> Unit,
     ) {
-        executeSafely {
+        executeSafely(refresh) {
             runCatching(task).onFailure { err ->
                 log("NAV: ${kind}推送异常：${err.message}")
             }
         }
     }
 
-    private fun ExecutorService.executeSafely(task: () -> Unit) {
-        runCatching { execute(Runnable(task)) }
+    private fun ExecutorService.executeSafely(
+        refresh: Boolean,
+        task: () -> Unit,
+    ) {
+        val runnable = Runnable(task)
+        runCatching { execute(if (refresh) HudRefreshTask(runnable) else runnable) }
+    }
+
+    /**
+     * 心跳刷新只追加快照，不能把排队中的导航更新挤出单元素队列；
+     * 队列被导航更新占满时直接丢弃本次刷新，下一次刷新仍会按当前状态对账。
+     */
+    private class HudRefreshTask(
+        private val task: Runnable,
+    ) : Runnable {
+        override fun run() = task.run()
     }
 
     private companion object {
         const val HUD_REFRESH_INTERVAL_MILLIS = 4_000L
+
+        val navRejectedExecutionHandler =
+            object : RejectedExecutionHandler {
+                private val discardOldest = ThreadPoolExecutor.DiscardOldestPolicy()
+
+                override fun rejectedExecution(
+                    runnable: Runnable,
+                    executor: ThreadPoolExecutor,
+                ) {
+                    if (runnable is HudRefreshTask) return
+                    discardOldest.rejectedExecution(runnable, executor)
+                }
+            }
     }
 }

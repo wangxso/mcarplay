@@ -18,6 +18,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
@@ -59,6 +61,65 @@ class MediaNavigationBridgeTest {
                 Thread.sleep(5)
             }
             return predicate(guidance.lastOrNull())
+        }
+    }
+
+    private class GatedTarget : MediaNavigationTarget {
+        override var onNowPlayingSeek: ((Long) -> Unit)? = null
+        val events = CopyOnWriteArrayList<String>()
+
+        @Volatile
+        private var gateArmed = false
+        private var gateEntered = CountDownLatch(1)
+        private var gateRelease = CountDownLatch(1)
+
+        fun armGate() {
+            gateEntered = CountDownLatch(1)
+            gateRelease = CountDownLatch(1)
+            gateArmed = true
+        }
+
+        fun awaitGateEntered(): Boolean = gateEntered.await(2, TimeUnit.SECONDS)
+
+        fun releaseGate() {
+            gateRelease.countDown()
+        }
+
+        override fun updateNowPlaying(
+            state: NowPlayingState?,
+            artworkJpeg: ByteArray?,
+            artworkKey: String?,
+        ) = Unit
+
+        override fun updateRouteGuidance(guidance: RouteGuidance?) {
+            if (gateArmed) {
+                gateArmed = false
+                gateEntered.countDown()
+                gateRelease.await(2, TimeUnit.SECONDS)
+            }
+            events += "update:${guidanceLabel(guidance)}"
+        }
+
+        override fun refreshRouteGuidance() {
+            events += "refresh"
+        }
+
+        fun awaitEvent(
+            event: String,
+            timeoutMillis: Long = 2_000,
+        ): Boolean {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+            while (event !in events && System.nanoTime() < deadline) {
+                Thread.sleep(5)
+            }
+            return event in events
+        }
+
+        private fun guidanceLabel(guidance: RouteGuidance?): String {
+            if (guidance == null) return "none"
+            val maneuver = guidance.maneuvers.singleOrNull()
+            if (maneuver != null) return "${maneuver.type}@${guidance.distanceToManeuver}"
+            return guidance.currentRoadName ?: "empty"
         }
     }
 
@@ -191,6 +252,83 @@ class MediaNavigationBridgeTest {
             Thread.sleep(120)
             assertEquals("no refresh may continue after clear", stable, target.refreshCount.get())
         } finally {
+            bridge.detach()
+            NavigationGuidanceState.clearAll()
+            CarLifeHudState.clear()
+        }
+    }
+
+    @Test
+    fun hudRefreshDoesNotEvictQueuedClearWhileNavigationPushIsBlocked() {
+        NavigationGuidanceState.clearAll()
+        CarLifeHudState.clear()
+        val app = RuntimeEnvironment.getApplication()
+        val target = GatedTarget()
+        val bridge = MediaNavigationBridge(enableCarLifeHud = true, hudRefreshIntervalMillis = 30)
+        try {
+            bridge.attach(app, target)
+            assertTrue(target.awaitEvent("update:none"))
+
+            CarLifeHudState.publish(CarLifeHudCue(turn = 3, meters = 60))
+            assertTrue(target.awaitEvent("update:RIGHT_TURN@60"))
+
+            target.armGate()
+            CarLifeHudState.publish(CarLifeHudCue(turn = 7, meters = 80))
+            assertTrue("navigation push should block in flight", target.awaitGateEntered())
+            target.events.clear()
+
+            CarLifeHudState.clear()
+            Thread.sleep(130)
+            target.releaseGate()
+
+            assertTrue(
+                "queued clear must not be evicted by HUD refresh",
+                target.awaitEvent("update:none"),
+            )
+        } finally {
+            target.releaseGate()
+            bridge.detach()
+            NavigationGuidanceState.clearAll()
+            CarLifeHudState.clear()
+        }
+    }
+
+    @Test
+    fun hudRefreshDropsWhenUpdateQueuedAndDoesNotReemitStaleSnapshot() {
+        NavigationGuidanceState.clearAll()
+        CarLifeHudState.clear()
+        val app = RuntimeEnvironment.getApplication()
+        val target = GatedTarget()
+        val bridge = MediaNavigationBridge(enableCarLifeHud = true, hudRefreshIntervalMillis = 30)
+        try {
+            bridge.attach(app, target)
+            assertTrue(target.awaitEvent("update:none"))
+
+            CarLifeHudState.publish(CarLifeHudCue(turn = 1, meters = 20))
+            assertTrue(target.awaitEvent("update:STRAIGHT_AHEAD@20"))
+
+            target.armGate()
+            CarLifeHudState.publish(CarLifeHudCue(turn = 3, meters = 60))
+            assertTrue("navigation push should block in flight", target.awaitGateEntered())
+            target.events.clear()
+
+            CarLifeHudState.publish(CarLifeHudCue(turn = 7, meters = 80))
+            Thread.sleep(130)
+            target.releaseGate()
+
+            assertTrue(
+                "queued navigation update must not be evicted by HUD refresh",
+                target.awaitEvent("update:LEFT_TURN@80"),
+            )
+            val snapshot = target.events.toList()
+            val refreshIndex = snapshot.indexOf("refresh")
+            val updateIndex = snapshot.indexOf("update:LEFT_TURN@80")
+            assertTrue(
+                "refresh must not re-emit stale snapshot before queued update: $snapshot",
+                refreshIndex == -1 || refreshIndex > updateIndex,
+            )
+        } finally {
+            target.releaseGate()
             bridge.detach()
             NavigationGuidanceState.clearAll()
             CarLifeHudState.clear()
