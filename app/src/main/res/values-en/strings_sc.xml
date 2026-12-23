@@ -39,6 +39,10 @@
     <string name="sc_resolving_hotspot">Bluetooth connected to the head unit, resolving the hotspot address…</string>
     <string name="sc_not_on_hotspot_endpoint">The phone is not on the car hotspot; join %1$s in Wi-Fi settings</string>
     <string name="sc_pairing">AirPlay pairing…</string>
+    <string name="sc_pairing_reset_title">Cannot verify the receiver pairing</string>
+    <string name="sc_pairing_reset_body">If you just reset your receiver and recognize it, you can clear this receiver’s AirPlay pairing from the app. Pairing will start again the next time you connect.</string>
+    <string name="sc_pairing_reset_action">Clear pairing</string>
+    <string name="sc_pairing_reset_done">AirPlay pairing cleared for this receiver. Please reconnect.</string>
     <string name="sc_plain_session">Setting up an unencrypted session…</string>
     <string name="sc_paired_setup">Paired, setting up the CarPlay session…</string>
     <string name="sc_setup_rejected">The receiver rejected the session (SETUP failed)</string>
