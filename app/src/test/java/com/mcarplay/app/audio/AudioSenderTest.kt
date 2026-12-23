@@ -211,6 +211,68 @@ class AudioSenderTest {
     }
 
     @Test
+    fun gapDropsPartialPreGapPcmBeforeResuming() {
+        DatagramSocket(0).use { receiver ->
+            receiver.soTimeout = 2_000
+            val sender = AudioSender("127.0.0.1", receiver.localPort, key, {}, silenceFadeMs = 0)
+            val old = ByteArray(AudioSender.PACKET_BYTES + 400) { 0x11 }
+            val resumed = ByteArray(AudioSender.PACKET_BYTES * 2) { 0x22 }
+            try {
+                assertTrue(sender.startExternalSource())
+                sender.submitExternalPcm(old)
+                assertArrayEquals(ByteArray(AudioSender.PACKET_BYTES) { 0x11 }, receivePcm(receiver))
+                // 收到第一个补静音帧，确认已进入断流补静音；恢复前的半帧不得带入恢复帧。
+                assertArrayEquals(ByteArray(AudioSender.PACKET_BYTES), receivePcm(receiver))
+                sender.submitExternalPcm(resumed)
+                var resumedFrame: ByteArray
+                do {
+                    resumedFrame = receivePcm(receiver)
+                } while (resumedFrame.all { it == 0.toByte() })
+                assertArrayEquals(ByteArray(AudioSender.PACKET_BYTES) { 0x22 }, resumedFrame)
+            } finally {
+                sender.stopExternalSource()
+            }
+        }
+    }
+
+    @Test
+    fun partialResumedPcmIsRetainedAcrossContinuingSilenceFill() {
+        DatagramSocket(0).use { receiver ->
+            receiver.soTimeout = 2_000
+            val sender = AudioSender("127.0.0.1", receiver.localPort, key, {}, silenceFadeMs = 0)
+            val old = ByteArray(AudioSender.PACKET_BYTES + 400) { 0x11 }
+            val resumedHead = ByteArray(400) { 0x33 }
+            val resumedTail = ByteArray(AudioSender.PACKET_BYTES - 400) { 0x44 }
+            try {
+                assertTrue(sender.startExternalSource())
+                sender.submitExternalPcm(old)
+                assertArrayEquals(ByteArray(AudioSender.PACKET_BYTES) { 0x11 }, receivePcm(receiver))
+                assertArrayEquals(ByteArray(AudioSender.PACKET_BYTES), receivePcm(receiver))
+                // 断流恢复后的半帧会被后续补静音帧跨过，不能再次清掉。
+                sender.submitExternalPcm(resumedHead)
+                Thread.sleep(30L)
+                sender.submitExternalPcm(resumedTail)
+                var resumedFrame: ByteArray
+                do {
+                    resumedFrame = receivePcm(receiver)
+                } while (resumedFrame.all { it == 0.toByte() })
+                assertArrayEquals(resumedHead + resumedTail, resumedFrame)
+            } finally {
+                sender.stopExternalSource()
+            }
+        }
+    }
+
+    private fun receivePcm(receiver: DatagramSocket): ByteArray {
+        val packet = DatagramPacket(ByteArray(4096), 4096)
+        receiver.receive(packet)
+        val wire = packet.data.copyOf(packet.length)
+        val nonce = ByteArray(12).also { wire.copyOfRange(wire.size - 8, wire.size).copyInto(it, 4) }
+        val plain = AirPlayCrypto.chachaOpen(key, nonce, wire.copyOfRange(12, wire.size - 8), wire.copyOfRange(4, 12))
+        return AudioSender.bigEndianS16(plain)
+    }
+
+    @Test
     fun headerFieldsMatchCarPlayRtpConvention() {
         val pcm = ByteArray(AudioSender.PACKET_BYTES) { it.toByte() }
         val wire = sender().sealPacket(pcm, sequence = 0x1234, timestamp = 512, nonceCounter = 0)

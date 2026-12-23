@@ -525,6 +525,14 @@ class AudioSender(
                     externalSourcePackets += packetsSent - before
                 }
                 ExternalAudioPacer.Step.Fill -> {
+                    if (gapFrames == 0L) {
+                        // 进入补静音：丢弃断流前不足一帧的残余 PCM。否则恢复首帧会把旧尾音
+                        // 拼在新 PCM 前，淡入被旧尾音占掉，新音频在斜坡中途硬接（爆音）。
+                        // 只在首个补静音帧丢弃；断流期间新到的半帧仍保留到拼满。
+                        externalPending = 0
+                        externalCarry = null
+                        externalCarryOffset = 0
+                    }
                     gapFrames++
                     fader.processSilence(silence)
                     if (!sendExternalFrame(silence, real = false, sendGate)) return
