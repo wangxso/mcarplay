@@ -109,7 +109,7 @@ internal class WifiCarPlayConnector(
             connectivityManager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         }.getOrDefault(false)
 
-    private fun isTrustedWifiNetwork(network: Network): Boolean =
+    override fun isTrustedWifiNetwork(network: Network): Boolean =
         wifiCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) == true
 
     override fun matchesReceiverBand(

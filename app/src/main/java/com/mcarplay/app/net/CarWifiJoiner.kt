@@ -2094,6 +2094,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         val requireReceiverBand = localOnly && WifiIdentity.bandForChannel(wifi.channel) != null
         var beforeBound: N? = null
         var beforeVerified: N? = null
+        var trustedSavedNoticeLogged = false
         synchronized(wifiBindLock) {
             if (halted()) return CarWifiLink.JoinResult.Unavailable
             val existing =
@@ -2121,6 +2122,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                         .trustedWifiNetwork(wifi.ssid)
                         ?.takeIf { connector.matchesReceiverBand(it, wifi.channel) }
                 if (trustedSaved != null) {
+                    trustedSavedNoticeLogged = true
                     appendLog(
                         "NETWORK: 手机流量优先——系统保存的同名车机热点不采用为互联网网络" +
                             "（等待本地建议或应用专属网络）",
@@ -2141,11 +2143,26 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         var lastScanAt = uptimeMillis()
         val deadline = lastScanAt + SUGGESTION_JOIN_WAIT_MS
         while (!halted() && uptimeMillis() < deadline) {
-            val verified =
+            val candidate =
                 if (requireReceiverBand) {
                     connector.verifiedWifiNetwork(wifi.ssid)?.takeIf { connector.matchesReceiverBand(it, wifi.channel) }
                 } else {
                     verifiedNetworkFor(wifi.ssid)
+                }
+            // local-only 建议轮询（含 forceRejoin 与 verifiedNetworkFor 分支）只接受非 trusted 句柄：
+            // 系统保存的同名车机热点仍可能是 activeNetwork，拿到同一 trusted 句柄时继续等待新建议/专属网络。
+            val verified =
+                if (localOnly && candidate != null && connector.isTrustedWifiNetwork(candidate)) {
+                    if (!trustedSavedNoticeLogged) {
+                        trustedSavedNoticeLogged = true
+                        appendLog(
+                            "NETWORK: 手机流量优先——系统保存的同名车机热点不采用为互联网网络" +
+                                "（等待本地建议或应用专属网络）",
+                        )
+                    }
+                    null
+                } else {
+                    candidate
                 }
             if (verified != null) {
                 synchronized(wifiBindLock) {

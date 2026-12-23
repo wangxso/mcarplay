@@ -61,6 +61,12 @@ internal interface CarWifiLink<N : Any> {
     fun trustedWifiNetwork(ssid: String): N? = null
 
     /**
+     * 候选句柄是否属于系统标记为 trusted 的已保存网络（例如用户/系统保存的同名车机热点）。
+     * 手机流量优先的 local-only 建议轮询据此跳过 trusted 回退句柄，避免把车机热点再当默认网络。
+     */
+    fun isTrustedWifiNetwork(network: N): Boolean = false
+
+    /**
      * 通过系统网络建议（`WifiNetworkSuggestion`，无需 Shizuku）注册车机热点，
      * 使系统以按 SSID 持久固定的 MAC 加入热点（区别于 `WifiNetworkSpecifier` 的每次随机 MAC）。
      * [localOnly] 要求网络不参与系统默认互联网路由，同时保持建议网络的持久 MAC。

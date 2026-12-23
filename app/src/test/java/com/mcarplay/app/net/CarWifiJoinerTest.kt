@@ -245,6 +245,8 @@ class CarWifiJoinerTest {
 
         override fun trustedWifiNetwork(ssid: String): WifiId? = trustedBySsid[ssid]
 
+        override fun isTrustedWifiNetwork(network: WifiId): Boolean = trustedBySsid.values.any { it == network }
+
         override fun suggestCarPlayNetwork(
             ssid: String,
             passphrase: String,
@@ -4276,6 +4278,115 @@ class CarWifiJoinerTest {
         assertTrue(h.logs.none { it.contains("已绑定当前连接的同名用户保存网络") })
         assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().all { it.network != savedNetwork })
         assertTrue(h.trace.filterIsInstance<Trace.ShellExec>().none { it.command.startsWith("cmd wifi forget-network") })
+    }
+
+    @Test
+    fun phoneModeLocalOnlySuggestionSkipsTrustedSavedHotspotWithSameVerifiedHandle() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        h.link.suggestResult = true
+        val savedNetwork = WifiId("saved-trusted")
+        h.link.trustedBySsid["CarHotspot-5G"] = savedNetwork
+        h.link.frequencies[savedNetwork] = 5180
+        h.link.activeWifiNetwork = savedNetwork
+        h.link.verifiedBySsid["CarHotspot-5G"] = savedNetwork
+
+        val result = h.joiner.joinCarWifi(wifiConfig(), shellReady = false)
+
+        // 系统把保存的车机热点当作 activeNetwork 时，verifiedWifiNetwork 会返回同一 trusted 句柄；
+        // local-only 建议轮询必须跳过它并等待真正的建议/专属网络句柄。
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertNull("同一 trusted 句柄不得被绑定为进程网络", h.link.currentNetwork)
+        assertEquals("系统默认 activeNetwork 不得被改动", savedNetwork, h.link.activeWifiNetwork)
+        assertTrue(
+            "轮询候选为 trusted 保存句柄时不得调用 bindVerifiedAndRegister",
+            h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty(),
+        )
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(
+            h.logs.contains(
+                "NETWORK: 手机流量优先——系统保存的同名车机热点不采用为互联网网络（等待本地建议或应用专属网络）",
+            ),
+        )
+        assertTrue(h.logs.any { it.contains("本轮入网失败") })
+        assertEquals(1, h.link.releaseCount)
+    }
+
+    @Test
+    fun phoneModeLocalOnlyVerifiedNetworkForBranchSkipsTrustedSavedHotspotWithSameHandle() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        h.link.suggestResult = true
+        val savedNetwork = WifiId("saved-trusted")
+        h.link.trustedBySsid["CarHotspot-5G"] = savedNetwork
+        h.link.verifiedBySsid["CarHotspot-5G"] = savedNetwork
+        h.verifiedNetworkBySsid["CarHotspot-5G"] = savedNetwork
+
+        // channel=0 无频段约束：轮询走 verifiedNetworkFor 分支。
+        val result = h.joiner.joinCarWifi(wifiConfig(channel = 0), shellReady = false)
+
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertNull(h.link.currentNetwork)
+        assertTrue(h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().isEmpty())
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(h.logs.any { it.contains("本轮入网失败") })
+    }
+
+    @Test
+    fun phoneModeLocalOnlyForceRejoinSkipsTrustedSavedHotspotThenBindsNewSuggestionHandle() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.shellReady = false
+        h.link.suggestResult = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val savedNetwork = WifiId("saved-trusted")
+        val newNetwork = WifiId("suggestion-untrusted")
+        h.link.trustedBySsid[wifi.ssid] = savedNetwork
+        h.link.verifiedBySsid[wifi.ssid] = savedNetwork
+        h.link.liveIdentity = LiveWifiIdentity(setOf(2, 3), 36)
+        h.onSleep = { _, count ->
+            if (count == 1) {
+                h.link.verifiedBySsid[wifi.ssid] = newNetwork
+            }
+        }
+
+        val result = h.joiner.joinCarWifi(wifi, shellReady = false, forceRejoin = true)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(newNetwork), result)
+        assertEquals(newNetwork, h.link.currentNetwork)
+        val binds = h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>()
+        assertEquals(listOf(newNetwork), binds.map { it.network })
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertEquals("trusted 保存网络仍保留在系统中", savedNetwork, h.link.trustedBySsid[wifi.ssid])
+        assertTrue(
+            h.logs.contains(
+                "NETWORK: 手机流量优先——系统保存的同名车机热点不采用为互联网网络（等待本地建议或应用专属网络）",
+            ),
+        )
+    }
+
+    @Test
+    fun carModeSuggestionStillAcceptsTrustedSavedHandleWhenNotLocalOnly() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.shellReady = false
+        h.link.suggestResult = true
+        val wifi = wifiConfig(channel = 36, securityType = 2)
+        val savedNetwork = WifiId("saved-trusted")
+        h.link.trustedBySsid[wifi.ssid] = savedNetwork
+        h.link.verifiedBySsid[wifi.ssid] = savedNetwork
+
+        val result = h.joiner.joinCarWifi(wifi, shellReady = false)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(savedNetwork), result)
+        assertEquals(listOf(false), h.link.suggestedLocalOnly)
+        assertEquals(
+            listOf(savedNetwork),
+            h.trace.filterIsInstance<Trace.BindVerifiedAndRegister>().map { it.network },
+        )
     }
 
     @Test
