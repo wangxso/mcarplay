@@ -3,6 +3,42 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.10-test.1] - 2026-12-23
+
+> Test prerelease for the post-test.5 integration train: stale AirPlay pairing recovery, Cadillac XT5 and Toyota
+> Frontlander 2024 compatibility, phone-priority hotspot cleanup, CarWith entry retry, audio and build experiments,
+> unified internet routing, SocketLease Stage B and the receiver evidence base. Real-vehicle L3 validation is pending.
+
+### English
+- **Stale AirPlay pairing recovery (#246):** when a saved pairing identifier changes but the receiver still verifies against the saved public key, the app re-registers once on the new TCP connection and replaces the record only after a fresh `pair-verify`; if the receiver key was replaced, a confirmed reset limited to that receiver is offered. Timeline diagnostics keep the concrete `HOMEKIT_PAIRING(identity_mismatch)` cause, and the virtual AirPlay bench validates `SETUP → /info → RECORD` plus next-connection reuse.
+- **Cadillac XT5 CarWith improvements (#303):** ports the contributed XT5 fixes for wireless CarWith reconnection, touch ownership and nested HID reports, 48 kHz PCM audio preference, media catalog and queue updates, adjacent track switching, steering-wheel media keys and the `VOICE_MIC=1` pickup preference (the actual source still depends on CarWith settings). Compatibility rules stay scoped to verified XT5 evidence and its owner retest boundaries; this does not establish support for other vehicles.
+- **Toyota Frontlander 2024 preset (#317):** adds the manual `FENGLANDA_2024` vehicle preset (first-time contributor heisenberggit) and a default-off long-hotspot-name WPA3-SAE policy so `Smartphone_connect_*` hotspots reported as `security=2` join with WPA3; the three-state internet policy is unchanged.
+- **Phone-priority hotspot cleanup (#318, issue #312):** in sessions whose frozen effective mode is PHONE, the local-only suggestion path no longer adopts an already-saved same-name hotspot, all persistent-MAC suggestions submitted by the app are cleared at session end with retry on failure, and `connect-network` fallback cleanup uses a pre-command `list-networks` diff baseline. The home screen explains a saved system hotspot and links to WLAN settings; the app does not delete user-saved networks.
+- **CarWith entry retry after unlock or Doze exit (#309, issue #251):** a pure retry policy defers the CarWith entry request while locked or in Doze and re-sends once after screen-on, unlock or Doze exit, with per-session and 3-second throttling plus cancellation on session stop. Diagnostics and logbot rules add `ENTRY_DEFERRED`/`ENTRY_RETRY`.
+- **Audio gap boundary fix (#320, issue #296):** discards the stale partial pre-gap PCM frame on the first silence-fill frame so resumed audio fades in from a clean frame boundary; continuous streams are unchanged.
+- **Post-borrow audio rebuild and HUD refresh experiment (#306, issue #305):** adds the default-off `compat_audio_rebuild_after_borrow` switch that rebuilds the audio stream with a new SETUP after main audio is returned by the head unit, and refreshes the CarWith HUD snapshot every 4 s behind the default-off `mcarplay.carWithRouteGuidance` build flag.
+- **Default-off no-wakelock experiment and keep-on dim overlay (#304, issue #301):** adds `compat_no_session_wake_lock` so enabling it skips the session CPU wake lock while keeping the foreground service and Wi-Fi streaming locks, and activates the existing keep-screen-on dim overlay during sessions. Default behavior is unchanged.
+- **Unified internet route selection (#307, issue #293):** update checks, the dashboard weather card and the remote debug bridge now share `net/InternetRoute` candidate snapshots, selection and failover monitoring instead of three separate implementations; captive-portal skipping, projection Wi-Fi bypass and frozen preference semantics are covered by shared tests.
+- **SocketLease Stage B (#310, issue #292, default off):** wires the socket lease into the timing server, audio sender and AirPlay UDP keepalive sockets behind `compat_socket_lease`, with attempt-scoped verified network handles, VPN diagnostics and fallback to unbound sockets on bind failure. Control/event sockets and video remain on the existing path.
+- **Traceable receiver evidence knowledge base (#308, issue #208):** documentation-only update of `docs/VEHICLE-COVERAGE.md`, `docs/RECEIVER-COMPATIBILITY.md` and `docs/CARWITH-ENTRY-FINDINGS.md` with 30 receiver samples / 40 `EV-*` records, structured index keys, query/redaction/self-check steps and explicit counterexample/expired/missing ledgers; L1/L2 and bench evidence is not marked as vehicle pass.
+- **Validation:** standard JVM 3,435/3,435, filtered remote 121/121 and Python tools 140/140; `spotlessCheck`, `lintStandardDebug` and `assembleStandardDebug` passed. Real-vehicle L3 validation remains pending per receiver and firmware; contributor and owner retests are recorded separately.
+
+### 简体中文
+- **AirPlay 陈旧配对恢复（#246）：** 保存的配对标识变化但接收端仍能用旧公钥通过签名验证时，在新 TCP 连接上重新注册一次，并在新的 `pair-verify` 完成后才替换记录；接收端公钥被替换时，提供仅针对该接收端的确认清除。时间线保留 `HOMEKIT_PAIRING(identity_mismatch)` 等具体原因，虚拟 AirPlay 台架覆盖 `SETUP → /info → RECORD` 与下次连接复用。
+- **凯迪拉克 XT5 CarWith 改进（#303）：** 移植贡献的 XT5 修复，覆盖无线 CarWith 重连、主屏归属与嵌套 HID 触控、48 kHz PCM 音频优先、媒体目录与队列更新、相邻切歌、方向盘媒体键和 `VOICE_MIC=1` 拾音偏好（实际来源仍由 CarWith 设置决定）。兼容规则限定在已核验的 XT5 证据与车主复测边界内，不构成对其他车型的支持声明。
+- **丰田锋兰达 2024 预设（#317）：** 新增手动 `FENGLANDA_2024` 车型预设（首次贡献者 heisenberggit）与默认关闭的长热点名 WPA3-SAE 策略，使 iAP2 `0x5703` 报告 `security=2` 的 `Smartphone_connect_*` 热点使用 WPA3 入网；三态上网策略保持不变。
+- **手机优先热点残留清理（#318，issue #312）：** 冻结有效模式为 PHONE 的会话中，local-only 建议路径不再采纳系统里已保存的同名热点；会话末清除本应用提交的全部持久 MAC 建议，失败保留标记待重试；`connect-network` 兜底清理以命令前 `list-networks` 差集为基线。首页说明系统 WLAN 保存了该热点并提供「去 WLAN 设置」入口；应用不自动删除用户保存的网络。
+- **解锁或退出 Doze 后重试 CarWith 入口（#309，issue #251）：** 纯策略在锁屏或 Doze 时暂缓 CarWith 入口请求，亮屏、解锁或退出 Doze 后补发一次，并带每会话上限、3 秒节流与会话停止取消。诊断与 logbot 规则新增 `ENTRY_DEFERRED`/`ENTRY_RETRY`。
+- **音频断流边界修复（#320，issue #296）：** 在断流后首个补静音帧丢弃断流前不足一帧的残留 PCM，使恢复从干净帧边界淡入；连续流行为不变。
+- **归还主音频后重建与 HUD 刷新实验（#306，issue #305）：** 新增默认关闭的 `compat_audio_rebuild_after_borrow` 开关，在车机归还主音频且音频流仍在运行时用新的 SETUP 重建音频流；另在默认关闭的 `mcarplay.carWithRouteGuidance` 构建开关后每 4 秒刷新车机 HUD 快照。
+- **默认关闭的息屏不持 CPU 唤醒锁实验与常亮暗幕（#304，issue #301）：** 新增 `compat_no_session_wake_lock`，开启后不申请会话 CPU 唤醒锁，仅保留前台服务与 Wi-Fi 推流锁；同时启用会话期间既有的常亮暗幕遮罩。默认行为不变。
+- **统一外网路由选择（#307，issue #293）：** 更新检查、桌面天气卡片与 remote 调试桥统一共享 `net/InternetRoute` 候选快照、选择器与故障切换监视，替代三套独立实现；跳过 captive portal、绕开投影 Wi-Fi 与冻结偏好语义由共享测试覆盖。
+- **SocketLease Stage B（#310，issue #292，默认关闭）：** 通过 `compat_socket_lease` 将 Socket 租约接入 timing 服务、音频发送端与 AirPlay UDP 保活 Socket，按 attempt 解析已核验网络句柄，包含 VPN 诊断与绑定失败时回退未绑定 Socket；控制/事件 Socket 与视频保持既有路径。
+- **可追溯接收端证据知识库（#308，issue #208）：** 仅文档更新 `docs/VEHICLE-COVERAGE.md`、`docs/RECEIVER-COMPATIBILITY.md` 与 `docs/CARWITH-ENTRY-FINDINGS.md`，扩展到 30 个接收端样本 / 40 条 `EV-*` 记录，并加入结构化索引键、查询/脱敏/自检步骤与反例/过期/缺项台账；L1/L2 与台架证据不标记为实车通过。
+- **验证：** standard JVM 3,435/3,435，过滤后的 remote 121/121，Python 工具 140/140；`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。实车 L3 仍需按接收端/固件验证；贡献者与车主复测另行记录。
+
+完整变更： [v0.1.9-test.5...v0.1.10-test.1](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.5...v0.1.10-test.1)
+
 ## [v0.1.9-test.5] - 2026-12-17
 
 > Test prerelease for the post-test.4 fixes and experiments: Wi-Fi join lock/preemption fix, audio gap/sync
