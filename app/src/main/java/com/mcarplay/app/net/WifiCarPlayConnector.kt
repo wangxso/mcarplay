@@ -931,6 +931,23 @@ internal class WifiCarPlayConnector(
                     latch.countDown()
                 }
 
+                private var lastSignal: Int? = null
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities,
+                ) {
+                    if (!binding.isCurrent(this)) return
+                    lastSignal = networkCapabilities.signalStrength.takeIf { it in -126..-1 }
+                }
+
+                override fun onLosing(
+                    network: Network,
+                    maxMsToLive: Int,
+                ) {
+                    if (binding.isCurrent(this)) log("WiFi: 系统预告即将断开，剩余 ${maxMsToLive}ms，最近信号=$lastSignal")
+                }
+
                 override fun onUnavailable() {
                     if (!binding.isCurrent(this)) return
                     unavailable.set(true)
@@ -940,7 +957,7 @@ internal class WifiCarPlayConnector(
 
                 override fun onLost(network: Network) {
                     if (binding.lost(this, network)) {
-                        log("WiFi: 应用专属网络 \"$ssid\" 已断开（$network）")
+                        log("WiFi: 应用专属网络 \"$ssid\" 已断开（$network），最近信号=$lastSignal")
                         onNetworkLost?.invoke(ssid)
                     }
                 }

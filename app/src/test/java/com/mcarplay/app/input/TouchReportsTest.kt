@@ -13,6 +13,21 @@ import org.junit.Test
  *  - DiPlay 测试台 Touchscreen：双槽 12 字节，描述符含两个 Finger Collection
  */
 class TouchReportsTest {
+    @Test
+    fun selectsOnlyRecognizedTouchDevice() {
+        val keys = byteArrayOf(0x05, 0x0c, 0x09, 0x01)
+        val devices = mapOf("3" to keys, "2" to audiTouchDescriptor, "4" to byteArrayOf())
+        assertEquals("2", TouchReports.singleTouchDevice(devices))
+        assertNull(TouchReports.singleTouchDevice(devices - "2"))
+    }
+
+    @Test
+    fun skipsUnknownOrAmbiguousTouchDevice() {
+        assertNull(TouchReports.singleTouchDevice(emptyMap()))
+        assertNull(TouchReports.singleTouchDevice(mapOf("" to audiTouchDescriptor)))
+        assertNull(TouchReports.singleTouchDevice(mapOf("1" to audiTouchDescriptor, "2" to audiTouchDescriptor)))
+    }
+
     /** 奥迪触摸屏描述符（Digitizer 页，单指，X/Y 16bit）。 */
     private val audiTouchDescriptor =
         byteArrayOf(

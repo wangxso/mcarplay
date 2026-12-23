@@ -25,6 +25,49 @@ import java.util.concurrent.TimeUnit
  */
 class EventCommandRouterTest {
     @Test
+    fun rockerRoutesSingleEdgesOnlyWhilePlayingAndCoalescesDelayedInput() {
+        var now = 10_000L
+        var lastMedia = 9_990L
+        val h =
+            Harness(
+                descriptors = mapOf("4" to GENERIC_WHEEL_DESCRIPTOR, "2" to GENERIC_WHEEL_DESCRIPTOR),
+                modes = ModeArbiter().apply { onUserRequestedUi() },
+                inputs = EventCommandRouter.DefaultEventInputs,
+                rocker = "4",
+                lastMedia = { lastMedia },
+            )
+        h.nowProvider = { now }
+        h.audioStreamRunningValue = true
+
+        fun press(
+            mask: Int,
+            uuid: String = "4",
+        ) {
+            h.send(hidCommand(uuid, byteArrayOf(mask.toByte(), 0, 0, 0)))
+            h.send(hidCommand(uuid, ByteArray(4)))
+        }
+        press(2)
+        now += 80L
+        press(4)
+        now += 300L
+        press(4)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS), h.output.mediaKeys.map { it.keyCode })
+        assertTrue(h.output.navigationKeys.isEmpty())
+        press(8)
+        press(2, "2")
+        now += 1_500L
+        press(4)
+        lastMedia = now
+        h.audioStreamRunningValue = false
+        press(2)
+        assertEquals(2, h.output.mediaKeys.size)
+        assertEquals(
+            listOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP),
+            h.output.navigationKeys,
+        )
+    }
+
+    @Test
     fun g1GuardShortCircuitsBeforeScopeAndCommandReads() {
         val stale = Harness()
         stale.stale = true
@@ -1441,6 +1484,8 @@ class EventCommandRouterTest {
         modes: ModeArbiter = ModeArbiter(),
         inputs: EventCommandRouter.EventInputs = FakeInputs(),
         hidCalibration: ((com.mcarplay.app.input.RawHidFrame) -> com.mcarplay.app.input.HidCalibrationResult)? = null,
+        rocker: String? = null,
+        lastMedia: () -> Long = { 0L },
     ) {
         val modeArbiter = modes
         val trace = Trace()
@@ -1503,6 +1548,8 @@ class EventCommandRouterTest {
                 },
                 inputs = inputs,
                 hidCalibration = hidCalibration,
+                mediaRockerUuid = rocker,
+                lastMediaPcmAtMs = lastMedia,
             )
 
         fun reply(command: Map<*, *>) = router.onCommand(command)

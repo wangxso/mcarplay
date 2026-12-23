@@ -70,6 +70,7 @@ class AudioSender(
     private val onStopped: (() -> Unit)? = null,
     /** 真实 PCM 与补静音边界的淡入/淡出时长；默认 5ms，0 = 关闭（测试/诊断用）。 */
     private val silenceFadeMs: Int = PcmSilenceFader.DEFAULT_FADE_MS,
+    private val bufferExternalPcm: Boolean = false,
     /** 本轮车机网络 Socket 租约；null 表示实验关闭或本轮无已验证网络，保持既有未绑定路径。 */
     private val socketLease: SocketLease? = null,
 ) {
@@ -95,6 +96,9 @@ class AudioSender(
         private const val NONCE_SIZE = 8
 
         private const val READ_TIMEOUT_QUIET_MILLIS = 500L
+
+        // CarWith 每次交付 7056 字节的 44.1 kHz 双声道 PCM，约 40ms。
+        private const val PCM_PREROLL_NANOS = 40_000_000L
 
         /** 静音前媒体音量的持久化键（进程被杀也不丢恢复目标）。 */
         private const val KEY_SAVED_VOLUME = "audio_saved_media_volume"
@@ -166,6 +170,14 @@ class AudioSender(
     private var bytesSent = 0L
     private var lastLogAt = 0L
     private var readFailures = 0
+
+    @Volatile private var externalSourcePackets = -1L
+
+    @Volatile private var syncFailures = 0L
+
+    internal val externalMediaMillis: Long?
+        get() = externalSourcePackets.takeIf { it >= 0L }?.let { it * samplesPerPacket * 1000L / sampleRate }
+
     private val externalPcm = java.util.concurrent.LinkedBlockingQueue<ByteArray>(64)
 
     val isRunning: Boolean get() = running.get()
@@ -363,6 +375,7 @@ class AudioSender(
         restorePhoneMedia()
         externalPcm.clear()
         AudioSpectrumState.reset()
+        externalMediaMillis?.let { log("AUDIO: 外部源发包折算 ${it}ms，累计同步发送失败 $syncFailures 次") }
         log("AUDIO: 已停止（共发 $packetsSent 包 / ${bytesSent / 1024}KB）")
     }
 
@@ -376,6 +389,15 @@ class AudioSender(
         stopped.set(false)
         return try {
             val client = socketLease?.udp() ?: DatagramSocket()
+            if (bufferExternalPcm && codec == AudioCodec.PCM) {
+                // EF 仅为队列优先级提示，系统不接受时仍正常发包。
+                val qos =
+                    runCatching {
+                        client.trafficClass = 0xB8
+                        client.trafficClass
+                    }.getOrNull()
+                log("AUDIO: 实时音频优先级提示，系统读回=${qos ?: "不可用"}")
+            }
             client.connect(InetAddress.getByName(host), dataPort)
             socket = client
             if (codec == AudioCodec.AAC_LC) {
@@ -394,6 +416,7 @@ class AudioSender(
             externalPending = 0
             externalCarry = null
             externalCarryOffset = 0
+            externalSourcePackets = 0L
             startSyncLoop()
             Thread(
                 {
@@ -451,10 +474,13 @@ class AudioSender(
     private fun runExternalLoop() {
         val frame = ByteArray(framePcmBytes)
         val silence = ByteArray(framePcmBytes)
-        val pacer = ExternalAudioPacer(samplesPerPacket.toInt(), sampleRate)
+        val delay = if (bufferExternalPcm && codec == AudioCodec.PCM) PCM_PREROLL_NANOS else 0L
+        val pacer = ExternalAudioPacer(samplesPerPacket.toInt(), sampleRate, startupDelayNanos = delay)
         val sendGate = UdpSendGate()
         val fader = PcmSilenceFader(sampleRate, CHANNELS, silenceFadeMs)
-        var lastStatsAt = System.nanoTime()
+        var lastStatsAt = 0L
+        var lastSentAt = 0L
+        var maxGap = 0L
         var gapFrames = 0L
         var gapCount = 0L
         var clippedSamples = 0L
@@ -463,8 +489,10 @@ class AudioSender(
             "，削波样本=$clippedSamples，补静音段数=$gapCount，" +
                 "淡入=${fader.fadeInCount} 淡出=${fader.fadeOutCount}，" +
                 "静音边界最大跳变=${fader.maxBoundaryJump}"
+        log("AUDIO: 外部源 ${codec.name}，起播缓冲=${delay / 1_000_000}ms，每帧 $samplesPerPacket 采样")
         while (running.get() && externalRunning.get()) {
             val ready = assembleExternalFrame(frame)
+            val before = packetsSent
             when (val step = pacer.next(System.nanoTime(), ready)) {
                 is ExternalAudioPacer.Step.Wait -> {
                     if (ready) {
@@ -493,6 +521,8 @@ class AudioSender(
                         )
                     }
                     if (!sendExternalFrame(frame, real = true, sendGate)) return
+                    // 只计成功发送的源帧；AAC 编码器可能缓发，按吐包时的输入类型估算。
+                    externalSourcePackets += packetsSent - before
                 }
                 ExternalAudioPacer.Step.Fill -> {
                     gapFrames++
@@ -507,12 +537,20 @@ class AudioSender(
                 }
             }
             val now = System.nanoTime()
-            if (now - lastStatsAt >= 30_000_000_000L) {
+            if (packetsSent > before) {
+                if (lastSentAt != 0L) maxGap = maxOf(maxGap, now - lastSentAt)
+                lastSentAt = now
+            }
+            if (lastStatsAt == 0L) lastStatsAt = now
+            if (now - lastStatsAt >= 5_000_000_000L) {
                 lastStatsAt = now
                 log(
                     "AUDIO: 外部 PCM 推流中（累计 $packetsSent 包，${bytesSent / 1024}KB，seq=$sequence ts=$timestamp，" +
-                        "补静音 ${pacer.filledFrames} 帧，跳过 ${pacer.skippedFrames} 帧${statsSuffix()}）",
+                        "源帧=${pacer.slots - pacer.filledFrames - pacer.skippedFrames}，源包折算=${externalMediaMillis}ms，" +
+                        "补静音 ${pacer.filledFrames} 帧，跳过 ${pacer.skippedFrames} 帧${statsSuffix()}，" +
+                        "近5s最大发包间隔=${maxGap / 1_000_000}ms，累计同步失败=$syncFailures）",
                 )
+                maxGap = 0L
             }
         }
     }
@@ -673,6 +711,7 @@ class AudioSender(
                                     else -> Unit
                                 }
                             } catch (error: IOException) {
+                                syncFailures++
                                 if (socketLease != null && client.isClosed) break
                                 val nowMillis = System.nanoTime() / 1_000_000L
                                 when (val outcome = policy.onFailure(error, nowMillis)) {

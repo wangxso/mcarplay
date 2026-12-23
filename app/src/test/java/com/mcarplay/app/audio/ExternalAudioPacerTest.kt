@@ -10,6 +10,25 @@ import kotlin.math.abs
  * （帧槽 × 每帧样本数）与墙钟经过的样本数相差不超过一帧。
  */
 class ExternalAudioPacerTest {
+    @Test
+    fun prerollAbsorbsFortyMillisecondChunksWithoutAccumulatingDelay() {
+        val pacer = ExternalAudioPacer(352, 48_000, startupDelayNanos = 40_000_000L)
+        val first = 36_000_000_000L
+        assertTrue(pacer.next(0L, false) is ExternalAudioPacer.Step.Wait)
+        assertEquals(ExternalAudioPacer.Step.Wait(40_000_000L), pacer.next(first, true))
+        assertEquals(0L, pacer.slots)
+        // 40ms 块每隔一块晚到 15ms，模拟首块即发会产生的包间隔不均。
+        repeat(12_000) { slot ->
+            val now = first + 40_000_000L + slot * 352L * 1_000_000_000L / 48_000
+            val chunk = ((slot + 1) * 352 - 1) / 1920
+            val available = first + chunk * 40_000_000L + (chunk % 2) * 15_000_000L
+            assertEquals(ExternalAudioPacer.Step.Send, pacer.next(now, available <= now))
+        }
+        assertEquals(0L, pacer.filledFrames)
+        assertEquals(0L, pacer.skippedFrames)
+        assertEquals(first + 88_040_000_000L, pacer.deadline(pacer.slots))
+    }
+
     private val second = 1_000_000_000L
     private val millis = 1_000_000L
 

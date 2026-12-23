@@ -235,6 +235,25 @@ class AudioTeardownTest {
 
     private var cleared = false
 
+    @Test
+    fun externalPlaybackDoesNotLearnFromWaitingOrSilence() {
+        for ((elapsed, media) in listOf(10_000L to 0L, 46_000L to 0L, 46_000L to 10_090L, 46_000L to 20_000L)) {
+            val memory = Memory()
+            val output = RecordingOutput()
+            audioTeardown(
+                state = { AudioTeardownState(testProfile(), 1_000L, "receiver", media) },
+                memory = memory,
+                output = output,
+                nowValues = listOf(elapsed + 1_000L),
+                watchdogValues = listOf(null),
+            ).attribute()
+            assertEquals(0, memory.rejectedCount)
+            assertEquals(if (media >= 20_000L) 1 else 0, memory.workingCount)
+            if (media >= 20_000L) assertEquals(media, output.lastWorking)
+            assertTrue(cleared)
+        }
+    }
+
     private fun testProfile(): AudioProfile =
         AudioProfile(
             audioType = "media",

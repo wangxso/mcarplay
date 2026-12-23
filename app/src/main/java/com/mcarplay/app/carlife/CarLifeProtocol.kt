@@ -238,8 +238,11 @@ object CarLifeProtocol {
     fun featureResponsePayload(
         features: Map<String, Int> = linkedMapOf("CONTENT_ENCRYPTION" to 1),
         preferVehicleResolution: Boolean = false,
+        preferPhoneMic: Boolean = false,
     ): ByteArray {
         val actual = LinkedHashMap(features)
+        // CarWith chooses the actual recorder; the bridge has no vehicle microphone uplink.
+        if (preferPhoneMic) actual["VOICE_MIC"] = 1
         if (preferVehicleResolution) actual["DISABLE_RESOLUTION_OPTION"] = 1
         require(actual.size <= MAX_FEATURE_COUNT) { "Too many CarLife features" }
         val out = ByteArrayOutputStream()

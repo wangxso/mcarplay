@@ -61,7 +61,13 @@ object Iap2MessageIds {
     const val MFI_AUTHENTICATION_FAILED = 0xAA04 // 配件 → 手机（车机拒绝本次挑战）
     const val MFI_AUTHENTICATION_SUCCEEDED = 0xAA05 // 手机 → 配件（自报结果）
 
-    // ---- Now Playing / Route Guidance（媒体卡与仪表盘导航）----
+    // ---- 媒体库、Now Playing 与 Route Guidance ----
+    const val START_LIBRARY_INFORMATION = 0x4C00
+    const val LIBRARY_INFORMATION = 0x4C01
+    const val STOP_LIBRARY_INFORMATION = 0x4C02
+    const val START_LIBRARY_UPDATES = 0x4C03
+    const val LIBRARY_UPDATE = 0x4C04
+    const val STOP_LIBRARY_UPDATES = 0x4C05
     const val START_NOW_PLAYING_UPDATES = 0x5000 // 配件 → 手机
     const val NOW_PLAYING_UPDATE = 0x5001 // 手机 → 配件
     const val STOP_NOW_PLAYING_UPDATES = 0x5002 // 配件 → 手机
@@ -108,6 +114,12 @@ object Iap2MessageIds {
             MFI_RESPONSE,
             MFI_AUTHENTICATION_FAILED,
             MFI_AUTHENTICATION_SUCCEEDED,
+            START_LIBRARY_INFORMATION,
+            LIBRARY_INFORMATION,
+            STOP_LIBRARY_INFORMATION,
+            START_LIBRARY_UPDATES,
+            LIBRARY_UPDATE,
+            STOP_LIBRARY_UPDATES,
             START_NOW_PLAYING_UPDATES,
             NOW_PLAYING_UPDATE,
             STOP_NOW_PLAYING_UPDATES,
@@ -156,6 +168,12 @@ object Iap2MessageIds {
             EA_CLOSE_SESSION -> "StopEASession"
             REQUEST_APP_LAUNCH -> "RequestAppLaunch"
             EA_SESSION_STATUS -> "EASessionStatus"
+            START_LIBRARY_INFORMATION -> "StartMediaLibraryInformation"
+            LIBRARY_INFORMATION -> "MediaLibraryInformation"
+            STOP_LIBRARY_INFORMATION -> "StopMediaLibraryInformation"
+            START_LIBRARY_UPDATES -> "StartMediaLibraryUpdates"
+            LIBRARY_UPDATE -> "MediaLibraryUpdate"
+            STOP_LIBRARY_UPDATES -> "StopMediaLibraryUpdates"
             START_NOW_PLAYING_UPDATES -> "StartNowPlayingUpdates"
             NOW_PLAYING_UPDATE -> "NowPlayingUpdate"
             STOP_NOW_PLAYING_UPDATES -> "StopNowPlayingUpdates"

@@ -238,6 +238,29 @@ Cadillac 端点等待由 `C3G-P01`/`P09`/`P19`/`P22` 通用路径覆盖；Porsch
 2026-12-07：PR #238 的 L7 蓝牙默认关闭实验 rebase 到 `dev@e212cb50`，补齐短品牌词边界负例、恢复标记重试和 BLE 生命周期防护。离线门禁：standard 单测 2398 个、remote 过滤单测 114 个，均 0 失败 / 0 跳过，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过；未做 Shizuku/Root/BLE/伴随设备的实车验收，不构成设备兼容声明。
 2026-12-07：CarWith HUD 结构化导航收敛到 #235，并把 CarLife 源接到 `MediaNavigationBridge` 第三路输入；默认构建和 `-Pmcarplay.carWithRouteGuidance=true` 构建都通过完整门禁（standard 单测 2483 个、remote 过滤单测 114 个，均 0 失败 / 0 跳过；Spotless、lint、standard debug APK 通过）。只有 JVM/架构证据；#227 前置实现的 WinPlay 台架数据不迁移为本版通过，未做实车或 HUD Bench 复测，不构成设备兼容声明。
 
+## 2026-12-17：Cadillac XT5 CarWith 规则登记（同步 Gitee PR !1）
+
+- **证据与结论：** 原始实车记录、V11–V13 边界和停车复测步骤见
+  [CARWITH-ENTRY-FINDINGS.md 的 2026-12-15 条目](CARWITH-ENTRY-FINDINGS.md)。历史检索已在该条核对
+  #50（原车拾音）与 #106（按键转发）：前者不包含手机拾音桥接，后者未覆盖车机未收到切歌报告的场景。
+  未把历史 PR 的 279 项定向 JVM 测试或车主反馈当作当前移植或跨车型结果。
+- **G3 精确边界：** 仅 `General Motors / myCadillac / srcvers=320.17.3` 启用等待车机 iAP2 探测、
+  主屏重申、唯一触摸屏握手后初始化、双格式下优先试用媒体 48 kHz PCM（仍可回退）、大帧分段写入、
+  播放中纵向拨键切歌、媒体库/播放订阅同步与 `VOICE_MIC=1` 手机拾音偏好。手动“通用”预设全部关闭；
+  近似型号、其他版本、缺失版本或未知接收端均不启用。等待车机邀请的例外还要求 mDNS 自报
+  `srcvers=320.17.3`，避免蓝牙阶段尚未取得版本时套用到相邻版本；已知不同版本直接保持通用 mDNS 兜底。
+- **为何不是 G0/G1/G2：** 同样的 PCM/AAC 能力或 HID 描述符不能说明某车机是否需要特定的主屏、
+  大帧节奏或播放索引时序；这些动作来自已核验的车型/协议版本画像，因此只在策略层按 G3 收窄，
+  不进入通用流程分支。
+- **通用部分：** 嵌套 `params.hidReport` 解析、按已发送外部源帧估算有效播放、
+  仅在订阅声明匹配能力/字段时回应媒体目录与播放更新、断网窗口内重复探测判断及队列相邻索引校验
+  均按 G0/G1/G2 实现，不依赖车型身份。`ReceiverCompatibilityTest` 覆盖正例、近似画像、未知与
+  Generic 回退；协议和行为回归见 `CadillacHandoffTest`、`VirtualIap2LinkTest`、
+  `NowPlayingSessionTest`、`AudioChannelStarterTest`、`AudioTeardownTest`、
+  `ExternalAudioPacerTest`、`EventCommandRouterTest`、`WifiLossProbeWindowTest`、
+  `ScreenBurstWriterTest`、`CarPlayCtrlAdvertiserTest`、`EndpointResolverTest`、
+  `TouchReportsTest`、`HidReportFieldsTest` 与 `CarLifeProtocolTest`。
+
 ## 2026-12-15：移除欧拉 03 的两项专用规则
 
 历史条目 A28（#93 提前直连）与 A29（#120 异常身份提示）已退出运行时代码，不再按车型或固件改变连接和提示。
