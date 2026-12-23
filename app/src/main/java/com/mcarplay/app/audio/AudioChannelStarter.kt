@@ -1,6 +1,7 @@
 package com.mcarplay.app.audio
 
 import com.mcarplay.app.compat.ReceiverProbePlan
+import com.mcarplay.app.net.SocketLease
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** 音频启动控制流；端口只在原控制点活读，构造不触碰会话或媒体资源。 */
@@ -237,6 +238,7 @@ internal class AudioChannelStarter<C : Any, K : Any, P : Any, S : Any, B : Any>(
                         streamType = profile.streamType,
                         adtsFrames = tuning.adts,
                         controlPort = audio.controlPort,
+                        socketLease = clients.socketLease(client),
                     ),
                     source.applicationContext(context),
                     { line -> log(line) },
@@ -394,6 +396,9 @@ internal interface AudioClientPort<C : Any> {
     ): AudioSetup?
 
     fun record(client: C): Boolean
+
+    /** 该 client 所属轮次的 Socket 租约；默认 null 保持引擎层与既有测试的未绑定路径。 */
+    fun socketLease(client: C): SocketLease? = null
 }
 
 internal data class AudioClaim(
@@ -419,6 +424,7 @@ internal data class AudioSenderSpec(
     val streamType: Long,
     val adtsFrames: Boolean,
     val controlPort: Int,
+    val socketLease: SocketLease? = null,
 )
 
 internal interface AudioSourcePort<K : Any, P : Any, S : Any, B : Any> {

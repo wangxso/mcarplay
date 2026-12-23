@@ -33,6 +33,10 @@ enum class DiagnosticCode(
     SETUP_FAILED("CarPlay 会话未建立，请提供诊断报告核对接收端响应"),
     CARWITH_FAILED("CarWith 未完成出流，请检查组件版本、原厂连接开关和授权"),
     CARWITH_ENTRY_BLOCKED("应用在后台时未能打开 CarWith 入口；小米请在应用权限中允许「后台弹出界面」，或保持 mcarplay 在前台后重连"),
+    CARWITH_ENTRY_DEFERRED(
+        "手机处于锁屏或 Doze，CarWith 入口请求被推迟，七路端口未就绪；" +
+            "请解锁手机并退出 Doze 后重试或重新连接",
+    ),
     CARWITH_ENTRY_NOT_OBSERVED(
         "等待七路连接期间未观察到 CarWith 通知，端口也未就绪；请保持 mcarplay 在前台，" +
             "打开 CarWith 设置手动选择百度 CarLife 无线连接后重试",

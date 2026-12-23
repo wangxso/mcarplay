@@ -324,6 +324,8 @@ Debug 包通常无法覆盖更新为正式签名包；未记录发行标签的�
 | **实验：帕萨特回主界面再进 CarPlay**（四选一，默认关；需先在主页「车型适配」选「大众」） | 帕萨特 2025（VW4211）回原车主界面后再点 CarPlay 图标只是有概率进得去 | 失败重建：拿回主屏 3 秒内车机无触控也无要帧时重建一次主屏流；失败断开：连续两次无反应就结束本轮；不重建：点图标时不重建主屏流，只重申归属并补参数集 | 均无实车证据，每次只选一个试；失败断开可能在你没碰屏时误判而断开 |
 | **实验：Shizuku 静默临时 Wi-Fi（手机流量优先 / 自动）（`compat_temporary_wifi_join`，默认关）** | 手机流量优先（或自动且会话开始时 Shizuku 就绪）时，希望零弹窗加入且不把车机热点保存为系统默认网络 | 经 Shizuku UserService 创建隐藏的 `allowAutojoin=false` 临时 Wi-Fi 配置，回读验证持久化 `allowAutojoin=false`，附加仅 Wi-Fi 的保活请求，会话结束只按精确 netId 删除本服务创建的配置；非法输入在 add 前拒绝 | 实验功能，未经过实车验证；依赖 Shizuku 与 ROM 反射兼容；不可用路径回退 `cmd wifi connect-network` 或默认流程 |
 | **实验：息屏不持 CPU 唤醒锁（`compat_no_session_wake_lock`，默认关）** | HyperOS 在会话持有 CPU 唤醒锁且连续熄屏约 20 分钟后，以 `UserDefined:MiResMonitor:wakelock` 结束进程（issue #301） | 保留前台服务通知与 Wi-Fi 推流锁，但会话期间不申请 `CarPlaySender:session` CPU 唤醒锁，由 CarWith 链路与网络流量唤醒 CPU；关闭时保留既有的唤醒锁基线。下次连接起效 | 仅在小米 15 上一次本地测试中连续熄屏 70 分钟未断，其他机型/ROM 及音频、触控表现仍待验证；不持锁时部分设备可能在 Doze 下阻塞协议或断连 |
+| **实验：车机 Socket 显式绑定本轮网络（`compat_socket_lease`，默认关）** | 收集 VPN / 分应用代理拦截证据，或验证按轮次显式绑定网络 | 将时序服务、主音频/同步包与 keepAlive 的 UDP Socket 绑定到本轮已验证 `Network`；绑定失败只记一条稳定 `NETWORK: socket lease bind_failed ...` 诊断并回退未绑定 Socket，不改变连接成败 | 实验功能，仅通过 JVM 测试，未经过台架或实车验证；其他 Socket 仍走既有路径；下次连接起效 |
+| **实验：锁屏或 Doze 下推迟 CarWith 入口（`compat_carwith_entry_retry`，默认关）** | 自动连接启动时手机锁屏或在 Doze 中，一次性 CarWith 入口被系统吞掉，七路端口一直未就绪 | 首次入口请求推迟到亮屏解锁且退出 Doze 之后，由电源广播在后台补请求一次（3 秒节流、每会话最多两次；七口就绪或首个视频到达即取消补请求） | 实验功能，仅通过 JVM 测试，未经过实车验证；若七路等待窗口内一直未解锁，本轮以 `CARWITH_ENTRY_DEFERRED` 结束；关闭（默认）时仍在首次连接失败后立即请求一次入口 |
 
 没有效果请关掉。反馈问题时请说明开了哪些开关；诊断日志里会有 `COMPAT:` 行或音频兜底行。
 硬件车机声明了合法显示几何时，CarWith 画面比车机流宽超过 10% 会自动在手机端转码；

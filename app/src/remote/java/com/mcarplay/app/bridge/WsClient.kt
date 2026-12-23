@@ -28,7 +28,7 @@ class WsClient(
     private val url: String,
     private val listener: Listener,
     /** 显式联网通道（蜂窝）。车机会话期间进程默认路由被绑到无互联网的车机热点，
-     *  必须从该网络建 socket + 解析 DNS 才能保持调试桥在线（见 [InternetRoute]）。 */
+     *  必须从该网络建 socket + 解析 DNS 才能保持调试桥在线（见 [com.mcarplay.app.net.InternetRouteMonitor]）。 */
     private val network: android.net.Network? = null,
     /** 读超时：死连接检测（见 [connect] 内心跳说明）。 */
     private val readTimeoutMs: Int = 75_000,

@@ -1,13 +1,13 @@
 # P0-2 车机 Socket 租约与 VPN 诊断设计草案
 
-状态：**Stage A 已合入**（#285，`544becb0`，默认关闭、尚未接线）；阶段 B–E 由跟踪 Issue #292 推进。
+状态：**Stage A 已合入**（#285，`544becb0`）；**Stage B 已实现**（默认关闭，已接 `TimingServer`、`AudioSender` data/sync 与 `AirPlayClient` keepAlive UDP；控制/事件/侧信道与视频仍走既有路径，未做台架/实车验证）；阶段 C–E 由跟踪 Issue #292 推进。
 关联：[`ARCHITECTURE-REFACTOR.md`](ARCHITECTURE-REFACTOR.md)、[`DIAGNOSTICS.md`](DIAGNOSTICS.md)、
 [`RECEIVER-COMPATIBILITY.md`](RECEIVER-COMPATIBILITY.md)。
 
 ## 1. 问题
 
-当前车机会话只做**进程级** `bindProcessToNetwork`（`WifiCarPlayConnector`），生产源码没有显式
-`Network.bindSocket`。这带来三个盲区：
+默认车机会话只做**进程级** `bindProcessToNetwork`（`WifiCarPlayConnector`），主路径没有显式
+`Network.bindSocket`（Stage B 实验开启时仅时序/音频/keepAlive UDP 走租约）。这带来三个盲区：
 
 1. **VPN / 分应用代理**：VPN 或企业代理可能劫持车机私网流量，或在绑定/连接时返回 `EPERM`；
    目前没有可被 `tools/logbot` 识别的失败阶段，用户只能看到笼统的连接失败。
@@ -136,9 +136,9 @@ fun socketLeaseExperiment(context: Context): Boolean
 fun setSocketLeaseExperiment(context: Context, enabled: Boolean)
 ```
 
-- 默认 `false`；阶段 A 只提供 `CompatibilityPrefs` 读写，UI 开关随首次接线（阶段 B）加入，
-  避免出现无效果的开关；文案标注「实验，默认关闭」。
-- 关闭时 `SocketLease` 的 provider 为 null，所有调用点行为与现在完全一致。
+- 默认 `false`；阶段 A 只提供 `CompatibilityPrefs` 读写，UI 开关随首次接线（阶段 B）加入
+  车机设置「兼容兜底与实验开关」卡片，文案标注「实验，默认关闭 / 尚未实车验证」。
+- 关闭时不创建租约，所有调用点保持既有未绑定 Socket 路径，行为、日志与错误码完全一致。
 - 开关按连接轮次生效；切换后下一轮 attempt 使用新值，不热切换当前会话。
 
 ## 4. 调用点清单
@@ -245,7 +245,7 @@ NETWORK: socket lease bind_failed kind=udp reason=network_unreachable vpn=false
 | 阶段 | 内容 | 默认行为 |
 | --- | --- | --- |
 | A | `SocketLease`/`SocketProvider`/诊断 + 单元测试；实验开关；不接线 | 不变 |
-| B | 接 `TimingServer` + `AudioSender`（data/sync）+ keepAlive UDP | 实验关，不变 |
+| B | 接 `TimingServer` + `AudioSender`（data/sync）+ keepAlive UDP；加入设置页实验开关（默认关） | 实验关，不变 |
 | C | 接 `EndpointCandidateProbe` + `AirPlayClient` 控制/事件/侧信道 | 实验关，不变 |
 | D | 接 `VideoSender`；台架/实车矩阵；决定是否默认开启 | 实验关 → 候选默认开 |
 | E | 清理开关、更新 `docs/DIAGNOSTICS.md` 与 logbot 规则 | 默认开 |
@@ -266,11 +266,36 @@ NETWORK: socket lease bind_failed kind=udp reason=network_unreachable vpn=false
 7. **共享租约 vs. client 重建**：同一 attempt 的 replacement client 必须共享租约；租约只由 attempt
    收尾关闭，避免重建期误关。
 
+## 8.1 Stage B 实施与验证边界（2026-12-17）
+
+- 已接线：`TimingServer` 的 timesync UDP；`AudioSender` 的主音频 RTP 与同步包 UDP；`AirPlayClient`
+  keepAlive UDP。目标 UDP Socket 经 `SocketLease.udp()` 创建，租约在 `SessionController` 每轮
+  attempt 创建并交给 `attempt.scope.own(lease)` 兜底关闭；同一轮重建的 client 共享同一租约。
+- 网络句柄：已有显式 `verifiedCurrentNetwork`（邀请/当前网络路径）时直接使用；常规连接轮次在
+  attempt 创建时尚未入网，租约在首个目标 Socket 创建时延迟读取本轮 `WifiCarPlayConnector.currentNetwork`
+  （经 SSID/绑定核验的进程绑定句柄），不读取 `ConnectivityManager.activeNetwork` 猜测。首个成功解析的
+  provider 由租约缓存复用（解析为 null 时回退普通未绑定 Socket 并允许后续重试）；解析不到句柄且未检测到
+  VPN 时不输出实验日志。
+- 开关关闭（默认）：不创建租约、不构造日志/VPN/解析闭包，目标路径直接使用原有 `DatagramSocket()` 表达式，
+  不输出新日志。
+- 开关开启：绑定失败只输出一条稳定 `bind_failed` 诊断并回退未绑定 Socket（按 reason 每轮去重）；
+  `vpn` 读取系统 `activeNetwork` / `boundNetworkForProcess` 的 `TRANSPORT_VPN`。VPN 活跃且延迟解析拿不到
+  网络句柄时输出一条 `bind_failed reason=network_unreachable vpn=true`；VPN 活跃但显式绑定成功时保留
+  `active vpn=true`，由 logbot `socket_lease_vpn_active` 规则识别。logbot 同时登记
+  `socket_lease_bind_failed` 规则，`LogContractTest` 与 `docs/DIAGNOSTICS.md` 同步登记。
+- teardown 语义：租约仍由 attempt scope 兜底关闭；开启租约时音频 data/sync 与 keepAlive 在本地 Socket
+  已被租约关闭时按有序停止处理，不记录发送失败或 liveness 错误，避免影子实验产生伪 teardown 日志。
+- 本阶段仅以 JVM 单测（含回环 UDP 与并发释放）验证开关关闭行为保持、目标 Socket 走租约、绑定失败
+  单条诊断+回退、租约关闭幂等与重复释放；**尚未**完成 VPN 实机、热点切换/熄火、长稳 10 分钟或任何
+  台架/实车验证，因此保持默认关闭。控制/事件/侧信道、候选探测与 `VideoSender` 仍留到阶段 C/D。
+
 ## 9. 验收标准
 
 - 实验关闭：既有行为、日志、错误码、测试全部不变；`compare_diagnostics.py` 无差异。
 - 实验开启、无 VPN：车机控制/事件/视频/音频/时序 Socket 均显式绑定到本轮 Network；
   10 分钟视频/音频/触控稳定。
-- 实验开启、VPN 拦截：每轮至少一条可被 logbot 识别的 `bind_failed` 诊断；影子回退不破坏连接。
+- 实验开启、VPN 拦截：每轮至少一条可被 logbot 识别的稳定诊断——绑定失败（含 VPN 活跃且拿不到
+  网络句柄）为 `socket_lease_bind_failed`；VPN 活跃但绑定成功为 `socket_lease_vpn_active`；
+  影子回退不破坏连接。两种形态都只记录事实，不改变连接决策。
 - 取消/teardown：租约关闭幂等，无 Socket 泄漏，下一轮可连接。
 - 设备证据覆盖未知接收端、另一品牌和正常接收端负例；未达到证据前不默认开启。
