@@ -109,6 +109,97 @@ class CarLifeCommandRouterTest {
     }
 
     @Test
+    fun plaintextModuleStatusAfterSeedBeforeEncryptReadyIsRoutedWithoutDecryptFailure() {
+        val pair = keyPair()
+        val (router, stateMachine) = router(pair)
+        prepareSeedBeforeEncryptReady(router, stateMachine, pair)
+        assertFalse(stateMachine.commandDecryptionActive)
+        val moduleStatus = CarLifeProtocol.pbInt(1, 1) + CarLifeProtocol.pbInt(2, 0)
+
+        val status = router.route(command(0x10026, moduleStatus))
+
+        assertFalse(status.failed)
+        assertTrue(status.actions.isEmpty())
+        assertEquals("CARLIFE: 未处理命令 kind=0x10026 len=4 fields=[1=1, 2=0] 第1次", status.log)
+        assertEquals(CarLifeStateMachine.State.RSA_PUBLISHED, stateMachine.state)
+
+        val ready = router.route(command(CarLifeProtocol.MD_ENCRYPT_READY))
+        assertFalse(ready.failed)
+        assertEquals("CARLIFE: 收到 ENCRYPT_READY", ready.log)
+        assertTrue(stateMachine.commandDecryptionActive)
+        assertEquals(CarLifeStateMachine.State.ENCRYPTED, stateMachine.state)
+
+        val admission =
+            router.route(
+                command(
+                    CarLifeProtocol.MD_AUTH_RESULT,
+                    stateMachine.payloadCipher!!.encrypt(CarLifeProtocol.pbInt(1, 1)),
+                ),
+            )
+        assertFalse(admission.failed)
+        assertEquals("CARLIFE: 手机渠道准入结果 通过", admission.log)
+        assertEquals(listOf(CarLifeProtocol.HU_MD_AUTH_RESULT_ACK), admission.actions.map { it.kind })
+        assertTrue(admission.encryptionReady)
+    }
+
+    @Test
+    fun plaintextAuthResultAfterSeedBeforeEncryptReadyIsRejected() {
+        val pair = keyPair()
+        val (router, stateMachine) = router(pair)
+        prepareSeedBeforeEncryptReady(router, stateMachine, pair)
+
+        val admission = router.route(command(CarLifeProtocol.MD_AUTH_RESULT, CarLifeProtocol.pbInt(1, 1)))
+
+        assertTrue(admission.failed)
+        assertTrue(admission.actions.isEmpty())
+        assertEquals("CARLIFE: 手机渠道准入结果 拒绝或顺序无效", admission.log)
+        assertEquals(CarLifeStateMachine.State.FAILED, stateMachine.state)
+    }
+
+    @Test
+    fun plaintextAuthResultAfterEncryptReadyFailsClosed() {
+        val pair = keyPair()
+        val (router, stateMachine) = router(pair)
+        prepareSeedBeforeEncryptReady(router, stateMachine, pair)
+        assertFalse(router.route(command(CarLifeProtocol.MD_ENCRYPT_READY)).failed)
+
+        val admission = router.route(command(CarLifeProtocol.MD_AUTH_RESULT, CarLifeProtocol.pbInt(1, 1)))
+
+        assertTrue(admission.failed)
+        assertTrue(admission.actions.isEmpty())
+        assertEquals("CARLIFE: 命令通道解密失败", admission.log)
+        assertEquals(CarLifeStateMachine.State.FAILED, stateMachine.state)
+    }
+
+    @Test
+    fun corruptNonEmptyFrameAfterEncryptReadyFailsClosed() {
+        val pair = keyPair()
+        val (router, stateMachine) = router(pair)
+        prepareSeedBeforeEncryptReady(router, stateMachine, pair)
+        assertFalse(router.route(command(CarLifeProtocol.MD_ENCRYPT_READY)).failed)
+
+        val frame = router.route(command(0x10026, byteArrayOf(1, 2, 3)))
+
+        assertTrue(frame.failed)
+        assertTrue(frame.actions.isEmpty())
+        assertEquals("CARLIFE: 命令通道解密失败", frame.log)
+        assertEquals(CarLifeStateMachine.State.FAILED, stateMachine.state)
+    }
+
+    @Test
+    fun nonEmptyEncryptReadyBeforeEncryptionStillFailsValidation() {
+        val pair = keyPair()
+        val (router, stateMachine) = router(pair)
+        prepareSeedBeforeEncryptReady(router, stateMachine, pair)
+
+        val ready = router.route(command(CarLifeProtocol.MD_ENCRYPT_READY, byteArrayOf(1)))
+
+        assertTrue(ready.failed)
+        assertEquals("CARLIFE: 收到 ENCRYPT_READY", ready.log)
+        assertEquals(CarLifeStateMachine.State.FAILED, stateMachine.state)
+    }
+
+    @Test
     fun duplicateInfoFailsWithoutAnotherChallenge() {
         val (router, stateMachine) = router(keyPair())
         stateMachine.onConnected()
@@ -164,6 +255,46 @@ class CarLifeCommandRouterTest {
             listOf(CarLifeProtocol.HU_INFO, CarLifeProtocol.HU_AUTH_REQUEST),
             router.route(command(CarLifeProtocol.MD_INFO, deviceInfoPayload())).actions.map { it.kind },
         )
+    }
+
+    private fun prepareSeedBeforeEncryptReady(
+        router: CarLifeCommandRouter,
+        stateMachine: CarLifeStateMachine,
+        pair: KeyPair,
+    ) {
+        stateMachine.onConnected()
+        connectToInfo(router)
+        assertEquals(
+            listOf(CarLifeProtocol.HU_AUTH_RESULT),
+            router.route(command(CarLifeProtocol.MD_AUTH_RESPONSE, authPayload(pair))).actions.map { it.kind },
+        )
+        assertEquals(
+            listOf(CarLifeProtocol.HU_FEATURE_RESPONSE),
+            router.route(command(CarLifeProtocol.MD_FEATURE_REQUEST)).actions.map { it.kind },
+        )
+        val rsaPayload =
+            router
+                .route(command(CarLifeProtocol.MD_RSA_KEY_REQUEST))
+                .actions
+                .single()
+                .payload
+        val encryptedSeed =
+            Cipher.getInstance("RSA/ECB/PKCS1Padding").run {
+                init(Cipher.ENCRYPT_MODE, publicKey(rsaPayload))
+                doFinal(ByteArray(16) { 0x5A })
+            }
+        assertEquals(
+            listOf(CarLifeProtocol.HU_AES_ACK),
+            router
+                .route(
+                    command(
+                        CarLifeProtocol.MD_AES_SEED,
+                        CarLifeProtocol.pbString(1, Base64.getEncoder().encodeToString(encryptedSeed)),
+                    ),
+                ).actions
+                .map { it.kind },
+        )
+        assertEquals(CarLifeStateMachine.State.RSA_PUBLISHED, stateMachine.state)
     }
 
     private fun router(pair: KeyPair): Pair<CarLifeCommandRouter, CarLifeStateMachine> {

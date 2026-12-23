@@ -27,8 +27,15 @@ class CarLifeCommandRouter(
         }
         val decoded =
             try {
-                val cipher = stateMachine.payloadCipher
-                if (cipher == null || frame.payload.isEmpty()) frame else frame.copy(payload = cipher.decrypt(frame.payload))
+                // CarLife 8.6.8 writes non-empty commands (e.g. MODULE_STATUS) in plaintext after the
+                // AES seed but before it processes HU_AES_ACK and emits ENCRYPT_READY. Only decrypt
+                // once ENCRYPT_READY is accepted; afterwards any decrypt failure is still fatal.
+                if (!stateMachine.commandDecryptionActive || frame.payload.isEmpty()) {
+                    frame
+                } else {
+                    val cipher = checkNotNull(stateMachine.payloadCipher) { "CarLife payload cipher missing" }
+                    frame.copy(payload = cipher.decrypt(frame.payload))
+                }
             } catch (_: Exception) {
                 stateMachine.fail()
                 return Result(log = "CARLIFE: 命令通道解密失败", failed = true)
