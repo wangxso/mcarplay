@@ -102,6 +102,81 @@ class InternetRouteTest {
         assertNull(selectUpdateNetwork(active = car.token, bound = car.token, candidates = listOf(car)))
     }
 
+    @Test
+    fun sharedPhonePreferenceSkipsCaptivePortalAndKeepsVpnExit() {
+        val portal = candidate("portal", default = true, validated = true, captive = true, wifi = true)
+        val vpn = candidate("vpn", validated = true)
+        assertEquals(
+            "vpn",
+            selectInternetNetwork(InternetRoutePreference.PHONE, listOf(portal, vpn)),
+        )
+        assertEquals(
+            "vpn",
+            selectInternetNetwork(InternetRoutePreference.CAR, listOf(portal, vpn)),
+        )
+        assertNull(selectInternetNetwork(InternetRoutePreference.PHONE, listOf(portal)))
+        assertNull(selectInternetNetwork(InternetRoutePreference.CAR, listOf(portal)))
+    }
+
+    @Test
+    fun carPreferencePrefersProjectionWifiButStillSkipsCaptivePortal() {
+        val carOnline = candidate("car", bound = true, default = true, validated = true, wifi = true)
+        val phoneCell = candidate("cell", validated = true, cellular = true)
+        assertEquals("car", selectInternetNetwork(InternetRoutePreference.CAR, listOf(carOnline, phoneCell)))
+        assertEquals("cell", selectInternetNetwork(InternetRoutePreference.PHONE, listOf(carOnline, phoneCell)))
+
+        val portal = carOnline.copy(token = "portal", isCaptivePortal = true)
+        val otherWifi = candidate("home", validated = true, wifi = true)
+        assertEquals("home", selectInternetNetwork(InternetRoutePreference.CAR, listOf(portal, otherWifi)))
+    }
+
+    @Test
+    fun sharedPhonePreferenceAvoidsProjectionBeforeUnvalidatedExit() {
+        val car = candidate("car", bound = true, validated = true, wifi = true)
+        val unvalidated = candidate("other", wifi = true)
+        assertEquals(
+            "other",
+            selectInternetNetwork(InternetRoutePreference.PHONE, listOf(car, unvalidated)),
+        )
+    }
+
+    @Test
+    fun sharedPreferenceKeepsDefaultValidatedAndVpnAsUsableExit() {
+        val vpn = candidate("vpn", default = true, validated = true)
+        val cell = candidate("cell", validated = true, cellular = true)
+        assertEquals("vpn", selectInternetNetwork(InternetRoutePreference.PHONE, listOf(vpn, cell)))
+        assertEquals("vpn", selectInternetNetwork(InternetRoutePreference.CAR, listOf(vpn, cell)))
+        val onlyUnvalidated = candidate("unvalidated", wifi = true)
+        assertEquals(
+            "unvalidated",
+            selectInternetNetwork(InternetRoutePreference.PHONE, listOf(onlyUnvalidated)),
+        )
+        assertEquals(
+            "unvalidated",
+            selectInternetNetwork(InternetRoutePreference.CAR, listOf(onlyUnvalidated.copy(isBoundProjectionWifi = true))),
+        )
+        assertNull(
+            selectInternetNetwork(
+                InternetRoutePreference.PHONE,
+                listOf(onlyUnvalidated.copy(hasInternet = false)),
+            ),
+        )
+        assertNull(
+            selectInternetNetwork(
+                InternetRoutePreference.CAR,
+                listOf(onlyUnvalidated.copy(hasInternet = false)),
+            ),
+        )
+    }
+
+    @Test
+    fun projectionWifiBindingRequiresWifiAndExactBoundNetwork() {
+        assertEquals(true, isProjectionWifiBinding("car", "car", isWifi = true))
+        assertEquals(false, isProjectionWifiBinding("car", null, isWifi = true))
+        assertEquals(false, isProjectionWifiBinding("car", "other", isWifi = true))
+        assertEquals(false, isProjectionWifiBinding("cell", "cell", isWifi = false))
+    }
+
     private fun candidate(
         token: String,
         bound: Boolean = false,

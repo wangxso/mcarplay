@@ -50,6 +50,10 @@ CODE_ADVICE: dict[str, tuple[str, str]] = {
         "应用在后台时系统拦截了 CarWith 入口，CarWith 的监听端口一直没有出现。",
         "小米手机请在应用权限里允许「后台弹出界面」，或连接时保持 mcarplay 在前台，然后重连。",
     ),
+    "CARWITH_ENTRY_DEFERRED": (
+        "手机处于锁屏或 Doze，CarWith 入口请求被推迟，七路端口未就绪。",
+        "解锁手机并退出 Doze 后重试或重新连接；若持续出现，请检查是否能在锁屏状态下完成自动连接。",
+    ),
     "CARWITH_ENTRY_NOT_OBSERVED": (
         "通知监听可用，但等待七路连接期间没有观察到 CarWith 通知，端口也没有就绪。",
         "这不能证明 CarWith 内部从未执行，但入口很可能没有完成初始化。保持 mcarplay 在前台，从 CarWith 设置手动选择百度 CarLife 无线连接后重试。",
@@ -116,6 +120,25 @@ LOG_PATTERNS = [
         "多次出现 ENONET（套接字不在网络上）。",
         "通常是进程的网络绑定已失效，而不是配对协议问题：断开重连车机热点，或重启 mcarplay 后重试。",
         min_count=3,
+    ),
+    LogPattern(
+        "socket_lease_bind_failed",
+        "warn",
+        re.compile(
+            r"NETWORK: socket lease bind_failed kind=(?:tcp|udp) "
+            r"reason=(?:eperm|security|network_unreachable|socket|other) vpn=(?:true|false)"
+        ),
+        "车机 Socket 显式绑定到本轮网络失败，已回退未绑定 Socket。",
+        "若 vpn=true，VPN 或分应用代理可能拦截了车机私网流量：为 mcarplay 关闭 VPN 或加入直连例外后重连；"
+        "否则重启手机 WLAN 或车机热点后重试。该诊断来自默认关闭的 Socket 租约实验，不代表会话必然失败。",
+    ),
+    LogPattern(
+        "socket_lease_vpn_active",
+        "warn",
+        re.compile(r"NETWORK: socket lease active vpn=true"),
+        "车机 Socket 租约在 VPN/分应用代理活跃时启用。",
+        "VPN 或分应用代理可能拦截车机私网流量；若连接或音视频异常，为 mcarplay 关闭 VPN 或加入直连例外后重连。"
+        "该行来自默认关闭的 Socket 租约实验，仅说明绑定已启用，不代表绑定失败。",
     ),
     LogPattern(
         "refused",
@@ -186,6 +209,20 @@ LOG_PATTERNS = [
         re.compile(r"POWER: 未豁免电池优化"),
         "mcarplay 没有被豁免电池优化。",
         "锁屏后系统可能冻结 mcarplay 并断网：在系统电池设置里把 mcarplay 设为「无限制」。",
+    ),
+    LogPattern(
+        "carwith_entry_deferred",
+        "info",
+        re.compile(r"CARLIFE: 手机处于锁屏/Doze，暂不请求 CarWith 入口"),
+        "手机处于锁屏或 Doze，CarWith 入口请求已推迟。",
+        "解锁并退出 Doze 后会自动补请求一次；若仍无画面，请检查小米「后台弹出界面」权限后重连。",
+    ),
+    LogPattern(
+        "carwith_entry_blocked_early_stop",
+        "warn",
+        re.compile(r"CARLIFE-DIAG event=STOP .*\bfailed=false\b.*\bentryBlockedSuspected=true\b"),
+        "手动停止前 CarWith 入口在后台发起且七口未就绪，疑似入口被系统拦截。",
+        "小米手机请在应用权限里允许「后台弹出界面」，或保持 mcarplay 在前台后重连。",
     ),
     LogPattern(
         "transcode",

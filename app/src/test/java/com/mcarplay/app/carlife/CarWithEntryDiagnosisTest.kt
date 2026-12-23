@@ -19,6 +19,24 @@ class CarWithEntryDiagnosisTest {
         )
 
     @Test
+    fun deferredEntryTimeoutIsNotReportedAsBackgroundBlocked() {
+        assertEquals(
+            DiagnosticCode.CARWITH_ENTRY_DEFERRED,
+            CarWithEntryDiagnosis.classify(
+                CarWithEntryDiagnosis.Evidence(
+                    listenersTimedOut = true,
+                    listenersConnectedOnce = false,
+                    commandFramesReceived = 0L,
+                    entryLaunchedInBackground = true,
+                    notification = unknown,
+                    notificationBaseline = null,
+                    entryDeferred = true,
+                ),
+            ),
+        )
+    }
+
+    @Test
     fun backgroundTimeoutWithoutObservationKeepsBlockedEntryAdvice() {
         assertEquals(
             DiagnosticCode.CARWITH_ENTRY_BLOCKED,

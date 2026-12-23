@@ -1,12 +1,21 @@
 package com.mcarplay.app.airplay
 
+import com.mcarplay.app.net.SocketLease
+import com.mcarplay.app.net.SocketProvider
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.Socket
+import java.net.SocketException
 import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 计时服务：NTP 编码往返 + 请求应答构造（对照 catplay rtcp_timesync.rs 的线格式）。 */
 class TimingServerTest {
@@ -59,6 +68,96 @@ class TimingServerTest {
         val expected = TimingServer.ntpFromNanos(5_000_000_000L)
         assertArrayEquals(expected, response.copyOfRange(16, 24))
         assertArrayEquals(expected, response.copyOfRange(24, 32))
+    }
+
+    @Test
+    fun legacyTimingServerStartsWithoutLeaseDiagnostics() {
+        val logs = CopyOnWriteArrayList<String>()
+        val server = TimingServer(logs::add)
+        try {
+            assertTrue(server.start())
+            assertTrue(server.port > 0)
+            assertNotNull(roundTrip(server.port))
+        } finally {
+            server.stop()
+        }
+        assertTrue(logs.none { it.contains("socket lease") })
+    }
+
+    @Test
+    fun leaseBackedTimingServerUsesProviderSocketAndAnswersTimesync() {
+        val provider = RecordingProvider()
+        val logs = CopyOnWriteArrayList<String>()
+        val lease = SocketLease(provider, logs::add)
+        val server = TimingServer(logs::add, lease)
+        try {
+            assertTrue(server.start())
+            assertEquals(1, provider.udpCalls.get())
+            assertEquals(1, logs.count { it == "NETWORK: socket lease active vpn=false" })
+            val response = roundTrip(server.port)
+            assertNotNull(response)
+            assertEquals(0xD3.toByte(), response!![1])
+        } finally {
+            server.stop()
+            lease.close()
+        }
+        assertTrue("租约关闭后时序 Socket 必须全部关闭", provider.sockets.all { it.isClosed })
+    }
+
+    @Test
+    fun leaseBindFailureFallsBackToUnboundSocketWithSingleDiagnostic() {
+        val provider = RecordingProvider(failure = SocketException("Operation not permitted"))
+        val logs = CopyOnWriteArrayList<String>()
+        val lease = SocketLease(provider, logs::add, vpnActive = { true })
+        val server = TimingServer(logs::add, lease)
+        try {
+            assertTrue(server.start())
+            assertTrue("回退未绑定 Socket 后时序端口仍应可用", server.port > 0)
+            assertNotNull(roundTrip(server.port))
+        } finally {
+            server.stop()
+            lease.close()
+        }
+        assertEquals(1, logs.count { it.contains("NETWORK: socket lease bind_failed") })
+        assertTrue(logs.any { it.contains("kind=udp reason=eperm vpn=true") })
+        assertTrue(logs.none { it.contains("socket lease active") })
+    }
+
+    private fun roundTrip(port: Int): ByteArray? {
+        val request = ByteArray(32)
+        request[0] = (2 shl 6).toByte()
+        request[1] = 0xD2.toByte()
+        request[3] = 7
+        val packed = ByteBuffer.wrap(TimingServer.ntpFromNanos(123_456_789L)).long
+        for (index in 0 until 8) {
+            request[24 + index] = (packed ushr (8 * (7 - index))).toByte()
+        }
+        val loopback = InetAddress.getByName("127.0.0.1")
+        return DatagramSocket(0, loopback).use { client ->
+            client.soTimeout = 2_000
+            client.send(DatagramPacket(request, request.size, loopback, port))
+            val response = DatagramPacket(ByteArray(64), 64)
+            runCatching { client.receive(response) }.getOrNull()?.let { response.data.copyOf(response.length) }
+        }
+    }
+
+    private class RecordingProvider(
+        private val failure: Exception? = null,
+    ) : SocketProvider {
+        val sockets = CopyOnWriteArrayList<DatagramSocket>()
+        val udpCalls = AtomicInteger()
+
+        override fun tcp(): Socket = Socket()
+
+        override fun udp(): DatagramSocket {
+            udpCalls.incrementAndGet()
+            failure?.let { throw it }
+            return DatagramSocket(0, InetAddress.getByName("127.0.0.1")).also { sockets += it }
+        }
+
+        override fun bind(socket: Socket) = Unit
+
+        override fun bind(socket: DatagramSocket) = Unit
     }
 
     @Test

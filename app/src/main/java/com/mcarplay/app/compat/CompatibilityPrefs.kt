@@ -25,6 +25,7 @@ object CompatibilityPrefs {
     private const val KEY_CREDENTIAL_IDENTITY = "compat_credential_identity"
     private const val KEY_STREAM_GEOMETRY_EXPERIMENT = "compat_stream_geometry_experiment"
     private const val KEY_SOCKET_LEASE = "compat_socket_lease"
+    private const val KEY_CARWITH_ENTRY_RETRY = "compat_carwith_entry_retry"
     private const val KEY_TEMPORARY_WIFI_JOIN = "compat_temporary_wifi_join"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
@@ -38,6 +39,7 @@ object CompatibilityPrefs {
     const val CREDENTIAL_IDENTITY_DEFAULT = false
     const val STREAM_GEOMETRY_EXPERIMENT_DEFAULT = false
     const val SOCKET_LEASE_DEFAULT = false
+    const val CARWITH_ENTRY_RETRY_DEFAULT = false
     const val TEMPORARY_WIFI_JOIN_DEFAULT = false
 
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 在无 Context 调用处读取；启动与设置变更时同步。 */
@@ -139,7 +141,10 @@ object CompatibilityPrefs {
      * 实验（默认关）：主会话的车机 Socket 使用本轮已核验 `Network` 的显式租约，
      * 并在绑定失败时记录 VPN/EPERM 诊断。关闭时保持进程级 `bindProcessToNetwork` 路径。
      *
-     * 阶段 A 只提供开关与租约接口，尚未接线；回滚方式是保持或写回本开关为 `false`。
+     * 阶段 B 已接 `TimingServer`（timesync UDP）、`AudioSender`（主音频与同步包 UDP）与
+     * `AirPlayClient` keepAlive UDP：开启后这些目标 Socket 绑定本轮已验证 `Network`，绑定失败
+     * 只记一条稳定诊断并回退未绑定 Socket；控制/事件/侧信道与视频仍走既有路径。默认关闭时不创建
+     * 租约、不记录新日志。回滚方式是保持或写回本开关为 `false`。
      */
     fun socketLeaseExperiment(context: Context): Boolean =
         context
@@ -154,6 +159,29 @@ object CompatibilityPrefs {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_SOCKET_LEASE, enabled)
+            .apply()
+    }
+
+    /**
+     * 实验（默认关）：锁屏/Doze 下推迟 CarWith 入口请求，解锁或退出 Doze 后由电源广播补发一次。
+     *
+     * 关闭时保持 #251 之前的一次性入口行为：第一次 7240 失败就立即请求入口，不注册电源广播，
+     * 不产生 ENTRY_DEFERRED / ENTRY_RETRY / ENTRY_WAKE_UNAVAILABLE 诊断，`entryDeferred` 恒为 false。
+     * 该路径尚无真机证据，因此默认关闭；回滚方式是保持或写回本开关为 `false`。
+     */
+    fun carwithEntryRetryExperiment(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CARWITH_ENTRY_RETRY, CARWITH_ENTRY_RETRY_DEFAULT)
+
+    fun setCarwithEntryRetryExperiment(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_CARWITH_ENTRY_RETRY, enabled)
             .apply()
     }
 
