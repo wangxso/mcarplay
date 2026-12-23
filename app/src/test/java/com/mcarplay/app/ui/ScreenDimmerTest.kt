@@ -1,7 +1,9 @@
 package com.mcarplay.app.ui
 
+import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -15,6 +17,56 @@ import org.junit.Test
  * 任意一条不满足都不得弹暗幕；手动「假息屏」不受会话限制（用户显式操作）。
  */
 class ScreenDimmerTest {
+    @Before
+    fun resetDimmer() {
+        ScreenDimmer.enabled = true
+        ScreenDimmer.autoDimAllowed = true
+        ScreenDimmer.setSessionActive(false)
+    }
+
+    @After
+    fun clearDimmer() {
+        ScreenDimmer.setSessionActive(false)
+        ScreenDimmer.enabled = true
+        ScreenDimmer.autoDimAllowed = true
+    }
+
+    /**
+     * 投屏中关闭「常亮+暗幕」再打开：关闭只停常亮/自动暗幕，不得清掉当前会话态，
+     * 否则重新 attach 后不会按当前会话恢复常亮/自动暗幕，必须等下一次连接。
+     */
+    @Test
+    fun turningSettingOffAndOnKeepsActiveSession() {
+        ScreenDimmer.setSessionActive(true)
+        assertTrue(ScreenDimmer.sessionActiveForTest())
+
+        // 关闭设置（MainActivity 的 checked=false 分支 → disableDim()）
+        ScreenDimmer.enabled = false
+        ScreenDimmer.disableDim()
+        assertFalse(ScreenDimmer.enabled)
+        assertTrue("关闭设置不得清掉进行中的会话态", ScreenDimmer.sessionActiveForTest())
+
+        // 重新开启设置（MainActivity 的 checked=true 分支 → attach()），当前会话仍应生效
+        ScreenDimmer.enabled = true
+        assertTrue(
+            "重开设置后自动暗幕应按当前会话恢复",
+            ScreenDimmer.shouldAutoDim(
+                enabled = ScreenDimmer.enabled,
+                sessionActive = ScreenDimmer.sessionActiveForTest(),
+                attached = true,
+            ),
+        )
+        assertTrue(
+            "重开设置后常亮应按当前会话恢复",
+            ScreenDimmer.shouldKeepScreenOn(
+                enabled = ScreenDimmer.enabled,
+                sessionActive = ScreenDimmer.sessionActiveForTest(),
+                attached = true,
+                interactive = true,
+            ),
+        )
+    }
+
     @Test
     fun autoDimRequiresActiveSession() {
         assertFalse(

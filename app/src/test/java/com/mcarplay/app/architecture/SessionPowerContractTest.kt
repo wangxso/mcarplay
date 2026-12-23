@@ -1,5 +1,6 @@
 package com.mcarplay.app.architecture
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,6 +31,19 @@ class SessionPowerContractTest {
                 .substringAfter("override fun onCarWithVideoStarted(")
                 .substringBefore("override fun onVideoReady", "")
         assertTrue("CarWith 推流开始必须开启暗幕/常亮会话态", carWithBody.contains("ScreenDimmer.setSessionActive(true)"))
+    }
+
+    @Test
+    fun alwaysOnSwitchKeepsDimmerSessionWhenDisabled() {
+        val activity = SourceTree.scan("MainActivity.kt").code
+        val switchBody =
+            activity
+                .substringAfter("switchAlwaysOn.setOnCheckedChangeListener")
+                .substringBefore("switchAutoPlayMusic.isChecked")
+                // UI 链式调用跨行书写，归一化空白后再匹配调用
+                .replace(Regex("\\s+"), "")
+        assertTrue("关闭「常亮+暗幕」必须调用 ScreenDimmer.disableDim() 保留会话态", switchBody.contains("ScreenDimmer.disableDim()"))
+        assertFalse("关闭设置不得用 ScreenDimmer.detach() 清掉进行中的会话态", switchBody.contains("ScreenDimmer.detach()"))
     }
 
     @Test

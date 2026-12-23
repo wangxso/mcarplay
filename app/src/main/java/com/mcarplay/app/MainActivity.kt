@@ -1600,8 +1600,10 @@ class MainActivity : AppCompatActivity() {
                         .attach(this)
                 }
             } else {
+                // 只停常亮/暗幕并保留触摸探针与当前会话态：投屏中关掉再打开可按当前会话恢复，
+                // 无需等下次连接（detach 会清 sessionActive，重新 attach 后保持不了常亮/自动暗幕）
                 ScreenDimmer
-                    .detach()
+                    .disableDim()
             }
             log("MODE: 常亮+暗幕 ${if (checked) "开启" else "关闭"}")
         }
