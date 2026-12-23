@@ -161,6 +161,15 @@ class WifiNetworkObservationTest {
     }
 
     @Test
+    fun trustedCapabilityDistinguishesSavedWifiFromLocalOnlySuggestionHandle() {
+        val saved = connectivity.addWifi(101, "Car hotspot", trusted = true)
+        val localOnly = connectivity.addWifi(102, "Car hotspot", trusted = false)
+
+        assertTrue(connector.isTrustedWifiNetwork(saved))
+        assertFalse(connector.isTrustedWifiNetwork(localOnly))
+    }
+
+    @Test
     fun localOnlySuggestionAllowsUntrustedAndRejectsTrustedNetworkWithSameSsid() {
         val target = connectivity.addWifi(101, "Car hotspot", trusted = false)
         connectivity.addWifi(102, "Car hotspot", trusted = true)
