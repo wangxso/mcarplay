@@ -60,6 +60,7 @@ internal class AttemptEventWiring(
         onTouchSent: () -> Unit,
         onNightModeChanged: (Boolean) -> Unit,
         hidCalibration: ((RawHidFrame) -> HidCalibrationResult)? = null,
+        lastMediaPcmAtMs: () -> Long = { 0L },
     ): EventCommandRouter {
         // 每通道一个 router；媒体键边沿与旧轮隔离。
         val eventCommandRouter =
@@ -146,6 +147,8 @@ internal class AttemptEventWiring(
                 },
                 audioEnabled = audioEnabled,
                 audioStreamRunning = audioStreamRunning,
+                mediaRockerUuid = if (useDashboard) null else client.receiverCompatibility().mediaRockerUuid,
+                lastMediaPcmAtMs = lastMediaPcmAtMs,
                 resolveScreenReturnRebuild = resolveScreenReturnRebuild,
                 hidCalibration = hidCalibration,
             )

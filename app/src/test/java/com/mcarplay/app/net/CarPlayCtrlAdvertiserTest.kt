@@ -1,6 +1,7 @@
 package com.mcarplay.app.net
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -17,6 +18,17 @@ import org.junit.Test
  * （真机报 `The port is missing`），而它是未验证收益的附加广播，失败反而制造噪音。
  */
 class CarPlayCtrlAdvertiserTest {
+    @Test
+    fun reconnectingWithSameSsidUsesNewNetwork() {
+        assertEquals(8, ctrlRegistrationNetwork("xt5", "xt5", 7, 8))
+    }
+
+    @Test
+    fun reannounceRetainsNetworkOnlyOnSameSsid() {
+        assertEquals(7, ctrlRegistrationNetwork("xt5", "xt5", 7, null))
+        assertNull(ctrlRegistrationNetwork("xt5", "other", 7, null))
+    }
+
     @Test
     fun ctrlTxtKeepsValuesVerifiedOnAudi() {
         val srcvers = CarPlayCtrlAdvertiser.advertisedSrcversForTest()

@@ -923,6 +923,7 @@ class MainActivity : AppCompatActivity() {
                 VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW -> R.string.vehicle_preset_trumpchi_gs3_iap2_window
                 VehiclePreset.MERCEDES_MB_E -> R.string.vehicle_preset_mercedes_mb_e
                 VehiclePreset.BMW_IDRIVE_8 -> R.string.vehicle_preset_bmw_idrive_8
+                VehiclePreset.FENGLANDA_2024 -> R.string.vehicle_preset_fenglanda_2024
             },
         )
 

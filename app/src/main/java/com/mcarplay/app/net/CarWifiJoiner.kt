@@ -217,6 +217,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     private val supportsHiddenSsidCommand: () -> Boolean = {
         android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
     },
+    /** 手动车型预设（锋兰达 2024）要求长名热点按 WPA3-SAE 入网。 */
+    private val forceWpa3LongName: () -> Boolean = { false },
 ) {
     private val wifiBindLock: Any = bindingLock
     private var disconnectOtherWifiPrompted = false
@@ -1392,6 +1394,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 macRandomization = "none",
                 disableAutojoin = true,
                 hiddenSsid = hiddenSupported,
+                forceWpa3ForLongName = forceWpa3LongName(),
             ) ?: return TemporaryCommandOutcome(false)
         if (isCancelled()) return TemporaryCommandOutcome(false)
         appendLog(
@@ -1575,7 +1578,13 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 if (cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 // 命令把连接投给 WifiService 就返回，exit=0 不代表已连上 —— 必须轮询 SSID
                 val persistentMacCommand =
-                    WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType, macRandomization = "none")
+                    WifiConnectCommand.build(
+                        wifi.ssid,
+                        wifi.passphrase,
+                        wifi.securityType,
+                        macRandomization = "none",
+                        forceWpa3ForLongName = forceWpa3LongName(),
+                    )
                         ?: return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 if (cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 val result = shell.exec(persistentMacCommand, 20_000L)
@@ -1964,7 +1973,13 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     ?: savedNetworkIds(wifi.ssid)
             val preExisting = savedIds == null || savedIds.isNotEmpty()
             val command =
-                WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType, macRandomization = "none") ?: return null
+                WifiConnectCommand.build(
+                    wifi.ssid,
+                    wifi.passphrase,
+                    wifi.securityType,
+                    macRandomization = "none",
+                    forceWpa3ForLongName = forceWpa3LongName(),
+                ) ?: return null
             if (cancelled()) return null
             val r = shell.exec(command, 10_000L)
             if (!r.ok) {
@@ -2724,7 +2739,13 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             if (roundCancelled()) return
             if (identityRotationEnabled() && isCancelled()) return
             val command =
-                WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType, macRandomization = "none")
+                WifiConnectCommand.build(
+                    wifi.ssid,
+                    wifi.passphrase,
+                    wifi.securityType,
+                    macRandomization = "none",
+                    forceWpa3ForLongName = forceWpa3LongName(),
+                )
                     ?: run {
                         appendLog("WIFI: 安全网络凭据不完整——不生成 connect-network 命令（不合成开放热点）")
                         manualJoinCarWifi(wifi, isCancelled, sleepFn, awaitLatchFn)

@@ -230,6 +230,19 @@ object ReceiverCompatibility {
          * `MERCEDES_MB_E` 跳过；其它接收端（奥迪等）继续靠该命令武装触摸。
          */
         val skipScreenHidArming: Boolean = false,
+        /** XT5 仅在收到车机探测且屏幕 SETUP 成功后应答，不主动发起。 */
+        val waitForVirtualIapProbe: Boolean = false,
+        /** 非 null 时延后 mDNS 直连兜底，且只接受该自报 AirPlay 栈版本。 */
+        val lateCtrlInviteSrcvers: String? = null,
+        /** 仅在已核对的双格式接收端上对照测试 48 kHz 媒体 PCM，仍允许回退。 */
+        val preferMediaPcm48: Boolean = false,
+        /** 仅对观测到的 CarWith 大帧拥塞画像试用分段写入。 */
+        val paceScreenBursts: Boolean = false,
+        /** 音乐播放时试用纵向拨键切歌，空值保持导航语义。 */
+        val mediaRockerUuid: String? = null,
+        /** V11 收到媒体库查询和播放订阅后只有空态，实车仪表持续提示索引中。 */
+        val syncCarWithPlayback: Boolean = false,
+        val preferCarWithPhoneMic: Boolean = false,
         /**
          * iOS 26.0（AirPlaySender / MediaExperience）策略：主屏被车机拿走且 `modesChanged` 已应答后，
          * 挂起并 `TEARDOWN type=110` 屏幕流（保留控制/事件/音频与 CarWith），等归还时再 `SETUP type=110`
@@ -274,9 +287,12 @@ object ReceiverCompatibility {
          * Bicv MICA3A01 的 `/info` 把主屏的 `initialPermanentEntity` 固定报为车机（resourceID=1），
          * 且不主动发 `requestUI`。按 VW 的“车机 userInitiated 持有”处理会让屏幕门控一直暂停；
          * 这份证据链路全通、主屏 SETUP/RECORD 都成功，因此只对该已登记身份先发 requestUI，
-         * 再按用户点图标的同一条资源拿回路径声明主屏归手机。未实车回归前不影响其他车机。
+         * 再按用户点图标的同一条资源拿回路径声明主屏归手机。GM `myCadillac srcvers=320.17.3`
+         * 使用独立策略，仍待该车实测回归；其它身份不受影响。
          */
         val autoRequestCarplayUi: Boolean = false,
+        /** XT5 已报手机持有时仅在控制通道请求前台，保持主屏归属。 */
+        val reassertCarplayUiWhenPhoneOwns: Boolean = false,
         /**
          * 实验：首帧即走手机端转码（Baseline + 按车机 `maxFPS` 限帧），不等 `forceKeyFrame` 风暴。
          *
@@ -299,6 +315,14 @@ object ReceiverCompatibility {
         val transcodeOnAspectMismatch: Boolean = true,
         /** 在取得车机协议身份前，由手动车型预设提供调整 SDP 槽位的资格。 */
         val adjustSdpSlots: Boolean = false,
+        /**
+         * 长名 CarPlay 热点 `Smartphone_connect_*` 强制按 WPA3-SAE 入网。
+         *
+         * 2024 款锋兰达的 0x5703 security=2，但实际 AP 为 WPA2/WPA3 过渡 + MFPC；WPA2 关联会被
+         * 车机回 `statusCode=31`，改用 `wpa3` 后 1~2 s 内入网成功。仅手动 [VehiclePreset.FENGLANDA_2024]
+         * 开启，且只作用于 `Smartphone_connect_*`，不影响短名 WPA2 热点和其它车型。
+         */
+        val forceWpa3ForLongName: Boolean = false,
     )
 
     data class PairingFallback(
@@ -347,6 +371,15 @@ object ReceiverCompatibility {
             offerHevc = LocalVideoCapability.offerHevc(receiverDeclaresHevc),
             rules = if (standaloneMfi) policy.rules + "protocol.mfi-sap-auth-setup" else policy.rules,
         )
+    }
+
+    /** Whether this policy should prefer an explicit receiver invite over the generic mDNS fallback. */
+    fun requiresCtrlInviteBeforeMdnsFallback(
+        signals: ReceiverProfile.Signals,
+        observedSrcvers: String?,
+    ): Boolean {
+        val expected = resolve(signals).lateCtrlInviteSrcvers ?: return false
+        return normalize(observedSrcvers) == normalize(expected)
     }
 
     internal data class PhysicalLayoutProfile(
@@ -446,6 +479,11 @@ object ReceiverCompatibility {
                     adjustSdpSlots = true,
                     rules = policy.rules + "manual.bmw-idrive-8.adjust-sdp-slots",
                 )
+            VehiclePreset.FENGLANDA_2024 ->
+                policy.copy(
+                    forceWpa3ForLongName = true,
+                    rules = policy.rules + "manual.fenglanda-2024.long-name-wpa3",
+                )
             // 通用：关闭所有按车机登记的例外，走协议基线
             VehiclePreset.GENERIC ->
                 policy.copy(
@@ -468,6 +506,13 @@ object ReceiverCompatibility {
                     offerHevc = false,
                     repeatScreenModesDeclaration = false,
                     skipScreenHidArming = false,
+                    waitForVirtualIapProbe = false,
+                    lateCtrlInviteSrcvers = null,
+                    preferMediaPcm48 = false,
+                    paceScreenBursts = false,
+                    mediaRockerUuid = null,
+                    syncCarWithPlayback = false,
+                    preferCarWithPhoneMic = false,
                     rebuildScreenOnResourceReturn = false,
                     iap2InitialMaxOutgoing = Iap2LinkEngine.DEFAULT_MAX_OUTGOING,
                     waitForIap2PeerMarker = false,
@@ -475,13 +520,16 @@ object ReceiverCompatibility {
                     claimScreenOnExplicitStart = false,
                     claimScreenWhenVideoReady = false,
                     autoRequestCarplayUi = false,
+                    reassertCarplayUiWhenPhoneOwns = false,
                     transcodeFromStart = false,
                     transcodeOnGeometryMismatch = false,
                     transcodeOnAspectMismatch = false,
                     screenReturn = ScreenReturnStrategy.OFF,
+                    forceWpa3ForLongName = false,
                     rules =
                         policy.rules.filterNot {
                             it == "behavior.explicit-start-screen-claim" ||
+                                it.startsWith("gm.cadillac.") ||
                                 it == "compat.transcode-on-geometry-mismatch" ||
                                 it == "compat.stream-geometry" ||
                                 it == "saic.roewe.490.0.transcode-from-start" ||
@@ -663,6 +711,11 @@ object ReceiverCompatibility {
                 normalize(signals.model) == "gse,ev3,suv" &&
                 normalize(signals.srcvers) == "475.8.3" &&
                 normalize(signals.firmwareVersion) == "mica3a01"
+        val cadillacVendor =
+            normalizedManufacturer == "general motors" && normalize(signals.model) == "mycadillac"
+        val myCadillac = cadillacVendor && normalize(signals.srcvers) == "320.17.3"
+        val cadillacLateInvite =
+            cadillacVendor && (signals.srcvers.isNullOrBlank() || normalize(signals.srcvers) == "320.17.3")
         val roewe490 =
             (normalizedManufacturer == "saic" || normalizedManufacturer.startsWith("saicmotor")) &&
                 normalize(signals.model) == "roewe" &&
@@ -698,10 +751,19 @@ object ReceiverCompatibility {
                 if (vwStreamingInvite) add("vw.streaming-invite-reconnect")
                 if (winPlay) add("winplay.vehicle-resolution")
                 if (bicvGseEv3) add("bicv.gse-ev3.475.8.3.auto-request-ui")
+                if (myCadillac) add("gm.cadillac.auto-request-ui")
                 if (roewe490) add("saic.roewe.490.0.transcode-from-start")
                 if (roewe490) add("saic.roewe.490.0.no-screen-rebuild")
                 if (bmwMgu44) add("bmw.mgu-44.claim-screen-when-video-ready")
                 if (bmwMgu44) add("bmw.mgu-44.reuse-wifi-configuration")
+                if (myCadillac) add("gm.cadillac.no-hid-arming")
+                if (myCadillac) add("gm.cadillac.wait-for-iap-probe")
+                if (myCadillac) add("gm.cadillac.late-ctrl-invite")
+                if (myCadillac) add("gm.cadillac.media-pcm48-trial")
+                if (myCadillac) add("gm.cadillac.screen-pacing-trial")
+                if (myCadillac) add("gm.cadillac.media-rocker-trial")
+                if (myCadillac) add("gm.cadillac.playback-sync-trial")
+                if (myCadillac) add("gm.cadillac.phone-mic-preference")
                 if (transcodeOnGeometryMismatch) add("compat.transcode-on-geometry-mismatch")
                 if (streamGeometryExperiment) add("compat.stream-geometry")
             }
@@ -718,6 +780,14 @@ object ReceiverCompatibility {
             reportWifiMacInSetup = chery,
             skipIapTunnel = chery || carLetter475,
             probeControlIapAfterScreenSetup = family == Family.CLASSIC_MIB3,
+            skipScreenHidArming = myCadillac,
+            waitForVirtualIapProbe = myCadillac,
+            lateCtrlInviteSrcvers = if (cadillacLateInvite) "320.17.3" else null,
+            preferMediaPcm48 = myCadillac,
+            paceScreenBursts = myCadillac,
+            mediaRockerUuid = if (myCadillac) "4" else null,
+            syncCarWithPlayback = myCadillac,
+            preferCarWithPhoneMic = myCadillac,
             sendAppleClientHeaders = chery,
             iphoneAuthSequence = chery,
             pinnedMfiChallengeLength = if (chery || bmwMgu44) 32 else null,
@@ -731,7 +801,8 @@ object ReceiverCompatibility {
             // 超出默认 1920 长边上限（2560x1200 等），统一打开策略；实际是否声明由流程按
             // 本轮 /info displays[0] 的合法几何门控（CarWithVideoNegotiation）。
             preferVehicleResolution = true,
-            autoRequestCarplayUi = bicvGseEv3,
+            autoRequestCarplayUi = bicvGseEv3 || myCadillac,
+            reassertCarplayUiWhenPhoneOwns = myCadillac,
             transcodeFromStart = roewe490,
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
             useStreamGeometry = streamGeometryExperiment,

@@ -218,20 +218,19 @@ class PairVerifyClient(
             )
         val receiverId = inner[Tlv8.TYPE_IDENTIFIER] ?: throw IOException("pair-verify M2 信封缺少 identifier")
         val receiverSignature = inner[Tlv8.TYPE_SIGNATURE] ?: throw IOException("pair-verify M2 信封缺少 signature")
-        if (expectedReceiverId != null && receiverId.toString(Charsets.UTF_8) != expectedReceiverId) {
-            throw IOException("pair-verify: 接收端身份与已保存配对不符")
-        }
-
-        // 用 mDNS/0x4301 提供的接收端静态公钥验证（有则验，无则跳过）
-        if (receiverStaticPublicKey != null) {
-            val valid =
-                AirPlayCrypto.ed25519Verify(
-                    receiverStaticPublicKey,
-                    receiverEphemeral + receiverId + ephemeral.publicKey,
-                    receiverSignature,
-                )
-            log("pair-verify: 接收端签名校验（对照 pk）=$valid")
-            if (!valid) throw IOException("pair-verify: 接收端签名校验失败")
+        // M2 的信封只证明临时密钥一致。判断保存的 identifier 是否过期前，先验证长期签名。
+        val signatureVerified =
+            receiverStaticPublicKey?.let { publicKey ->
+                AirPlayCrypto
+                    .ed25519Verify(
+                        publicKey,
+                        receiverEphemeral + receiverId + ephemeral.publicKey,
+                        receiverSignature,
+                    ).also { log("pair-verify: 接收端签名校验（对照 pk）=$it") }
+            }
+        val identifierChanged = expectedReceiverId != null && !receiverId.contentEquals(expectedReceiverId.toByteArray(Charsets.UTF_8))
+        if (identifierChanged || signatureVerified == false) {
+            throw PairVerifyPeerMismatchException(identifierChanged, signatureVerified == true)
         }
 
         // M3: 我们的长期签名

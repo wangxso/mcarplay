@@ -39,6 +39,10 @@
     <string name="sc_resolving_hotspot">蓝牙已连上车机，解析热点地址…</string>
     <string name="sc_not_on_hotspot_endpoint">手机不在车机热点——请到 WLAN 设置加入 %1$s</string>
     <string name="sc_pairing">AirPlay 配对中…</string>
+    <string name="sc_pairing_reset_title">无法验证车机的配对身份</string>
+    <string name="sc_pairing_reset_body">如果你刚重置了车机，并确认正在连接自己的车机，可以清除这台车机在本应用中的 AirPlay 配对。下次连接时会重新配对。</string>
+    <string name="sc_pairing_reset_action">清除配对</string>
+    <string name="sc_pairing_reset_done">已清除这台车机的 AirPlay 配对，请重新连接</string>
     <string name="sc_plain_session">建立明文会话…</string>
     <string name="sc_paired_setup">配对完成，建立 CarPlay 会话…</string>
     <string name="sc_setup_rejected">接收端拒绝了会话建立（SETUP 未通过）</string>

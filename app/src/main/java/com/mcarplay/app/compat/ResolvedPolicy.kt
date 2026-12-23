@@ -38,6 +38,7 @@ internal enum class PolicyField {
     TRANSCODE_FROM_START,
     TRANSCODE_ON_GEOMETRY_MISMATCH,
     TRANSCODE_ON_ASPECT_MISMATCH,
+    FORCE_WPA3_FOR_LONG_NAME,
 }
 
 /** A source label for explanation; C3-1 does not use these labels to select runtime behavior. */
@@ -129,6 +130,7 @@ internal fun ReceiverCompatibility.Policy.value(field: PolicyField): Any? =
         PolicyField.TRANSCODE_FROM_START -> transcodeFromStart
         PolicyField.TRANSCODE_ON_GEOMETRY_MISMATCH -> transcodeOnGeometryMismatch
         PolicyField.TRANSCODE_ON_ASPECT_MISMATCH -> transcodeOnAspectMismatch
+        PolicyField.FORCE_WPA3_FOR_LONG_NAME -> forceWpa3ForLongName
     }
 
 /** Kept in enum order so parity snapshots remain stable and easy to diff. */

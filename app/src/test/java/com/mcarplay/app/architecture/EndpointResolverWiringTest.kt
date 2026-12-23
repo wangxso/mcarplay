@@ -150,7 +150,10 @@ class EndpointResolverWiringTest {
     @Test
     fun controllerDelegatesDiscoveryAndFourPreferCallSitesToEndpointResolver() {
         val awaitBody = normalizeWhitespace(functionBody(controllerCode, "private fun awaitCtrlInvite("))
-        assertEquals("= endpointResolver.awaitCtrlInvite(endpoint, timeoutMillis, isCancelled = isCancelled, sleep = sleep)", awaitBody)
+        assertTrue(awaitBody.contains("ReceiverCompatibility.requiresCtrlInviteBeforeMdnsFallback("))
+        assertTrue(awaitBody.contains("requireInviteBeforeMdnsFallback = requireInvite"))
+        assertTrue(awaitBody.contains("lateInviteTimeoutMillis = 22_000L"))
+        assertTrue(awaitBody.contains("endpointResolver.awaitCtrlInvite("))
 
         // resolveEndpointHost 必须保持块体薄包装，且内部唯一持有 sc_mdns UI 回调
         val resolveRawBody = functionBody(controllerCode, "private fun resolveEndpointHost(")
@@ -335,7 +338,7 @@ class EndpointResolverWiringTest {
         requireOrder(
             awaitInResolver,
             "val advertiser = captureInviteView()",
-            "val deadline = uptimeMillis() + timeoutMillis",
+            "var deadline = uptimeMillis() + timeoutMillis",
             "val startedAt = uptimeMillis()",
             "var lastLogAt = startedAt",
             "var reannouncedAt = 0L",

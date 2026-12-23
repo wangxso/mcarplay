@@ -162,6 +162,26 @@
 - **证据：** 两份脱敏 support report（20:19 / 20:26）+ 场景⑤导出一份；`main_debug.log` / `connection-diagnostics` 本地留档（原始日志含环境标识，不入库）；日志记录 `CARLIFE: VIDEO_INIT_DONE 1920x720@30`、`AUDIO: CarWith 原生 PCM 接入 #1 7056B nonzero=true`、`SCOPE_MISMATCH=0`。
 - **边界：** 人工 L3 判定；④/⑥ 为台架/回放证据；不据此声明更广车型；后续按 `#222 → #243 → #244` 合入并发布 `v0.1.9-test.1`。
 
+## 2026-12-10：已保存的 AirPlay 配对标识不符后重复校验（#245）
+
+- **设备与报告：** 2026-11-28 的脱敏报告来自 Xiaomi `2211133C`（Android 17 / SDK 37，HyperOS 版本未报告），
+  CarWith `4.0.23-20261016`、小米 CarLife `8.8.5`，应用 `0.1.6` standard/release。接收端型号与固件未知。
+  `ec51a42f` 入网并建立 AirPlay TCP 后连续 23 次 `pair-verify` 返回 `200 OK` / `159B`，手机报告标识不符；
+  `03553be0` 又出现 18 次后 iAP2 关闭。两份报告都卡在 `PAIRING:HOMEKIT_PAIRING`，未进入音画与触控验收。
+  `e5ff896c` 的热点加入失败发生在 AirPlay 之前。详见 [#245](https://github.com/wangxso/mcarplay/issues/245)。
+- **历史与分类：** [#79](https://github.com/wangxso/mcarplay/issues/79) 的 BMW F34 NBT Evo 报告也先出现标识不符再拆
+  iAP2，两者命中同一 G0 缺陷：保存的标识不符走普通 I/O 重试，始终使用同一条记录。[#230](https://github.com/wangxso/mcarplay/issues/230)
+  的静默发生在 iAP2 MFi 挑战阶段，[#62](https://github.com/wangxso/mcarplay/issues/62) 已走到媒体会话；两者不经过这个分支。
+  核对了接收端兼容策略、`AirPlayPairingTest` 的签名及传输负例，以及 `PairingRejectionTest` 的 TLV 拒绝分类。
+- **回归与边界：** `SavedPairingRecoveryTest` 接入 L2 AirPlay RTSP 虚拟台架，用未知接收端和 Volkswagen 标记重放
+  `verify M1 → setup M1/M3/M5 → verify M1/M3`。受信公钥签署新标识时最多恢复一次，通过 M4 后才替换记录。
+  签名不能由旧公钥验证或重新注册失败时保留旧记录，并给本轮时间线写入配对原因。实车报告没有确认长期公钥是否变化。
+  若确认车机确实被重置，可在应用前台按提示只清除这台车机的配对，再重新连接。回环同时覆盖确认后换用新公钥以及取消和端点更替。
+  台架检查重新配对后同一 TCP 上的加密 `SETUP → /info → RECORD`，以及下一次连接直接复用配对。台架记录省略配对报文体。
+  用例随标准版 JVM 门禁运行，也可单独执行
+  `./gradlew :app:testStandardDebugUnitTest --tests 'com.mcarplay.app.replay.SavedPairingRecoveryTest'`。
+  待实车复测：先成功配对，再在车机删除手机记录，检查能否走完 `PAIR_SETUP` 和 `PAIR_VERIFY`，并核对音画与触控。
+
 ## 2026-12-07：CarWith HUD 导航收敛到 #235（仅离线，未实车）
 
 - 将 #227 的 CarLife 模块查询/能力确认/订阅和 `CarLifeHudSource` 适配到 #235 的 `MediaNavigationBridge` 第三路输入，统一经 `RouteGuidanceSession`/`RouteGuidanceCodec` 下发。删除重复的 `RouteGuidancePublisher` 路径；默认构建保持 `mcarplay.carWithRouteGuidance=false`，关闭时不查询、不订阅、不推送。
@@ -196,6 +216,31 @@
   1. `AirPlayClient`：手动 `MERCEDES_MB_E` 预设开启实验时，事件通道收到 `type == "changeModes"` 先同步执行命令回调更新 `modes`，随后在 `RTSP/1.0 200 OK` 中返回 `{ "status": 0, "params": modesParams() }` bplist；`requestUI`、未开启实验的接收端与其他命令维持空体 `200 OK`。
   2. `StreamPipeline` + `ScreenOwnership` + `AttemptMediaStartup` / `AttemptScreenPlanFactory`：手动 `MERCEDES_MB_E` 预设启用该 iOS 实验，且主屏确实发生让出（`screenNeedsRebuild=true`）、`modesChanged` 已应答后，在控制器锁内摘除 `sender` / `output`（避免 `onEnded` 误触发整轮断开）、停止屏幕发送端并调用 `teardownScreenStream()` 发 `TEARDOWN type=110`，保留控制、事件、音频与 CarWith 会话等待车机发 `requestUI` / 归还主屏后重建；重建路径仍调用 `record()`，但 `AirPlayClient` 对同一会话的 RECORD 去重，不会重发会话级 `RECORD`。其它接收端默认保持原行为，`saic.roewe.490.0` 与 `ScreenReturnStrategy.NO_REBUILD` 始终禁用。
 - **验证边界：** 仅通过本地 JVM 单元测试与 CI 门禁（`AirPlayEventChannelReplyTest`、`ScreenOwnershipTest`、`StreamPipelineScreenTest` 及全套架构契约测试），**尚未在真实 `MB_E-P-4` 车机上复测**「按主页键回桌面 → 再点 CarPlay 重进」的完整链路。
+
+## 2026-12-15：XT5 无线 CarWith 复测记录
+
+2022 款 XT5，General Motors / myCadillac，srcvers 320.17.3，1280×768。小米手机 2509FPN0BC，Android 17，CarWith 4.0.23-20261016，CarLife 8.8.5。HyperOS 版本和车机固件号未单独核实。原车接 iPhone 时触摸和滑动正常。
+
+### 现象和方法
+
+- 无线接入和断线重连：在收到对应的 Wi-Fi 能力清单与配置后恢复设备状态，减少不必要的会话等待；收到重复探测时仅在断网窗口内释放旧连接。
+- 点击无反应、退回主页：车机主动探测和主屏就绪都满足后再回应。手机已持有主屏时保持画面归属，在握手完成后只初始化唯一识别的触摸屏，兼容嵌套 HID 报告。
+- 点击响应慢、QQ 音乐断续：从已协商的媒体候选中优先试用 48 kHz PCM，保留回退；控制起播缓冲、分段写入视频大帧，避免短时空播被记成有效音频。
+- 仪表提示“索引中操作无法执行”：对声明支持的接收端返回空目录描述，只在收到匹配的订阅时回应索引完成；按订阅更新曲目与真实队列位置，处理相邻切歌，过滤重复或过期请求。不导出手机曲库。
+- 语音提示麦克风异常：向 CarWith 声明 VOICE_MIC=1，使用手机拾音偏好。实际来源由 CarWith 设置决定；不等于实现原车麦克风上行。
+
+### 验证与边界
+
+- 车主在 V11 确认触摸、滑动及 QQ 音乐已流畅；V12 仍有索引和语音问题；V13 后反馈“现在没有问题了”。未收到 V13 逐项日志，不能单独归因，也不代表其他车型已通过。
+- 本分支基于 Gitee main 的 a9faadf，保留上游大众车型改动、认证和链路重建策略。排除求助包中的原始通信记录、强制推进链路和同一连接内的重复认证实验。交接依据为本轮能力清单与已收到的 Wi-Fi 配置，不依赖旧分支的重启计数。此分支与车主使用的 V13 有差异，合并前仍需独立复测首次连接和断线重连。
+- 本分支已通过 standardDebug Kotlin 编译及 279 项定向 JVM 测试，未完成完整 CI 和跨车型验证。请重点复核通用行为与例外边界。
+- 停车复测：无线连接后空闲 90 秒，连续点击与滑动，播放 QQ 音乐两分钟，分别按上一首和下一首，检查仪表索引，再分别从屏幕和方向盘启动语音，最后断开并重新连接。
+
+### 兼容性分类
+
+- G0：触摸事件字段解析与音频有效播放判定。G1：按对端能力、请求和字段订阅返回目录及播放状态。
+- G2：断网后重复探测、实际活跃队列和相邻索引校验。G3：型号与协议版本限定的主屏、音视频、播放与拾音实验；其他车机即使声明同样的编解码能力，也未必有大帧拥塞或索引阻塞。蓝牙早期还无法取得 srcvers，需额外核对制造商、型号、完整能力清单与本轮交接状态。
+- 对照历史 #50、#106 和仓库的媒体字段说明。#50 讨论原车拾音，与本次手机拾音不同；#106 的按键转发无法单独解决未收到切歌报告的情况。字段参考公开的 [媒体目录实现](https://github.com/fw867/hypercar/blob/HEAD/app/src/main/java/io/github/hypercar/iap2/Iap2MediaLibrary.kt) 和 [CarWith 来源说明](https://github.com/fw867/hypercar/blob/HEAD/docs/CARWITH-SOURCE.md)。
 
 ## 2026-12-05：大众 ID MEB（VW3161 / Volkswagen）32B MFi 首帧导致 iAP2 停 ACK（#230）
 
@@ -3315,6 +3360,40 @@ iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复�
 
 回归模型按公告顺序填满 20 个 UUID 槽位，模拟后台服务重注册后 iAP2 与 CarPlay UUID 进入缓存窗口。
 当前手动预设及单次确认流程尚未实车复测。
+
+## 2024 款丰田锋兰达：长名 CarPlay 热点需 WPA3-SAE（2026-12-21，实验包实车）
+
+- **来源与版本：** 本地未入库的 v15.1 实验包诊断报告（`mcarplay-log-20261221-152845-…-diagnostics-raw.txt`，
+  `schema=1`）。手机 `Xiaomi 25113PN0EC`，Android 17（SDK 37）；CarWith `4.0.23-20261016 (104000023)`；
+  小米 CarLife `8.8.5 (274)`；应用 `0.1.8-debug (1080000)` standard/debug。接收端为 2024 款丰田锋兰达，
+  AirPlay `/info` 自报 `name=CarPlay / model=CAR MULTIMEDIA / srcvers=450.14`，主屏 `1920x720@30`。
+- **现象与根因：** 车机 `0x5703` 下发的热点名为长名 `Smartphone_connect_<后缀>`，`security=2`。
+  该 AP 实际是 WPA2/WPA3 过渡 + `MFPC`；同类 iPhone sysdiagnose 以 `WPA3 Personal` 加入同一长名。
+  之前各版按 `security=2` 执行 `cmd wifi connect-network … wpa2`，长期在关联层失败（常见
+  `statusCode=31`）；短名 `Smartphone_<后缀>` 是纯 WPA2，恰好能连，因此历史上只有短名窗口成功。
+- **v15.1 实测：** 长名首次静默入网改用 `cmd wifi connect-network '<长名>' wpa3 '<psk>' -r none`
+  后，`15:24:49.720` 发起、`15:24:51.265` 报 `wpa3 入网成功`，`cmd wifi list-networks` 为
+  `wpa3-sae`、绑定 `netId 519`；`15:26:59.916` 再成功一次并绑定 `netId 520`。AirPlay SETUP、RECORD
+  与视频数据端口均连通，说明长名入网卡点已经解除。
+- **同轮暴露的独立问题：** v15.1 在拨号前额外 `am force-stop com.miui.carlink`，导致 CarWith
+  进程虽被公开入口拉起，但七路本地端口（首先 `7240`）在 13 s 内始终未打开，`sourceVideoFrames=0`、
+  `videoFramesSent=0`，车机黑屏。官方预设不应强停 CarWith。
+- **对应修改（G3，手动预设隔离）：** 新增 `VehiclePreset.FENGLANDA_2024` 与
+  `Policy.forceWpa3ForLongName`；仅该手动预设对 `Smartphone_connect_*` + `security=2/3` 使用 WPA3-SAE，
+  覆盖静默 `connect-network`、携带默认网络请求和 `WifiNetworkSpecifier`/`WifiNetworkSuggestion`，
+  短名、开放热点和其它车型保持原行为；保持上游“手机流量优先”策略，不把车机热点强制保存为系统
+  默认网络（避免车机热点无外网时手机与 CarWith 断网），且不加入任何 CarWith 强停逻辑。
+- **验证边界：** 官方 `0.1.9-debug` 底包加本预设后已于 2026-12-22 实车复测：通过持久 MAC 网络建议以
+  WPA3 加入长名热点（约 4 s），AirPlay SETUP/RECORD 与 CarWith 七路端口正常，连续出画 382 帧、约
+  25 s；同轮 `default-route transport=CELLULAR validated=true preference=PHONE matches=true`，手机
+  默认互联网保持在蜂窝网络。车机侧在 25 s 后关闭了该轮 AirPlay 连接，随后自动重绑定成功但被用户手动
+  停止。声音未验证（自动起播未成功，`audioPacketsSent=0`），触控未单独验证。手机侧实验包日志里的
+  黑屏不作为 CarWith 入口修复的验证。
+- **2026-12-22 补充：** v16 实验包在长名热点上以系统级 `connect-network` 入网时，即使选择
+  “手机流量优先”，日志仍出现 `default-route transport=WIFI preference=PHONE matches=false`，车机
+  热点成为系统默认网络后无外网，导致有画面但手机/CarWith 无网络。官版预设因此不覆盖流量策略，
+  让默认/AUTO 走不保存系统网络的应用专属/建议路径，并由 `setWpa3Passphrase` 携带 WPA3-SAE；
+  该路径尚未实车复测。
 
 ## 2026-12-15 issue #301：小米 15 熄屏约 21 分钟后被 `MiResMonitor:wakelock` 结束（用户报告，代码修正未上车复测）
 

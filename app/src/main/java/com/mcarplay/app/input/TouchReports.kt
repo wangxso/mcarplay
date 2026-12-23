@@ -56,6 +56,12 @@ object TouchReports {
      */
     fun formatFromDescriptor(descriptor: ByteArray): Format? = inspect(descriptor).format
 
+    fun singleTouchDevice(descriptors: Map<String, ByteArray>): String? =
+        descriptors.entries
+            .singleOrNull { (uuid, bytes) ->
+                uuid.isNotBlank() && formatFromDescriptor(bytes) != null
+            }?.key
+
     /**
      * 读取描述符中 X/Y 的逻辑最小/最大值。仅对确认是 Digitizer 的描述符返回。
      *
