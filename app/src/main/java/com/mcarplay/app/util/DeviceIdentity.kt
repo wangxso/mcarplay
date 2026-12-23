@@ -85,6 +85,12 @@ object DeviceIdentity {
     /** 最近一次解析结果（不触发读取）；未解析返回 null。 */
     fun cachedResolution(): Resolved? = cached
 
+    fun iap2DeviceUuid(bluetoothMac: String): String =
+        java.util.UUID
+            .nameUUIDFromBytes(bluetoothMac.toByteArray(Charsets.UTF_8))
+            .toString()
+            .uppercase()
+
     fun manualMac(context: Context): String? = runCatching { prefs(context).getString(KEY_MANUAL, null) }.getOrNull()?.let(::normalizeMac)
 
     private fun rememberedMac(context: Context): String? =

@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-08。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-17。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -12,35 +12,36 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 | 轨道 | 边界 | 当前状态 |
 | --- | --- | --- |
-| **R：会话编排重构** | 行为保持；不顺手修协议或车型缺陷；日志、时间线和门面语义不变 | Phase 0–3c 与 4a-1a 已合入 `dev`。4a-1b、4a-2a 已在 PR #167 实现，待 T1 台架验收和合入。4a-2b、4b、4c 未开始 |
-| **C：通用兼容性** | 每个 PR 只改变一个可观察行为；独立验证、可回滚；不与 R 混用 | C0/C1 前置审计下一次；C2–C4 待拆子 issue |
+| **R：会话编排重构** | 行为保持；不顺手修协议或车型缺陷；日志、时间线和门面语义不变 | Phase 0–3c、4a-1a/1b/2a/2b、R4b-1/2 与 R4c 已合入 `dev`（PR #162/#167/#194/#243/#249/#253）。遗留 `SessionShadow` 双跑与公开可变字段收口（R4d）尚未清理 |
+| **C：通用兼容性** | 每个 PR 只改变一个可观察行为；独立验证、可回滚；不与 R 混用 | C0/C1/C2-1..3/C3-G/C3-1..4/C4-0..3 已合入（C2-2/C2-3/C3-3/C4-3 实验默认关闭）；C2-2/C2-3 同候选 L3（#203/#204 仍 OPEN）、C4-4~6 #214（PR #277 冲突）、#208 TI-9、#212 AT-1 待收口 |
 
 | R 阶段 | 核心交付 | 状态 |
 | --- | --- | --- |
 | Phase 0–3c | 组件拆分、架构护栏、可取消等待、统一轮次归属 | 已完成并合入 |
 | Phase 4a-1a | 两个具名非终态蓝牙 detach 请求 | PR #162 已合入 `dev`（`e4e3e11`），[DiPlay 0.2.22 T1 台架验收通过](https://github.com/wangxso/mcarplay/pull/162#issuecomment-7352119099) |
-| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | PR #167 已实现，待 T1 台架验收和合入 `dev` |
-| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | PR #167 已实现，待 T1 台架验收和合入 `dev` |
-| Phase 4a-2b | 媒体启动、事件接线与屏幕计划工厂 | 未开始 |
-| Phase 4b | shadow `SessionPhase` 与事件矩阵，确认后切换权威 | 未开始 |
-| Phase 4c | `SessionSnapshot` 与 UI 只读状态 | 未开始 |
+| Phase 4a-1b | `ConnectionSession`、`Attempt`、A1/A2 与四个生命周期委托 | 已合入 `dev` |
+| Phase 4a-2a | `AttemptRunner` 的 join/discover/pair/setup | 已合入 `dev` |
+| Phase 4a-2b | 媒体启动、事件接线与屏幕计划工厂 | 已合入 `dev` |
+| Phase 4b | shadow `SessionPhase` 与事件矩阵，确认后切换权威 | R4b-1/#243 与 R4b-2/#249 已合入 `dev`；影子双跑代码仍留在 `SessionController`，需在 R4d 清理 |
+| Phase 4c | `SessionSnapshot` 与 UI 只读状态 | R4c/#209 随 PR #253 合入 `dev@6b37e899`；`currentClient`/`currentSharedSecret`/`currentAudioHost`/`audioPreferCompat`/`connectCancelled` 仍为公开 `var` |
+| R4d（遗留） | 退役 `SessionShadow` 影子双跑并收口剩余公开可变字段 | 未开始（2026-12-15 台账对齐新增的收尾切片） |
 | Phase 5/6 | `AirPlayClient`、`MainActivity` 后续治理 | 可选/低优先级 |
 
 | C 阶段 | 核心交付 | 状态/门槛 |
 | --- | --- | --- |
-| C0 | iAP2 zero-retry 回归审计 | P0；已有实现若覆盖，记录证据后关闭 |
-| C1 | SYN 参数、ACK/回绕、CSM 分段、识别拒绝与幂等 | C1-1 真值表先行，未确认前不改发送窗口算法 |
-| C2 | 分通道存活、KeepAlive、IPv4/IPv6、候选竞速与 Wi-Fi 身份 | Liveness Monitor 已合入；C2-2 候选竞速为默认关闭实验，待 L3 实车边界验证 |
-| C3 | 能力声明、MFi、隧道、主屏接管与有界自适应 | 保留现有策略，统一 `receiverKey`，限制探测和记忆 |
-| C4 | 显示能力采集、纯函数几何、shadow、HID 映射和回滚 | 先观察和 shadow，不得直接默认开启 |
+| C0 | iAP2 zero-retry 回归审计 | 已关闭；基线与回归用例经 #175 合入 `dev`（`59ab48f`） |
+| C1 | SYN 参数、ACK/回绕、CSM 分段、识别拒绝与幂等 | C1-1..5 已合入并随 `v0.1.8` 交付；C1-3/4/5 实验默认关闭 |
+| C2 | 分通道存活、KeepAlive、IPv4/IPv6、候选竞速与 Wi-Fi 身份 | C2-1 (#219) 已合入；C2-2 (#224) 与 C2-3 (#229) 默认关闭实验已合入 `dev`；同候选 L3 待补（#203/#204 仍 OPEN） |
+| C3 | 能力声明、MFi、隧道、主屏接管与有界自适应 | C3-G (#221)、C3-1 (#254)、C3-2 (#271)、C3-3 (#272，默认关闭)、C3-4V (#276)、C3-4A (#274) 已合入；A2 行为中性，其余提议与既有默认一致 |
+| C4 | 显示能力采集、纯函数几何、shadow、HID 映射和回滚 | C4-0/1/2 (#179/#182) 与 C4-3 (#275，默认关闭) 已合入；C4-4~6 (#214，PR #277) 冲突待解 |
 
 ## 当前能力状态
 
 | 模块 | 状态 | 证据边界 |
 | --- | --- | --- |
 | 蓝牙 iAP2 | 已实现 | 身份、窗口、链路协商、MFi、EA 和媒体键路径存在；仅在已记录接收端上验证 |
-| 无线 Wi-Fi 交接 | 已实现 | 台架和奇瑞手动路径已到达音画触控；自动热点/冷启动未广泛验收 |
-| USB 有线实验入口 | 仅 `remoteDebug`，默认关闭 | MacPlay/DiPlay USB 台架记录见 `docs/WIRED-CARPLAY.md`；真实车机 USB 角色切换仍未验证 |
+| 无线 Wi-Fi 交接 | 已实现 | `v0.1.9-test.4` 在 WinPlay L2 台架完成冷启动 live 验证（视频首帧、1,944 帧 0 丢帧、音频、RTSP、pair-setup/pair-verify）；Android 13+ 无位置权限时 `WifiNetworkSpecifier` 首次入网需人工点系统确认框；#287（手机流量优先连续 12s 等待）待修 |
+| USB 有线实验入口 | `standard` 默认关闭、显式 opt-in；root 台架实验 | UI/USB gadget 代码编入共享 `main`，入口仅在启用设置后出现；关闭设置会停止正在运行的 wired session；remote bridge 仍只在 `remote`。MacPlay/DiPlay 台架记录见 `docs/WIRED-CARPLAY.md`；没有真实车机 USB 角色切换证据，不构成车辆支持声明 |
 | mDNS 与端点发现 | 已实现 | 与蓝牙身份、晚到 `0x4301` 和 ctrl 邀请共同工作；未知接收端仍有差异 |
 | MFi 认证流程 | 已实现，发送端侧 | 挑战长度、auth-setup 和隧道认证；mcarplay 不是 MFi 认证产品 |
 | AirPlay 配对与加密 | 已实现 | pair-setup、pair-verify、流加密与信任恢复均有协议测试与设备证据 |
@@ -53,8 +54,8 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 | 车型/接收端兼容策略 | 已实现 | `ReceiverCompatibility.Policy` 与 `VehiclePreset` 是迁移起点和兜底 |
 | 上车自动连接 | 已实现代码路径 | ACL 去重、取消、冷却、前台服务和诊断；完整锁屏点火验收待实车 |
 | 日夜模式联动 | 已实现代码路径 | 接收端 night mode → CarLife `0x18078` → CarWith 主题；未实车验收 |
-| 统一自适应兼容引擎 | 尚未完成 | 目标为 `ReceiverProfile` + Resolver + 有界 Memory + 冻结 `ResolvedPolicy` |
-| 通用显示几何引擎 | 尚未完成 | 现有尺寸协商、HID 映射、转码是基础，尚未形成统一计算与回滚模型 |
+| 统一自适应兼容引擎 | 已实现，部分实验默认关闭 | `ReceiverProfile` + Resolver + 有界 `CompatibilityMemory` + 冻结 `ResolvedPolicy`（C3-1 #254、C3-2 #271、C3-3 #272、C3-4V #276、C3-4A #274 已合入）；C3-3 记忆由 `compat_memory_tunnel_mfi` 控制默认关闭，按接收端灰度与回退证据待补 |
+| 通用显示几何引擎 | 部分实现，默认关闭实验 | C4-0/1/2（#179/#182）完成能力采集、纯函数几何与只读对照；C4-3（#275）实现同一份 `DisplayGeometry` 驱动屏幕协商与 HID 逆映射并按对回退，默认关闭；C4-4~6（#214，PR #277 冲突）证据矩阵待合入 |
 
 ## 当前兼容情况
 
@@ -83,6 +84,40 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 ## 实施记录（倒序）
 
+- **12 月 17 日 test.5 候选（#279/#282/#283/#285/#294/#295/#296/#297/#298/#299/#300）：** post-test.4 修复与实验汇总：#283 不再在 `0x5702` 前抢发 `0x4E0E`（G0）；#279 更新检查绕开投屏 Wi-Fi、#282 Android 14+ local-only Wi-Fi 诊断；#287/#295 入网轮次与锁等待修复；#296/#297 音频静音边界淡化、同步包端口拒绝退避、诊断计数与强制 PCM 开关；#298 默认关闭 Shizuku 临时静默入网 + 三态 `InternetNetwork`；#299 强退后延迟清理旧会话；#300 移除欧拉 03 专用直连/异常提示；#285 SocketLease Stage A（默认关闭、未接线）、#294 退役 SessionShadow 双跑并收口公开可变字段（行为保持）。验证：standard JVM 3,309/3,309、过滤 remote 115/115、Python 136/136，`spotlessCheck`/`lintStandardDebug`/`assembleStandardDebug` 通过；L3 仍需按接收端/固件验证。
+
+- **12 月 15 日 v0.1.9-test.4 L2 台架与后 test.4 加固合入：**
+  - L2（候选 `f347fe21`，WinPlay 台架）：8/8 离线场景 `L2_PASS`，vehicle suite strict 通过（15 个 profile），`test:bench` 51 项中 48 pass、0 fail、3 skipped；冷启动 live 在先 force-stop + `forget-network` 后由手机自行入网并出画：视频首帧 `elapsedMs=4672`，soak 结束 1,944 帧 / 14.5 MB、`droppedFrames=0`、`recoveries=0`，音频首包解密、RTSP、pair-setup M4/M6、pair-verify 全部通过，`status.json` 为 `timedOut=false`、`failedSteps=[]`、`assertionFailures=[]`。无位置权限对照（撤销 FINE/COARSE）回退到 `WifiNetworkSpecifier`，Android 17 弹出系统「连接到设备」确认框，未人工点击时接收端 47.65s 后按设计报网络交接超时；验证结束后权限已恢复。
+  - test.4 后合入 `dev`：#279（更新 HTTP 绕开投屏 Wi-Fi）、#282（Android 14+ local-only Wi-Fi 失败诊断）、#283（撤销 `0x5702` 前抢发的 `0x4E0E`，G0）、#285（`SocketLease` Stage A，默认关闭、不接线）；`SocketLease` 阶段 B–E、#287（手机流量优先连续 12s 锁内等待）待推进。
+  - Gitee Go 发布流水线：#286（自动取最新 GitHub release tag + `--check-published`）、#288（显式 `if` 写法）、#289（修复含 `: ` 的 echo 行被 YAML 解析为 map）；#290（`${VAR}` 变量语法与 Gitee tag 回退，`3a771853`）已合入。`v0.1.9-test.4` 的 Gitee release 尚未发布。
+
+- **12 月 14 日 C3/C4 架构列车与 Wi-Fi 回归修复合入（test.4）：** W4-A2 #213（协议边界冻结 `ResolvedPolicy`）、W4-A3 #215（稳定实例兼容记忆，`compat_memory_tunnel_mfi` 默认关闭）、W4-A4 #216（HEVC 提议按本端 H.264 能力收敛）、W4-A5 #217（mainBuffered 发送端实现门控）、W4-B1 #211（默认关闭的流几何/HID 实验）以及 Wi-Fi #273（Android 13+ 权限模型、无精确位置时 specifier 回退、suggestion 超时转手动）已合入 dev。A2 行为中性；A3/B1 默认关闭；A4/A5 的线上提议与既有默认一致。验证：standard 3,137、过滤 remote 115、Python 124；各切片的 L3 仍未做。
+
+- **12 月 13 日 Wi-Fi 入网修复（#265/#266）：** 手机流量优先且已连其他 validated Wi-Fi 时，系统不会采纳 untrusted 的持久 MAC 建议，入网 3×12s 超时。新增 Shizuku 读取当前 SSID、用户确认后 `cmd wifi connect-network` 强制切到车机热点并绑定，会话末清理自建网络；无 Shizuku 时弹出专门提示，引导到 WLAN 设置手动断开/加入。持久 MAC 建议与 `WifiNetworkSpecifier` 均按隐藏 SSID 提交。真车验证：Chery 车机在确认后成功切网；无 Shizuku 路径为 UI 引导，待更多设备验证。验证：standard JVM 3,052、过滤 remote 115、Python 123。
+- **12 月 13 日 Gitee 发布迁移到 Gitee Go（#264）：** GitHub 签名工作流只发布 GitHub；`.workflow/release-pipeline.yml` 在 Gitee Go 下载签名资产、校验 SHA-256、从 CHANGELOG 生成说明并用 `release@gitee` 创建/更新 Gitee Release。GitHub runner 到 Gitee 上传 17.6MB APK 超过 30 分钟任务上限，故不再由 GitHub Actions 发布 Gitee。
+
+- **12 月 12 日 standard 默认关闭的 root 有线 CarPlay 实验入口（本地验证，不新增车辆证据）：** 将既有 wired UI、FunctionFS gadget、usbmux/lockdown、host-side iAP2 与 NCM root 脚本从 `remote` 移入共享 `main`，使 standard 可包含该功能；设置开关沿用默认 `false`，关闭时主页不显示入口，Activity 与连接器再次校验开关后才可请求 root，开始操作仍需用户确认，关闭设置会停止正在运行的 wired session。remote 调试桥、服务器、命令白名单和 bridge 组件继续仅属于 `remote`；未改无线/CarWith 正常启动、CarPlayService、Shizuku grants 或 standard 包名。该功能仍标记为 root 台架实验；本次没有实车 USB 角色切换或车辆兼容性证据。验证通过：`./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:lintStandardRelease :app:assembleStandardRelease`（standard JVM 2,838/2,838）及 `./gradlew :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`（115/115：26 bridge + 89 USB）；两 flavor APK dex/manifest 检查确认 standard 无 bridge 类与 remote-only 权限。
+
+- **12 月 12 日 W3-B #209 R4c UI 快照迁移合入：** UI、服务和 Remote Bridge 统一读取只读 `SessionSnapshot`；PR #253 已合入 `dev`，当前架构基线为 `6b37e899`。
+
+- **12 月 12 日 wired experiment review follow-up：** 修正 Python 台架工具与等待测试对共享 `main` 脚本路径的引用，`--peer` 只保留 USB peer route 语义并与 root 脚本参数对齐；root 资源启动前关闭设置会取消启动而跳过无效回滚，回滚失败时保留重试状态。Python 工具测试 104/104 通过。
+- **12 月 12 日 自绘 UI 自适应布局与天气隐私（#250/#257）：** 自绘仪表盘按屏幕几何自动选择三栏、双栏或紧凑单栏，支持三栏顺序配置、Dock/应用页/壁纸刷新、时钟/天气/驾驶/频谱中间卡片与地图/应用画面独立缓冲；天气卡片使用约 1 公里精度的大致位置请求 Open-Meteo，README 中英补充说明。提交者已在 WinPlay 复测布局；合入前通过当前 dev 基线 CI，天气隐私跟进单独合入 `dfd7315a`。
+- **12 月 12 日 更新提示（#258）：** 默认开启、可手动关闭；启动时及主界面前台且连接空闲时最多每 24 小时检查一次所选频道，发现新版本弹出可关闭的版本与说明对话框；不自动下载或安装，关闭提示后仍可手动检查；免责声明升级并披露更新网络请求。PR #258 合入 `64595ebd`。
+- **12 月 12 日 Gitee 更新渠道（#259）：** 新增统一 `ReleaseSource`，自动模式并发查询 Gitee 与 GitHub（Gitee 6 秒、GitHub 6 秒比较窗口、Gitee 不可用时 45 秒回退）；匿名读取 Gitee v5 发行与附件，下载限制 Gitee 域名并校验包名、版本、SHA-256 与签名证书；`android-release.yml` 用 `GITEE_TOKEN` 将同一份签名制品幂等、fail-closed 发布到同标签 Gitee Release，代码镜像仍由 GitHub→Gitee 同步。独立复审两轮 `CHANGES_REQUESTED` 后 `APPROVE`；Gradle 3,048 项、Python 121 项通过。PR #259 合入 `7be87245`。
+- **12 月 12 日 BMW iDrive 8 PR #241 rebase（基于 `origin/dev@6b37e899`，离线门禁通过）：** 将原提交 `7a791929` 移植到含 #249/#253 的当前基线。冲突处理中，`SessionController` 生命周期接线沿用 #249 的 `SessionStateHolder` 权威与 #253 的只读 `SessionSnapshot`；保留 #222 `ProjectionSource`、#229 目标绑定 Wi-Fi 凭据、#243 shadow 状态与 #244 UDP 2 秒预算。BMW SDP 槽位调整仍只由用户手动选择 iDrive 8 并在连接时确认触发；MGU-44 的画面接管由画像门控，其他 BMW 代际、未知接收端及 CHERY 负例保持正常路径。补齐脏会话恢复取消/接口 scope、保存热点凭据恢复与新邀请核验、同 SSID 已保存网络绑定、Suggestion 信任模式切换、750 ms 有界断开和逐帧有效性检查。未进行新实车验收，不扩大支持声明。
+  独立 Claude 复审报告为 `CHANGES_REQUESTED`（1 个 P0、5 个 P1）：修复 `EventCommandRouter` 与测试的 `EventReply?` 返回类型；接入启动新连接时取消恢复、视频就绪时主屏一次性声明、已连接受信同名网络回退、按 untrusted 模式替换建议，以及选定已配对目标的保存凭据恢复并要求本轮新鲜邀请。另补 2 分钟 BSSID 缓存过期、断开 750 ms 总预算、非取消确认对话框、避免同目标重复停止系统服务、记录 Wireless iAP SDP 诊断、链路本地 IPv6 scope 限定及持久凭据保留说明。
+  完整门禁命令 `./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'` 通过；standard JVM 2,840 项、过滤 remote bridge/USB 115 项，均 0 失败 / 0 错误 / 0 跳过，Spotless、lint 与 standard debug APK 构建通过。另运行 BMW/Wi-Fi/teardown、screen ownership 与 event reply 聚焦测试并通过。
+
+- **12 月 11 日 W3-A #207 R4b-2 3 场景 L3 通过（77742aa9）：** `SessionStateHolder`/`ConnectionSession` 跨轮状态写入权威切换完成；带音频冷启动、断开后立即重连（`SCOPE_MISMATCH=0`）、Wi-Fi 入网途中取消（`ENDPOINT_CANCELLED`，无 `START_SESSION`）3/3 通过；APK SHA-256 `78f386c0…`。证据见 `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-11；PR #249。下一步 W3-B #209。
+- **12 月 10 日奇瑞艾瑞泽 8 G2-L3（0a88efaa）人工通过：** 7 场景（带音频冷启动、回原车界面再重进、断开后立即重连、Wi-Fi 入网途中取消、同 SSID/凭据/热点重连、配对断蓝牙/晚到端点、宽屏/HID）通过；①/②/③/⑤/⑦ 为实车，④/⑥ 由 WinPlay `201-r4b-03/05/06/07` + `203`/`204` 6/6 `L2_PASS` 与 App JVM 74/74 覆盖。已知项：场景⑤改 Wi-Fi 密码首次重试后成功、场景⑦ ViewArea 切换未暴露、Strict 的 IDR/1 ms receiver artifact、feedback/clock、音频毛刺与 WinPlay bench-only。证据见 `docs/CARWITH-ENTRY-FINDINGS.md` 2026-12-10 与 `docs/VEHICLE-COVERAGE.md#KB-2026-12-10`。下一步 `#222 → #243 → #244` 与 `v0.1.9-test.1`。
+- **12 月 8–9 日 Phase S1 投影源契约 rebase（G2-L3 通过，0a88efaa）：** PR #222 的 13 笔提交已 rebase 到
+  `dev@ef12e3b2`，保留 #233 宽屏协商回退、#234 让出屏幕 TEARDOWN、#235 媒体导航与 #242 HUD；
+  HUD 继续作为 CarWith 特定适配器回调，媒体与控制面共用 `ProjectionSource` 契约。修复 #235 Siri
+  路径仍直接调用旧 `CarLifeSession` 的遗漏，在输出锁内复核视频/结束竞态，并为帧头 PTS 增加
+  attempt 级微秒单调分配器（初始与恢复 sender 共用）。整链 `EndToEndVirtualCarPlayTest`
+  连续 3 次通过；standard 2519 / remote 114 单测、`ArchitectureRulesTest`、`LogContractTest`、
+  Spotless、lint 与 debug APK 构建通过。G2-L3 于 2026-12-10 在 `0a88efaa` 上通过，仍以 `CARWITH-ENTRY-FINDINGS.md`
+  的实车/台架分栏证据为准。
 - **12 月 8 日 C2-2 IPv4/IPv6 候选竞速（默认关闭实验，待 L3）：**
   Draft PR #224 的候选竞速 rebase 到 `dev@ef12e3b2`，保留 #234 屏幕让出/`changeModes`、#235 媒体与导航、
   #242 HUD 会话桥行为。`CompatibilityPrefs.ENDPOINT_CANDIDATE_RACE_DEFAULT` 仍为 `false`；开启后仅在当前

@@ -139,14 +139,14 @@ class EventCommandRouterSourceContractTest {
     }
 
     @Test
-    fun changeModesReassertsModesWithoutRequestingAKeyFrame() {
+    fun changeModesRepliesWithArbitratedStateBeforeRecovery() {
         val code = routerStructure.branchCode("changeModes")
-        val raw = routerStructure.branch("changeModes")
-        assertTrue("changeModes 必须更新模式归属", raw.contains("client.modes.onChangeModes(command[\"params\"] as? Map<*, *>)"))
-        assertTrue("changeModes 必须回 modesChanged", code.contains("output.enqueueModesAssert("))
-        assertTrue("changeModes 不得请求关键帧", code.contains("requestKeyFrame = false"))
-        requireOrder(code, "client.modes.onChangeModes", "output.enqueueModesAssert(", "先更新归属再回 modesChanged")
-        requireOrder(code, "output.enqueueModesAssert(", "client.modes.consumeAudioClaimRetry()", "先入队再消费 pending claim")
+        assertTrue("changeModes 必须先校验参数", code.contains("client.modes.validateChangeModes(params)"))
+        assertTrue("changeModes 必须更新模式归属并生成快照", code.contains("client.modes.applyChangeAndSnapshot(params)"))
+        assertTrue("changeModes 必须原请求回复 EventReply", code.contains("AirPlayClient.EventReply("))
+        assertTrue("changeModes 回复后必须通知 onModesReplied", code.contains("output.onModesReplied("))
+        requireOrder(code, "client.modes.applyChangeAndSnapshot(params)", "output.onModesReplied(", "先更新归属再触发恢复")
+        requireOrder(code, "output.onModesReplied(", "client.modes.consumeAudioClaimRetry()", "先通知已回复再消费 pending claim")
         assertTrue("Controller 适配器仍把同一 client 交给模式队列", registration.contains("this@SessionController.enqueueModesAssert("))
         assertTrue("Controller 仍原样使用 Bg.run", registration.contains("Bg.run(name, task)"))
         assertTrue("Controller 仍接本轮回调", registration.contains("retryAudioAfterClaimReturned(client)"))

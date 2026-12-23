@@ -35,6 +35,7 @@ internal class ScreenOwnership<C : Any>(
         var requestKeyFrame: Boolean,
         var retakeScreen: Boolean,
         var rebuildStream: Boolean,
+        var modesAlreadyReported: Boolean,
     )
 
     private val modesActionLock = Any()
@@ -108,6 +109,7 @@ internal class ScreenOwnership<C : Any>(
         retakeScreen: Boolean = false,
         rebuildStream: Boolean = false,
         takeBackRetried: Boolean = false,
+        modesAlreadyReported: Boolean = false,
     ) {
         val connectionGeneration = clients.generation(client)
         val action =
@@ -117,10 +119,14 @@ internal class ScreenOwnership<C : Any>(
                     pending.requestKeyFrame = pending.requestKeyFrame || requestKeyFrame
                     pending.retakeScreen = pending.retakeScreen || retakeScreen
                     pending.rebuildStream = pending.rebuildStream || rebuildStream
+                    pending.modesAlreadyReported = pending.modesAlreadyReported && modesAlreadyReported
                     log("EVENT: $reason → 与待执行的 modesChanged 合并")
                     return
                 }
-                ModesAction(client, reason, requestKeyFrame, retakeScreen, rebuildStream).also { pendingModesAction = it }
+                ModesAction(client, reason, requestKeyFrame, retakeScreen, rebuildStream, modesAlreadyReported).also {
+                    pendingModesAction =
+                        it
+                }
             }
         scheduling.executeControl control@{
             val request =
@@ -136,12 +142,14 @@ internal class ScreenOwnership<C : Any>(
                 log("EVENT: $reason → 会话已结束或更替，丢弃迟到的 modesChanged")
                 return@control
             }
-            // 用户点图标时主屏本就归手机：车机停在原车界面却不认这个归属，先报让出、再报拿回
-            val receiverPolicy = runtime.screenReturnPolicy(client)
-            val rebuildOnResourceReturn =
-                receiverPolicy.rebuildScreenOnResourceReturn &&
-                    receiverPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
+            // 用户点图标时主屏本就归手机：车机停在原车界面却不认这个归属，先报让出、再报拿回。
+            // 但对首帧主动接管主屏的车机（如 BMW MGU-44），车机紧随其后会发 requestUI；此时若先发
+            // releaseScreen=true 并在 200ms 内等待，车机会立刻切回原车界面（changeUIContext mobilephone:）。
+            val policy = runtime.receiverPolicy(client)
+            val screenReturnPolicy = runtime.screenReturnPolicy(client)
+            val rebuildOnResourceReturn = screenReturnPolicy.rebuildScreenOnResourceReturn
             if (request.retakeScreen &&
+                !policy.claimScreenWhenVideoReady &&
                 clients.phoneOwnsScreen(client) &&
                 !(rebuildOnResourceReturn && clients.screenNeedsRebuild(client))
             ) {
@@ -159,7 +167,8 @@ internal class ScreenOwnership<C : Any>(
             ) {
                 return@control
             }
-            val asserted = clients.assertModes(client, releaseScreen = false, expectedEpoch = connectionGeneration)
+            val asserted =
+                request.modesAlreadyReported || clients.assertModes(client, releaseScreen = false, expectedEpoch = connectionGeneration)
             if (runtime.connectCancelled ||
                 runtime.currentClient !== client ||
                 !clients.isConnectionCurrent(client, connectionGeneration)
@@ -201,7 +210,16 @@ internal class ScreenOwnership<C : Any>(
             // 自己补的 I 帧不计入车机要帧风暴（用户连点图标不能被当成解码失败）
             val keyFrame = restoreScreen && clients.phoneOwnsScreen(client) && runtime.requestLocalKeyFrame()
             log(
-                "EVENT: $reason → modesChanged " + (if (asserted) "已应答" else "失败") +
+                "EVENT: $reason → " +
+                    (
+                        if (request.modesAlreadyReported) {
+                            "已随原请求回复"
+                        } else if (asserted) {
+                            "modesChanged 已应答"
+                        } else {
+                            "modesChanged 失败"
+                        }
+                    ) +
                     if (request.requestKeyFrame) "，关键帧" + (if (keyFrame) "已请求" else "未就绪") else "",
             )
         }

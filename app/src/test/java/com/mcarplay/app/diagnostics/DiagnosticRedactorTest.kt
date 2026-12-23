@@ -8,6 +8,14 @@ import org.junit.Test
 
 class DiagnosticRedactorTest {
     @Test
+    fun hidesWiredBenchMdnsServiceName() {
+        val serviceName = "Private-Receiver._airplay._tcp.local."
+        val safe = DiagnosticRedactor().redact("USB-BENCH: mDNS 发现服务 name=$serviceName")
+
+        assertFalse(safe.contains(serviceName))
+    }
+
+    @Test
     fun sourceStartupDiagnosticsRetainFixedPortAndPermissionEvidence() {
         val text =
             "CARLIFE-DIAG event=ENTRY result=REQUESTED background=false\n" +

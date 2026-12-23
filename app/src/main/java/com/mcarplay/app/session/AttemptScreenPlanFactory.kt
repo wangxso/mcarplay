@@ -10,6 +10,7 @@ import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ScreenReturnStrategy
+import com.mcarplay.app.media.ProjectionSource
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import java.util.Collections
@@ -31,6 +32,9 @@ internal interface AttemptScreenPlanPort {
     fun carLife(): CarLifeSession?
 
     fun currentCarLife(): CarLifeSession?
+
+    /** 当前正式投影源；生产实现由 StreamPipeline 的源租约提供。 */
+    fun currentProjectionSource(): ProjectionSource? = null
 
     fun closeDashboard()
 
@@ -89,15 +93,22 @@ internal class AttemptScreenPlanFactory(
     ): BuiltScreenPlan {
         val scope = attempt.scope
         val scale = scalePercent / 100f
+        // C4-3 生效几何只切换 CarPlay 投影；仪表盘继续使用实验前的显示尺寸（#186 的
+        // 仪表盘 DPI 与投影分辨率行为保持不变）。
+        val geometry = setup.streamGeometry
+        // 仪表盘有自己的 DPI/投影分辨率路径（#186）：C4-3 只作用于 CarPlay 投影。
+        val streamGeometryApplies = geometry != null && !useDashboard
+        val baseWidth = if (useDashboard) setup.legacyDisplayWidth else setup.displayWidth
+        val baseHeight = if (useDashboard) setup.legacyDisplayHeight else setup.displayHeight
         // 缩放后向下对齐偶数（H.264 要求）：虚拟屏/合成器/编码器
         // 三方必须同一尺寸，故在源头对齐（VideoSender 内另有兜底）
-        val streamW = ((setup.displayWidth * scale).toInt().coerceAtLeast(320) / 2) * 2
-        val streamH = ((setup.displayHeight * scale).toInt().coerceAtLeast(180) / 2) * 2
-        // 缩放后的画布才是交给编码器的最终尺寸。实验面板可能把它推到编码器
+        val streamW = ((baseWidth * scale).toInt().coerceAtLeast(320) / 2) * 2
+        val streamH = ((baseHeight * scale).toInt().coerceAtLeast(180) / 2) * 2
+        // 缩放后的画布才是交给编码器的最终尺寸。实验面板/生效几何可能把它推到编码器
         // 无法承受的规模（2288×1728@160% ≈ 10.1MP），这里按资源上限收敛；
         // 被缩小时「实际发送尺寸」判定会如实报告实验未生效（PR #78 P2）。
         val (fittedW, fittedH) =
-            if (setup.experimentalPanelGeometry != null) {
+            if (setup.experimentalPanelGeometry != null || streamGeometryApplies) {
                 DisplaySurfaceReport.fitWithinCanvasLimits(streamW, streamH)
             } else {
                 streamW to streamH
@@ -111,12 +122,21 @@ internal class AttemptScreenPlanFactory(
         val effectiveW = fittedW
         val effectiveH = fittedH
         port.appendLog(
-            "DISPLAY: 流 ${setup.displayWidth}x${setup.displayHeight} → " +
+            "DISPLAY: 流 ${baseWidth}x$baseHeight → " +
                 "${effectiveW}x$effectiveH（$scalePercent%）@${targetFps}fps",
         )
+        if (geometry != null) {
+            port.appendLog(
+                if (streamGeometryApplies) {
+                    "DISPLAY: C4-3 同一流几何 ${geometry.describe()} → 编码 ${effectiveW}x$effectiveH"
+                } else {
+                    "DISPLAY: C4-3 流几何实验不影响仪表盘投影分辨率（保持 ${effectiveW}x$effectiveH）"
+                },
+            )
+        }
         // 实验（issue #62）：面板几何同时成为触摸映射的源尺寸。目前没有证据
         // 证明车机 HID 坐标范围也随之变化；若它仍按 displays[0] 上报，触摸会偏移。
-        // 这里明确写出待验证点，避免把「实验已开启」误读成「触摸已适配」。
+        // C4-3 用同一份 StreamGeometry 快照同时驱动两侧，不再依赖这条旧说明。
         if (setup.experimentalPanelGeometry != null) {
             port.appendLog(
                 "EVENT: 实验面板几何 ${setup.displayWidth}x${setup.displayHeight} " +
@@ -125,7 +145,12 @@ internal class AttemptScreenPlanFactory(
         }
         val carLifeSource =
             object : ExternalVideoSource {
-                override fun requestKeyFrame(): Boolean = port.currentCarLife()?.requestKeyFrame() == true
+                override fun requestKeyFrame(): Boolean {
+                    val source = port.currentProjectionSource()
+                    if (source != null) return source.requestKeyFrame()
+                    // 兼容只实现旧 currentCarLife 的测试/诊断端口；生产装配总会提供当前 source。
+                    return port.currentCarLife()?.requestKeyFrame() == true
+                }
             }
         val senderContext =
             Collections.synchronizedMap(
@@ -181,7 +206,13 @@ internal class AttemptScreenPlanFactory(
                         override fun newVideoConfigObserver(): ((Int, Int) -> Unit)? {
                             // 实验（issue #62，PR #78 评审 P2）：只在 VideoConfig 真正写出后判定，
                             // 且尺寸变化时重新判定——首个源帧可能未发送，之后还可能切转码/主屏恢复。
-                            val target = setup.experimentalPanelGeometry ?: return null
+                            // C4-3 复用同一报告通路：生效几何的编码尺寸也按实际输出核对。
+                            val target =
+                                setup.experimentalPanelGeometry
+                                    ?: geometry
+                                        ?.takeIf { streamGeometryApplies }
+                                        ?.let { it.encodedWidth to it.encodedHeight }
+                                    ?: return null
                             val lastReported = AtomicReference<Pair<Int, Int>?>(null)
                             return { actualWidth, actualHeight ->
                                 port.reportPanelExperiment(target, actualWidth, actualHeight, lastReported)

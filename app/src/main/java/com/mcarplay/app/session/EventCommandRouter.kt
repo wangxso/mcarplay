@@ -3,6 +3,7 @@ package com.mcarplay.app.session
 import android.view.KeyEvent
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayNightMode
+import com.mcarplay.app.airplay.DisplayGeometry
 import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.carlife.mapCarLifeTouch
 import com.mcarplay.app.input.CalibratedAction
@@ -64,8 +65,8 @@ internal class EventCommandRouter(
             )
         }
 
-    fun onCommand(command: Map<*, *>) {
-        if (isStaleClient() || !scope.isActive) return
+    fun onCommand(command: Map<*, *>): AirPlayClient.EventReply? {
+        if (isStaleClient() || !scope.isActive) return null
         when (command["type"]) {
             "hidSendReport" -> {
                 val uuid = command["uuid"]?.toString()
@@ -99,10 +100,10 @@ internal class EventCommandRouter(
                             consumerKeyMap = keyMap,
                         )
                     when (val cal = hidCalibration(rawFrame)) {
-                        HidCalibrationResult.Intercepted -> return
+                        HidCalibrationResult.Intercepted -> return null
                         is HidCalibrationResult.Handled -> {
                             dispatchCalibratedActions(cal.actions, uuid)
-                            effectiveReport = cal.residualReport ?: return
+                            effectiveReport = cal.residualReport ?: return null
                         }
 
                         HidCalibrationResult.PassThrough -> Unit
@@ -201,24 +202,32 @@ internal class EventCommandRouter(
                     // 触摸坐标不一定覆盖 displays[0]：部分车机对外声明 1280×720 视频面，
                     // 数字化仪却按物理 1920×720 面板报绝对值。优先使用描述符逻辑范围。
                     val hidRange = descriptor?.let { touchDescriptor(uuid, it).range }
+                    // 无 HID 描述符范围时的回退几何必须是实验前的 displays[0]，不能跟着
+                    // C4-3 的编码画布走：setup.displayWidth/Height 在实验开启时已被替换。
+                    val fallbackDisplayWidth = setup.legacyDisplayWidth
+                    val fallbackDisplayHeight = setup.legacyDisplayHeight
                     val sourceRange =
                         hidRange
                             ?: TouchReports.CoordinateRange(
                                 minX = 0,
-                                maxX = (setup.displayWidth - 1).coerceAtLeast(1),
+                                maxX = (fallbackDisplayWidth - 1).coerceAtLeast(1),
                                 minY = 0,
-                                maxY = (setup.displayHeight - 1).coerceAtLeast(1),
+                                maxY = (fallbackDisplayHeight - 1).coerceAtLeast(1),
                             )
                     val normalizedContacts = TouchReports.signedContacts(contacts, sourceRange)
+                    val streamGeometry = setup.streamGeometry
                     if (target != null && loggedTouchRangeUuids.add(uuid.orEmpty())) {
                         output.appendLog(
                             "EVENT: 触摸坐标范围 ${sourceRange.describe()}" +
                                 if (hidRange != null) {
-                                    "（HID 描述符；显示 ${setup.displayWidth}x${setup.displayHeight}）"
+                                    "（HID 描述符；显示 ${fallbackDisplayWidth}x$fallbackDisplayHeight）"
                                 } else {
-                                    "（无可用描述符，按 displays[0] 回退）"
+                                    "（无可用描述符，按 displays[0] 回退 ${fallbackDisplayWidth}x$fallbackDisplayHeight）"
                                 },
                         )
+                        if (streamGeometry != null && hidRange != null) {
+                            output.appendLog("EVENT: C4-3 触摸按同一流几何逆映射 → ${streamGeometry.describe()}")
+                        }
                     }
                     if (counters.touchLogCount <= 30 || counters.touchLogCount % 50 == 0) {
                         output.appendLog(
@@ -233,14 +242,32 @@ internal class EventCommandRouter(
                         val contact =
                             normalizedContacts.firstOrNull { it.slot == 0 }
                                 ?: normalizedContacts.first()
+                        val targetWidth = target.videoWidth
+                        val targetHeight = target.videoHeight
+                        // C4-3：屏幕协商与 HID 输入使用同一份流 generation 快照。无快照、
+                        // 无 HID 描述符范围或快照不可用时，退回现行 mapCarLifeTouch 几何。
+                        val geometryPoint =
+                            if (streamGeometry != null && hidRange != null) {
+                                DisplayGeometry.mapHidToSource(
+                                    touchX = contact.xPixels,
+                                    touchY = contact.yPixels,
+                                    hidRange = hidRange,
+                                    geometry = streamGeometry,
+                                    sourceWidth = targetWidth,
+                                    sourceHeight = targetHeight,
+                                )
+                            } else {
+                                null
+                            }
                         val point =
-                            mapCarLifeTouch(
-                                x = contact.xPixels,
-                                y = contact.yPixels,
-                                source = sourceRange,
-                                targetWidth = target.videoWidth,
-                                targetHeight = target.videoHeight,
-                            )
+                            geometryPoint
+                                ?: mapCarLifeTouch(
+                                    x = contact.xPixels,
+                                    y = contact.yPixels,
+                                    source = sourceRange,
+                                    targetWidth = targetWidth,
+                                    targetHeight = targetHeight,
+                                )
                         if (point != null) {
                             if (target.sendTouch(point.first, point.second, contact.down)) {
                                 output.onTouchSent()
@@ -310,18 +337,19 @@ internal class EventCommandRouter(
             }
 
             "changeModes" -> {
-                // 车机请求资源（如用户回原车主界面时 take 主屏）：按请求更新归属后如实回 modesChanged。
-                // 旧实现一律回「手机持有」，帕萨特回主界面后再点图标就切不回 CarPlay（2026-11-01 22:47）
-                val note = client.modes.onChangeModes(command["params"] as? Map<*, *>)
-                output.enqueueModesAssert(
-                    reason = "车机请求 changeModes（→ $note）",
-                    requestKeyFrame = false,
-                    retakeScreen = false,
-                    rebuildStream = false,
-                )
-                if (client.modes.consumeAudioClaimRetry()) {
-                    output.appendLog("AUDIO: 车机已归还主音频——后台重试建立音频流")
-                    output.runBackground("audio-claim-retry") { output.retryAudioAfterClaimReturned() }
+                val params = command["params"] as? Map<*, *> ?: return AirPlayClient.EventReply(mapOf("status" to -16720L))
+                val invalidStatus = client.modes.validateChangeModes(params)
+                if (invalidStatus != 0L) return AirPlayClient.EventReply(mapOf("status" to invalidStatus))
+                val state = client.modes.applyChangeAndSnapshot(params)
+                val note = client.modes.describe()
+                return AirPlayClient.EventReply(mapOf("status" to 0L, "params" to state)) {
+                    if (!isStaleClient() && scope.isActive) {
+                        output.onModesReplied("车机请求 changeModes（→ $note）")
+                        if (client.modes.consumeAudioClaimRetry()) {
+                            output.appendLog("AUDIO: 车机已归还主音频——后台重试建立音频流")
+                            output.runBackground("audio-claim-retry") { output.retryAudioAfterClaimReturned() }
+                        }
+                    }
                 }
             }
 
@@ -383,6 +411,7 @@ internal class EventCommandRouter(
                             }.take(600),
                 )
         }
+        return null
     }
 
     private fun dispatchCalibratedActions(
@@ -423,6 +452,8 @@ internal class EventCommandRouter(
         fun injectNavigationKey(keyCode: Int)
 
         fun onSiriButtonPressed() {}
+
+        fun onModesReplied(reason: String) {}
 
         fun enqueueModesAssert(
             reason: String,

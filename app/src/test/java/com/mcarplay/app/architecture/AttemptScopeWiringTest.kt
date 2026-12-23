@@ -99,7 +99,7 @@ class AttemptScopeWiringTest {
             MigrationSite("!wasCancelled()", "if (pending != null && scope.isActive) {"),
             MigrationSite("ownsConnection()", "targetCurrent = { scope.isCurrent },"),
             MigrationSite("!wasCancelled()", "scopeActive = { scope.isActive },"),
-            MigrationSite("wasCancelled()", "cachedRetryCancelled = { !scope.isActive },"),
+            MigrationSite("wasCancelled()", "retryCancelled = { !scope.isActive || appContext?.let(AutoConnectPrefs::enabled) != true },"),
         )
 
     /** 在已去注释/字符串的源码中取块体或表达式体函数。 */
@@ -191,38 +191,6 @@ class AttemptScopeWiringTest {
     }
 
     @Test
-    fun receiverIdentityWarningStaysWithTheCurrentConnection() {
-        requireOrder(
-            functionBody(controllerCode, "fun startConnection("),
-            "attemptRegistry.supersedeAll()",
-            "genericReceiverIdentityWarningPeer = null",
-        )
-        requireOrder(
-            functionBody(controllerCode, "fun disconnect("),
-            "connectCancelled = true",
-            "genericReceiverIdentityWarningPeer = null",
-        )
-        requireOrder(
-            endpointBody,
-            "val attempt = connectionSession.activateAttempt(",
-            "genericReceiverIdentityWarningPeer = null",
-            "updateGenericReceiverIdentityWarning(",
-        )
-        requireOrder(
-            functionBody(controllerCode, "private fun updateGenericReceiverIdentityWarning("),
-            "!realScope.isActive",
-            "attemptRegistry.activeScope() !== realScope",
-            "genericReceiverIdentityWarningPeer = peerAddress",
-        )
-        val activity = KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("MainActivity.kt").readText()).code
-        requireOrder(
-            functionBody(activity, "private fun tickHero("),
-            "s != HeroState.IDLE && SessionController.hasGenericReceiverIdentityWarning(selected?.address)",
-            "receiverIdentityWarningShown = showReceiverIdentityWarning",
-        )
-    }
-
-    @Test
     fun controllerHasSevenCurrentAndTwentyThreeActiveChecks() {
         val combined = controllerCode + "\n" + runnerCode + "\n" + planFactoryCode + "\n" + mediaStartupCode
         val current = Regex("""(?<![A-Za-z0-9_.])scope\.isCurrent\b""").findAll(combined).count()
@@ -302,7 +270,7 @@ class AttemptScopeWiringTest {
             functionBody(controllerCode, "private fun dispatchJoinHandoff("),
             "targetCurrent = { scope.isCurrent }",
             "scopeActive = { scope.isActive }",
-            "cachedRetryCancelled = { !scope.isActive }",
+            "retryCancelled = { !scope.isActive || appContext?.let(AutoConnectPrefs::enabled) != true }",
         )
     }
 

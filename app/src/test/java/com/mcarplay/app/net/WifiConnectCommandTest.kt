@@ -79,4 +79,89 @@ class WifiConnectCommandTest {
             WifiConnectCommand.build("车机 热点", nonAsciiFixture, 2),
         )
     }
+
+    @Test
+    fun appendsMacRandomizationFlagWhenRequested() {
+        assertEquals(
+            "cmd wifi connect-network 'DIRECT-BMW 00001' wpa2 'secret123' -r none",
+            WifiConnectCommand.build("DIRECT-BMW 00001", "secret123", 2, macRandomization = "none"),
+        )
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW 00001", "secret123", 2, macRandomization = "none; rm"))
+    }
+
+    @Test
+    fun appendsDisableAutojoinAndHiddenSsidFlagsOnlyWhenRequested() {
+        val pass = syntheticWifiFixture("temp")
+        assertEquals(
+            "cmd wifi connect-network 'Car Hotspot' wpa2 '$pass' -r none -d",
+            WifiConnectCommand.build("Car Hotspot", pass, 2, macRandomization = "none", disableAutojoin = true),
+        )
+        assertEquals(
+            "cmd wifi connect-network 'Car Hotspot' wpa2 '$pass' -r none -h",
+            WifiConnectCommand.build("Car Hotspot", pass, 2, macRandomization = "none", hiddenSsid = true),
+        )
+        assertEquals(
+            "cmd wifi connect-network 'Car Hotspot' wpa2 '$pass' -r none -d -h",
+            WifiConnectCommand.build(
+                "Car Hotspot",
+                pass,
+                2,
+                macRandomization = "none",
+                disableAutojoin = true,
+                hiddenSsid = true,
+            ),
+        )
+        assertEquals(
+            "cmd wifi connect-network 'Car Hotspot' open -d",
+            WifiConnectCommand.build("Car Hotspot", "", 0, disableAutojoin = true),
+        )
+    }
+
+    @Test
+    fun flagCombinationsStillQuoteAndRejectUnsafeMacValues() {
+        val passBase = syntheticWifiFixture("quoted")
+        val escapedPass = passBase + "'\\'' suffix"
+        assertEquals(
+            "cmd wifi connect-network 'a b' wpa3 '$escapedPass' -d -h",
+            WifiConnectCommand.build(
+                "a b",
+                passBase + "' suffix",
+                4,
+                disableAutojoin = true,
+                hiddenSsid = true,
+            ),
+        )
+        assertEquals(
+            null,
+            WifiConnectCommand.build(
+                "DIRECT-BMW",
+                "secret123",
+                2,
+                macRandomization = "persistent -h; rm -rf /",
+                disableAutojoin = true,
+                hiddenSsid = true,
+            ),
+        )
+        assertEquals(null, WifiConnectCommand.build("DIRECT-BMW", "", 2, disableAutojoin = true, hiddenSsid = true))
+    }
+
+    @Test
+    fun raw64HexWpaPskPassesUnquotedAndRemainsShellSafe() {
+        val rawHex = "0123456789abcdef".repeat(4)
+        assertEquals(
+            "cmd wifi connect-network 'Car Hotspot' wpa2 $rawHex -r none -d -h",
+            WifiConnectCommand.build(
+                "Car Hotspot",
+                rawHex,
+                2,
+                macRandomization = "none",
+                disableAutojoin = true,
+                hiddenSsid = true,
+            ),
+        )
+        assertEquals(
+            "cmd wifi connect-network 'Car Hotspot' wpa2 $rawHex",
+            WifiConnectCommand.build("Car Hotspot", rawHex, 3),
+        )
+    }
 }

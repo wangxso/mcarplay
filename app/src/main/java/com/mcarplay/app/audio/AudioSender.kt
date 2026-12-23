@@ -7,6 +7,7 @@ import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import com.mcarplay.app.airplay.AirPlayCrypto
 import com.mcarplay.app.airplay.TimingServer
+import com.mcarplay.app.net.SocketLease
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -67,6 +68,10 @@ class AudioSender(
     private val navigationDucking: AudioDuckingConfig? = null,
     private val onCaptureStarting: (() -> Unit)? = null,
     private val onStopped: (() -> Unit)? = null,
+    /** 真实 PCM 与补静音边界的淡入/淡出时长；默认 5ms，0 = 关闭（测试/诊断用）。 */
+    private val silenceFadeMs: Int = PcmSilenceFader.DEFAULT_FADE_MS,
+    /** 本轮车机网络 Socket 租约；null 表示实验关闭或本轮无已验证网络，保持既有未绑定路径。 */
+    private val socketLease: SocketLease? = null,
 ) {
     companion object {
         const val CHANNELS = 2
@@ -255,7 +260,7 @@ class AudioSender(
         if (running.get()) return true
         if (stopped.get()) return false
         return try {
-            val client = DatagramSocket()
+            val client = socketLease?.udp() ?: DatagramSocket()
             client.connect(InetAddress.getByName(host), dataPort)
             socket = client
 
@@ -357,6 +362,7 @@ class AudioSender(
         thread = null
         restorePhoneMedia()
         externalPcm.clear()
+        AudioSpectrumState.reset()
         log("AUDIO: 已停止（共发 $packetsSent 包 / ${bytesSent / 1024}KB）")
     }
 
@@ -369,7 +375,7 @@ class AudioSender(
         if (!externalRunning.compareAndSet(false, true)) return true
         stopped.set(false)
         return try {
-            val client = DatagramSocket()
+            val client = socketLease?.udp() ?: DatagramSocket()
             client.connect(InetAddress.getByName(host), dataPort)
             socket = client
             if (codec == AudioCodec.AAC_LC) {
@@ -447,9 +453,16 @@ class AudioSender(
         val silence = ByteArray(framePcmBytes)
         val pacer = ExternalAudioPacer(samplesPerPacket.toInt(), sampleRate)
         val sendGate = UdpSendGate()
+        val fader = PcmSilenceFader(sampleRate, CHANNELS, silenceFadeMs)
         var lastStatsAt = System.nanoTime()
         var gapFrames = 0L
         var gapCount = 0L
+        var clippedSamples = 0L
+
+        fun statsSuffix(): String =
+            "，削波样本=$clippedSamples，补静音段数=$gapCount，" +
+                "淡入=${fader.fadeInCount} 淡出=${fader.fadeOutCount}，" +
+                "静音边界最大跳变=${fader.maxBoundaryJump}"
         while (running.get() && externalRunning.get()) {
             val ready = assembleExternalFrame(frame)
             when (val step = pacer.next(System.nanoTime(), ready)) {
@@ -463,21 +476,27 @@ class AudioSender(
                     continue
                 }
                 ExternalAudioPacer.Step.Send -> {
-                    if (gapFrames > 0) {
+                    val gapFrameCount = gapFrames
+                    val resumedAfterGap = gapFrameCount > 0
+                    if (resumedAfterGap) {
                         gapCount++
-                        if (gapCount <= 5 || gapCount % 50 == 0L) {
-                            log(
-                                "AUDIO: 外部 PCM 断流约 ${gapFrames * samplesPerPacket * 1000 / sampleRate}ms，" +
-                                    "已补 $gapFrames 帧静音保持时间轴连续（第 $gapCount 次）",
-                            )
-                        }
                         gapFrames = 0
                     }
                     externalPending = 0
+                    clippedSamples += PcmSilenceFader.countClippedSamples(frame)
+                    fader.processReal(frame)
+                    // 统计放在恢复帧处理之后，日志才能带上本次淡入/恢复帧的削波与边界跳变。
+                    if (resumedAfterGap && (gapCount <= 5 || gapCount % 50 == 0L)) {
+                        log(
+                            "AUDIO: 外部 PCM 断流约 ${gapFrameCount * samplesPerPacket * 1000 / sampleRate}ms，" +
+                                "已补 $gapFrameCount 帧静音保持时间轴连续（第 $gapCount 次）${statsSuffix()}",
+                        )
+                    }
                     if (!sendExternalFrame(frame, real = true, sendGate)) return
                 }
                 ExternalAudioPacer.Step.Fill -> {
                     gapFrames++
+                    fader.processSilence(silence)
                     if (!sendExternalFrame(silence, real = false, sendGate)) return
                 }
                 is ExternalAudioPacer.Step.Skip -> {
@@ -492,7 +511,7 @@ class AudioSender(
                 lastStatsAt = now
                 log(
                     "AUDIO: 外部 PCM 推流中（累计 $packetsSent 包，${bytesSent / 1024}KB，seq=$sequence ts=$timestamp，" +
-                        "补静音 ${pacer.filledFrames} 帧，跳过 ${pacer.skippedFrames} 帧）",
+                        "补静音 ${pacer.filledFrames} 帧，跳过 ${pacer.skippedFrames} 帧${statsSuffix()}）",
                 )
             }
         }
@@ -530,6 +549,7 @@ class AudioSender(
         real: Boolean,
         sendGate: UdpSendGate,
     ): Boolean {
+        if (real) AudioSpectrumState.publishPcm(pcm, pcm.size, sampleRate)
         val payloads = if (codec == AudioCodec.AAC_LC) aacEncoder?.encode(pcm, pcm.size).orEmpty() else listOf(pcm)
         for (payload in payloads) {
             if (!running.get() || !sendPayload(payload, sendGate)) return false
@@ -618,14 +638,14 @@ class AudioSender(
         }
         val client =
             try {
-                DatagramSocket().apply { connect(InetAddress.getByName(host), controlPort) }
+                (socketLease?.udp() ?: DatagramSocket()).apply { connect(InetAddress.getByName(host), controlPort) }
             } catch (error: Exception) {
                 log("AUDIO: 同步包套接字创建失败 - ${error.message}")
                 return
             }
         syncSocket = client
         log("AUDIO: 同步包已启用 → $host:$controlPort（每 ${SYNC_INTERVAL_MILLIS}ms 一个，建立 RTP↔NTP 锚点）")
-        val syncGate = UdpSendGate()
+        val policy = SyncSendPolicy()
         val worker =
             Thread(
                 {
@@ -638,13 +658,45 @@ class AudioSender(
                             val current = (next - samplesPerPacket).coerceAtLeast(0L)
                             val ntp = TimingServer.ntpNow()
                             val packet = AudioSyncPacket.build(syncSequence, current, next, ntp, first)
+                            var delayMillis = SYNC_INTERVAL_MILLIS
                             try {
                                 client.send(DatagramPacket(packet, packet.size))
-                                syncGate.onSuccess()?.let { log("AUDIO: 同步包发送已恢复（丢 $it 个）") }
+                                when (val outcome = policy.onSuccess()) {
+                                    is SyncSendPolicy.Outcome.TransientRecovered ->
+                                        log("AUDIO: 同步包发送已恢复（丢 ${outcome.dropped} 个）")
+                                    is SyncSendPolicy.Outcome.DegradedRecovered ->
+                                        log(
+                                            "AUDIO: 同步包端口 $host:$controlPort 恢复响应" +
+                                                "（渐进退避重试 ${outcome.retries} 次后，退出降级）",
+                                        )
+                                    is SyncSendPolicy.Outcome.DegradedConfirm -> delayMillis = SYNC_INTERVAL_MILLIS
+                                    else -> Unit
+                                }
                             } catch (error: IOException) {
-                                if (!syncGate.onFailure()) throw error
-                                if (syncGate.dropped == 1) log("AUDIO: 同步包发送失败，宽限期内重试 - ${error.message}")
-                                Thread.sleep(SYNC_INTERVAL_MILLIS)
+                                if (socketLease != null && client.isClosed) break
+                                val nowMillis = System.nanoTime() / 1_000_000L
+                                when (val outcome = policy.onFailure(error, nowMillis)) {
+                                    is SyncSendPolicy.Outcome.TransientRetry -> {
+                                        if (outcome.firstFailure) {
+                                            log("AUDIO: 同步包发送失败，宽限期内重试 - ${error.message}")
+                                        }
+                                    }
+                                    is SyncSendPolicy.Outcome.EnteredDegraded -> {
+                                        log(
+                                            "AUDIO: 同步包目标端口 $host:$controlPort 持续被接收端拒绝/未监听" +
+                                                "（${error.message ?: error.javaClass.simpleName}）——" +
+                                                "转入渐进退避重试（${policy.initialRetryIntervalMillis / 1000}s 起，" +
+                                                "最长每 ${policy.maxRetryIntervalMillis / 1000}s），音频流不受影响",
+                                        )
+                                        delayMillis = outcome.delayMillis
+                                    }
+                                    is SyncSendPolicy.Outcome.RetryDegraded -> {
+                                        delayMillis = outcome.delayMillis
+                                    }
+                                    SyncSendPolicy.Outcome.GiveUp -> throw error
+                                    else -> Unit
+                                }
+                                Thread.sleep(delayMillis)
                                 continue
                             }
                             syncSequence = (syncSequence + 1) and 0xFFFF
@@ -655,7 +707,7 @@ class AudioSender(
                                         "车机若仍无声，说明它没在等这个锚点",
                                 )
                             }
-                            Thread.sleep(SYNC_INTERVAL_MILLIS)
+                            Thread.sleep(delayMillis)
                         }
                     } catch (error: Exception) {
                         if (running.get()) log("AUDIO: 同步包发送停止 - ${error.message}")
@@ -742,6 +794,7 @@ class AudioSender(
                         }
                     }
                 }
+                AudioSpectrumState.publishPcm(pcm, read, sampleRate)
 
                 // 内容诊断（2026-10-17）：播放捕获可能拿到全零（app 禁止捕获 / 音频路由
                 // 到蓝牙 / 无音频播放）。全零时车机静音但手机仍在响，用户会报「声音在
@@ -832,6 +885,7 @@ class AudioSender(
             sendGate.onSuccess()?.let { log("AUDIO: UDP 发送已恢复（期间丢 $it 包）") }
             true
         } catch (error: IOException) {
+            if (socketLease != null && client.isClosed) return false
             val keepGoing = sendGate.onFailure()
             if (!keepGoing) {
                 log("AUDIO: UDP 持续发送失败 ${sendGate.failingMillis()}ms（丢 ${sendGate.dropped} 包）- ${error.message}")

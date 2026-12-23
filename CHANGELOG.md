@@ -3,6 +3,152 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.9-test.5] - 2026-12-17
+
+> Test prerelease for the post-test.4 fixes and experiments: Wi-Fi join lock/preemption fix, audio gap/sync
+> improvements, default-off Shizuku temporary silent Wi-Fi join with a 3-state internet selector, deferred
+> dirty-session recovery and removal of the ORA 03 special cases. Real-vehicle L3 validation is still required
+> per receiver and firmware.
+
+### English
+- **Wi-Fi join lock contention fix (#287):** cached-credential recovery and the `0x5703` join no longer hold `wifiBindLock` across the 12-second persistent-MAC suggestion wait. Join rounds carry a generation/cancellation token, so a new round, invitation or confirmed system-Wi-Fi switch preempts old waits immediately, stale dialogs/actions are rejected, and a successful external side effect still keeps its cleanup ownership. Hidden SSID, no-location specifier, no-Shizuku manual guidance and phone-data-first paths are preserved.
+- **Audio gaps, pops and diagnostics (#296):** silence-filled gaps use a 5 ms adaptive fade-out/fade-in at real↔silence boundaries (PCM and AAC paths) to avoid clicks; periodic audio logs now report clipping samples, silence segments, fade transitions and the maximum boundary jump. Repeated `controlPort` sync-packet refusals are detected as a degraded state with a single clear diagnostic and progressive 1/2/5/10/30 s backoff instead of per-second false recovery logs. Added a default-off compatibility switch **Force PCM (skip AAC)** for A/B testing receivers whose AAC path is suspected, preferring PCM 48 kHz and falling back to baseline PCM 48 kHz when only AAC is declared.
+- **Shizuku temporary silent Wi-Fi join and 3-state internet mode (experimental, default off) (#298):** the new `compat_temporary_wifi_join` switch uses Shizuku's privileged Wi-Fi configuration (`allowAutojoin=false`, verified persisted value, owned `netId` cleanup, keep-alive request) to join the car hotspot silently while another Wi-Fi is connected. The internet preference now has `PHONE` (default), `AUTO` (opt-in; frozen at session start from Shizuku readiness) and `CAR`; weather and status hints follow the session-frozen effective policy. The switch and snapshot are frozen per session and cleared with generation protection.
+- **Deferred dirty-session recovery (#299):** if the app was force-killed mid-session and car Wi-Fi returns only after the app restarts, the saved receiver identity/key is verified and one TEARDOWN is sent before a new pairing. The address check handles scoped IPv6 forms and an in-flight recovery cancelled by a new connection is handed to the deferred path.
+- **Removed ORA 03 special handling (#300):** retired the early direct-discovery path and the `OEM MODEL / 0.0.1` identity restart warning for ORA 03 after generic-flow retesting; other receivers keep the same behavior.
+- **Protocol and networking fixes:** stop sending iAP2 `0x4E0E` before the `0x5702` Wi-Fi request (G0 fix, restores the reference order after the Wi-Fi exchange); route update-check HTTP requests around projection Wi-Fi; add Android 14+ local-only Wi-Fi failure diagnostics; add the default-off `SocketLease` Stage A foundation (not wired) and retire the legacy `SessionShadow` dual-run code path while closing public mutable session fields (behavior-preserving).
+- **Validation:** standard JVM 3,309/3,309, filtered remote 115/115 and Python tools 136/136; `spotlessCheck`, `lintStandardDebug` and `assembleStandardDebug` passed. WinPlay L2 checks and contributor real-car retests for specific fixes are recorded separately; this candidate still requires per-receiver L3 validation.
+
+### 简体中文
+- **Wi-Fi 入网锁等待修复（#287）：** 缓存凭据恢复与 `0x5703` 入网不再在持有 `wifiBindLock` 时做 12 秒持久 MAC 建议等待。入网轮次带代次与取消令牌，新轮次、新邀请或用户确认切换 Wi-Fi 会立即抢占旧等待；过期弹窗/回调不再执行动作，已经成功的外部副作用仍保留清理责任。隐藏 SSID、无位置权限 specifier、无 Shizuku 手动引导与手机流量优先路径保持不变。
+- **音频断流、爆音与诊断（#296）：** 补静音边界加入 5ms 自适应淡出/淡入（PCM 与 AAC 通路），消除交界爆音；周期日志新增削波样本、补静音段数、淡入/淡出次数与静音边界最大跳变。同步包对 `controlPort` 的持续拒绝会识别为降级状态，只记录一次明确诊断并按 1/2/5/10/30 秒渐进退避，不再每秒误报恢复。新增默认关闭的兼容开关**强制 PCM（跳过 AAC）**，用于 A/B 验证，优先 PCM 48 kHz，仅声明 AAC 时回退基线 PCM 48 kHz。
+- **Shizuku 临时静默入网与三态网络偏好（实验，默认关闭）（#298）：** 新开关 `compat_temporary_wifi_join` 通过 Shizuku 特权 Wi-Fi 配置（`allowAutojoin=false` 并回读校验、自有 `netId` 精确清理、保活请求）在已连其他 Wi-Fi 时静默加入车机热点。上网偏好升级为 `PHONE`（默认）、`AUTO`（主动选择；会话开始按 Shizuku 就绪冻结解析）和 `CAR`；天气与状态提示按会话冻结后的有效模式处理。开关与快照随会话冻结，并带代次保护清除。
+- **延迟清理强退旧会话（#299）：** 投屏时强退应用、重启后车机 Wi-Fi 才恢复时，在新配对前验证已保存的接收端身份/公钥并补发一次 TEARDOWN。地址匹配支持带 scope 的 IPv6 形式；后台清理在途时被新连接取消，也会把未确认记录交给延迟路径。
+- **移除欧拉 03 专用处理（#300）：** 经通用流程复测后移除欧拉 03 的提前直连与 `OEM MODEL / 0.0.1` 异常提示，其他接收端行为不变。
+- **协议与网络修复：** 不再在 `0x5702` 前抢发 iAP2 `0x4E0E`（G0 修复，恢复 Wi-Fi 交换后的参考顺序）；更新检查 HTTP 绕过投屏 Wi-Fi；增加 Android 14+ local-only Wi-Fi 失败诊断；新增默认关闭、未接线的 `SocketLease` Stage A 基础与行为保持的 `SessionShadow` 双跑退役/公开可变字段收口。
+- **验证：** standard JVM 3,309/3,309，过滤后的 remote 115/115，Python 工具 136/136；`spotlessCheck`、`lintStandardDebug` 与 `assembleStandardDebug` 通过。WinPlay L2 与贡献者在特定修复上的实车复测另行记录；本候选仍需按接收端/固件完成 L3 验证。
+
+完整变更： [v0.1.9-test.4...v0.1.9-test.5](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.4...v0.1.9-test.5)
+
+## [v0.1.9-test.4] - 2026-12-14
+
+> Test prerelease for the C3/C4 architecture train and the Android 13+ Wi-Fi regression fix. Most policy changes are
+> behavior-neutral or default-off; real-vehicle L3 validation is still pending.
+
+### English
+- **Wi-Fi regression fix (Android 13+):** `NEARBY_WIFI_DEVICES` remains the essential connection permission. Precise location is now optional and only enables persistent-MAC `WifiNetworkSuggestion`; without it the app skips suggestion mode and uses the `WifiNetworkSpecifier` path that worked in v0.1.9-test.1. An accepted-but-timed-out suggestion now falls through to the manual/specifier flow instead of a bare 12-second failure, and the no-Shizuku manual switch works in both internet modes.
+- **Frozen compatibility policy (C3-2):** resolves and freezes an immutable `ResolvedPolicy` at iAP2 identification, verified endpoint update and AirPlay `/info`; consumers read the snapshot, while the legacy entry remains for rollback. Observable behavior is unchanged.
+- **Instance-scoped compatibility memory (C3-3, default off):** explicit namespace for strong receiver identity + firmware + channel + policy item, 30-day TTL, schema/firmware invalidation, probe budget, manual reset and Bluetooth/tunnel isolation. The first slice is tunnel MFi behind `compat_memory_tunnel_mfi` (default off).
+- **HEVC offer constrained to local capability (C3-4V):** all local video paths emit H.264 only, so the SETUP `features` no longer offers `hevc` regardless of receiver declaration or preset; H.264 negotiation, geometry and touch are unchanged.
+- **No unimplemented mainBuffered offer (C3-4A):** the app has no type-103 sender, so the initial SETUP no longer advertises `mainBuffered`; type 100/102 audio, video-only, dynamic audio enable, music and navigation prompts remain.
+- **Stream geometry + HID experiment (C4-3, default off):** one effective `DisplayGeometry` snapshot can drive both screen negotiation and HID inverse mapping, switched as a pair; default off, and missing/ambiguous metadata stays on the baseline. Dashboard DPI and projection resolution are unchanged.
+- **Validation:** standard JVM 3,137/3,137, filtered remote 115/115 and Python tools 124/124; `spotlessCheck`, debug/release lint and assemble passed. L3 is still pending for the Wi-Fi fix, HEVC/mainBuffered wire changes, instance memory and the geometry/HID experiment.
+
+### 简体中文
+- **Android 13+ Wi-Fi 回归修复：** `NEARBY_WIFI_DEVICES` 仍是连接必需权限；精确位置改为可选增强，只用于持久 MAC 的 `WifiNetworkSuggestion`。没有精确位置时应用跳过 suggestion，回退到 v0.1.9-test.1 可用的 `WifiNetworkSpecifier` 路径。suggestion 被接受但 12 秒未关联时转入 specifier/手动流程，不再直接失败；无 Shizuku 的手动切换在两种上网模式下都可用。
+- **冻结兼容策略（C3-2）：** 在 iAP2 识别、已核验端点更新和 AirPlay `/info` 边界解析并冻结不可变 `ResolvedPolicy`；消费者读取快照，旧入口保留用于回滚。可观察行为不变。
+- **稳定实例级兼容记忆（C3-3，默认关闭）：** 显式命名空间 = 强身份 + 固件 + 通道 + 策略项；30 天 TTL、schema/固件失效、探测预算、手动重置、蓝牙/隧道隔离。首个切片为隧道 MFi，开关 `compat_memory_tunnel_mfi` 默认关闭。
+- **HEVC 提议按本端能力收敛（C3-4V）：** 本端所有视频路径只输出 H.264，因此 SETUP `features` 不再提议 `hevc`，不受接收端声明或预设影响；H.264 协商、几何和触控不变。
+- **不再提议未实现的 mainBuffered（C3-4A）：** 本端没有 type-103 发送端，初始 SETUP 不再声明 `mainBuffered`；type 100/102 音频、仅视频、动态补启、音乐和导航提示保持不变。
+- **流几何 + HID 实验（C4-3，默认关闭）：** 同一份生效 `DisplayGeometry` 快照可同时驱动屏幕协商与 HID 逆映射，并按一对切换；默认关闭，缺失/歧义元数据保持基线。仪表盘 DPI 与投影分辨率不变。
+- **验证：** standard JVM 3,137/3,137，过滤后的 remote 115/115，Python 工具 124/124；`spotlessCheck`、debug/release lint 与 assemble 均通过。Wi-Fi 修复、HEVC/mainBuffered 线上提议、实例记忆和几何/HID 实验的 L3 仍未做。
+
+完整变更： [v0.1.9-test.3...v0.1.9-test.4](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.3...v0.1.9-test.4)
+
+## [v0.1.9-test.3] - 2026-12-13
+
+> Test prerelease for the Wi-Fi join fixes and the Gitee Go publishing move. It adds a confirmed switch to the car hotspot when another Wi-Fi is connected, hidden-SSID suggestions, and manual guidance for users without Shizuku.
+
+### English
+- **Wi-Fi join when another Wi-Fi is connected:** in phone-data mode Android does not leave a validated Wi-Fi for the untrusted car-hotspot suggestion, so the join timed out. After the normal attempt, the app reads the current SSID via Shizuku and offers to switch the system Wi-Fi to the car hotspot with `cmd wifi connect-network`, then retries. The switch requires user confirmation and the app cleans up the network it created at session end. Without Shizuku, a dedicated dialog opens Wi-Fi settings and explains how to disconnect the current Wi-Fi or join the car hotspot manually.
+- **Hidden car hotspots:** persistent-MAC suggestions and app-private `WifiNetworkSpecifier` requests now mark the car hotspot as hidden, matching common CarPlay accessory hotspots.
+- **Gitee publishing:** the signed release workflow publishes only to GitHub. The Gitee release is produced by the Gitee Go pipeline `.workflow/release-pipeline.yml`, which downloads the signed GitHub assets, verifies the APK SHA-256, generates notes from `CHANGELOG.md` and creates or updates the matching Gitee release. Android build and signing stay in GitHub Actions.
+- **Validation:** standard JVM 3,052/3,052, filtered remote 115/115 and Python tools 123/123; `spotlessCheck`, `lintStandardDebug`, `assembleStandardDebug`, `lintStandardRelease` and `assembleStandardRelease` passed.
+
+### 简体中文
+- **已连其他 Wi-Fi 时的入网：** 手机流量优先模式下，Android 不会为 untrusted 的车机热点建议离开已 validated 的 Wi-Fi，入网会超时。现在正常入网失败后，应用会通过 Shizuku 读取当前 SSID，提示用户确认后执行 `cmd wifi connect-network` 把系统 Wi-Fi 切到车机热点并重试；会话结束时清理应用创建的网络。没有 Shizuku 时会弹出专门提示，引导用户到 WLAN 设置断开当前 Wi-Fi 或手动加入车机热点。
+- **隐藏车机热点：** 持久 MAC 建议和应用专属 `WifiNetworkSpecifier` 都会把车机热点按隐藏 SSID 处理，匹配常见的 CarPlay 配件热点。
+- **Gitee 发布：** 签名发行工作流只发布到 GitHub；Gitee release 由 Gitee Go 流水线 `.workflow/release-pipeline.yml` 生成，下载 GitHub 上的签名资产、校验 APK SHA-256、从 `CHANGELOG.md` 生成说明并创建或更新同标签 Gitee Release。Android 构建和签名仍只在 GitHub Actions。
+- **验证：** standard JVM 3,052/3,052，过滤后的 remote 115/115，Python 工具 123/123；`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug`、`lintStandardRelease`、`assembleStandardRelease` 均通过。
+
+完整变更： [v0.1.9-test.2...v0.1.9-test.3](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.2...v0.1.9-test.3)
+
+## [v0.1.9-test.2] - 2026-12-12
+
+> Test prerelease for the next integration train. It adds the default-off USB wired CarPlay experiment to the standard
+> flavor, the BMW iDrive 8 compatibility preset, the adaptive custom dashboard, default-on update notifications and a
+> Gitee update channel with mirrored release publishing. Test releases are experimental and do not establish broader
+> real-vehicle compatibility.
+
+### English
+- **Default-off USB wired CarPlay experiment (standard):** moved the existing wired UI, root gadget, usbmux/lockdown and NCM bench script into shared app sources. The standard home-screen entry stays hidden until the user enables the experiment in settings; the Activity and connector both reject launch while it is disabled, and turning it off stops an active wired session. The remote debug bridge remains remote-only. No real-vehicle USB evidence is added.
+- **BMW iDrive 8 compatibility (manual preset):** adds the opt-in `BMW iDrive 8` vehicle preset. SDP slot promotion runs only for a manually selected target after an explicit per-connection confirmation and with Shizuku ready; the MGU-44 profile also claims the main screen once video is ready and reuses the Bluetooth-stage Wi-Fi configuration. Saved hotspot credentials are restored only for the selected bonded target and require a fresh Control invite. Other BMW generations, unknown receivers and Chery keep the existing path. The BMW 4 Series evidence comes from the original PR; this rebase adds no new real-vehicle validation.
+- **Adaptive custom dashboard:** the custom dashboard now chooses three-pane, dual-pane (map + music) or compact map-only layout from the screen geometry, with configurable pane order, refreshed dock/app grid and wallpapers, a clock/weather/driving/spectrum center card, and per-surface buffer isolation for map and app projection. The weather card uses an approximate location (about 1 km) for Open-Meteo; no account, device identifier or precise coordinates are sent.
+- **Update notifications:** enabled by default and can be turned off. The app checks the selected release channel at startup and at most once per 24 hours while the main screen is foregrounded and the connection is idle, then shows a dismissible version and release-notes dialog. Nothing is downloaded or installed automatically; manual checks remain available when notifications are off.
+- **Gitee update channel:** automatic mode queries Gitee and GitHub together (Gitee up to six seconds, GitHub compared for up to six more seconds, and up to 45 seconds when Gitee is unavailable). Gitee v5 public releases and attachments are parsed anonymously; downloads are restricted to Gitee hosts and verified by package, version, SHA-256 and signing certificate. The release workflow publishes the same signed APK, `SHA256SUMS.txt`, `signing-certificate.txt` and notes to the matching Gitee release through `GITEE_TOKEN`, idempotently and fail-closed.
+- **Validation:** standard JVM 3,048/3,048, filtered remote JVM 115/115 (26 bridge + 89 USB) and Python tools 121/121; `spotlessCheck`, `lintStandardDebug`, `assembleStandardDebug`, `lintStandardRelease` and `assembleStandardRelease` passed. The Gitee publisher has independent-review coverage for 200/null release lookup, missing ID re-read, mirror wait, redirect validation, digest checks and bounded retries.
+
+### 简体中文
+- **默认关闭的 USB 有线 CarPlay 实验（standard）：** 将既有有线 UI、root gadget、usbmux/lockdown 和 NCM 台架脚本移入共享应用源码。用户在设置中启用前，standard 主界面入口保持隐藏；关闭时 Activity 和连接器都会拒绝启动，关闭设置会停止正在运行的有线会话。remote 调试桥仍只属于 remote。本次不新增实车 USB 证据。
+- **BMW iDrive 8 兼容（手动预设）：** 新增可选的「宝马 iDrive 8」车型预设。只有在用户手动选择目标车机、逐次确认且 Shizuku 就绪时才调整 SDP 槽位；MGU-44 画像还会在视频就绪后声明主屏，并复用蓝牙阶段的热点配置。保存的热点凭据只对选定且已配对的目标恢复，并要求本轮新鲜的 Control 邀请。其他 BMW 代际、未知接收端和奇瑞保持原路径。宝马 4 系证据来自原 PR，本次 rebase 不新增实车验收。
+- **自适应自绘车机 UI：** 自绘仪表盘根据屏幕几何自动选择三栏、双栏（地图＋音乐）或紧凑单栏，支持三栏顺序配置、更新后的 Dock/应用页/壁纸、时钟/天气/驾驶/频谱中间卡片，以及地图与应用画面的独立缓冲隔离。天气卡片使用约 1 公里精度的大致位置请求 Open-Meteo，不发送账号、设备标识或精确坐标。
+- **更新提示：** 默认开启，可手动关闭。应用在启动时及主界面前台、连接空闲时最多每 24 小时检查一次所选发行频道，发现新版本后显示可关闭的版本与说明弹窗；不自动下载或安装。关闭提示后仍可手动检查。
+- **Gitee 更新渠道：** 自动模式同时查询 Gitee 和 GitHub（Gitee 最多六秒，GitHub 再用最多六秒比较；Gitee 不可用时 GitHub 最多 45 秒）。匿名读取 Gitee v5 公开发行与附件，下载限制在 Gitee 域名并校验包名、版本、SHA-256 与签名证书。发布工作流通过 `GITEE_TOKEN` 把同一份签名 APK、`SHA256SUMS.txt`、`signing-certificate.txt` 和说明幂等、fail-closed 地发布到同标签 Gitee Release。
+- **验证：** standard JVM 3,048/3,048，过滤后的 remote JVM 115/115（26 bridge + 89 USB），Python 工具 121/121；`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug`、`lintStandardRelease`、`assembleStandardRelease` 均通过。Gitee 发布器已由独立复审覆盖 200/null 查找、缺 ID 再读、镜像等待、redirect 校验、digest 校验和有界重试。
+
+完整变更： [v0.1.9-test.1...v0.1.9-test.2](https://github.com/wangxso/mcarplay/compare/v0.1.9-test.1...v0.1.9-test.2)
+
+## [v0.1.9-test.1] - 2026-12-10
+
+> Test prerelease for the G2-L3 Integration Train on candidate `0a88efaa`. It ships the S1
+> projection contract (#222), the R4b-1 shadow state machine (#243) and the 2-second
+> AirPlay UDP keepalive (#244). The Chery Arrizo 8 L3 passed 7/7 with the known exceptions
+> below; scenarios 4/6 were additionally covered by WinPlay L2 and JVM replay. This is a
+> test prerelease, not a stable, and does not establish broader vehicle compatibility.
+
+### English
+- **S1 projection contract (#222):** unified CarWith and the simulated source under one
+  `ProjectionSource`/`ProjectionOutput` contract, preserved the #233 wide-screen fallback,
+  #234 screen-return TEARDOWN and #235 media/navigation paths, and added the attempt-scoped
+  microsecond-monotonic frame PTS allocator (shared by the initial and recovery senders).
+- **R4b-1 shadow state machine (#243):** added the cross-round session shadow and event
+  transition matrix used to review attempt ownership, late endpoints and stale media-ready
+  events without taking over the live state.
+- **UDP keepalive (#244):** aligned the AirPlay UDP keepalive to 2 seconds, leaving multiple
+  send opportunities inside the receiver's 10-second watchdog window.
+- **Chery Arrizo 8 L3:** 7/7 scenarios passed (cold start with audio, return/re-enter,
+  immediate reconnect, Wi-Fi join cancel, same-SSID/credential reconnect, pairing/BT loss
+  or late endpoint, wide/HID). Scenarios 4/6 used WinPlay `201-r4b-03/05/06/07` + `203`/`204`
+  6/6 `L2_PASS` and JVM 74/74 as bench/replay evidence. Known: the Wi-Fi password change
+  needed a first retry on scenario 5, ViewArea switching was not exposed on scenario 7,
+  Strict still reports the known IDR/1 ms receiver artifact and feedback/clock items, and
+  the bench audio roughness is being tracked separately.
+- **Validation:** the dev gate passed (`spotlessCheck`, standard JVM tests, `lintStandardDebug`,
+  `assembleStandardDebug`, filtered remote bridge/USB tests) plus WinPlay `npm test 407/407`,
+  `bench:fixtures 15/15`, `test:bench 39/39`, the audio-host event-flow and the UI backpressure
+  test; the L3 evidence is recorded in `docs/CARWITH-ENTRY-FINDINGS.md` and
+  `docs/VEHICLE-COVERAGE.md#KB-2026-12-10`.
+
+### 简体中文
+- **S1 投影契约（#222）：** 将 CarWith 与模拟源统一到 `ProjectionSource`/`ProjectionOutput`
+  契约，保留 #233 宽屏回退、#234 让出屏幕 TEARDOWN 与 #235 媒体/导航路径，并为帧头 PTS
+  增加 attempt 级微秒单调分配器（初始与恢复 sender 共用）。
+- **R4b-1 shadow 状态机（#243）：** 增加跨轮会话 shadow 与事件迁移矩阵，用于复核轮次归属、
+  晚到端点与旧媒体就绪事件，不接管在线状态。
+- **UDP keepalive（#244）：** AirPlay UDP keepalive 对齐到 2 秒，在接收端 10 秒看门狗窗口内
+  保留多次发送机会。
+- **奇瑞艾瑞泽 8 L3：** 7/7 场景通过（带音频冷启动、回原车再重进、立即重连、Wi-Fi 入网取消、
+  同 SSID/凭据重连、配对断蓝牙/晚到端点、宽屏/HID）。第 4/6 场景由 WinPlay
+  `201-r4b-03/05/06/07` + `203`/`204` 6/6 `L2_PASS` 与 JVM 74/74 覆盖。已知：第 5 场景改
+  Wi-Fi 密码首次需重试、第 7 场景 ViewArea 未暴露、Strict 仍报告既有的 IDR/1 ms 接收端
+  artifact 与 feedback/clock 项，台架音频毛刺另行跟踪。
+- **验证：** dev 门禁通过（`spotlessCheck`、standard JVM 测试、`lintStandardDebug`、
+  `assembleStandardDebug`、过滤后的 remote bridge/USB 测试），以及 WinPlay `npm test 407/407`、
+  `bench:fixtures 15/15`、`test:bench 39/39`、audio-host event-flow 与 UI backpressure；L3 证据见
+  `docs/CARWITH-ENTRY-FINDINGS.md` 与 `docs/VEHICLE-COVERAGE.md#KB-2026-12-10`。
+
+Full changes / 完整变更: [v0.1.8...v0.1.9-test.1](https://github.com/wangxso/mcarplay/compare/v0.1.8...v0.1.9-test.1)
+
 ## [v0.1.8] - 2026-12-05
 
 > Stable release collecting changes since `v0.1.7` from the current `dev` line and the

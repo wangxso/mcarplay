@@ -105,6 +105,12 @@ class ReleaseNotesTest {
     }
 
     @Test
+    fun plainTextFallbackRemovesCommonMarkdownMarkers() {
+        val notes = "# Changes\n\n- **Bold** `code`\n1. [Install](https://example.invalid)\n> Note\n```kotlin\nignored\n```"
+        assertEquals("Changes\n• Bold code\n• Install\nNote", ReleaseNotes.plainText(notes))
+    }
+
+    @Test
     fun bundledChangelogHasBothHalvesForEveryRelease() {
         val file =
             generateSequence(

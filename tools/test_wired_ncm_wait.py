@@ -5,14 +5,15 @@ import subprocess
 import tempfile
 import unittest
 
+import wired_ncm_bench as bench
+
 
 class WiredNcmWaitTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.state = pathlib.Path(self.temp.name)
-        source = (pathlib.Path(__file__).resolve().parents[1] /
-                  "app/src/remote/res/raw/wired_ncm_bench.sh").read_text()
+        source = bench.SCRIPT
         source = source.replace("S=/data/local/tmp/mcarplay-ncm-bench-state",
                                 "S=" + shlex.quote(str(self.state)))
         self.script = self.state / "wait.sh"

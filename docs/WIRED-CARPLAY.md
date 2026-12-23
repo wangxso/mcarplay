@@ -1,12 +1,13 @@
 # 有线 CarPlay（root 实验）
 
-更新：2026-10-30。本文记录「手机通过 USB 线直连只支持有线 CarPlay 的车机」的调研结论、已实现的台架工具与后续步骤。
+更新：2026-12-12。本文记录「手机通过 USB 线直连只支持有线 CarPlay 的车机」的调研结论、已实现的台架工具与后续步骤。
+**2026-12-12 源码边界更新：** root-only 有线实验 UI、USB gadget、usbmux/lockdown、host-side iAP2 与台架脚本已移入共享 `main`，因此 `standard` 也包含这些实验代码。设置项默认关闭；用户显式开启后才显示入口，开始前还需确认 root 操作，关闭设置会停止正在运行的有线实验。remote 调试桥、服务器和命令白名单仍只属于 `remote`。本次迁移没有新增真实车机证据或车辆支持声明。
 **2026-10-30 已在 Mac 台架上走通完整有线 CarPlay 路径**：MacPlay 经系统 usbmuxd 发现台架、通过 lockdown
 启动 `com.apple.carkit.service`、在有线 iAP2 上完成 MFi 认证并下发 `CarPlayStartSession`，随后 CarWith
 音视频经 USB NCM 上的 AirPlay 持续播放，触控事件回传。真实车机发起 USB 角色切换仍未验证，也没有实体车机
 证据。同日 01:15 起，安卓平板上的 DiPlay 0.2.22 以 USB 主机身份走通同一路径：它不发布 mDNS，地址取自其
 iAP2 `CarPlayStartSession`，并要求 CarPlay 模式重枚举（`0x52`，`wIndex=4`）。本功能不代表任何手机或车机已支持，
-也不进入 `standard` 的连接流程。
+也不接入 `standard` 日常无线连接流程。
 
 ## 结论
 
@@ -35,10 +36,10 @@ MFi 认证只需车机向手机证明自己，手机侧不需要 Apple 密钥，
 以 root 经 `app_process` 运行（不在 App 进程里，避免 App 的 SELinux 域访问 functionfs）。需要 Magisk/KernelSU 等 root。
 
 ```bash
-adb shell su -c 'CLASSPATH=$(pm path com.mcarplay.app.rd | cut -d: -f2) app_process /system/bin com.mcarplay.app.usb.root.WiredGadgetMain probe'
+adb shell su -c 'CLASSPATH=$(pm path com.mcarplay.app | cut -d: -f2) app_process /system/bin com.mcarplay.app.usb.root.WiredGadgetMain probe'
 ```
 
-该工具只随 `remoteDebug` 构建提供；该变体包名为 `com.mcarplay.app.rd`。入口默认关闭，需在「显示」设置中打开后才会出现在主界面。
+该 root 台架工具随共享有线实验代码编译，`standard` 与 `remote` 构建均包含它；下例使用 `standard` 包名 `com.mcarplay.app`。设置项默认关闭，需在「显示」设置中显式打开后入口才会出现在主界面，开始 root 操作前还要在入口内确认。
 
 | 子命令 | 作用 |
 | --- | --- |
@@ -50,7 +51,7 @@ adb shell su -c 'CLASSPATH=$(pm path com.mcarplay.app.rd | cut -d: -f2) app_proc
 在 Windows PowerShell 里需要把 `$` 转义，否则 PowerShell 会先展开：
 
 ```powershell
-adb shell "su -c 'CLASSPATH=`$(pm path com.mcarplay.app.rd | cut -d: -f2) app_process /system/bin com.mcarplay.app.usb.root.WiredGadgetMain probe'"
+adb shell "su -c 'CLASSPATH=`$(pm path com.mcarplay.app | cut -d: -f2) app_process /system/bin com.mcarplay.app.usb.root.WiredGadgetMain probe'"
 ```
 
 `up` 会断开 USB adb，请先 `adb tcpip` 切到无线 adb。超时、出错或进程被终止都会自动回滚；成功时手机保持主机模式，
@@ -198,7 +199,8 @@ PR #14 的 USB 主机 iAP2 尚未接入 App，NCM 与媒体联调也未完成。
 1. MacPlay 继续选择「有线CarPlay」并启动其 AirPlay 接收器。台架通过独立 root 守护进程维持 NCM、目标路由和
    remote debug 媒体入口，使 CarWith 启动造成无线 adb 短暂掉线时媒体会话仍可继续。
 2. App 以 root 提供的网卡 `ifindex` 和显式 `fe80::…%usb0` 地址连接 MacPlay `:17000`，跳过 Wi-Fi 入网、
-   ctrl 广播、mDNS 与邀请等待。该入口只存在于 `remoteDebug`，并由 `android.permission.DUMP` 限制调用。
+   ctrl 广播、mDNS 与邀请等待。**当时**该入口只存在于 `remoteDebug`，并由 `android.permission.DUMP` 限制调用；
+   2026-12-12 后实验入口随共享 wired 源码编入 `standard`，默认关闭，remote bridge 仍不进入 standard。
 3. MacPlay 日志在约 8 秒后收到视频数据，显示 `first-decoded-frame width=1280 height=720`，窗口打开；
    用户确认窗口内的 CarWith 界面正常。手机日志同期显示 CarWith `1280x720@30`，并明确记录
    `TIMING: timesync 应答 → fe80::…%usb0`。
@@ -215,8 +217,8 @@ USB 角色切换、USB 主机侧 iAP2，以及音频/触控均未由该次运行
 
 ### 2026-10-29 20:50 remoteDebug 一键连接出画
 
-本轮把台架入口接进 App：主界面的「USB 有线连接」卡片只在存在 `UsbWiredConnectActivity` 的 `remote` 包显示；
-`standard` manifest 没有该 Activity，因此正式连接流程不可见、不可调用。点击后依次自动请求 root、安装固定脚本、
+本轮把台架入口接进 App：在 2026-10-29 的实现中，主界面的「USB 有线连接」卡片只在存在 `UsbWiredConnectActivity` 的 `remote` 包显示；
+当时 `standard` manifest 没有该 Activity，因此标准包内不可见、不可调用。点击后依次自动请求 root、安装固定脚本、
 配置 `g2`/`usb0`、等待 IPv4/IPv6 地址、通过绑定到 USB 网卡的 mDNS 解析 MacPlay `_airplay._tcp`，再启动现有
 USB AirPlay 媒体链路并返回主界面。自动发现失败时依次尝试 USB 邻居地址和入口中的手动地址；失败页和
 「停止并恢复 USB」都保留在入口内。
@@ -387,12 +389,11 @@ Python 台架等待 macOS 枚举的上限由 15 秒改为 45 秒；新伪序列�
 
 ## 后续步骤
 
-1. 产品化 Mac 台架路径：remote 入口内置 usbmux 复合身份与 Greezer 守护，自动完成从 `CarPlayStartSession`
+1. 完善 Mac 台架路径：有线实验入口内置 usbmux 复合身份与守护，自动完成从 `CarPlayStartSession`
    到媒体桥的衔接，无需手动 `am start`。
 2. 阶段 3：App 侧用 `UsbManager` 打开车机设备，按 `WiredAccessoryInterfaces.match` 选接口，经 `UsbHostDuplexStream`
    接入 `Iap2LinkChannel`；`Iap2SenderSession` 增加有线模式，跳过 Wi-Fi 交换。
 3. 阶段 4：把现有 NCM 台架接到真实车机的 USB 主机 iAP2 会话之后；验证车机暴露的网卡、IPv4/IPv6 地址与 mDNS。
    remoteDebug 已用 JmDNS 按 USB 网卡地址自动发现 MacPlay，但仍需确认真实车机服务名和网络命名空间行为。
 4. 阶段 5：与无线共用 AirPlay 媒体链路并由车机验证视频、音频和触控；MacPlay 实际听感已确认。
-   USB 媒体入口只放在 `remote` 或新的
-   root flavor，绝不进入 `standard`。
+   当前 root-only NCM 台架入口已作为默认关闭的实验包含在 `standard`，没有新增车机支持证据；remote 调试桥继续仅位于 `remote`。

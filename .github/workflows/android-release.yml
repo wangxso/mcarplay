@@ -79,8 +79,17 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           ./gradlew --no-daemon --console=plain -Pmcarplay.requireReleaseSigning=true \
-            spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardRelease :app:assembleStandardRelease \
-            :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'
+            spotlessCheck :app:lintStandardRelease :app:assembleStandardRelease
+      - name: Run release tests
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          # Keep the end-to-end virtual-receiver tests away from lint/assemble CPU contention.
+          ./gradlew --no-daemon --console=plain -Pmcarplay.requireReleaseSigning=true \
+            :app:testStandardDebugUnitTest :app:testRemoteDebugUnitTest \
+            --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'
       - name: Verify and package signed APK
         run: |
           python - <<'PY'
@@ -158,6 +167,8 @@ jobs:
             gh release create "$GITHUB_REF_NAME" dist/release/* "${release_args[@]}"
           fi
           echo "Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+      # Gitee publishing runs in the Gitee Go .workflow/release-pipeline.yml pipeline.
+      # Uploading the APK from a GitHub-hosted runner to Gitee exceeds the job budget.
       - name: Remove signing material
         if: always()
         run: rm -f "$RUNNER_TEMP/mcarplay-release.jks"

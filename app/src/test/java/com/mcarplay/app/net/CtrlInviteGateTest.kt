@@ -23,7 +23,7 @@ class CtrlInviteGateTest {
     }
 
     @Test
-    fun oraDirectPathGivesLateInvitePriorityBeforeFirstFallback() {
+    fun resolvedEndpointStillWaitsForInviteAndReannounces() {
         fun decide(
             elapsed: Long,
             endpointFound: Boolean = true,
@@ -35,13 +35,12 @@ class CtrlInviteGateTest {
             lastInviteAtMillis = inviteAt,
             mdnsEndpointFound = endpointFound,
             advertisedAtMillis = advertisedAt,
-            preferResolvedMdns = true,
         )
 
         assertEquals(Decision.WAIT, decide(905, advertisedAt = start + 891))
         assertEquals(Decision.INVITED, decide(1_925, advertisedAt = start + 891, inviteAt = start + 1_909))
         assertEquals(Decision.WAIT, decide(2_999))
-        assertEquals(Decision.MDNS_DIRECT, decide(3_000))
+        assertEquals(Decision.REANNOUNCE, decide(3_000))
         assertEquals(Decision.REANNOUNCE, decide(3_000, endpointFound = false))
         assertEquals(Decision.REANNOUNCE, decide(3_000, advertisedAt = 0L))
     }

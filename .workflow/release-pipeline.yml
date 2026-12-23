@@ -1,0 +1,55 @@
+# Gitee Go pipeline: publish an existing GitHub release to the matching Gitee release.
+#
+# Why this runs on Gitee Go: uploading the ~18 MB APK from a GitHub-hosted runner to
+# Gitee takes longer than the release job's 30-minute budget. This pipeline runs next to
+# Gitee, downloads the already-signed GitHub assets once, verifies the APK SHA-256, and
+# uses the tested tools/publish_gitee_release.py helper to create/update the release.
+#
+# Setup (Gitee repository -> DevOps / Gitee Go):
+#   1. Enable Gitee Go for the repository.
+#   2. Add a Gitee Go environment variable MCARPLAY_GITEE_TOKEN (mark it sensitive)
+#      with the Gitee personal access token's `projects` scope. Gitee reserves the
+#      GITEE_ prefix, so the helper's GITEE_TOKEN is mapped from this variable below.
+#   3. Create a pipeline from this file. No per-run variables are required: the
+#      pipeline reads the newest GitHub release tag from the releases atom feed and
+#      derives appVersionName from it. TAG and BASE_VERSION remain optional overrides.
+#   4. Trigger the pipeline (push/schedule/manual). It exits early when the newest
+#      GitHub release already has every asset on Gitee.
+#
+# The Gitee mirror must contain the release commit; the helper waits up to 10 minutes.
+version: '1.0'
+name: gitee-release
+displayName: Gitee Release Upload
+
+stages:
+  - name: fetch-and-publish
+    displayName: 下载并发布到 Gitee
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: build@python
+        name: publish_release
+        displayName: 下载 GitHub 资产并发布 Gitee Release
+        pythonVersion: '3.9'
+        commands:
+          - set -e
+          - 'test -n "${MCARPLAY_GITEE_TOKEN}" || (echo "MCARPLAY_GITEE_TOKEN is empty; add it in Gitee Go variables" && exit 1)'
+          - 'if [ -z "$TAG" ]; then TAG=$(python3 tools/publish_gitee_release.py --latest-tag); fi'
+          - test -n "$TAG"
+          - 'if [ -z "$BASE_VERSION" ]; then BASE_VERSION=$(printf "%s" "$TAG" | sed -E "s/^v([0-9]+\.[0-9]+\.[0-9]+)(-test\.[0-9]+)?$/\1/"); fi'
+          - test -n "$BASE_VERSION"
+          - 'echo "Release tag: $TAG (base version $BASE_VERSION)"'
+          - 'if GITEE_TOKEN="${MCARPLAY_GITEE_TOKEN}" python3 tools/publish_gitee_release.py --tag "$TAG" --check-published; then echo "Gitee release $TAG already complete; skipping"; exit 0; fi'
+          - python3 --version
+          - mkdir -p dist
+          - curl -fL --retry 3 --connect-timeout 20 -o "dist/mcarplay-$BASE_VERSION.apk" "https://github.com/wangxso/mcarplay/releases/download/$TAG/mcarplay-$BASE_VERSION.apk"
+          - curl -fL --retry 3 --connect-timeout 20 -o "dist/SHA256SUMS.txt" "https://github.com/wangxso/mcarplay/releases/download/$TAG/SHA256SUMS.txt"
+          - curl -fL --retry 3 --connect-timeout 20 -o "dist/signing-certificate.txt" "https://github.com/wangxso/mcarplay/releases/download/$TAG/signing-certificate.txt"
+          - (cd dist && sha256sum -c SHA256SUMS.txt)
+          - python3 tools/release_notes.py --tag "$TAG" --output dist/release-notes.md
+          - ls -l dist
+          - COMMIT=$(curl -fsSL "https://api.github.com/repos/wangxso/mcarplay/commits/$TAG" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' || true); if [ -z "$COMMIT" ]; then COMMIT=$(git rev-parse "$TAG" 2>/dev/null || true); fi; test -n "$COMMIT"; GITEE_TOKEN="${MCARPLAY_GITEE_TOKEN}" python3 tools/publish_gitee_release.py --tag "$TAG" --commit "$COMMIT" --notes-file dist/release-notes.md --artifact-dir dist
+        notify: []
+        strategy:
+          retry: '0'

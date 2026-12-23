@@ -67,7 +67,7 @@ class Phase4a2a2SourceContractTest {
         listOf(
             "targetCurrent = { scope.isCurrent }",
             "scopeActive = { scope.isActive }",
-            "cachedRetryCancelled = { !scope.isActive }",
+            "retryCancelled = { !scope.isActive || appContext?.let(AutoConnectPrefs::enabled) != true }",
             "handoffCancelled = { connectionSession.handoffCancelled(attempt) }",
             "sleep = { millis -> scope.sleep(millis) }",
             "awaitLatch = { latch, millis -> scope.await(latch, millis) }",

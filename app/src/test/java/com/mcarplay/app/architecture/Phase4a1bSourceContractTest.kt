@@ -35,7 +35,6 @@ class Phase4a1bSourceContractTest {
             "val attempt = connectionSession.activateAttempt(",
             "AttemptInput(",
             "realScope,",
-            "genericReceiverIdentityWarningPeer = null",
             "ConnectionDiagnostics.timeline.note(",
         )
         assertEquals(
@@ -111,7 +110,7 @@ class Phase4a1bSourceContractTest {
     fun currentClientRemainsTheSingleLiveSlot() {
         requireOrder(
             controller,
-            "@Volatile var currentClient: AirPlayClient? = null",
+            "@Volatile private var currentClient: AirPlayClient? = null",
             "override var current: AirPlayClient?",
             "get() = currentClient",
             "currentClient = value",

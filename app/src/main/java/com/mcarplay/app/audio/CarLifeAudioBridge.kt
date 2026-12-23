@@ -19,7 +19,12 @@ class CarLifeAudioBridge(
 ) {
     private val queue = LinkedBlockingQueue<Pair<CarLifeChannel, CarLifeAudioEvent>>(QUEUE_LIMIT)
     private val running = AtomicBoolean(false)
-    private var thread: Thread? = null
+
+    @Volatile
+    private var workerThread: Thread? = null
+
+    /** 工作线程是否仍存活；stop() join 超时后仍为 true，供生命周期测试失败。 */
+    internal val isWorkerAlive: Boolean get() = workerThread?.isAlive == true
     private var accepted = 0L
     private var dropped = 0L
 
@@ -31,7 +36,26 @@ class CarLifeAudioBridge(
     var lastMediaPcmAtMs: Long = 0L
         private set
 
+    /**
+     * 已接受的 MEDIA 停止/结束事件数（诊断与回归）。
+     * 未发布或恢复窗口的 Ended 只有真正回退到本桥时才会增长，可用于确认没有因 output==null 丢失。
+     */
+    @Volatile
+    internal var acceptedMediaStops: Long = 0L
+        private set
+
+    /** 已接受的 Format/PCM 事件数；与 acceptedMediaStops 一起覆盖停止后拒绝 Format/PCM/Ended。 */
+    @Volatile
+    internal var acceptedFormats: Long = 0L
+        private set
+
+    @Volatile
+    internal var acceptedPcm: Long = 0L
+        private set
+
     fun start() {
+        // 旧 worker 仍存活时拒绝 restart；每轮生产使用新 bridge，复用场景由调用方先 stop/等待。
+        if (workerThread?.isAlive == true) return
         if (!running.compareAndSet(false, true)) return
         sender.startExternalSource()
         val worker =
@@ -54,12 +78,14 @@ class CarLifeAudioBridge(
                     } finally {
                         mixer.reset()
                         sender.stopExternalSource()
+                        // 只清理自己；若 stop 超时后已启动新 worker，旧 finally 不得覆盖新句柄。
+                        clearWorkerIfCurrent(Thread.currentThread())
                     }
                 },
                 "carlife-audio-bridge",
             )
         worker.isDaemon = true
-        thread = worker
+        workerThread = worker
         worker.start()
     }
 
@@ -86,6 +112,11 @@ class CarLifeAudioBridge(
             queue.poll()
             dropped++
             queue.offer(channel to event)
+        }
+        when (event) {
+            is CarLifeAudioEvent.Init -> acceptedFormats++
+            is CarLifeAudioEvent.Pcm -> acceptedPcm++
+            is CarLifeAudioEvent.Stop -> if (channel == CarLifeChannel.MEDIA) acceptedMediaStops++
         }
     }
 
@@ -171,16 +202,34 @@ class CarLifeAudioBridge(
         if (pcm.isNotEmpty()) sender.submitExternalPcm(pcm)
     }
 
+    /** 只允许当前 worker 清理自己的句柄，避免超时后旧 finally 覆盖新 worker。 */
+    internal fun clearWorkerIfCurrent(worker: Thread) {
+        if (workerThread === worker) workerThread = null
+    }
+
+    /** 幂等停止；最多等待 [WORKER_STOP_JOIN_MILLIS] 让 worker 退出，超时保持 isWorkerAlive=true。 */
     fun stop() {
-        if (!running.compareAndSet(true, false)) return
-        thread?.interrupt()
-        thread = null
+        running.set(false)
         queue.clear()
+        val worker = workerThread
+        if (worker != null && worker !== Thread.currentThread()) {
+            worker.interrupt()
+            try {
+                worker.join(WORKER_STOP_JOIN_MILLIS)
+            } catch (_: InterruptedException) {
+                // 停止路径可能运行在已中断的取消线程：恢复标志并继续按 isAlive 收尾，
+                // 不把 InterruptedException 抛给 RoundRetirement 的后续动作。
+                Thread.currentThread().interrupt()
+                log("AUDIO: 等待音频桥 worker 退出时被中断（继续停止）")
+            }
+        }
+        if (workerThread?.isAlive != true) workerThread = null
     }
 
     private companion object {
         const val QUEUE_LIMIT = 64
         const val POLL_MILLIS = 20L
         const val LOG_EVERY = 2_000L
+        const val WORKER_STOP_JOIN_MILLIS = 1_000L
     }
 }

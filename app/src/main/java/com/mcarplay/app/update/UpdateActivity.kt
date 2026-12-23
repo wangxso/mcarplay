@@ -1,6 +1,7 @@
 package com.mcarplay.app.update
 
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
@@ -35,8 +36,11 @@ class UpdateActivity : AppCompatActivity() {
     private lateinit var download: Button
     private lateinit var install: Button
     private lateinit var cancel: Button
+    private lateinit var channelButton: Button
     private lateinit var preview: CheckBox
-    private var candidate: GitHubRelease? = null
+    private lateinit var preferences: SharedPreferences
+    private var channel = UpdateChannel.AUTOMATIC
+    private var candidate: UpdateRelease? = null
     private var verified: DownloadedUpdate? = null
     private var activeJob: UpdateJob? = null
     private var busy = false
@@ -67,21 +71,25 @@ class UpdateActivity : AppCompatActivity() {
         download = findViewById(R.id.updateDownload)
         install = findViewById(R.id.updateInstall)
         cancel = findViewById(R.id.updateCancel)
+        channelButton = findViewById(R.id.updateChannel)
         preview = findViewById(R.id.updatePreview)
+        preferences = getSharedPreferences(UpdatePreferences.PREFERENCES_NAME, MODE_PRIVATE)
+        channel = UpdatePreferences.channel(preferences)
         findViewById<TextView>(R.id.updateCurrent).text =
             getString(
                 R.string.update_current,
                 BuildConfig.VERSION_NAME,
                 BuildConfig.VERSION_CODE,
                 BuildConfig.RELEASE_TAG.ifBlank { getString(R.string.update_unknown_tag) },
-                UpdateSource.REPOSITORY,
+                channelLabel(channel),
             )
-        val preferences = getSharedPreferences("updates", MODE_PRIVATE)
-        preview.isChecked = preferences.getBoolean("includePreviews", true)
+        updateChannelButton()
+        preview.isChecked = UpdatePreferences.includePreviews(preferences)
         preview.setOnCheckedChangeListener { _, value ->
-            preferences.edit().putBoolean("includePreviews", value).apply()
+            UpdatePreferences.setIncludePreviews(preferences, value)
             requestCheck()
         }
+        channelButton.setOnClickListener { showChannelPicker() }
         check.setOnClickListener { requestCheck() }
         download.setOnClickListener { requestDownload() }
         install.setOnClickListener { requestInstall() }
@@ -91,8 +99,9 @@ class UpdateActivity : AppCompatActivity() {
             cancel.isEnabled = false
         }
         findViewById<Button>(R.id.updateBrowser).setOnClickListener {
-            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(candidate?.pageUrl ?: UpdateSource.RELEASES_URL))) }
-                .onFailure { status.text = getString(R.string.update_browser_failed, UpdateSource.RELEASES_URL) }
+            val pageUrl = candidate?.pageUrl ?: channelReleasesUrl(channel)
+            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(pageUrl))) }
+                .onFailure { status.text = getString(R.string.update_browser_failed, pageUrl) }
         }
         findViewById<View>(R.id.updateBack).setOnClickListener { finish() }
         refresh()
@@ -100,7 +109,7 @@ class UpdateActivity : AppCompatActivity() {
     }
 
     private fun connectionIdle(): Boolean {
-        if (SessionController.isSessionRunning() || SessionController.sessionStarting.get() || CarLifeDiagnostics.isRunning()) {
+        if (SessionController.refreshSessionSnapshot().active || CarLifeDiagnostics.isRunning()) {
             status.setText(R.string.update_connection_active)
             return false
         }
@@ -113,37 +122,41 @@ class UpdateActivity : AppCompatActivity() {
         verified = null
         notes.text = ""
         val includePreviews = preview.isChecked
-        status.setText(R.string.update_checking)
+        status.text = getString(R.string.update_checking, channelLabel(channel))
         task({ job ->
-            UpdateSource.fetch(GitHubHttp, includePreviews, job)
+            UpdatePreferences.fetchConfigured(preferences, includePreviews, job)
         }) { release ->
             candidate = release
             if (release == null) {
                 status.setText(R.string.update_no_release)
             } else {
-                val relation = relation(release)
-                status.text =
-                    when (relation) {
-                        UpdateRelation.NEWER ->
-                            getString(if (release.preview) R.string.update_new_preview else R.string.update_new_stable, release.version.tag)
-                        UpdateRelation.SAME -> getString(R.string.update_latest, release.version.tag)
-                        UpdateRelation.OLDER -> getString(R.string.update_older, release.version.tag)
-                        UpdateRelation.UNKNOWN_SAME_BASE -> getString(R.string.update_same_base, release.version.tag)
-                    }
-                // 发行说明是中英双语的 CHANGELOG 条目：只显示当前界面语言那一半
-                val body =
-                    ReleaseNotes.localize(release.notes, AppLanguage.current(this))?.let(WhatsNewDialog::render)
-                        ?: release.notes.ifBlank { getString(R.string.update_no_notes) }
-                notes.text =
-                    SpannableStringBuilder(getString(R.string.update_release_notes, release.title, release.apk.size / 1024))
-                        .append(body)
-                if (BuildConfig.DEBUG) notes.append(getString(R.string.update_debug_warning))
-                if (BuildConfig.FLAVOR != "standard") notes.append(getString(R.string.update_remote_warning))
+                showRelease(release)
             }
         }
     }
 
-    private fun relation(release: GitHubRelease): UpdateRelation {
+    private fun showRelease(release: UpdateRelease) {
+        val relation = relation(release)
+        status.text =
+            when (relation) {
+                UpdateRelation.NEWER ->
+                    getString(if (release.preview) R.string.update_new_preview else R.string.update_new_stable, release.version.tag)
+                UpdateRelation.SAME -> getString(R.string.update_latest, release.version.tag)
+                UpdateRelation.OLDER -> getString(R.string.update_older, release.version.tag)
+                UpdateRelation.UNKNOWN_SAME_BASE -> getString(R.string.update_same_base, release.version.tag)
+            }
+        // 发行说明是中英双语的 CHANGELOG 条目：只显示当前界面语言那一半
+        val body =
+            ReleaseNotes.localize(release.notes, AppLanguage.current(this))?.let(WhatsNewDialog::render)
+                ?: ReleaseNotes.plainText(release.notes.ifBlank { getString(R.string.update_no_notes) })
+        notes.text =
+            SpannableStringBuilder(getString(R.string.update_release_notes, release.title, release.apk.size / 1024))
+                .append(body)
+        if (BuildConfig.DEBUG) notes.append(getString(R.string.update_debug_warning))
+        if (BuildConfig.FLAVOR != "standard") notes.append(getString(R.string.update_remote_warning))
+    }
+
+    private fun relation(release: UpdateRelease): UpdateRelation {
         val base =
             ReleaseVersion.parse(BuildConfig.BASE_VERSION)
                 ?: throw UpdateException("LOCAL_VERSION", "当前版本格式无法识别，请打开发行页")
@@ -153,6 +166,8 @@ class UpdateActivity : AppCompatActivity() {
     private fun requestDownload() {
         val release = candidate ?: return
         if (!connectionIdle() || relation(release) != UpdateRelation.NEWER) return
+        val selectedChannel = channel
+        val includePreviews = preview.isChecked
         status.text = getString(R.string.update_downloading, release.version.tag)
         verified = null
         task({ job ->
@@ -165,30 +180,39 @@ class UpdateActivity : AppCompatActivity() {
                 ?.drop(2)
                 ?.forEach { it.delete() }
             var lastProgress = 0L
-            val artifact =
-                UpdateDownloader().download(release, directory, job) { received, total ->
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastProgress >= 250 || received == total) {
-                        lastProgress = now
-                        ui {
-                            progress.isIndeterminate = false
-                            progress.progress = (received * 100 / total).toInt()
-                            status.text = getString(R.string.update_download_progress, received / 1024, total / 1024)
+            UpdateDownloadFallback()
+                .downloadAndVerify(
+                    release = release,
+                    channel = selectedChannel,
+                    includePreviews = includePreviews,
+                    directory = directory,
+                    job = job,
+                    verify = { artifact, candidateRelease, verificationJob ->
+                        if (relation(candidateRelease) != UpdateRelation.NEWER) {
+                            throw UpdateException("NO_NEWER_RELEASE", "GitHub 回退来源没有可安装的新版本")
                         }
-                    }
+                        ApkUpdateVerifier.verify(applicationContext, artifact, candidateRelease, verificationJob)
+                    },
+                    progress = { received, total ->
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastProgress >= 250 || received == total) {
+                            lastProgress = now
+                            ui {
+                                progress.isIndeterminate = false
+                                progress.progress = (received * 100 / total).toInt()
+                                status.text = getString(R.string.update_download_progress, received / 1024, total / 1024)
+                            }
+                        }
+                    },
+                ).also { result ->
+                    check(result.artifact.file.setReadOnly()) { "Cannot protect verified update file" }
                 }
-            try {
-                ApkUpdateVerifier.verify(applicationContext, artifact, release, job)
-                check(artifact.file.setReadOnly()) { "Cannot protect verified update file" }
-                artifact
-            } catch (error: Exception) {
-                artifact.file.delete()
-                throw error
-            }
-        }) { artifact ->
-            verified = artifact
+        }) { result ->
+            candidate = result.release
+            verified = result.artifact
+            showRelease(result.release)
             status.setText(R.string.update_verified)
-            notes.append(getString(R.string.update_hash, artifact.sha256))
+            notes.append(getString(R.string.update_hash, result.artifact.sha256))
         }
     }
 
@@ -235,7 +259,7 @@ class UpdateActivity : AppCompatActivity() {
         activeJob = job
         busy = true
         refresh()
-        Bg.run("github-update") {
+        Bg.run("update-check") {
             val result = runCatching { work(job).also { job.check() } }
             result.exceptionOrNull()?.let { error ->
                 DebugFileLog.append(
@@ -263,6 +287,7 @@ class UpdateActivity : AppCompatActivity() {
 
     private fun refresh() {
         check.isEnabled = !busy
+        channelButton.isEnabled = !busy
         preview.isEnabled = !busy
         cancel.visibility = if (busy) View.VISIBLE else View.GONE
         cancel.isEnabled = busy
@@ -273,12 +298,59 @@ class UpdateActivity : AppCompatActivity() {
             BuildConfig.FLAVOR == "standard" &&
             candidate?.let { relation(it) == UpdateRelation.NEWER } == true
         install.isEnabled = !busy && verified != null
-        listOf(check, download, install, cancel, preview).forEach { it.alpha = if (it.isEnabled) 1f else 0.45f }
+        listOf(check, download, install, cancel, channelButton, preview).forEach { it.alpha = if (it.isEnabled) 1f else 0.45f }
     }
 
     private fun ui(block: () -> Unit) {
         runOnUiThread { if (!isFinishing && !isDestroyed) block() }
     }
+
+    private fun showChannelPicker() {
+        val channels = UpdateChannel.entries.toList()
+        val selected = channels.indexOf(channel).coerceAtLeast(0)
+        androidx.appcompat.app.AlertDialog
+            .Builder(this)
+            .setTitle(R.string.update_channel_title)
+            .setSingleChoiceItems(channels.map(::channelLabel).toTypedArray(), selected) { dialog, index ->
+                val next = channels[index]
+                dialog.dismiss()
+                if (next != channel) {
+                    channel = next
+                    UpdatePreferences.setChannel(preferences, next)
+                    updateChannelButton()
+                    findViewById<TextView>(R.id.updateCurrent).text =
+                        getString(
+                            R.string.update_current,
+                            BuildConfig.VERSION_NAME,
+                            BuildConfig.VERSION_CODE,
+                            BuildConfig.RELEASE_TAG.ifBlank { getString(R.string.update_unknown_tag) },
+                            channelLabel(channel),
+                        )
+                    requestCheck()
+                }
+            }.setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun updateChannelButton() {
+        channelButton.text = getString(R.string.update_channel_button, channelLabel(channel))
+    }
+
+    private fun channelLabel(value: UpdateChannel): String =
+        getString(
+            when (value) {
+                UpdateChannel.AUTOMATIC -> R.string.update_channel_auto
+                UpdateChannel.GITHUB -> R.string.update_channel_github
+                UpdateChannel.GITEE -> R.string.update_channel_gitee
+            },
+        )
+
+    private fun channelReleasesUrl(value: UpdateChannel): String =
+        when (value) {
+            UpdateChannel.AUTOMATIC -> ReleaseProvider.GITHUB.releasesUrl
+            UpdateChannel.GITHUB -> ReleaseProvider.GITHUB.releasesUrl
+            UpdateChannel.GITEE -> ReleaseProvider.GITEE.releasesUrl
+        }
 
     override fun onDestroy() {
         activeJob?.cancel()

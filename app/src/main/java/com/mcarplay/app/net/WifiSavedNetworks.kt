@@ -38,15 +38,36 @@ object WifiSavedNetworks {
         iap2SecurityType: Int,
         systemSecurity: String,
     ): Boolean {
-        val value = systemSecurity.lowercase()
+        val raw = systemSecurity.trim()
+        val wpa2Wpa3Transition = raw.endsWith("^")
+        val value = normalizeSecurityToken(raw)
         return when {
             value == "open" -> iap2SecurityType == 0
             value.startsWith("wep") -> iap2SecurityType == 1
-            "wpa3-sae" in value -> iap2SecurityType == 3 || iap2SecurityType == 4
+            "wpa3-sae" in value ->
+                iap2SecurityType == 3 || iap2SecurityType == 4 || (wpa2Wpa3Transition && iap2SecurityType == 2)
             "wpa2" in value || "wpa-psk" in value -> iap2SecurityType == 2 || iap2SecurityType == 3
             else -> false
         }
     }
+
+    /**
+     * Android 17 等版本的 `cmd wifi list-networks` 可能输出带后缀/标记/大小写差异的安全类型
+     * （如 `WPA2-PSK^`）。统一小写并去掉首尾非字母数字/连字符标记后再比较，避免误判
+     * security 变化而跳过本应清理的临时配置。
+     */
+    internal fun normalizeSecurityToken(raw: String): String = raw.trim().lowercase().trim { !it.isLetterOrDigit() && it != '-' }
+
+    /** 由 iAP2 安全类型反推 `list-networks` 可能输出的安全类型（用于会话末 netId 复核）。 */
+    internal fun securityCandidates(iap2SecurityType: Int): Set<String> =
+        when (iap2SecurityType) {
+            0 -> setOf("open")
+            1 -> setOf("wep", "wep-psk", "wep-eap")
+            2 -> setOf("wpa2-psk", "wpa-psk", "wpa2")
+            3 -> setOf("wpa2-psk", "wpa-psk", "wpa2", "wpa3-sae")
+            4 -> setOf("wpa3-sae")
+            else -> emptySet()
+        }
 
     /** 完整行视图；供 App 自建网络所有权与 netId 差集使用。 */
     internal fun networks(listNetworksOutput: String): List<SavedWifiNetwork> =
@@ -59,7 +80,7 @@ object WifiSavedNetworks {
                 if (parts.size < 3) return@mapNotNull null
                 val id = parts.first().toIntOrNull() ?: return@mapNotNull null
                 val name = parts.subList(1, parts.size - 1).joinToString(" ")
-                SavedWifiNetwork(netId = id, ssid = name, security = parts.last())
+                SavedWifiNetwork(netId = id, ssid = name, security = normalizeSecurityToken(parts.last()))
             }.toList()
 }
 
@@ -68,16 +89,40 @@ object WifiSavedNetworks {
  *
  * 只按 netId 记录，不按 SSID 删除；进程重启后丢失（宁可不清理，也不猜所有权）。
  * 身份变化时只清理同一 SSID 下身份不同、且登记为本进程创建的 netId。
+ *
+ * 崩溃恢复边界：尚未实现跨进程持久化待清理 netId（避免持久化文件被伪造后误删用户配置）；
+ * 会话结束清理仍以本进程登记为准，明确记录此限制。
+ * 安全类型统一经 [WifiSavedNetworks.normalizeSecurityToken] 归一化后比较，兼容 Android 17
+ * `WPA2-PSK^` 等带后缀输出，防止误判为 security 变化而跳过清理。
  */
-internal class WifiOwnedNetworks {
+internal class WifiOwnedNetworks(
+    /** 登记被清理/prune 且原先是临时配置时回调其 netId，用于统一释放 Shizuku 侧实例 token 跟踪。 */
+    private val onTemporaryReleased: (Int) -> Unit = {},
+) {
     private data class Owned(
         val netId: Int,
         val identity: WifiNetworkIdentity,
         val security: Set<String>,
         val sessionEndCleanup: Boolean,
+        val temporarySource: TemporaryWifiOwnershipSource? = null,
     )
 
     private val entries = LinkedHashMap<Int, Owned>()
+
+    private fun removeEntry(entry: Owned) {
+        entries.remove(entry.netId)
+        if (entry.temporarySource != null) onTemporaryReleased(entry.netId)
+    }
+
+    /** 丢弃已不在系统列表或 security 已变化的登记；临时条目被移除时通知释放 token。 */
+    private fun pruneInvalid(present: List<SavedWifiNetwork>) {
+        val presentIds = present.mapTo(HashSet()) { it.netId }
+        val removed =
+            entries.values.filter { entry ->
+                entry.netId !in presentIds || !entry.securityUnchanged(present)
+            }
+        removed.forEach(::removeEntry)
+    }
 
     @Synchronized
     fun record(
@@ -86,17 +131,72 @@ internal class WifiOwnedNetworks {
         security: Set<String>,
         sessionEndCleanup: Boolean = false,
     ) {
-        if (identity.targetBinding == null || security.isEmpty()) return
-        entries[netId] = Owned(netId, identity, security, sessionEndCleanup)
+        val normalized = normalizeSecurity(security)
+        if (identity.targetBinding == null || normalized.isEmpty()) return
+        val previous = entries[netId]
+        entries[netId] = Owned(netId, identity, normalized, sessionEndCleanup)
+        // 同 netId 从临时配置被普通身份登记覆盖：旧临时配置的 Shizuku 实例 token 跟踪一并释放。
+        if (previous?.temporarySource != null) onTemporaryReleased(netId)
     }
+
+    /**
+     * 临时静默入网（手机流量优先实验）由 UserService 或 cmd 兜底精确返回的新建 netId。
+     * 该配置可能没有车机 binding，仍只按 netId + SSID + security 复核。
+     * [source] 决定清理通道：CMD 来源直接 stillOwned 复核后执行 cmd forget，不先询问
+     * UserService（UserService 只承认本实例创建的 netId，会返回 NOT_OWNED 造成残留）；
+     * SERVICE 来源优先经 UserService forget，服务实例重启时由上层复核 stillOwned 后回退 cmd。
+     */
+    @Synchronized
+    fun recordTemporary(
+        netId: Int,
+        ssid: String,
+        security: Set<String>,
+        sessionEndCleanup: Boolean = true,
+        source: TemporaryWifiOwnershipSource = TemporaryWifiOwnershipSource.SERVICE,
+    ) {
+        val normalized = normalizeSecurity(security)
+        if (netId < 0 || ssid.isBlank() || normalized.isEmpty()) return
+        val identity =
+            WifiNetworkIdentity(
+                targetBinding = null,
+                ssid = ssid,
+                securityType = null,
+                channel = null,
+                credentialDigest = null,
+                endpointFingerprint = null,
+            )
+        entries[netId] = Owned(netId, identity, normalized, sessionEndCleanup, temporarySource = source)
+    }
+
+    private fun normalizeSecurity(security: Set<String>): Set<String> =
+        security
+            .mapTo(LinkedHashSet()) { WifiSavedNetworks.normalizeSecurityToken(it) }
+            .filterTo(LinkedHashSet()) { it.isNotEmpty() }
+
+    /** 是否仍存在需要会话末清理的登记（含临时静默配置）。 */
+    @Synchronized
+    fun hasSessionEndCleanup(): Boolean = entries.values.any { it.sessionEndCleanup }
+
+    /** 临时配置来源（cmd vs service）；普通 identity 登记返回 null。 */
+    @Synchronized
+    fun temporarySource(netId: Int): TemporaryWifiOwnershipSource? = entries[netId]?.temporarySource
+
+    /** 该 netId 是否优先走 UserService `forget`（Service 来源的临时静默配置）。 */
+    @Synchronized
+    fun preferServiceForget(netId: Int): Boolean = entries[netId]?.temporarySource == TemporaryWifiOwnershipSource.SERVICE
 
     /** 系统 security 与登记不符视为用户编辑/复用 netId：丢弃所有权，不自动删除。 */
     private fun Owned.securityUnchanged(present: List<SavedWifiNetwork>): Boolean =
-        present.any { it.netId == netId && it.ssid == identity.ssid && it.security in security }
+        present.any {
+            it.netId == netId &&
+                it.ssid == identity.ssid &&
+                WifiSavedNetworks.normalizeSecurityToken(it.security) in security
+        }
 
     @Synchronized
     fun forget(netId: Int) {
-        entries.remove(netId)
+        val removed = entries.remove(netId) ?: return
+        if (removed.temporarySource != null) onTemporaryReleased(netId)
     }
 
     /** 已登记且仍存在于系统列表中的同 SSID netId。 */
@@ -107,9 +207,7 @@ internal class WifiOwnedNetworks {
         present: List<SavedWifiNetwork>,
     ): Set<Int> {
         val target = binding?.trim()?.takeIf { it.isNotEmpty() } ?: return emptySet()
-        val presentIds = present.mapTo(HashSet()) { it.netId }
-        entries.keys.retainAll { it in presentIds }
-        entries.values.removeAll { !it.securityUnchanged(present) }
+        pruneInvalid(present)
         return entries.values
             .filter { it.identity.targetBinding == target && it.identity.ssid == ssid }
             .mapTo(LinkedHashSet()) { it.netId }
@@ -124,9 +222,7 @@ internal class WifiOwnedNetworks {
         identity: WifiNetworkIdentity,
         present: List<SavedWifiNetwork>,
     ): List<Int> {
-        val presentIds = present.mapTo(HashSet()) { it.netId }
-        entries.keys.retainAll { it in presentIds }
-        entries.values.removeAll { !it.securityUnchanged(present) }
+        pruneInvalid(present)
         return entries.values
             .filter {
                 // 只清理同一已确认车机绑定；任一端未知都不猜、不删。
@@ -137,7 +233,7 @@ internal class WifiOwnedNetworks {
             }.map { it.netId }
     }
 
-    /** list→forget 复核：候选 netId 仍必须是同一 SSID/security 的已登记配置。 */
+    /** list→forget 复核：候选 netId 仍必须是同一 SSID/安全类型 的已登记配置。 */
     @Synchronized
     fun stillOwned(
         netId: Int,
@@ -147,14 +243,14 @@ internal class WifiOwnedNetworks {
     /** 会话末清理：只返回仍存在且本进程登记过的 netId；不按 SSID 猜。 */
     @Synchronized
     fun presentOwnedIds(present: List<SavedWifiNetwork>): Set<Int> {
-        val presentIds = present.mapTo(HashSet()) { it.netId }
-        entries.keys.retainAll { it in presentIds }
-        entries.values.removeAll { !it.securityUnchanged(present) }
+        pruneInvalid(present)
         return entries.values.filter { it.sessionEndCleanup }.mapTo(LinkedHashSet()) { it.netId }
     }
 
     @Synchronized
     fun clear() {
+        val temporaryIds = entries.values.filter { it.temporarySource != null }.map { it.netId }
         entries.clear()
+        temporaryIds.forEach(onTemporaryReleased)
     }
 }

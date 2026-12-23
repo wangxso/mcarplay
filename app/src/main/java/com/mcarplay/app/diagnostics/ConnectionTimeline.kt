@@ -26,13 +26,17 @@ enum class DiagnosticCode(
     ENDPOINT_PENDING("蓝牙已连接，仍在等待接收端提供热点和地址信息"),
     LOCATION_REQUIRED("Android 12 需允许位置权限并开启位置服务以加入热点"),
     WIFI_LOST("车机网络已丢失，请检查接收端热点及手机 WLAN 后重连"),
-    WIFI_PERMISSION("请允许「附近 WLAN 设备」权限后重试"),
-    WIFI_JOIN_FAILED("未能绑定车机网络，请检查 WLAN、附近设备权限及系统加入确认框"),
+    WIFI_PERMISSION("请允许「附近 WLAN 设备」权限后重试；使用持久 MAC 建议时还需位置权限"),
+    WIFI_JOIN_FAILED("未能绑定车机网络，请检查 WLAN、附近设备与位置权限及系统加入确认框"),
     AIRPLAY_CONNECT_FAILED("未能连接车机 AirPlay 端口，请检查两点是否在同一车机网络，并确认接收端 AirPlay 服务已启动"),
     PAIRING_FAILED("未完成 AirPlay 配对，请检查接收端提示，必要时重启接收端后重试"),
     SETUP_FAILED("CarPlay 会话未建立，请提供诊断报告核对接收端响应"),
     CARWITH_FAILED("CarWith 未完成出流，请检查组件版本、原厂连接开关和授权"),
     CARWITH_ENTRY_BLOCKED("应用在后台时未能打开 CarWith 入口；小米请在应用权限中允许「后台弹出界面」，或保持 mcarplay 在前台后重连"),
+    CARWITH_ENTRY_DEFERRED(
+        "手机处于锁屏或 Doze，CarWith 入口请求被推迟，七路端口未就绪；" +
+            "请解锁手机并退出 Doze 后重试或重新连接",
+    ),
     CARWITH_ENTRY_NOT_OBSERVED(
         "等待七路连接期间未观察到 CarWith 通知，端口也未就绪；请保持 mcarplay 在前台，" +
             "打开 CarWith 设置手动选择百度 CarLife 无线连接后重试",

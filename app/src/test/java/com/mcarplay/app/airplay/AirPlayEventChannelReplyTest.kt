@@ -157,6 +157,7 @@ class AirPlayEventChannelReplyTest {
                         if (command["type"] == "changeModes") {
                             client.modes.onChangeModes(command["params"] as? Map<*, *>)
                         }
+                        null
                     }
                     val (changeModesReply, requestUiReply) = repliesFuture.get(5, TimeUnit.SECONDS)
 

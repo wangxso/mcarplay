@@ -1,5 +1,167 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-17：TI-9 接收端兼容证据索引扩编（#208，文档汇总，无新增设备测试）
+
+- **任务与基线：** #208 / TI-9 本轮实施基线为 `origin/dev @ 4c40e1f6dcad42dcae212f2f26eb66be2b566141`
+  （`v0.1.9-test.5`，2026-12-17 核对）。直接前置 #200 C3-G 由 #221 / `a3ac726f` 合入，#206 TI-8 由
+  #220 / `472843a3` 合入；#208 拆分基线 `dev @ f956ee6` 只用于任务拆分，不是本轮候选构建。
+- **本轮范围：** 只修改允许的三份文档：`docs/VEHICLE-COVERAGE.md`、`docs/RECEIVER-COMPATIBILITY.md`、
+  `docs/CARWITH-ENTRY-FINDINGS.md`；不改生产代码、测试、Gradle、Python/Node 工具或 `app/lint-baseline.xml`，
+  `observable_behavior_changes=0`。没有新增设备、车辆或台架测试，以下都是对已有带日期记录、公开 Issue/PR、
+  文档与历史代码注释的索引整理。
+- **知识库产出：** `VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」新增 `KB-2026-12-17`，样本表扩到 30 个
+  已知样本，场景证据表扩到 40 条 `EV-*` 行；分开保留「规则命中与 L1/L2 覆盖」和 L3/L4 设备结果，新增
+  `C3G-GAP-*` 规则缺口、`NEG-*` 反例、`EXP-*` 过期与 `MISS-*` 缺项台账，并加入 `receiver_evidence_index`
+  结构化键、固件/候选 SHA/手机系统/场景查询表、脱敏归档步骤与自检。2026-12-07 的基线段落已更新为
+  `KB-2026-12-17`，其后的 `KB-2026-12-10/11/14` 段落与公开链接保留。
+- **新增/整理的已知样本（不新增通过结论）：**
+  - `RCV-SW-WINPLAY-130`：2026-12-15 的 WinPlay 1.3.0 Windows 台架与 Shizuku/Wi-Fi `AUTO`/`PHONE` 实验；
+    仅 L3 软件台架与 L1/L2/文档证据，声音/触控/完整重连未记录，不代表实车。来源见下方 2026-12-15 节与
+    issue #298。
+  - `RCV-OEM-VW-IDMEB-VW3161`：issue #230 / 2026-12-05 大众 ID MEB 修复后两轮本地构建实车结果
+    （报告 `07a60595-…`），20B 首试取得 `0x5703`，画面/声音/触控通过；修复后完整脱敏报告未附，仍标待验。
+  - `RCV-OEM-VW-LAVIDA-OLD`：issue #281 / 2026-12-14 用户自报大众朗逸 Linux 车机的 0.1.9 四轮失败；
+    身份/固件未线上核验，#283 的 G0 修复未实车复测；`VW3106` 为 issue #55 评论中的同 320.17.7 音频反例。
+  - `RCV-OEM-BMW-IDRIVE8-MGU44`：2026-12-08 节与 PR #241 的 2023 款宝马 4 系 iDrive 8.0 `MGU-44` 实车
+    SDP 20 槽位调整恢复重启后回连；拆分后的手动预设/单次确认流程未实车复测。
+  - `RCV-OEM-BMW-F34-NBTEVO`：issue #79 的 0.1.7 实车 pair-verify 身份不符反例（229 次失败、8 次到达
+    PAIRING、车机 37–48 s 拆链），没有画/声/触结果。
+  - `RCV-OEM-HONDA-HFT-ALPINE`、`RCV-OEM-CADILLAC-CT5`：只整理仓库既有历史观察（2026-10-19/20/21 代码注释与
+    `AUDIO-DUCKING.md` 等），分别记录默认 44.1k 音频通路拆链与 `type=102` AAC-LC 44.1k 真车出声、HID 位图，
+    以及 8 s 端点窗口空/手动热点确认路径；两者缺候选 SHA、固件与完整报告，标待验/缺项，不新增品牌规则。
+  - `RCV-OEM-PORSCHE-MIB2P-ALPINE`（issue #66 的重连退化 `0x1d01` 反例）与
+    `RCV-OEM-MERCEDES-MBD-PP4`（issue #55 / 2026-11-13 开启声音后第二次 RECORD 拆链反例）按原文登记为失败/反例。
+  - 补录 `EV-CHERY-M1E-20261204/20261210/20261211`、`EV-MBEP4-20261206`、`EV-ORA03-20261215-RECOVERY`
+    （#299 强停后恢复 Wi-Fi 的延迟 TEARDOWN 样本，明确仅验证恢复与首帧、未验声音和触控）；`#300` 移除欧拉 03
+    专用直连/提示记入 `EXP-ORA03-A28A29-20261215`，旧 2026-11-17 记录保留为过期来源。
+- **一致性修正与边界：** 修正旧知识库中 `C3G-A31/A32` 仍“默认提议 mainBuffered/HEVC”的过时描述：两项线上
+  提议均已按本端能力撤回（本端仅 UDP 100/102 实时音频与 H.264），并补对应 L1/L2 测试引用。BMW MGU-44/SDP
+  与 VW 20B 首试登记为 `C3G-GAP-*` 待收编缺口；`C3G-P02` 补入 #283；Honda/Cadillac/Porsche/BMW F34 复用
+  现有通用能力/行为规则或反例，不推导新身份谓词。旧 `RCV-CHERY-ARRIZO8` 与旧 MB_E C4 别名统一为样本表规范 ID，证据不变。
+- **脱敏与回滚：** 不复制原始日志、SSID、MAC、序列号、VIN、凭据或配对密钥；新增数据继续走
+  `VEHICLE-COVERAGE.md` 的自愿 Beta 用户审阅脱敏提交步骤，报告原文留在仓库外。回滚为修订/撤回索引行或恢复
+  上轮措辞，保留原始公开 Issue/PR/报告链接；规则回滚仍按各字段/能力开关单独执行。
+- **验证：** 仅 L0 文档结构、ID/引用、表格列数与本地链接/锚点自检（结果见 PR 与 `VEHICLE-COVERAGE.md` 索引的
+  `receiver_evidence_index` 自检节）；无代码行为改动，不运行应用门禁，不构成本轮设备验收。
+
+## 2026-12-15：Shizuku 临时静默 Wi-Fi 实验与三态 `AUTO` 互联网偏好 WinPlay 台架证据（仅软件接收端，未实车）
+
+- **环境与构建：** Xiaomi `2509FPN0BC`（Xiaomi 17 Pro Max），Android 17，HyperOS `OS4.0.8.0.XPBCNXM`；接收端为 Windows 台架 `WinPlay 1.3.0` + Windows 移动热点（本地留档于台架证据目录 `REPORT-20261215.md` 与 `REPORT-20261215-offline.md`，原始日志不入库）。两轮测试分别使用 `com.mcarplay.app.rd` `0.1.9-rd-debug`：
+  - 首轮（`b96e03c4`，APK SHA-256 `ec4e40f520b2ffb5595369769788d2b8478171e01c4b09c623845ed5b082ba6d`）：Windows 移动热点带外网，覆盖场景 A/B/C。
+  - 次轮（`a93c6a16`，APK SHA-256 `f96c55849090554ba3cf8bcdc72142f3700474b37e3887f306b8224d86fb7547`）：在手机侧通过可逆 `wlan0 OUTPUT` `iptables` 模拟无外网热点（放行热点子网与组播/广播、拒绝其余出站，DNS 探测确认 `ECONNREFUSED`，蜂窝不受影响），覆盖断外网场景 T1/T2/T3。
+  - **执行前提备注：** 该 HyperOS 4.0 构建上 shell UID 的 Shizuku `UserService` 启动失败，本次台架测试实际运行在 **root UID（`uid=0`）Shizuku** 下。
+- **首轮（有外网热点）结果：**
+  - **场景 A（Shizuku 就绪 + `AUTO` + `compat_temporary_wifi_join=true`）：** `CarInputServiceImpl` 在 Android 17 上经 `WifiManager` `@SystemApi` 反射一次创建临时配置 `netId=46`（0 系统弹窗 `NetworkRequestDialogActivity=0`，无 HyperOS 弹窗）；注册保活请求后稳定浸泡 95.3s / 会话 107s（2,890 帧 `1280×720@30fps`）；会话末通过 Shizuku 精确 `forget(netId=46)`，`cmd wifi list-networks` 无残留。因 Windows 热点本身有外网，系统将其验证为 `validated=true` 并切为默认网（符合有外网热点预期）。首次尝试暴露了一个真实缺陷：本应用先前提交的持久 MAC `WifiNetworkSuggestion`（`netId=42`）出现在 `getPrivilegedConfiguredNetworks()` 中，被误判为「用户预存配置」而跳过了临时创建；已在 `a93c6a16` 中通过临时入网前清理本应用同 SSID 建议并区分 `fromWifiNetworkSuggestion`/`fromWifiNetworkSpecifier` 修复。
+  - **场景 B（无 Shizuku + `AUTO`）：** 准确解析为系统默认规则，0 弹窗经持久 MAC 建议入网出画；断开后系统配置保留（无 Shizuku 的预期边界）。
+  - **场景 C（无 Shizuku + 显式 `PHONE`）：** 准确锁定手机流量优先，会话期间默认网保持蜂窝（17.9s 出画，`NetworkRequestDialogActivity=0`）；关闭定位权限时准确回退应用专属网络并弹出系统确认框。另观察到一个既有建议路径现象：有外网热点上经 `WifiNetworkSuggestion` 断开会话后热点仍保持关联并将默认网切至 Wi-Fi。
+- **次轮（断外网模拟热点，commit `a93c6a16`）结果：**
+  - **T2（自建 Suggestion 冲突复测，PASS）：** 日志确认 `WiFi: 已清除本应用为目标热点提交的 1 条持久 MAC 网络建议（不触碰其它应用）`，随后成功创建全新 `netId=74`（0 次误命中用户预存分支），推流 15.1s 并于会话末干净 `forget(netId=74)`，未影响其它应用或用户预存配置。
+  - **T1（断外网 + root-UID Shizuku + `AUTO` + 临时静默，部分失败/重要发现）：** 创建 `netId=71`、0 弹窗、保活请求注册、95.3s 浸泡（2,458→2,608 帧不掉线）与会话末 `forget(netId=71)` 均通过；**但尽管 `NetworkMonitor` 的 DNS 探测已返回 `ECONNREFUSED`，HyperOS 仍输出 `"<hotspot>" is created by 0, bail out.` 并强行标记 `validation passed`（`validated=true, default=true`）**，导致 root-UID 创建的系统配置在断外网下仍把默认网从蜂窝抢到了 Wi-Fi。
+  - **T3（断外网 + 无 Shizuku + `AUTO`→系统默认规则，失败/重要发现）：** 手机经系统建议关联后，系统正确保持 `validated=false` 且蜂窝 `102 CELLULAR` 为默认网，**但 HyperOS 弹出模态框 `com.android.settings/.wifi.WifiAssistantDialog`（`PROMPT_UNVALIDATED`：“当前 WLAN 无法联网 / 使用数据流量上网 / 保持连接 / 切换 WLAN”）**，应用在关联后约 0.2s 触发 12s 建议超时未能进入推流，并遗留 `netId=73`。
+- **三轮补充（2026-12-16，非 root `uid=2000` shell-UID Shizuku 专项排查，`REPORT-20261216-uid2000.md`）：**
+  - **shell-UID UserService 失败根因：** 以标准非 root `uid=2000`（`u:r:shell:s0`）启动 `shizuku_server` 后复现，Shizuku 服务端 `attachApplication` 授权阶段因 `uid=2000` 缺少 `android.permission.GRANT_RUNTIME_PERMISSIONS` 抛出 `SecurityException`（即便提前将 Shizuku 管理器置前台亦复现），触发其内部状态机只排队不投递 `sendUserService`，最终 5s `CountDownLatch` 超时退出。
+  - **`creatorUid=2000` 断外网对照：** 直接以 `uid=2000` 执行 `cmd wifi connect-network … -d -h -r none` 创建 `netId=76`，在 DNS 探测 `ECONNREFUSED` 下 **HyperOS 同样连续 7 次打印 `"is created by 2000, bail out."` 并强行发出 `ConnectivityService [130 WIFI] validation passed (+VALIDATED)`，将默认网切换至断外网 Wi-Fi**（0 弹窗、稳定保活 >110s、`forget-network 76` 零残留）。这证实：**在该 HyperOS 4.0 固件上，不论 `uid=0` 还是 `uid=2000` 创建的特权系统 Wi-Fi 配置都会绕过无网校验并抢占默认路由**；仅靠 Shizuku `connect + allowAutojoin(false)`（不设 `setAcceptUnvalidated`）无法在 HyperOS 4.0 断外网热点上保留蜂窝为默认网。
+  - **App `cmd` 兜底路径额外观察：** UserService 不可用时应用按设计回退至 `uid=2000` `cmd wifi connect-network` 成功入网 `netId=77` 并 0 弹窗推流 70.0s，但因系统 `list-networks` 安全字符串格式与 `WifiSavedNetworks.securityMatches` 不匹配（日志：`cmd 兜底新增配置的 security 与本轮目标不一致——不登记自动清理`），导致 `netId=77` 未登记会话末自动清理（待后续单开小修补齐 Android 17 `list-networks` 词法适配）。
+- **代码复审与 PR 决策：** 独立 Codex 二轮交叉复审（`4d356624`）返回 `APPROVE`（P0×0 / P1×0 / P2×0）；`645cfbf0` 按上述台架实证将 `InternetNetworkPrefs.DEFAULT` 保持为 `PHONE`（三态选择器与 `AUTO` 选项保留供主动选择，`compat_temporary_wifi_join` 保持默认关闭），standard 单测 3,223/3,223、filtered remote 115/115 通过。
+- **证据边界：** 以上均为 WinPlay 1.3.0 软件接收端台架结果，**不代表任何实车兼容**；`4d356624`/`645cfbf0` 尚未重跑台架；其它 ROM（非 HyperOS 或不同 HyperOS 版本）下 `creatorUid=2000` 是否同样触发 `bail out` 仍需真机实测。
+- **PR #298 默认值决策（2026-12-16）：** 结合 T3 无 Shizuku 断外网热点触发 HyperOS `WifiAssistantDialog` 与 12s 建议超时，`InternetNetworkPrefs.DEFAULT` 在本 PR 保持 `PHONE`（恢复未设置偏好的零回归行为）；三态 `AUTO` 与 `PHONE`/`CAR` 选项、会话起始解析冻结、`ProjectionInternetStatus` AUTO 提示和 MainActivity 三态选择器均保留，用户仍可显式选择 `AUTO`，待非 root 与实车离线热点证据再决定是否调整默认值。
+
+## 2026-12-15：强停后先启动应用、后恢复车机 Wi-Fi（G0，旧会话清理时序）
+
+- **环境：** 小米 15，HyperOS 4 / Android 17，CarWith 4.0.25、CarLife 小米插件 8.8.5，欧拉 03（ORA ES11，N220346.2）。
+  两个本地 standard/release 测试包均基于 `28bdaf5`，关闭 HUD 和欧拉专属直连等待优化；这些本地差异不属于本修复。
+- **原行为（0.1.9.76）：** 投屏时上滑强停，重新启动时车机网段不可达。启动检查消费标记后跳过恢复。
+  随后入网及首次配对成功，但 SETUP 超时，导出前又记录 21 次 pair-verify 超时；重启车机后可连接。
+  这是未补发清理的证据，不代表已经确认车机内部状态，也不是 #287 的入网锁等待。
+- **复测（0.1.9.77）：** 投屏时上滑强停，关闭 Wi-Fi，打开应用，重新开启 Wi-Fi 并连接同一车机。
+  启动时车机网段不可达；本轮重新绑定、发现端点后，旧会话验签通过，延迟 TEARDOWN 在 57 ms 内收到 200 OK。
+  随后新会话完成 SETUP 和 RECORD；发起连接至首帧发出 9.973 s，导出时已发送 196 帧。未单独验证声音和触控。
+  另两轮启动时车机仍可达，走原有立即恢复，不计入延迟恢复样本。
+- **边界：** 补充 #241 提出并由 #256 合入的启动恢复路径，不涉及
+  #234 的屏幕流让出/重建。只在正式端点匹配且有已保存接收端公钥的加密无线会话上尝试，不能据此认定其他车机已实测。
+
+## 2026-12-14：issue #281 纯旧协议接收端在 0x5702 后拆链（0.1.9，修复未实车复测）
+
+- **环境与来源：** Xiaomi 23049RAD8C（Redmi Note 12 Turbo），Android 13 SDK=33（build `TKQ1.221114.001
+  test-keys`）；CarWith `4.0.4-20260522 (104000004)`、Xiaomi CarLife `8.6.6 (258)`；应用 `0.1.9
+  (1090000)` standard/release，APK SHA-256 `297df819f3c7485c4a945cf02600895e996b1fb89876a460655e70e9fa24b7f8`；
+  脱敏支持报告 `4f93d50b-3489-48ec-aed6-8ce6fe00617b`（导出 `2026-12-14T06:01:37Z`）。接收端由用户自报为
+  **大众朗逸 Linux 车机**；品牌/型号/固件没有在 iAP2 线上报文或车机日志中独立核验，不能确认是否为长城 B06。
+  它的收发清单（发 `0xea02/0xaa06/0x5000/0x5002/0x5003/0x5700/0x5703`、收
+  `0x4e09..0x4e0e/0x5001/0x5701/0x5702`）与本仓库已记录的 `VW_PASSAT`（2025 帕萨特，2 项发/4 项收）
+  不是同一形状，不能按品牌合并根因。
+- **失败事实：** 4 轮均完成蓝牙识别、MFi 与设备状态问候，但车机在 `0x5702` 后不回 `0x5703`。首轮最后
+  ACK 水位为 `0x4E0C`（seq 110），提前发送的 `0x4E0E`（seq 111）与随后的 `0x5702`（seq 112）均未确认，
+  14 秒后 RFCOMM 被对端关闭。整份日志没有活链路上的 `0x4300`、`0x4301`、端点或视频帧；后续三轮分别
+  33.6s / 30.5s / 11.3s 后拆链。
+- **对照：** 同一接收端用 CarMode 3.0（同源 CarDeck 代码）可连接。CarMode 在 `0xAA05` 后同样先发
+  设备状态问候；两者差异只在 `0x4E0E` 的位置——CarMode 把它放在 `0x4300`/`0x4301` 之后，不在
+  `0x5702` 之前。
+- **同形态反例（无抢发 `0x4E0E` 的成功证据）：** 2026-10-31 奇瑞艾瑞泽 8（应用 `v0.1.3-test.4`，早于
+  PR #145）的清单同为发 `0xaa06/0x5703`、收 `0x4e09/0x4e0b/0x4e0c/0x4e0d/0x4e0e/0x5702`，不声明
+  `0x430x`/EA；该轮没有提前 `0x4E0E`，仍完成无线音画触控。见本文件同名条目。
+- **对应修改：** 回退 PR #145 对上述 shape 的抢发 `0x4E0E`，恢复它在 `0x4300`/`0x4301` 之后的
+  位置；`0xAA05` 后的问候顺序不变。新增含 `0xEA02` 的接收端清单回放、无 `0x5703` 的确切故障
+  shape 和 stop-and-wait 回归。归类为 G0 公共实现缺陷，不增加接收端身份条件。
+- **证据边界：** 修复构建未实车复测，不能据此声明该接收端、长城 B06 或其他纯旧协议车机已恢复。
+  `0x5703` 是否恢复、以及“更早 `0x4300`”的次假设仍需车主 A/B；本报告也没有黑屏/重启当次的端点或视频
+  证据，不能把“连接后黑屏重启”归入同一根因。
+
+## 2026-12-13：Pixel 5 / HyperOS 连接 WinPlay 时的 Wi-Fi 权限与切换问题
+
+- **环境与来源：** Pixel 5，HyperOS `OS1.0.7.0.UMSMIXM` / Android 14；CarWith `3.1.5-20240911`、
+  Xiaomi CarLife `8.4.9`；应用 `0.1.9 (1090000)` standard/release；接收端 WinPlay（Windows，AirPlay
+  `950.7.1`，应用固件未在报告中独立确认）。原始支持报告与设备日志本地留档，不入库。
+- **失败事实：** 蓝牙、iAP2、热点凭据和 AirPlay 端点均正常。首次安装在 Android 13+ 只补授
+  `NEARBY_WIFI_DEVICES`，`ACCESS_FINE_LOCATION=false`；系统曾短暂关联 WinPlay 热点，但连接器无法从带位置
+  信息的网络回调核验 SSID，12 秒后清理网络，界面持续报“未能加入车机热点”。
+- **系统切换行为：** 补授精确位置权限后，HyperOS 仍保留已联网的 `WANG_5G`。网络建议已加入 Wi-Fi 配置且
+  扫描到 WinPlay 热点，但系统日志多次记录 `Current connected network already sufficient. Skip network
+  selection`；没有 Shizuku 时应用不能执行系统级 `connect-network`，需要用户手动切到 WinPlay 热点。
+- **修复后的设备步骤：** 在系统 WLAN 选择 WinPlay 热点并粘贴应用复制到剪贴板的密码后，手机取得
+  `192.168.137.x` 地址且可 ping 通接收端主机；Windows 端重新发起连接后，iAP2、配对、会话与 AirPlay
+  通道完成。用户确认已接通；应用日志记录 AirPlay keepalive、feedback，以及 CarWith `1280×720` 视频帧发送。
+  蓝牙 ACL 在 Wi-Fi/AirPlay 接管后释放属于本次 WinPlay 流程的正常现象。
+- **对应修改：** Android 13+ 的启动检查同时申请 `NEARBY_WIFI_DEVICES`、精确和粗略位置权限；无 Shizuku 且
+  当前连接其他 Wi-Fi 时，不再受网络优先级选项限制，统一提示手动切换，复制热点密码并等待重新绑定。
+- **同类报告交叉核对：** 另一份脱敏报告来自 Xiaomi `25102RKBEC` / Android 17、CarWith `4.0.25`、
+  CarLife `8.9.1`，接收端 CHERY `cloudrive_tiggo_chery`，同样为 `ACCESS_FINE_LOCATION=false`。应用进程
+  重启后的三次重连都在持久 MAC 网络建议上等待 12 秒；而重启前的应用专属网络会话已经发送 272 个视频帧和
+  312 个音频包，随后由接收端关闭控制/媒体 socket。前者与本次 SSID 核验根因一致；后者是另一条接收端会话
+  终止路径，不并入本次修复。用户补充同一环境 `v0.1.9-test.1` 可连接，`test.2`、`test.3` 不可连接。
+- **版本回归：** `v0.1.9-test.1` 的入网路径没有 `WifiNetworkSuggestion`，应用专属网络成功后进入同一
+  CHERY 会话；`test.2` 的 `f64dc710` 新增“持久 MAC 网络建议优先”路径，但启动权限检查仍只要求
+  `NEARBY_WIFI_DEVICES`。无精确位置权限时建议请求始终无法核验 SSID，并在 12 秒后结束本轮；`test.3`
+  继续保留该组合。故回归来自新增建议路径与权限检查未同步，不是接收端或 CarPlay 协议变化。
+- **证据边界：** 实机复现使用修复前 `0.1.9`，通过系统手动授权、切换热点和 WinPlay 重连取得通过；本 PR
+  的新 APK 尚未在设备上安装，因此这里证明根因和手动恢复路径，不把新构建标记为已实机验收。声音与触控未单独
+  确认。
+
+## 2026-12-14：C4-3 几何/HID 同源快照实验证据矩阵（#214，仅 L1/L2，未上车）
+
+- **任务与基线：** #214 [C4-4~6] 几何灰度证据与按端回退验收；首个实施基线 `dev @ 7c1b9600`，2026-12-15 rebase 到 `dev @ 3a771853` 后复核源码与开关名未变。前置 C4-3 #211 / PR #275 合入 `97489a84`，TI-8 #206 / PR #220 合入 `472843a3`；任务拆分基线 `f956ee6` 只用于拆分，不是本轮候选。
+- **本轮范围：** 只新增证据/矩阵文档和 `app/src/test/java/com/mcarplay/app/replay/StreamGeometryReleaseRollbackMatrixTest.kt`；`observable_behavior_changes=0`。C4-3 仍默认关闭，未按任何接收端启用，不新增生产代码、默认值或 lint baseline 变更。
+- **C4-3 源码边界：** 关闭时 `streamGeometry=null`，画面与 HID 走既有基线；开启时仅在本轮 `/info displays[0]` 合法、没有同 UUID 的 `displayPanels` 冲突、视区在显示帧内且编码画布在 CarWith 预算内时生成同一快照；缺几何/冲突/超预算时视频和 HID 成对回退。开关在策略冻结/重连时生效，手动“通用”强制关闭。
+- **精确匹配候选（未启用）：** P1 `CHERY / Tiggo / 320.17.7`、`displays[0]=1280×720/243×91mm` → 算法编码 `1922×720`，与真 iPhone 同布局创建的 `1922×720` 虚拟屏及 `_carEndpoint_convertNonSquarePixelRectToSquarePixelRect` 对照；P2 同画像 `1920×720/292×109mm` → `1920×720`。两者都缺同候选 C4-3 L3，且同画像在不同报告出现两种 `displays[0]`，不能按身份合并。P1 的登记布局 `carWithLayout` 仍覆盖快照输入，实际 `0x18007` 当前是 `1920×720`。
+- **不进入候选：** `MB_E-P-4` 的 `displays[0]=1624×1278` 与同 UUID `displayPanels=1728` 冲突，C4-3 返回 `null`，保留手动 MB_E 预设；WinPlay/DiPlay/MacPlay 等软件端显示面可配置或可自缩放，先按 C4-5 条件验证。
+- **证据矩阵：** 逐接收端的 C4-3 关/开出画、比例、关键触点、重连、成对回退均标为未测（`—`）；WinPlay 台架 L2/L3、DiPlay L3 台架、奇瑞艾瑞泽 8 历史 L3/L4 只能作为 C4-3 前证据，不能当成本轮对照。缺测项、候选 SHA、历史证据和 L3 清单见 [RECEIVER-COMPATIBILITY.md](RECEIVER-COMPATIBILITY.md) 的 2026-12-14 节与 [VEHICLE-COVERAGE.md](VEHICLE-COVERAGE.md) 的 `KB-2026-12-14`。
+- **验证：** 仅 L0 证据/矩阵复核与 L1/L2 JVM 测试；没有实车或台架 C4-3 复测。L3 通过前不得启用、不得声明任何车型/品牌支持。回滚是保持/写回 `compat_stream_geometry_experiment=false` 并重启；没有按端启用决定，也没有 C4-3 记忆需要失效。
+
+## 2026-12-11：W3-A #207 R4b-2 3 场景 L3（77742aa9）
+
+- **候选/构建：** `77742aa9`（dev `4de41315` + R4b-2 权威切换）；standard `com.mcarplay.app` `0.1.9-debug`（versionCode 1090000），APK SHA-256 `78f386c097199be5f11071e8285287100ba8690cf968bde51018066db59ec53b`；Chery Arrizo 8。
+- **3 场景：** ①带音频冷启动；②断开后立即重连（`SCOPE_MISMATCH=0`，旧轮 `AttemptEnded` 不结束新轮）；③Wi-Fi 入网途中取消（`ENDPOINT_CANCELLED`，无 `START_SESSION`，晚到 0x4301 不复活）。3/3 通过。
+- **证据：** 脱敏 support report ×3（本地留档）；APK SHA、手机/车机版本；#164 §14.3；PR #249。
+- **边界：** 这是 #207 的 3 场景 L3，不替代 2026-12-10 的 G2-L3 7/7；R4b-2 权威切换；下一步 W3-B #209。
+
+## 2026-12-10：奇瑞艾瑞泽 8 G2-L3 实车验收（0a88efaa，人工判定通过）
+
+- **候选/构建：** `0a88efaa`；standard `com.mcarplay.app` `0.1.8-debug`（versionCode 1080000），APK SHA-256 `41e70247adc43ecf6973ce53aec719dbab4442c540d869dc6f8337b4ac4d172d`；手机 Xiaomi 17 Pro Max / HyperOS；CarWith `4.0.23-20261016`、Xiaomi CarLife `8.8.5`；接收端 CHERY / Tiggo `320.17.7`，1920×720@30。
+- **7 场景：** ①带音频冷启动；②推流中回原车界面再重进；③断开后立即重连；④Wi-Fi 入网途中取消；⑤同 SSID 凭据/热点重连；⑥配对断蓝牙/晚到端点；⑦宽屏/HID。7/7 通过；其中 ①/②/③/⑤/⑦ 为实车，④/⑥ 由 WinPlay `201-r4b-03/05/06/07` + `203`/`204`（6/6 `L2_PASS`）与 App JVM 6 个相关套件 74 tests / 0 failures 覆盖，按台架/回放证据登记，不标为实车。
+- **已知项：** 场景⑤修改 Wi-Fi 密码后首次提示重试、第二次连接成功；场景⑦ ViewArea 切换未暴露（按“如适用”记录），宽屏/触控/HID 正常；Strict 的 `H264_IDR_MISSING_PARAMETER_SETS`、1 ms receiver timestamp artifact、feedback/clock 指标、音频毛刺和 WinPlay bench-only 记录为已知，不影响本次人工 L3。
+- **证据：** 两份脱敏 support report（20:19 / 20:26）+ 场景⑤导出一份；`main_debug.log` / `connection-diagnostics` 本地留档（原始日志含环境标识，不入库）；日志记录 `CARLIFE: VIDEO_INIT_DONE 1920x720@30`、`AUDIO: CarWith 原生 PCM 接入 #1 7056B nonzero=true`、`SCOPE_MISMATCH=0`。
+- **边界：** 人工 L3 判定；④/⑥ 为台架/回放证据；不据此声明更广车型；后续按 `#222 → #243 → #244` 合入并发布 `v0.1.9-test.1`。
+
 ## 2026-12-10：已保存的 AirPlay 配对标识不符后重复校验（#245）
 
 - **设备与报告：** 2026-11-28 的脱敏报告来自 Xiaomi `2211133C`（Android 17 / SDK 37，HyperOS 版本未报告），
@@ -866,7 +1028,7 @@ standard lint 和 standard debug 构建通过。还没有小米 17、保时捷 A
 | `UCarScreenSettingsActivity` | Manifest `exported=true`；设备上可用显式 `am start` 打开 | 用户可进入 CarWith 的 CarLife 连接设置 |
 | `CarLifeConnectActivity`、`CarLifeWirelessConnectActivity`、`CastingActivity` | Manifest `exported=false` | 只能由 CarWith 自身的 UI 流程启动 |
 | `CarlifeAdbActivity` | Manifest `exported=true`；`onCreate()` 启动 `CarlinkService`，`startType=3` | 调试入口；已实测 10 秒投屏失败并清理 |
-| `CarlinkService` | Manifest 要求 `miui.carlink.permission.START_CARLINKSERVICE`；设备声明为 `signature|privileged` | 第三方 APK 不能直接启动正常服务 |
+| `CarlinkService` | Manifest 要求 `miui.carlink.permission.START_CARLINKSERVICE`；设备声明为 `signature\|privileged` | 第三方 APK 不能直接启动正常服务 |
 | `CarlifeConnService` | Manifest `exported=true`；`i()` 检查 Binder 调用 UID 对应包是否为 `com.baidu.carlife.xiaomi` 或 `com.baidu.carlife` | 第三方 APK 不能直接调用 `prepareCast()` |
 
 JADX 中的用户路径为 `UCarScreenSettingsActivity` 的 `carlife_connect` 项进入 `CarLifeConnectActivity`，再选无线模式。热点、车辆热点、WLAN 直连的正常流程在启动前检查蓝牙连接及网络状态，之后由 CarWith 内部以 `startType=4` 启动服务。静态代码说明设计意图，不等于当前设备已建立投屏。
@@ -2799,6 +2961,21 @@ standard/release，签名摘要 `ea628c8b`。接收端 iAP2 `0x1D01` 自报 `AH4
   的两轮日志。日志只证明“这两轮没启用伪装也能连上”，**不能**据此断言伪装对任何车机无效；
   也不能据此声称任何车机受支持。
 
+## 2026-12-15：欧拉 03 使用通用邀请流程复测
+
+小米 15（HyperOS 4 / Android 17），CarWith 4.0.25、CarLife 小米插件 8.8.5，
+欧拉 03 原车无线 CarPlay（GWM / ORA ES11，N220346.2，AirPlay 365.10.2）。
+本地 standard/release 测试包 0.1.9.76、0.1.9.77 基于 `28bdaf5`，均关闭 #93 的欧拉提前直连，保留 #120 的提示。
+
+- .76：手机未连接其他 Wi-Fi 时，收到车机邀请后建立连接，发起至发出首帧 10.519 s；正常断开后再连 7.913 s。
+- .77：车机热点仍可用，结束应用后重连两次，分别在 7.881 s 和 4.953 s 发出首帧。两次都收到车机邀请。
+  另一次断开 Wi-Fi 后重连还用了旧会话清理（#299），不把该结果归因于移除提前直连。
+- 车主反馈通用流程多次连接正常，未再出现 #120 的异常身份提示。上述样本未单独验证声音和触控，
+  也未复现当年车机改报 `OEM MODEL / 0.0.1` 的情况。此次删除提示本身未另行实车测试。
+
+没有收到邀请时，沿用通用流程：先补发一次公告，仍无邀请再用已解析的 mDNS 端点连接。
+相较旧特例，原本命中的车机在无邀请时可能多等一个窗口。下方保留当时的现场记录。
+
 ## ORA 03 N220346.2：车机邀请与重新打开 App 后的配对（2026-11-17）
 
 小米 15（`24129PN74C`），HyperOS `OS4.0.4.0.XOCCNXM` / Android 17，CarWith
@@ -3150,3 +3327,11 @@ Android `connect()` 在 socket 关闭后仍未返回的超时路径由并发单�
   - **验证边界：** 本次确认的是该 Xiaomi 18 Pro Max、HyperOS/Android、CarWith 4.0.23 与
     MRKOO `mrkoo_v1.0.0.0518 / CarLetter 475.8.2` 画像的视频、触控、日夜模式和无重启行为；
     不扩展到其它 CarLetter 固件、车型、音频或替代视频源。
+## 2026-12-08 BMW iDrive 8 SDP 回连
+
+[PR #241](https://github.com/wangxso/mcarplay/pull/241) 记录的 2023 款宝马 4 系搭载 iDrive 8.0，车机协议自报
+`MGU-44`。该字符串是这台车的观察值，尚无证据表明它是标准型号名。前 20 个去重 UUID 的缓存上限来自
+iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复车机重启后的回连；其他 iDrive 8 版本与车型仍待验证。
+
+回归模型按公告顺序填满 20 个 UUID 槽位，模拟后台服务重注册后 iAP2 与 CarPlay UUID 进入缓存窗口。
+当前手动预设及单次确认流程尚未实车复测。

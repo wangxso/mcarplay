@@ -52,6 +52,7 @@ internal class PairingHandshake(
     private val onSavedPairingIssue: (String) -> Unit = {},
     /** pair-setup 完成（M6 通过）；复用已保存信任或 403 后直接 verify 时不调用。 */
     private val onSetupComplete: () -> Unit = {},
+    private val retry: Boolean = true,
 ) {
     data class Result(
         val keys: PairVerifyClient.ControlKeys,
@@ -75,6 +76,7 @@ internal class PairingHandshake(
             } catch (error: PairingRejectedException) {
                 if (error.code != PairingErrorCode.AUTHENTICATION) throw error
                 onSavedPairingIssue("authentication_rejected")
+                if (!retry) throw error
                 "已保存的信任被明确拒绝"
             }
         log("PAIRING: $reason——换新连接重新注册一次")
@@ -98,6 +100,7 @@ internal class PairingHandshake(
             } catch (error: IOException) {
                 if (savedKey != null || !error.message.orEmpty().contains("403")) throw error
                 onSetupForbidden()
+                if (!retry) throw error
                 log("PAIRING: pair-setup 被 403 拒绝——换新连接尝试 pair-verify")
                 reconnect()
                 return Result(verify(advertisedKey, null), null)

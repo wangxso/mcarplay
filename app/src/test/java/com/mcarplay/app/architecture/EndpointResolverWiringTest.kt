@@ -9,9 +9,9 @@ import org.junit.Test
  * Phase 2b `EndpointResolver` 源码接线与边界守卫（设计方案 §6.4，fail closed）。
  *
  * 校验：
- *  - 六函数与四个 `preferEndpoint` 调用点真经 `EndpointResolver` 接线；
+ *  - 端点解析与四个 `preferEndpoint` 调用点真经 `EndpointResolver` 接线；
  *  - `captureInviteView` 入口捕获与 `endpointBrowser` / `ctrlAdvertiser` / `wifiConnector` 延迟动态读取；
- *  - PR #93 中性策略回调参数顺序及 `net/EndpointResolver.kt` 禁止出现 `Ora`/`ora03`/`VehiclePresetRuntime` 标识符；
+ *  - 等待邀请时只看通用门控条件，不读取车型或预设；
  *  - `airplay-pairing` 配对任务内 `endpointSelfContained` → `awaitCtrlInvite` → `resolveEndpointHost` →
  *    `preferEndpoint` → `RECEIVER_RESOLVED` → `scope.isActive` 顺序，以及 `resolveEndpointHost` 块体薄包装。
  */
@@ -148,7 +148,7 @@ class EndpointResolverWiringTest {
     }
 
     @Test
-    fun controllerDelegatesSixFunctionsAndFourPreferCallSitesToEndpointResolver() {
+    fun controllerDelegatesDiscoveryAndFourPreferCallSitesToEndpointResolver() {
         val awaitBody = normalizeWhitespace(functionBody(controllerCode, "private fun awaitCtrlInvite("))
         assertEquals("= endpointResolver.awaitCtrlInvite(endpoint, timeoutMillis, isCancelled = isCancelled, sleep = sleep)", awaitBody)
 
@@ -165,9 +165,6 @@ class EndpointResolverWiringTest {
 
         val enrichBody = normalizeWhitespace(functionBody(controllerCode, "private fun enrichEndpointFromBrowser("))
         assertEquals("= endpointResolver.enrichEndpointFromBrowser(endpoint, source)", enrichBody)
-
-        val txtBody = normalizeWhitespace(functionBody(controllerCode, "private fun txtValue("))
-        assertEquals("= EndpointResolver.txtValue(info, key)", txtBody)
 
         val preferBody = normalizeWhitespace(functionBody(controllerCode, "private fun preferEndpoint("))
         assertEquals("= EndpointResolver.preferEndpoint(late, fallback)", preferBody)
@@ -233,7 +230,6 @@ class EndpointResolverWiringTest {
             "awaitEndpoint = { timeoutMs ->",
             "forceAnnounce = { ssid ->",
             "gatewayCandidates = {",
-            "directDiscoveryPolicy = { endpoint, discovered ->",
             "log = ::appendLog,",
             "resolveWaitMillis = ENDPOINT_RESOLVE_WAIT_MS,",
         )
@@ -293,42 +289,21 @@ class EndpointResolverWiringTest {
     }
 
     @Test
-    fun directDiscoveryPolicyKeepsPr93ArgumentOrderAndEndpointResolverHasNoVehicleOrPresetIdentifiers() {
+    fun inviteGateUsesDiscoveryStateWithoutReceiverIdentity() {
         val ctor = normalizeWhitespace(resolverConstructionBlock())
-        val policyBlock = normalizeWhitespace(bracedBlockAfter(ctor, "directDiscoveryPolicy ="))
-        requireOrder(
-            policyBlock,
-            "ReceiverCompatibility.prefersOra03DirectDiscovery(",
-            "endpoint.receiverSignals,",
-            "txtValue(discovered,",
-            "txtValue(discovered,",
-            "txtValue(discovered,",
-            "VehiclePresetRuntime.current,",
-        )
-
-        // 核对带字符串字面量的原始构造块中 TXT 键顺序精确为 model -> fv -> srcvers
-        val rawCtorStart = controller.indexOf("private val endpointResolver =")
-        check(rawCtorStart >= 0) { "找不到原始 endpointResolver 构造块" }
-        val rawPolicyBlock = bracedBlockAfter(controller.substring(rawCtorStart), "directDiscoveryPolicy =")
-        requireOrder(
-            rawPolicyBlock,
-            "endpoint.receiverSignals,",
-            "txtValue(discovered, \"model\"),",
-            "txtValue(discovered, \"fv\"),",
-            "txtValue(discovered, \"srcvers\"),",
-            "VehiclePresetRuntime.current,",
-        )
-
-        // EndpointResolver.kt 必须通过中性布尔回调与 Gate 通信，且标识符不得含 Ora/ora03/VehiclePresetRuntime
+        assertFalse(ctor.contains("ReceiverCompatibility"))
+        assertFalse(ctor.contains("VehiclePresetRuntime"))
         val awaitInResolver = normalizeWhitespace(functionBody(resolverCode, "fun awaitCtrlInvite("))
         requireOrder(
             awaitInResolver,
             "val discovered = awaitEndpoint(0)",
-            "val preferResolvedMdns = discovered != null && directDiscoveryPolicy(endpoint, discovered)",
             "CtrlInviteGate.decide(",
-            "preferResolvedMdns = preferResolvedMdns,",
-            "CtrlInviteGate.Decision.MDNS_DIRECT -> {",
+            "mdnsEndpointFound = discovered != null,",
+            "CtrlInviteGate.Decision.INVITED -> {",
+            "CtrlInviteGate.Decision.MDNS_FALLBACK -> {",
         )
+        assertFalse(awaitInResolver.contains("receiverSignals"))
+        assertFalse(awaitInResolver.contains("txtValue("))
 
         val forbiddenWords = setOf("ora", "ora03", "gwm", "es11", "preset", "vehicle", "vehiclepreset", "vehiclepresetruntime")
         val resolverWords = KotlinSource.identifierWords(resolverCode)

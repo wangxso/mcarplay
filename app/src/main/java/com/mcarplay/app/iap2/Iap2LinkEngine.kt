@@ -165,6 +165,14 @@ class Iap2LinkEngine(
      */
     var rebuildOnNewSyn: Boolean = false
 
+    /**
+     * 收到有序数据帧时是否推迟独立空 ACK，优先由本轮立即回复的出向数据帧捎带 ACK
+     * （先交付上层、仅在无出向帧捎带时经 [flushPendingAck] 补发）。
+     */
+    var piggybackDataAck: Boolean = false
+
+    private var pendingDataAck: Boolean = false
+
     /** 诊断：首次采纳对端会话表时回调（打印对端提议的会话表，便于真车排查）。 */
     var onPeerSynchronizationAdopted: ((SynchronizationPayload) -> Unit)? = null
 
@@ -326,11 +334,12 @@ class Iap2LinkEngine(
             }
         }
         // 探测模式的 SYN 必须在本批完整控制数据处理完之后再发。若同一批里
-        // 已有车机 SYN，响应方分支会直接回显并完成协商，不能额外制造我方 SYN。
+        // 已有车机 SYN，响应方回显后等待最终 ACK，不能额外制造我方 SYN。
         if (!bluetoothResponder &&
             waitForPeerMarker &&
             peerMarkerReceived &&
             !originatedSyn &&
+            adoptedSynchronization == null &&
             state == State.NEGOTIATING
         ) {
             originateSynchronization(nowMillis)
@@ -402,6 +411,7 @@ class Iap2LinkEngine(
      * （0x4E0E 传输标识）。[holdStopAndWaitSlot]=true 是例外：停等链路上仍保留
      * 一个不重传的未确认槽，避免它和下一条可靠帧合并成同一个 RFCOMM burst；
      * 超时后释放该槽，但**不会因它未被 ACK 杀掉链路**。
+     * 会话层已按 issue #281 回退提前 0x4E0E；该原语保留给回放/后续实验。
      * [onSent] 只在首次输出时记录序号，重传沿用原序号。
      */
     fun sendControl(
@@ -607,8 +617,8 @@ class Iap2LinkEngine(
                 // 一次 0x1D00 都没走到（日志：133 条 SYN / 0 条 ACK）。
                 sendSynchronizationEcho(sync, sequence)
                 if (firstAdoption) onPeerSynchronizationAdopted?.invoke(sync)
-                // RFCOMM 响应方等待确认本次 SYN|ACK；虚拟链路按自身的回显规则就绪。
-                if (echoFirst || (!originatedSyn && !bluetoothResponder)) completeNegotiationIfPending(nowMillis)
+                // 响应方等待确认本次 SYN|ACK；零 ACK 隧道由回显完成协商。
+                if (echoFirst) completeNegotiationIfPending(nowMillis)
             } else if (sync != null &&
                 !isPureSyn &&
                 !bluetoothResponder &&
@@ -619,7 +629,7 @@ class Iap2LinkEngine(
                 // 只采纳、**不回显**（回显会形成互回 SYN|ACK 的乒乓）。此前只在纯
                 // SYN 上采纳，对端是「纯响应方」时发起方永远到不了 NORMAL——
                 // MIB3 虚拟链路（手机 arm detect → 车机 SYN → 手机 SYN|ACK）正是
-                // 这个形态：车机侧由本分支收敛，随后按超时机制补裸 ACK。
+                // 这个形态：车机侧由本分支采纳会话表并立即发送最终 ACK。
                 peerSynchronization = sync
                 adoptedSynchronization = sync
                 sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.let {
@@ -633,10 +643,11 @@ class Iap2LinkEngine(
                 // the initiator treats the responder's first data frame as an "expired frame", only re-sending ack=0 —
                 // the responder's send window gets poisoned by this bogus ack (backlog never flushes, unit test located)
                 lastReceivedInOrder = sequence
+                sendAcknowledgement()
                 completeNegotiationIfPending(nowMillis)
             }
         }
-        if (bluetoothResponder &&
+        if ((bluetoothResponder || (!originatedSyn && !echoFirst)) &&
             state == State.NEGOTIATING &&
             (control != CONTROL_ACKNOWLEDGEMENT || lastEchoPeerSequence == null || ack != lastEchoOwnSequence)
         ) {
@@ -819,6 +830,17 @@ class Iap2LinkEngine(
             return
         }
         pendingEvents += Event.Control(payload, acknowledgement)
+        if (piggybackDataAck) {
+            pendingDataAck = true
+        } else {
+            sendAcknowledgement()
+        }
+    }
+
+    /** 开启 [piggybackDataAck] 时，若本轮处理后仍有未捎带的数据确认，补发独立空 ACK。 */
+    fun flushPendingAck() {
+        if (state == State.DEAD || !pendingDataAck) return
+        pendingDataAck = false
         sendAcknowledgement()
     }
 
@@ -962,6 +984,9 @@ class Iap2LinkEngine(
         ack: Int = lastReceivedInOrder,
     ) {
         if (state == State.DEAD) return
+        if ((control and CONTROL_ACKNOWLEDGEMENT) != 0 && ack == lastReceivedInOrder) {
+            pendingDataAck = false
+        }
         onFrameSent?.invoke(control, sequence, ack, sessionId, payload?.size ?: 0)
         val length = payload?.size?.plus(HEADER_BYTES + 1) ?: HEADER_BYTES
         val frame = ByteArray(length)

@@ -117,6 +117,25 @@ class BluetoothDiagnosticsTest {
     }
 
     @Test
+    fun summaryTracksWirelessIapRegistrationAndListenerLifecycle() {
+        diagnostics.begin("1234abcd")
+        val epoch = diagnostics.epoch()
+
+        diagnostics.registration(epoch, BluetoothDiagnostics.Service.WIRELESS_IAP, 5)
+        diagnostics.listener(epoch, BluetoothDiagnostics.Service.WIRELESS_IAP, listening = true)
+
+        val active = diagnostics.summary()
+        assertTrue(active.contains("wirelessIapRegistered=true"))
+        assertTrue(active.contains("wirelessIapListening=true"))
+
+        diagnostics.serverStopped(epoch)
+
+        val stopped = diagnostics.summary()
+        assertTrue(stopped.contains("wirelessIapRegistered=false"))
+        assertTrue(stopped.contains("wirelessIapListening=false"))
+    }
+
+    @Test
     fun bondAndAclOnlyContainRunLocalPeerNumbers() {
         diagnostics.begin("1234abcd")
         val epoch = diagnostics.epoch()

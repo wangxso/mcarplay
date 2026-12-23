@@ -33,6 +33,7 @@ import com.mcarplay.app.carlife.CarLifeDiagnostics
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.ExternalHuController
 import com.mcarplay.app.compat.CompatibilityPrefs
+import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverDetection
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.VehiclePreset
@@ -44,15 +45,18 @@ import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.DiagnosticRedactor
 import com.mcarplay.app.diagnostics.DiagnosticText
 import com.mcarplay.app.i18n.AppLanguage
+import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.legal.DisclaimerDialog
 import com.mcarplay.app.legal.DisclaimerPrefs
 import com.mcarplay.app.legal.needsDisclaimerAtLaunch
 import com.mcarplay.app.media.MediaSessionsState
 import com.mcarplay.app.media.NavigationGuidanceState
 import com.mcarplay.app.media.NotificationAccess
+import com.mcarplay.app.net.WifiConnectionPermissions
 import com.mcarplay.app.service.BatteryExemption
 import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ExternalHuService
+import com.mcarplay.app.session.SessionSnapshot
 import com.mcarplay.app.settings.InternetNetwork
 import com.mcarplay.app.settings.InternetNetworkPrefs
 import com.mcarplay.app.settings.MediaPrefs
@@ -73,8 +77,19 @@ import com.mcarplay.app.ui.TargetPickerController
 import com.mcarplay.app.ui.WhatsNewDialog
 import com.mcarplay.app.ui.kit.StepperView
 import com.mcarplay.app.ui.reconnectGuidanceBlock
+import com.mcarplay.app.update.DefaultUpdateSources
+import com.mcarplay.app.update.ReleaseNotes
+import com.mcarplay.app.update.ReleaseVersion
+import com.mcarplay.app.update.UpdateException
+import com.mcarplay.app.update.UpdateJob
+import com.mcarplay.app.update.UpdateNotificationChecker
+import com.mcarplay.app.update.UpdateNotificationPolicy
+import com.mcarplay.app.update.UpdateNotificationPrefs
+import com.mcarplay.app.update.UpdateNotificationProcessState
+import com.mcarplay.app.update.UpdatePreferences
 import com.mcarplay.app.update.WhatsNew
 import com.mcarplay.app.util.Bg
+import com.mcarplay.app.util.DebugFileLog
 import com.mcarplay.app.util.DeviceIdentity
 import com.mcarplay.app.util.LogExporter
 
@@ -129,7 +144,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnExternalHu: TextView
     private lateinit var switchAlwaysOn: androidx.appcompat.widget.SwitchCompat
     private lateinit var switchAutoPlayMusic: androidx.appcompat.widget.SwitchCompat
-    private lateinit var switchCarNetwork: androidx.appcompat.widget.SwitchCompat
+    private lateinit var switchUpdateNotifications: androidx.appcompat.widget.SwitchCompat
     private lateinit var networkPrefDesc: TextView
     private lateinit var advBody: View
     private lateinit var advChevron: ImageView
@@ -144,7 +159,6 @@ class MainActivity : AppCompatActivity() {
 
     // ---- 英雄卡状态机（1s 轮询 SessionController 对账）----
     private var heroState: HeroState? = null
-    private var receiverIdentityWarningShown = false
 
     /** 首页是否正显示「自动重连已暂停」；熔断到期后需要恢复默认空闲文案。 */
     private var idleAutoPauseShown = false
@@ -165,6 +179,24 @@ class MainActivity : AppCompatActivity() {
 
     private var activeDisclaimer: androidx.appcompat.app.AlertDialog? = null
     private var activeWhatsNew: androidx.appcompat.app.AlertDialog? = null
+    private var activeUpdateNotification: androidx.appcompat.app.AlertDialog? = null
+    private val updateNotificationSession = UpdateNotificationProcessState.session
+    private var updateNotificationJob: UpdateJob? = null
+    private var mainUiResumed = false
+    private var activeVehiclePresetDialog: androidx.appcompat.app.AlertDialog? = null
+    private var activeBtIdentityDialog: androidx.appcompat.app.AlertDialog? = null
+
+    private val updateNotificationChecker by lazy {
+        UpdateNotificationChecker(
+            preferences = getSharedPreferences(UpdatePreferences.PREFERENCES_NAME, Context.MODE_PRIVATE),
+            selector = DefaultUpdateSources.selector,
+            backgroundExecutor =
+                java.util.concurrent.Executor { task ->
+                    Bg.run("update-notification") { task.run() }
+                },
+            callbackExecutor = java.util.concurrent.Executor { task -> runOnUiThread(task) },
+        )
+    }
 
     /** Shizuku 授权结果监听（onDestroy 必须注销，否则跨 Activity 泄漏）。 */
     private var shizukuPermissionListener:
@@ -267,13 +299,13 @@ class MainActivity : AppCompatActivity() {
                             },
                         ),
                     onCancel = { if (!answered) onChoice(null) },
+                    onDismiss = { dismissedDialog ->
+                        dialogRequestIds.remove(spec.requestId)
+                        if (wifiJoinDialog === dismissedDialog) wifiJoinDialog = null
+                    },
                 )
             wifiJoinDialog = dialog
             dialogRequestIds[spec.requestId] = dialog
-            dialog.setOnDismissListener {
-                dialogRequestIds.remove(spec.requestId)
-                if (wifiJoinDialog === dialog) wifiJoinDialog = null
-            }
         }
     }
 
@@ -316,7 +348,7 @@ class MainActivity : AppCompatActivity() {
                 snack(getString(R.string.car_dashboard_audio_denied))
                 return@registerForActivityResult
             }
-            SessionController.audioEnabledForSession = true
+            SessionController.setAudioEnabledForSession(true)
             // Android 14+ 顺序：先把结果交给服务，由服务升级 FGS 类型后调 getMediaProjection
             CarPlayService.pendingProjectionResult =
                 result.resultCode to data
@@ -338,7 +370,7 @@ class MainActivity : AppCompatActivity() {
                 SessionController.maybeStartAudioNow(applicationContext)
                 // 「启动连接」时选了开启声音、投屏授权在此刻才拿到：接着启动连接
                 if (pendingStartAfterProjection.compareAndSet(true, false)) {
-                    startConnectionNow()
+                    continueConnectionChecks()
                 }
             }
         }
@@ -407,10 +439,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /**
-     * 启动连接的前置检查：蓝牙权限 → 蓝牙开关 → WLAN 位置权限（仅 Android 12/12L）。
-     * 任一不满足都弹窗引导（蓝牙关闭时可一键跳系统蓝牙设置），通过后回调继续。
-     */
+    /** 启动连接的前置检查：蓝牙权限 → 蓝牙开关 → WLAN 权限与服务。 */
     private fun ensureBluetoothReady(onReady: () -> Unit) {
         if (usesCarWith() && !CarLifeLauncher.isAvailable(this)) {
             ConnectionDiagnostics.precheck(DiagnosticCode.CARWITH_FAILED)
@@ -476,26 +505,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 应用专属网络（WifiNetworkSpecifier）在 Android 12/12L 需要位置权限与位置服务；
-     * 13+ 由 NEARBY_WIFI_DEVICES 接管、不再要求定位。缺权限时系统会直接
-     * `requestNetwork` 失败（表现为「未能加入车机热点」，很难自查），因此前置拦截。
+     * Android 12/12L 的 WifiNetworkSpecifier 需要精确位置权限与位置服务。Android 13+ 的 Nearby 权限
+     * 足以使用 specifier；精确位置只增强持久 MAC 网络建议，拒绝后回退到 specifier。
      */
     private fun ensureWifiLocationReady(onReady: () -> Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) {
-                pendingStartAfterLocationPermission.set(true)
-                locationPermissionLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
-                return
-            }
-            onReady()
+        val requested = WifiConnectionPermissions.requiredRuntimePermissions(Build.VERSION.SDK_INT)
+        val missingEssential =
+            WifiConnectionPermissions
+                .essentialRuntimePermissions(Build.VERSION.SDK_INT)
+                .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missingEssential.isNotEmpty()) {
+            pendingStartAfterLocationPermission.set(true)
+            wifiPermissionLauncher.launch(
+                requested
+                    .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                    .toTypedArray(),
+            )
             return
         }
-        val granted =
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-                PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            pendingStartAfterLocationPermission.set(true)
-            locationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            onReady()
             return
         }
         val locationOn =
@@ -529,14 +558,18 @@ class MainActivity : AppCompatActivity() {
         onReady()
     }
 
-    /** 位置权限授权后自动继续启动连接（仅 Android 12/12L）。 */
+    /** WLAN 必需权限授权后自动继续启动连接；被拒绝的精确位置只关闭持久 MAC 建议路径。 */
     private val pendingStartAfterLocationPermission =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
 
-    private val locationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            log("WIFI: 所需权限授权: $granted")
+    private val wifiPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            val granted =
+                WifiConnectionPermissions.essentialRuntimePermissions(Build.VERSION.SDK_INT).all {
+                    ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+                }
+            log("WIFI: 必需权限授权: $granted")
             if (pendingStartAfterLocationPermission.compareAndSet(true, false)) {
                 ConnectionDiagnostics.permissionResult(
                     granted,
@@ -642,18 +675,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun beginWithAudio(enabled: Boolean) {
-        SessionController.audioEnabledForSession = enabled
+        SessionController.setAudioEnabledForSession(enabled)
         // 声音只剩一个模式：通路协商（AAC-LC 优先，不行自动退 PCM）在会话内自动完成，
         // 不再有「兼容档」这种人工分支。
-        SessionController.audioPreferCompat = false
+        SessionController.setAudioPreferCompat(false)
         if (!enabled) {
             log("MODE: 本次连接仅推视频（未开启车机侧声音）")
-            startConnectionNow()
+            continueConnectionChecks()
             return
         }
         if (usesCarWith() || CarPlayService.mediaProjection != null) {
             log("MODE: 已选择开启声音（音频来源已就绪）")
-            startConnectionNow()
+            continueConnectionChecks()
             return
         }
         // 开启声音需要投屏权限（播放捕获的授权来源）：先申请，授权完成后再启动连接
@@ -686,11 +719,7 @@ class MainActivity : AppCompatActivity() {
         projectionLauncher.launch(intent)
     }
 
-    /**
-     * CarWith 入口在 RECORD 之后、应用多半已在后台时才打开：小米未允许「后台弹出界面」时
-     * 会被静默拒绝（7240 一直 ECONNREFUSED），故连接前先提示授权，用户仍可选择继续。
-     */
-    private fun startConnectionNow() {
+    private fun continueConnectionChecks() {
         runOnUiThread {
             if (needsBtAddressPrompt()) {
                 log("IDENTITY: 未获取本机真实蓝牙地址（Shizuku 未就绪且未手动填写）——提示手动填写")
@@ -810,8 +839,7 @@ class MainActivity : AppCompatActivity() {
             pendingDetectionTarget = null
             if (detectionTarget != null &&
                 (
-                    SessionController.isSessionRunning() ||
-                        SessionController.sessionStarting.get() ||
+                    SessionController.refreshSessionSnapshot().active ||
                         TargetDevicePrefs.get(this)?.address != detectionTarget.address ||
                         !ReceiverDetectionRuntime.begin(detectionTarget.address)
                 )
@@ -819,9 +847,42 @@ class MainActivity : AppCompatActivity() {
                 snack(getString(R.string.ma_detection_not_started))
                 return@runOnUiThread
             }
-            SessionController.startConnection(this)
-            if (detectionTarget != null) showReceiverDetection()
+            if (detectionTarget != null) {
+                SessionController.startConnection(this)
+                showReceiverDetection()
+            } else {
+                startManualConnection()
+            }
         }
+    }
+
+    private fun startManualConnection() {
+        val target = TargetDevicePrefs.get(this)
+        val policy = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        if (target == null ||
+            !policy.adjustSdpSlots ||
+            ShizukuGate.state(this) != ShizukuGate.State.READY ||
+            SessionController.isSessionRunning()
+        ) {
+            SessionController.startConnection(this)
+            return
+        }
+
+        DarkMessageDialog.show(
+            this,
+            title = getString(R.string.ma_sdp_confirm_title),
+            message = getString(R.string.ma_sdp_confirm_body, target.name),
+            actions =
+                listOf(
+                    DarkMessageDialog.Action(getString(R.string.ma_sdp_skip)) {
+                        SessionController.startConnection(this)
+                    },
+                    DarkMessageDialog.Action(getString(R.string.ma_sdp_accept)) {
+                        SessionController.startConnection(this, confirmedSdpAddress = target.address)
+                    },
+                ),
+            cancelable = false,
+        )
     }
 
     private fun resumeConnectionChecks() {
@@ -861,6 +922,7 @@ class MainActivity : AppCompatActivity() {
                 VehiclePreset.CLASSIC_MIB3 -> R.string.vehicle_preset_classic_mib3
                 VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW -> R.string.vehicle_preset_trumpchi_gs3_iap2_window
                 VehiclePreset.MERCEDES_MB_E -> R.string.vehicle_preset_mercedes_mb_e
+                VehiclePreset.BMW_IDRIVE_8 -> R.string.vehicle_preset_bmw_idrive_8
             },
         )
 
@@ -902,25 +964,31 @@ class MainActivity : AppCompatActivity() {
         val presets = VehiclePreset.entries
         val labels = presets.map(::vehiclePresetLabel).toTypedArray()
         var checked = presets.indexOf(VehiclePresetRuntime.current)
-        androidx.appcompat.app.AlertDialog
-            .Builder(this)
-            // 有 setMessage 时 AlertDialog 不显示单选列表，说明文字放进自定义标题
-            .setCustomTitle(vehiclePresetDialogTitle())
-            .setSingleChoiceItems(labels, checked) { _, which -> checked = which }
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val chosen = presets[checked]
-                if (chosen != VehiclePresetRuntime.current) {
-                    VehiclePresetRuntime.set(this, chosen)
-                    SessionController.appendLog("COMPAT: 手动车型适配 → ${chosen.name}")
-                    if (SessionController.isSessionRunning() || SessionController.sessionStarting.get()) {
-                        android.widget.Toast
-                            .makeText(this, R.string.main_vehicle_busy, android.widget.Toast.LENGTH_SHORT)
-                            .show()
+        activeVehiclePresetDialog =
+            androidx.appcompat.app.AlertDialog
+                .Builder(this)
+                // 有 setMessage 时 AlertDialog 不显示单选列表，说明文字放进自定义标题
+                .setCustomTitle(vehiclePresetDialogTitle())
+                .setSingleChoiceItems(labels, checked) { _, which -> checked = which }
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    val chosen = presets[checked]
+                    if (chosen != VehiclePresetRuntime.current) {
+                        VehiclePresetRuntime.set(this, chosen)
+                        SessionController.appendLog("COMPAT: 手动车型适配 → ${chosen.name}")
+                        if (SessionController.refreshSessionSnapshot().active) {
+                            android.widget.Toast
+                                .makeText(this, R.string.main_vehicle_busy, android.widget.Toast.LENGTH_SHORT)
+                                .show()
+                        }
+                    }
+                    updateVehiclePresetRow()
+                }.setNegativeButton(android.R.string.cancel, null)
+                .show()
+                .also { dialog ->
+                    dialog.setOnDismissListener {
+                        if (activeVehiclePresetDialog === dialog) activeVehiclePresetDialog = null
                     }
                 }
-                updateVehiclePresetRow()
-            }.setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 
     private fun showReceiverDetection() {
@@ -928,13 +996,12 @@ class MainActivity : AppCompatActivity() {
         receiverDetectionDialog =
             ReceiverDetectionDialog.show(
                 this,
-                connecting = { SessionController.isSessionRunning() || SessionController.sessionStarting.get() },
+                connecting = { SessionController.refreshSessionSnapshot().active },
                 onStart = {
                     val target = TargetDevicePrefs.get(this)
                     if (target == null) {
                         targetPickerController.show()
-                    } else if (SessionController.isSessionRunning() ||
-                        SessionController.sessionStarting.get() ||
+                    } else if (SessionController.refreshSessionSnapshot().active ||
                         SessionController.runningDiagnosticCarLifeSession != null
                     ) {
                         snack(getString(R.string.ma_stop_first))
@@ -1010,7 +1077,7 @@ class MainActivity : AppCompatActivity() {
         btnExternalHu = findViewById(R.id.btnExternalHu)
         switchAlwaysOn = findViewById(R.id.switchAlwaysOn)
         switchAutoPlayMusic = findViewById(R.id.switchAutoPlayMusic)
-        switchCarNetwork = findViewById(R.id.switchCarNetwork)
+        switchUpdateNotifications = findViewById(R.id.switchUpdateNotifications)
         networkPrefDesc = findViewById(R.id.networkPrefDesc)
         advBody = findViewById(R.id.advBody)
         advChevron = findViewById(R.id.advChevron)
@@ -1124,7 +1191,137 @@ class MainActivity : AppCompatActivity() {
         if (activeWhatsNew?.isShowing == true || activeDisclaimer?.isShowing == true) return
         val pending = WhatsNew.pending(this) ?: return
         WhatsNew.markShown(this, pending.updateTime)
-        activeWhatsNew = WhatsNewDialog.show(this, pending).also { dialog -> dialog.setOnDismissListener { activeWhatsNew = null } }
+        activeWhatsNew =
+            WhatsNewDialog.show(this, pending) {
+                activeWhatsNew = null
+                maybeStartAutomaticUpdateCheck()
+            }
+    }
+
+    private fun automaticUpdateConnectionBusy(snapshot: SessionSnapshot): Boolean =
+        snapshot.active || snapshot.disconnecting || CarLifeDiagnostics.isRunning()
+
+    private fun hasOtherMainDialogShowing(): Boolean =
+        activeDisclaimer?.isShowing == true ||
+            activeWhatsNew?.isShowing == true ||
+            activeUpdateNotification?.isShowing == true ||
+            wifiJoinDialog?.isShowing == true ||
+            dialogRequestIds.values.any { it.isShowing } ||
+            receiverDetectionDialog?.isShowing == true ||
+            targetPickerController.dialog?.isShowing == true ||
+            activeVehiclePresetDialog?.isShowing == true ||
+            activeBtIdentityDialog?.isShowing == true ||
+            DarkMessageDialog.hasShowingDialog(this)
+
+    private fun cancelAutomaticUpdateCheck() {
+        updateNotificationJob?.let { job ->
+            job.cancel()
+            updateNotificationJob = null
+        }
+    }
+
+    private fun maybeStartAutomaticUpdateCheck(snapshot: SessionSnapshot = SessionController.refreshSessionSnapshot()) {
+        if (BuildConfig.FLAVOR != "standard" || isFinishing || isDestroyed) return
+        if (!mainUiResumed || activeDisclaimer?.isShowing == true || activeWhatsNew?.isShowing == true) return
+        val enabled = UpdateNotificationPrefs.enabled(this)
+        val now = SystemClock.elapsedRealtime()
+        if (
+            !UpdateNotificationPolicy.shouldCheck(
+                enabled = enabled,
+                foreground = mainUiResumed,
+                connectionBusy = automaticUpdateConnectionBusy(snapshot),
+                checkInProgress = updateNotificationJob != null,
+                lastAttemptAtMillis = UpdateNotificationProcessState.lastAttemptAtMillis,
+                lastSuccessAtMillis = UpdateNotificationProcessState.lastSuccessAtMillis,
+                nowMillis = now,
+            )
+        ) {
+            return
+        }
+        val installedBase = ReleaseVersion.parse(BuildConfig.BASE_VERSION) ?: return
+        val job = UpdateJob()
+        UpdateNotificationProcessState.recordAttempt(now)
+        updateNotificationJob = job
+        updateNotificationChecker.check(
+            job = job,
+            installedBase = installedBase,
+            installedTag = BuildConfig.RELEASE_TAG,
+        ) { result ->
+            if (updateNotificationJob !== job) return@check
+            updateNotificationJob = null
+            if (isFinishing || isDestroyed) return@check
+            if (!UpdateNotificationPrefs.enabled(this) || job.isCancelled) {
+                updateNotificationSession.clear()
+                activeUpdateNotification?.dismiss()
+                return@check
+            }
+            if (result.isSuccess) {
+                UpdateNotificationProcessState.recordSuccess(SystemClock.elapsedRealtime())
+                updateNotificationSession.setCandidate(result.getOrNull())
+            } else {
+                result.exceptionOrNull()?.let { error ->
+                    Bg.run("update-notification-failure-log") {
+                        DebugFileLog.append(
+                            applicationContext,
+                            "UPDATE: failed type=${error.javaClass.simpleName} code=${(error as? UpdateException)?.code} auto=1",
+                        )
+                    }
+                }
+            }
+            maybeShowAutomaticUpdateNotification()
+        }
+    }
+
+    private fun maybeShowAutomaticUpdateNotification(snapshot: SessionSnapshot = SessionController.refreshSessionSnapshot()) {
+        if (BuildConfig.FLAVOR != "standard" || isFinishing || isDestroyed) return
+        if (!UpdateNotificationPrefs.enabled(this)) {
+            updateNotificationSession.clear()
+            activeUpdateNotification?.dismiss()
+            return
+        }
+        val connectionBusy = automaticUpdateConnectionBusy(snapshot)
+        if (connectionBusy && activeUpdateNotification?.isShowing == true) {
+            updateNotificationSession.deferActive()
+            activeUpdateNotification?.dismiss()
+            return
+        }
+        val release =
+            updateNotificationSession.takeForDisplay(
+                enabled = true,
+                foreground = mainUiResumed,
+                connectionBusy = connectionBusy,
+                anotherDialogShowing = hasOtherMainDialogShowing(),
+            ) ?: return
+        val notes =
+            ReleaseNotes.localize(release.notes, AppLanguage.current(this))?.let(WhatsNewDialog::render)
+                ?: ReleaseNotes.plainText(release.notes.ifBlank { getString(R.string.update_no_notes) })
+        val message = SpannableStringBuilder(release.title).append("\n\n").append(notes)
+        val dialog =
+            DarkMessageDialog.show(
+                activity = this,
+                title = getString(R.string.update_notification_title, release.version.tag),
+                message = message,
+                actions =
+                    listOf(
+                        DarkMessageDialog.Action(
+                            getString(R.string.update_notification_update),
+                            DarkMessageDialog.Emphasis.PRIMARY,
+                        ) {
+                            if (automaticUpdateConnectionBusy(SessionController.refreshSessionSnapshot())) {
+                                updateNotificationSession.deferActive()
+                            } else {
+                                updateNotificationSession.dismissActive()
+                                startActivity(Intent(this, com.mcarplay.app.update.UpdateActivity::class.java))
+                            }
+                        },
+                        DarkMessageDialog.Action(getString(R.string.update_notification_later)) {},
+                    ),
+                onDismiss = { dismissedDialog ->
+                    if (activeUpdateNotification === dismissedDialog) activeUpdateNotification = null
+                    updateNotificationSession.dismissActive()
+                },
+            )
+        activeUpdateNotification = dialog
     }
 
     /** 界面语言选择：中文 / English，选中后 Activity 由系统按新语言重建。 */
@@ -1148,6 +1345,87 @@ class MainActivity : AppCompatActivity() {
                         if (language != current) {
                             log("UI: 界面语言切换为 ${language.tag}")
                             AppLanguage.set(this, language)
+                        }
+                    }
+                },
+        )
+    }
+
+    private fun internetNetworkLabel(network: InternetNetwork): String =
+        getString(
+            when (network) {
+                InternetNetwork.AUTO -> R.string.main_internet_network_auto
+                InternetNetwork.PHONE -> R.string.main_internet_network_phone
+                InternetNetwork.CAR -> R.string.main_internet_network_car
+            },
+        )
+
+    private fun internetNetworkDescription(network: InternetNetwork): String =
+        getString(
+            when (network) {
+                InternetNetwork.AUTO -> R.string.main_internet_network_auto_desc
+                InternetNetwork.PHONE -> R.string.main_internet_network_phone_desc
+                InternetNetwork.CAR -> R.string.main_internet_network_car_desc
+            },
+        )
+
+    private fun updateInternetNetworkRow() {
+        val network = InternetNetworkPrefs.get(this)
+        val label = internetNetworkLabel(network)
+        val description = internetNetworkDescription(network)
+        val currentText = getString(R.string.main_internet_network_current, label, description)
+        networkPrefDesc.text = currentText
+        val row = findViewById<View>(R.id.rowInternetNetwork)
+        row.contentDescription = currentText
+        row.stateDescription = getString(R.string.main_internet_network_selected, label)
+        row.isSelected = true
+    }
+
+    private fun showInternetNetworkPicker() {
+        val current = InternetNetworkPrefs.get(this)
+        val options = listOf(InternetNetwork.AUTO, InternetNetwork.PHONE, InternetNetwork.CAR)
+        val descriptions =
+            options.joinToString("\n\n") { network ->
+                getString(
+                    R.string.main_internet_network_option_line,
+                    internetNetworkLabel(network),
+                    internetNetworkDescription(network),
+                )
+            }
+        DarkMessageDialog.show(
+            activity = this,
+            title = getString(R.string.main_internet_network_title),
+            message = getString(R.string.main_internet_network_dialog_hint) + "\n\n" + descriptions,
+            actions =
+                options.map { option ->
+                    val label = internetNetworkLabel(option)
+                    DarkMessageDialog.Action(
+                        label = label,
+                        emphasis = if (option == current) DarkMessageDialog.Emphasis.PRIMARY else DarkMessageDialog.Emphasis.TEXT,
+                        selected = option == current,
+                        stateDescription =
+                            getString(
+                                if (option == current) {
+                                    R.string.main_internet_network_selected
+                                } else {
+                                    R.string.main_internet_network_not_selected
+                                },
+                                label,
+                            ),
+                    ) {
+                        if (option != current) {
+                            InternetNetworkPrefs.set(this, option)
+                            updateInternetNetworkRow()
+                            val shizukuReady = ShizukuGate.state(this) == ShizukuGate.State.READY
+                            val messageRes =
+                                when {
+                                    option == InternetNetwork.CAR && !shizukuReady -> R.string.main_internet_network_needs_shizuku
+                                    option == InternetNetwork.AUTO -> R.string.main_internet_network_auto_on
+                                    option == InternetNetwork.PHONE -> R.string.main_internet_network_phone_on
+                                    else -> R.string.main_internet_network_car_on
+                                }
+                            snack(getString(messageRes))
+                            log("NETWORK: 互联网网络 ${internetNetworkLabel(option)}（下次连接生效）")
                         }
                     }
                 },
@@ -1181,7 +1459,10 @@ class MainActivity : AppCompatActivity() {
                     },
                     onDismiss = {
                         activeDisclaimer = null
-                        if (DisclaimerPrefs.hasAcceptedCurrent(this)) maybeShowWhatsNew()
+                        if (DisclaimerPrefs.hasAcceptedCurrent(this)) {
+                            maybeShowWhatsNew()
+                            maybeStartAutomaticUpdateCheck()
+                        }
                     },
                 )
     }
@@ -1194,7 +1475,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showVideoSourcePicker() {
-        if (SessionController.isSessionRunning() || SessionController.sessionStarting.get() || SessionController.isDisconnecting()) {
+        val sessionSnapshot = SessionController.refreshSessionSnapshot()
+        if (sessionSnapshot.active || sessionSnapshot.disconnecting) {
             snack(getString(R.string.car_source_disconnect_first))
             return
         }
@@ -1220,8 +1502,23 @@ class MainActivity : AppCompatActivity() {
     private fun setUpUiControls() {
         val preferences = getSharedPreferences("settings", Context.MODE_PRIVATE)
         updateVideoSource()
+        findViewById<View>(R.id.updateNotificationRow).visibility =
+            if (BuildConfig.FLAVOR == "standard") View.VISIBLE else View.GONE
+        switchUpdateNotifications.isChecked = UpdateNotificationPrefs.enabled(this)
+        switchUpdateNotifications.setOnCheckedChangeListener { _, enabled ->
+            UpdateNotificationPrefs.setEnabled(this, enabled)
+            if (enabled) {
+                UpdateNotificationProcessState.requestCheckNow()
+                maybeStartAutomaticUpdateCheck()
+            } else {
+                cancelAutomaticUpdateCheck()
+                updateNotificationSession.clear()
+                activeUpdateNotification?.dismiss()
+            }
+        }
         findViewById<View>(R.id.btnVideoSource).setOnClickListener { showVideoSourcePicker() }
         findViewById<View>(R.id.btnCheckUpdates).setOnClickListener {
+            cancelAutomaticUpdateCheck()
             startActivity(Intent(this, com.mcarplay.app.update.UpdateActivity::class.java))
         }
         findViewById<View>(R.id.btnBtSnoop).setOnClickListener {
@@ -1256,7 +1553,13 @@ class MainActivity : AppCompatActivity() {
         updateWiredConnectEntry()
 
         findViewById<LinearLayout>(R.id.rowBtIdentity).setOnClickListener {
-            BtIdentityDialog.show(this) { updateReadyRow() }
+            activeBtIdentityDialog?.dismiss()
+            activeBtIdentityDialog =
+                BtIdentityDialog.show(this) { updateReadyRow() }.also { dialog ->
+                    dialog.setOnDismissListener {
+                        if (activeBtIdentityDialog === dialog) activeBtIdentityDialog = null
+                    }
+                }
         }
 
         // ---- Shizuku 状态行：辅助能力，不阻止 CarWith 连接 ----
@@ -1297,33 +1600,9 @@ class MainActivity : AppCompatActivity() {
             log("MODE: 上车自动播放音乐 ${if (checked) "开启" else "关闭"}")
         }
 
-        // ---- 互联网网络：车机网络 / 手机流量（下次连接生效）----
-        var carNetworkPreferred = InternetNetworkPrefs.get(this) == InternetNetwork.CAR
-
-        fun refreshNetworkPreference(carPreferred: Boolean) {
-            switchCarNetwork.isChecked = carPreferred
-            networkPrefDesc.setText(
-                if (carPreferred) R.string.main_internet_network_car_desc else R.string.main_internet_network_phone_desc,
-            )
-        }
-
-        refreshNetworkPreference(carNetworkPreferred)
-        switchCarNetwork.setOnCheckedChangeListener { _, checked ->
-            if (checked == carNetworkPreferred) return@setOnCheckedChangeListener
-            carNetworkPreferred = checked
-            InternetNetworkPrefs.set(this, if (checked) InternetNetwork.CAR else InternetNetwork.PHONE)
-            networkPrefDesc.setText(
-                if (checked) R.string.main_internet_network_car_desc else R.string.main_internet_network_phone_desc,
-            )
-            val message =
-                if (checked && ShizukuGate.state(this) != ShizukuGate.State.READY) {
-                    R.string.main_internet_network_needs_shizuku
-                } else {
-                    if (checked) R.string.main_internet_network_car_on else R.string.main_internet_network_phone_on
-                }
-            snack(getString(message))
-            log("NETWORK: 互联网优先 ${if (checked) "车机网络" else "手机流量"}（下次连接生效）")
-        }
+        // ---- 互联网网络：始终手机流量优先（默认）/ 自动（按 Shizuku 切换）/ 始终系统 WLAN（下次连接生效）----
+        findViewById<View>(R.id.rowInternetNetwork).setOnClickListener { showInternetNetworkPicker() }
+        updateInternetNetworkRow()
 
         // ---- 英雄卡主操作 ----
         ctaButton.setOnClickListener {
@@ -1388,14 +1667,14 @@ class MainActivity : AppCompatActivity() {
         // 车机侧声音授权（原「申请投屏权限」）：RECORD_AUDIO + MediaProjection 一起请求
         btnAudio.setOnClickListener {
             if (usesCarWith() && CarLifeLauncher.isAvailable(this)) {
-                SessionController.audioEnabledForSession = true
+                SessionController.setAudioEnabledForSession(true)
                 // 音频 SETUP 是控制通道上的网络请求，不能在主线程发
                 Bg.run("audio-native-start") { SessionController.maybeStartAudioNow(applicationContext) }
                 snack(getString(R.string.ma_native_audio_requested))
                 return@setOnClickListener
             }
             if (CarPlayService.mediaProjection != null) {
-                SessionController.audioEnabledForSession = true
+                SessionController.setAudioEnabledForSession(true)
                 Bg.run("audio-dashboard-start") { SessionController.maybeStartAudioNow(applicationContext) }
             } else {
                 requestAudioProjection()
@@ -1566,6 +1845,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== 英雄卡状态机 ====================
 
     private fun tickHero() {
+        val sessionSnapshot = SessionController.refreshSessionSnapshot()
         val diagnosis = ConnectionDiagnostics.timeline.snapshot()
         val latest = ConnectionDiagnostics.latestSnapshot()
         val selected = TargetDevicePrefs.get(this)
@@ -1578,25 +1858,22 @@ class MainActivity : AppCompatActivity() {
         updateConnectionSteps(latest)
         val s =
             when {
-                SessionController.videoSender?.let { it.isRunning && it.framesSentTotal > 0 } == true -> HeroState.CONNECTED
-                SessionController.isSessionRunning() || SessionController.sessionStarting.get() ->
-                    HeroState.CONNECTING
+                sessionSnapshot.connected -> HeroState.CONNECTED
+                sessionSnapshot.active -> HeroState.CONNECTING
                 else -> HeroState.IDLE
             }
-        val showReceiverIdentityWarning = s != HeroState.IDLE && SessionController.hasGenericReceiverIdentityWarning(selected?.address)
-        if (s != heroState || showReceiverIdentityWarning != receiverIdentityWarningShown) {
-            if (s == HeroState.CONNECTED && s != heroState) {
+        if (s != heroState) {
+            if (s == HeroState.CONNECTED) {
                 connectedAt = SystemClock.elapsedRealtime()
                 lastInternetCheckAt = connectedAt
                 internetHint = null
             }
             heroState = s
-            receiverIdentityWarningShown = showReceiverIdentityWarning
-            applyHeroState(s)
+            applyHeroState(s, sessionSnapshot)
         }
         // 连接中：副标题跟随阶段提示（英雄卡内即可见，不必划到底部看日志）
         if (s == HeroState.CONNECTING) {
-            heroSubline.text = SessionController.phaseHint ?: getString(R.string.ma_connecting_hint)
+            heroSubline.text = sessionSnapshot.phaseHint ?: getString(R.string.ma_connecting_hint)
         }
         if (s != HeroState.CONNECTED && diagnosis?.status == "failed") {
             heroStateText.text =
@@ -1638,15 +1915,10 @@ class MainActivity : AppCompatActivity() {
             heroSubline.text = getString(R.string.ma_hero_checking_residual)
             heroProgress.visibility = View.VISIBLE
         }
-        if (showReceiverIdentityWarning) {
-            heroStateText.setText(R.string.ma_hero_ora03_identity_warning)
-            heroSubline.setText(R.string.ma_hero_ora03_identity_hint)
-        } else {
-            updateConnectedSubline()
-        }
-        updateHeroStats()
-        updateAudioTag()
-        updateReadyRow()
+        updateConnectedSubline(sessionSnapshot)
+        updateHeroStats(sessionSnapshot)
+        updateAudioTag(sessionSnapshot)
+        updateReadyRow(sessionSnapshot)
         updateShizukuChip()
         updateCarLifeSelfTestRow()
         updateExternalHuRow()
@@ -1670,6 +1942,8 @@ class MainActivity : AppCompatActivity() {
                         }
                 },
             )
+        maybeShowAutomaticUpdateNotification(sessionSnapshot)
+        maybeStartAutomaticUpdateCheck(sessionSnapshot)
     }
 
     private fun toggleCarLifeSelfTest() {
@@ -1784,24 +2058,26 @@ class MainActivity : AppCompatActivity() {
      * 英雄卡统计行（仅连接时显示）：运行时分辨率 + 实际/目标帧率。
      * 实际帧率 = 1s 轮询对已发帧计数取差值；新会话计数归零时先对齐基线。
      */
-    private fun updateHeroStats() {
+    private fun updateHeroStats(snapshot: SessionSnapshot) {
         if (heroState != HeroState.CONNECTED) return
-        val sent = SessionController.videoSender?.framesSentTotal ?: 0
+        val sent = snapshot.framesSent
         if (sent < lastSentFrames) lastSentFrames = sent
         val fps = sent - lastSentFrames
         lastSentFrames = sent
         heroStats.text =
-            getString(R.string.ma_hero_stats, SessionController.activeScalePercent, fps.toInt(), SessionController.activeTargetFps)
+            getString(R.string.ma_hero_stats, snapshot.scalePercent, fps.toInt(), snapshot.targetFps)
     }
 
-    private fun applyHeroState(s: HeroState) {
+    private fun applyHeroState(
+        s: HeroState,
+        snapshot: SessionSnapshot = SessionController.refreshSessionSnapshot(),
+    ) {
         heroDot.backgroundTintList =
             android.content.res.ColorStateList.valueOf(
-                when {
-                    receiverIdentityWarningShown -> getColor(R.color.m3_error)
-                    s == HeroState.IDLE -> getColor(R.color.ui_text_secondary)
-                    s == HeroState.CONNECTING -> getColor(R.color.m3_primary)
-                    else -> getColor(R.color.m3_ok_dot)
+                when (s) {
+                    HeroState.IDLE -> getColor(R.color.ui_text_secondary)
+                    HeroState.CONNECTING -> getColor(R.color.m3_primary)
+                    HeroState.CONNECTED -> getColor(R.color.m3_ok_dot)
                 },
             )
 
@@ -1829,7 +2105,7 @@ class MainActivity : AppCompatActivity() {
                 audioTag.visibility = View.GONE
             }
             HeroState.CONNECTING -> {
-                heroSubline.text = SessionController.phaseHint ?: getString(R.string.ma_connecting_hint)
+                heroSubline.text = snapshot.phaseHint ?: getString(R.string.ma_connecting_hint)
                 styleCta(R.drawable.bg_cta_fill, R.color.m3_on_primary, R.drawable.ic_close, getString(R.string.ma_cancel_connect))
                 audioTag.visibility = View.GONE
             }
@@ -1859,12 +2135,12 @@ class MainActivity : AppCompatActivity() {
         ctaButton.isEnabled = true
     }
 
-    private fun updateConnectedSubline() {
+    private fun updateConnectedSubline(snapshot: SessionSnapshot) {
         if (heroState != HeroState.CONNECTED) return
         val elapsed = SystemClock.elapsedRealtime() - connectedAt
         val mm = elapsed / 60_000
         val ss = elapsed % 60_000 / 1_000
-        if (SessionController.isUsbMediaBenchConnected()) {
+        if (snapshot.usbMediaBenchConnected) {
             heroSubline.text = getString(R.string.ma_connected_usb_subline, mm, ss)
             return
         }
@@ -1885,14 +2161,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateWiredConnectEntry() {
         findViewById<LinearLayout>(R.id.btnWiredConnect).visibility =
-            if (BuildConfig.FLAVOR == "remote" && CompatibilityPrefs.experimentalWiredUsb(this)) View.VISIBLE else View.GONE
+            if (CompatibilityPrefs.experimentalWiredUsb(this)) View.VISIBLE else View.GONE
     }
 
-    private fun updateAudioTag() {
+    private fun updateAudioTag(snapshot: SessionSnapshot) {
         if (heroState != HeroState.CONNECTED) return
-        val on =
-            SessionController.audioEnabledForSession &&
-                SessionController.audioSender?.isRunning == true
+        val on = snapshot.audioActive
         val icon =
             ContextCompat.getDrawable(
                 this,
@@ -1904,7 +2178,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 连接准备计数：CarWith/CarLife 组件 / 热点 SSID / 蓝牙配对 / 音频来源。 */
-    private fun updateReadyRow() {
+    private fun updateReadyRow(snapshot: SessionSnapshot = SessionController.refreshSessionSnapshot()) {
         var ready = 0
         val shizukuState = ShizukuGate.state(this)
         val nativeAudio = usesCarWith() && CarLifeLauncher.isAvailable(this)
@@ -1980,7 +2254,7 @@ class MainActivity : AppCompatActivity() {
         val projectionReady =
             CarPlayService.mediaProjection != null
         if (nativeAudio) {
-            val enabled = SessionController.audioEnabledForSession
+            val enabled = snapshot.audioEnabled
             btnAudio.text = getString(if (enabled) R.string.ma_audio_enabled else R.string.ma_audio_on)
             btnAudio.setTextColor(getColor(if (enabled) R.color.m3_ok else R.color.m3_primary))
             audioDesc.text = getString(R.string.ma_audio_carwith_desc)
@@ -2131,7 +2405,7 @@ class MainActivity : AppCompatActivity() {
     private fun diagnosticNames(): List<String> =
         listOfNotNull(
             ssidInput.text?.toString()?.takeIf { it.isNotBlank() },
-            SessionController.lastCarWifiSsid,
+            SessionController.refreshSessionSnapshot().lastCarWifiSsid,
             TargetDevicePrefs.get(this)?.name,
         )
 
@@ -2418,6 +2692,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        mainUiResumed = true
         updateWiredConnectEntry()
         SessionController.onMainUiVisibilityChanged(true)
         mainHandler.post(heroTick)
@@ -2431,6 +2706,9 @@ class MainActivity : AppCompatActivity() {
         ) {
             showDisclaimer(requireAcceptance = true)
         }
+        val sessionSnapshot = SessionController.refreshSessionSnapshot()
+        maybeShowAutomaticUpdateNotification(sessionSnapshot)
+        maybeStartAutomaticUpdateCheck(sessionSnapshot)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -2534,6 +2812,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        mainUiResumed = false
         super.onPause()
         SessionController.onMainUiVisibilityChanged(false)
         mainHandler.removeCallbacks(heroTick)
@@ -2546,6 +2825,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelAutomaticUpdateCheck()
+        if (isFinishing) {
+            updateNotificationSession.dismissActive()
+        } else {
+            updateNotificationSession.deferActive()
+            UpdateNotificationProcessState.requestCheckNow()
+        }
+        activeUpdateNotification?.dismiss()
         super.onDestroy()
         receiverDetectionDialog?.dismiss()
         // 强制声明不得随 Activity 销毁残留窗口（旋转时 Activity 重建，onResume 会续弹）

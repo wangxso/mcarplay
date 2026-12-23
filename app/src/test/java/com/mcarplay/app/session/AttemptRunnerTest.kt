@@ -131,13 +131,6 @@ class AttemptRunnerTest {
                     events += "setBtSessionActive=$active"
                 }
 
-                override fun updateIdentityWarning(
-                    attempt: Attempt,
-                    client: AirPlayClient,
-                ) {
-                    events += "updateIdentityWarning"
-                }
-
                 override fun scheduleInviteRetry(attempt: Attempt): Boolean = false
 
                 override fun setupRejected(
@@ -185,7 +178,6 @@ class AttemptRunnerTest {
                 "drainPending",
                 "runPairing",
                 "runSetup",
-                "updateIdentityWarning",
             ),
             events,
         )
@@ -225,11 +217,6 @@ class AttemptRunnerTest {
                         override fun retireRound() = Unit
 
                         override fun setBtSessionActive(active: Boolean) = Unit
-
-                        override fun updateIdentityWarning(
-                            attempt: Attempt,
-                            client: AirPlayClient,
-                        ) = Unit
 
                         override fun scheduleInviteRetry(attempt: Attempt): Boolean = false
 

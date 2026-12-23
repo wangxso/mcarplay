@@ -133,18 +133,20 @@ class ScreenOwnershipSourceContractTest {
                 "private fun scheduleModesReclaim(client: AirPlayClient) = screenOwnership.scheduleModesReclaim(client)",
             ),
         )
+        val enqueueBlock = rawBlock(controller, "private fun enqueueModesAssert(", "/** 当前推流会话的诊断轮次")
         assertTrue(
             "enqueueModesAssert 薄委托保持全部参数",
-            controller.contains(
-                ") = screenOwnership.enqueueModesAssert(client, reason, requestKeyFrame, retakeScreen, rebuildStream, takeBackRetried)",
-            ),
+            enqueueBlock.contains("screenOwnership.enqueueModesAssert(") &&
+                enqueueBlock.contains("takeBackRetried") &&
+                enqueueBlock.contains("modesAlreadyReported"),
         )
         val enqueueSignature = rawBlock(controller, "private fun enqueueModesAssert(", ") = screenOwnership.enqueueModesAssert(")
         assertTrue(
             "默认值保持",
             enqueueSignature.contains("retakeScreen: Boolean = false") &&
                 enqueueSignature.contains("rebuildStream: Boolean = false") &&
-                enqueueSignature.contains("takeBackRetried: Boolean = false"),
+                enqueueSignature.contains("takeBackRetried: Boolean = false") &&
+                enqueueSignature.contains("modesAlreadyReported: Boolean = false"),
         )
 
         val onCtrlInvite =

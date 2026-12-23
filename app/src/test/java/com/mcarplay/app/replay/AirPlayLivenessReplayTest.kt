@@ -10,6 +10,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.CountDownLatch
@@ -210,6 +211,16 @@ class AirPlayLivenessReplayTest {
     }
 
     @Test
+    fun udpKeepAliveSendsEveryTwoSecondsForUnknownAndOtherBrandReceivers() {
+        listOf(
+            ReceiverProfile.Signals(),
+            ReceiverProfile.Signals(manufacturer = "Pioneer", model = "VirtualReceiver"),
+        ).forEach { signals ->
+            assertUdpKeepAliveCadence(signals)
+        }
+    }
+
+    @Test
     fun silentUdpPeerAndActiveMediaPauseRemainAdvisory() {
         val clock = AtomicLong(1_000L)
         val loopback = InetAddress.getByName("127.0.0.1")
@@ -227,14 +238,20 @@ class AirPlayLivenessReplayTest {
                     )
 
                     // Input: UDP send() succeeds to a receiver that never reads or replies; stop its real
-                    // 5 s worker after the first send so all following threshold steps use virtual time.
+                    // 2 s worker after the first send so all following threshold steps use virtual time.
                     client.startKeepAlive("127.0.0.1", silentUdpPeer.localPort)
                     awaitLiveness(2_000L) {
                         client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.lastDetail == "sent"
                     }
                     client.beginOrderlyStop()
 
-                    clock.set(8_000L)
+                    clock.set(4_999L)
+                    assertEquals(
+                        AirPlayLivenessMonitor.State.HEALTHY,
+                        client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+                    )
+
+                    clock.set(5_000L)
                     val probe = client.livenessSnapshot()
                     assertEquals(
                         AirPlayLivenessMonitor.State.PROBE_DUE,
@@ -244,6 +261,12 @@ class AirPlayLivenessReplayTest {
                     assertEquals(AirPlayLivenessMonitor.Channel.TCP_CONTROL, probe.dominantChannel)
                     assertEquals(AirPlayLivenessMonitor.State.IDLE, probe.channels[AirPlayLivenessMonitor.Channel.MEDIA_STREAM]?.state)
                     assertFalse(probe.confirmedDisconnected)
+
+                    clock.set(10_999L)
+                    assertEquals(
+                        AirPlayLivenessMonitor.State.PROBE_DUE,
+                        client.livenessSnapshot().channels[AirPlayLivenessMonitor.Channel.UDP_KEEPALIVE]?.state,
+                    )
 
                     clock.set(11_000L)
                     val stalledUdp = client.livenessSnapshot()
@@ -262,7 +285,41 @@ class AirPlayLivenessReplayTest {
         }
     }
 
-    private fun clientFor(port: Int): AirPlayClient {
+    private fun assertUdpKeepAliveCadence(signals: ReceiverProfile.Signals) {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        DatagramSocket(0, loopback).use { peer ->
+            peer.soTimeout = 6_000
+            VirtualAirPlayRtspReceiver().use { receiver ->
+                val client = clientFor(receiver.port, signals)
+                try {
+                    assertTrue(client.reconnect())
+                    client.startKeepAlive("127.0.0.1", peer.localPort)
+
+                    val first = DatagramPacket(ByteArray(16), 16)
+                    peer.receive(first)
+                    val firstAt = System.nanoTime()
+                    val second = DatagramPacket(ByteArray(16), 16)
+                    peer.receive(second)
+                    val gapMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstAt)
+
+                    assertEquals(4, first.length)
+                    assertEquals(4, second.length)
+                    assertTrue(
+                        "UDP keepAlive gap was ${gapMs}ms, expected about 2s",
+                        gapMs in 1_800L..4_500L,
+                    )
+                } finally {
+                    client.close()
+                }
+            }
+        }
+    }
+
+    private fun clientFor(
+        port: Int,
+        receiverSignals: ReceiverProfile.Signals =
+            ReceiverProfile.Signals(manufacturer = "VirtualOEM", model = "VirtualReceiver"),
+    ): AirPlayClient {
         val endpoint =
             Iap2SenderSession.CarPlayEndpoint(
                 ssid = "virtual",
@@ -274,7 +331,7 @@ class AirPlayLivenessReplayTest {
                 publicKey = null,
                 sourceVersion = "320.17.7",
                 ipAddresses = listOf("127.0.0.1"),
-                receiverSignals = ReceiverProfile.Signals(manufacturer = "VirtualOEM", model = "VirtualReceiver"),
+                receiverSignals = receiverSignals,
             )
         return AirPlayClient(endpoint, log = {})
     }

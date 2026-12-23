@@ -78,6 +78,12 @@
     <string name="sc_audio_all_incompatible">本车机音频不兼容，下次连接将自动只推视频</string>
     <string name="sc_audio_profile_rejected">该音频档位导致断开，已记录；重连会自动换档</string>
     <string name="ma_legacy_carwith_setup">请在 CarWith 中选择“百度 CarLife”及无线连接，完成后返回 mcarplay</string>
-    <string name="sc_phone_join_failed_body">未能以手机流量优先模式加入“%1$s”。若系统 WLAN 已自动连上这个热点，可在 WLAN 设置中忘记它后重试，或打开「优先使用车机网络」后重新连接。</string>
+    <string name="sc_phone_join_failed_body">未能以手机流量优先模式加入“%1$s”。若系统 WLAN 已自动连上这个热点，可在 WLAN 设置中忘记它后重试，或改用「始终系统 WLAN（车机网络）」后重新连接。</string>
     <string name="sc_phone_join_failed_retry">未能加入车机热点。检查系统 WLAN，或切换网络模式后重试。</string>
+    <string name="sc_disconnect_other_wifi_title">需要暂时切换 Wi-Fi</string>
+    <string name="sc_disconnect_other_wifi_body">手机当前连接了其他 Wi-Fi（%1$s）。连接车机热点“%2$s”需要暂时把系统 Wi-Fi 切到车机热点；本次连接结束后请到 WLAN 设置切回原网络。是否继续？</string>
+    <string name="sc_disconnect_other_wifi_positive">切换并继续</string>
+    <string name="sc_disconnect_other_wifi_negative">取消</string>
+    <string name="sc_no_shizuku_wifi_title">没有 Shizuku，无法自动切换 Wi-Fi</string>
+    <string name="sc_no_shizuku_wifi_body">手机当前连接了其他 Wi-Fi（%1$s）。没有 Shizuku 时应用无法自动断开它；请先在系统 WLAN 中关闭/断开当前 Wi-Fi，或直接加入车机热点“%2$s”，然后回来重试。</string>
 </resources>

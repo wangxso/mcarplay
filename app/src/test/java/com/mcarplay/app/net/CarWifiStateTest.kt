@@ -161,8 +161,8 @@ class CarWifiStateTest {
                 controllerCode.contains("carWifiState.shellFallbackCleanupSsid = value"),
         )
         assertEquals(
-            "rememberEndpointWifi 与 onWifiCredentials 两条分支共 3 处应写入 carWifiState.remember",
-            3,
+            "端点、0x5703 与持久凭据恢复路径共 4 处应写入 carWifiState.remember",
+            4,
             Regex("""\bcarWifiState\.remember\(""").findAll(controllerCode).count(),
         )
 

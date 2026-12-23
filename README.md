@@ -85,7 +85,7 @@ Work is split into two tracks:
 
 | Track | Purpose | Current status |
 | --- | --- | --- |
-| **R: architecture modernization** | Turn working orchestration code into explicit, testable lifecycle ownership without changing receiver-visible behavior. | Phase 0-3c merged. Phase 4a-1a is PR [#162](https://github.com/wangxso/mcarplay/pull/162), open and awaiting T1 bench evidence. |
+| **R: architecture modernization** | Turn working orchestration code into explicit, testable lifecycle ownership without changing receiver-visible behavior. | Phase 0-3c, 4a-1a/1b, 4a-2a/2b and R4b-1 are merged. R4b-2 passed 3/3 L3 scenarios and R4c UI/Remote Bridge `SessionSnapshot` migration merged in PRs [#249](https://github.com/wangxso/mcarplay/pull/249) and [#253](https://github.com/wangxso/mcarplay/pull/253). |
 | **C: universal compatibility** | Move from receiver-specific patches toward capability negotiation, bounded probing, fallback and evidence-backed memory. | C0/C1 iAP2 audits are the next compatibility gates; C2-C4 remain planned. |
 
 The canonical roadmap and acceptance criteria live in the
@@ -95,11 +95,12 @@ implemented evidence is recorded in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN
 
 ## Status
 
-Experimental. The latest formal release is **`v0.1.7`** (2026-11-30). The current
-architecture baseline is `dev` at `d7fc19d` (2026-12-01); Phase 3c is merged and
-PR #162 has not yet completed T1 acceptance. The immediate gate is T1 evidence and
-merge for #162; the next implementation slice is Phase 4a-1b (`ConnectionSession`
-and `Attempt`), followed by 4a-2a/2b (`AttemptRunner`).
+Experimental. The latest formal release is **`v0.1.8`** (2026-12-05). The current
+architecture baseline is `dev` at `6b37e899` (2026-12-12); R4b-2's 3/3 L3 scenarios
+and the R4c UI/Remote Bridge `SessionSnapshot` migration are merged in PRs #249 and
+#253. The root-only wired USB CarPlay bench is compiled in `standard` behind a
+default-off opt-in; it has no real-vehicle USB or vehicle compatibility evidence.
+The remote debug bridge remains remote-only.
 
 Source-side CarWith streaming has AVD evidence across HyperOS OS1-OS4 as of November 4,
 2026. DiPlay, WinPlay 1.2.5 and one manual Chery Arrizo 8 wireless path have bench or
@@ -116,6 +117,7 @@ supports a compatibility claim. No row is a blanket model or vehicle support sta
 | --- | --- | --- |
 | Bluetooth iAP2 | Implemented | Link bring-up, identification, MFi challenge exchange, EA and media-key paths exist; tested on the documented receivers, not all phones or head units |
 | Wireless Wi-Fi handoff | Implemented | Bench and manual Chery paths reached picture, sound and touch; automatic hotspot and cold-start flows still lack broad acceptance |
+| USB wired CarPlay experiment | Default-off opt-in | Root-only NCM/FunctionFS bench path; shown only after enabling it in settings. No real-vehicle USB-role evidence or vehicle-support claim |
 | mDNS and endpoint discovery | Implemented | Combined with Bluetooth identity and late endpoint handling; unknown receivers can still expose different network behavior |
 | MFi challenge/auth flow | Implemented, sender side | Challenge length, tunnel auth and auth-setup paths exist; mcarplay is **not** an MFi-certified product |
 | AirPlay pairing, crypto and RTSP | Implemented | Pairing, pair-verify, session SETUP, RECORD and teardown paths have protocol tests and receiver evidence |
@@ -231,13 +233,18 @@ These are planned validation steps, not compatibility guarantees.
    See [automatic builds](#automatic-apk-builds). No external download mirror is maintained here.
 2. Install it on a Xiaomi phone with CarWith and the Xiaomi CarLife component.
 3. Pair the phone with the wireless CarPlay receiver and follow its Wi-Fi/hotspot
-   flow. Select the intended receiver in mcarplay and start the connection.
-   The "Prefer car network" switch applies on the next connection. When off,
-   mcarplay requests the car hotspot for projection only; Android independently
-   chooses the default Internet route for other apps. A saved hotspot or missing
-   Internet does not block projection. If the local Wi-Fi join itself fails while
-   Android is already on the car hotspot, check system Wi-Fi, forget that hotspot
-   manually if needed, or turn on "Prefer car network" and reconnect.
+   flow. Select the intended receiver in mcarplay and choose the **Internet network**
+   row (three states, applied on the next connection):
+   - **Phone data (default)**: mcarplay binds the car hotspot only to its own process;
+     Android independently chooses the default Internet route for other apps.
+   - **Automatic (by Shizuku)**: resolved once and frozen at session start from Shizuku
+     readiness — ready resolves to phone-data priority; not ready follows Android's
+     default WLAN rules to improve connection success. It does not change mid-session.
+   - **Always car Wi-Fi**: allows Android to use the car hotspot as a system network.
+   A saved hotspot or missing Internet does not block projection. If the local Wi-Fi
+   join itself fails while Android is already on the car hotspot, check system Wi-Fi,
+   forget that hotspot manually if needed, or choose **Always car Wi-Fi** (or
+   Automatic without Shizuku) and reconnect.
 4. Choose whether to enable sound. Native CarWith audio requires no separate
    screen-recording grant in mcarplay.
 5. For bench testing, use a second Android device running [DiPlay](https://github.com/shihabal3amri/DiPlay),
@@ -266,7 +273,11 @@ The dashboard optionally requests the Phone permission (`READ_PHONE_STATE`) to s
 label for each active SIM. The permission is not needed for CarWith; if denied, per-SIM indicators are hidden.
 mcarplay does not record SIM identifiers or phone numbers.
 
-Choose **Enable audio** at connection time and grant recording and screen capture permission. Android's playback capture rules and each app's capture policy determine which audio reaches the car. Both display sources default to an app-only car hotspot connection, preserving the phone's internet route. **Prefer car network** overrides that default for the next connection. Disconnect before selecting a different display source.
+The optional weather card uses an approximate location (rounded to roughly 1 km) to request current conditions
+from Open-Meteo. It sends no account, device identifier or precise coordinates; switch the center card to clock,
+driving or spectrum to stop the requests.
+
+Choose **Enable audio** at connection time and grant recording and screen capture permission. Android's playback capture rules and each app's capture policy determine which audio reaches the car. Both display sources default to an app-only car hotspot connection, preserving the phone's internet route. The three-state **Internet network** selector (**Phone data (default)**, **Automatic (by Shizuku)**, **Always car Wi-Fi**) overrides that default for the next connection and is frozen at session start. Disconnect before selecting a different display source.
 
 ## Interface
 
@@ -288,15 +299,24 @@ Dark theme: [Connect](docs/screenshots/ui-connect-dark.png), [Settings](docs/scr
 
 ## Check for updates
 
-Open **检查更新** in the Settings tab while parked and disconnected. The app checks
-[GitHub Releases](https://github.com/wangxso/mcarplay/releases), shows release notes,
-and lets you download an APK and open the Android installer. **Include previews**
-is enabled by default for this experimental project; disable it for stable releases only.
-Nothing is installed silently.
+Open **检查更新** in the Settings tab while parked and disconnected. The default
+**Automatic** channel queries the [Gitee mirror](https://gitee.com/wangxs12/mcarplay/releases)
+and [GitHub Releases](https://github.com/wangxso/mcarplay/releases) together: Gitee has six
+seconds to answer, and a reachable GitHub is compared for up to six more seconds; if Gitee is
+unavailable or has no usable release, GitHub gets up to 45 seconds. You can pin
+GitHub or Gitee in the update page. **Include previews**
+is enabled by default for this experimental project. **Update notifications** is also
+enabled by default: it checks at startup and, after a successful check, no more than once
+every 24 hours while the main screen is foregrounded and the connection is idle. A failed
+check retries after one hour. Notifications follow the selected release channel and open a
+dismissible dialog for a newer release. Turning notifications off stops automatic checks
+and dialogs while keeping manual checks available. Nothing is downloaded or installed
+automatically. See
+[update behavior](docs/UPDATES.md) and [Gitee publishing setup](docs/GITHUB_SETUP.md#gitee-mirror-and-pipeline).
 
 Downloads are checked against SHA-256, package/version, Android compatibility and
-the installed signing certificate. A debug APK generally cannot receive a release-signed
-update. Older builds without a recorded release tag cannot order previews of the
+the installed signing certificate. Both mirrors must host the same release-signed APK.
+A debug APK generally cannot receive a release-signed update. Older builds without a recorded release tag cannot order previews of the
 same base version; use the release page for those. The `remote` flavor is excluded
 from standard APK updates. The signed `v0.1.3` APK has been installed over the prior
 signed build on the test phone; the in-app download and system-installer flow still
@@ -338,16 +358,21 @@ Coordinate calibration and configuration import are future work. See [implementa
 
 ## Compatibility fallbacks
 
-Two fallbacks from earlier versions are off by default. They have no vehicle evidence;
-turn one on only for the symptom below, then reconnect. Open **Settings → 车机设置 → 显示** and find:
+Fallbacks and experiments in this table are off by default unless noted, and have no
+vehicle evidence; turn one on only for the symptom below, then reconnect. Open
+**Settings → 车机设置 → 显示** and find:
 
 | Switch | Symptom it addresses | What it does | Risk |
 | --- | --- | --- | --- |
 | **兼容兜底：配对失败后尝试明文** | Pairing fails every time on an older receiver that you know accepts only unencrypted sessions | After an ordinary pairing failure on a reachable receiver, retries once with an unencrypted (`et=NONE`) session. A 403 reply never falls back. | Uses the receiver's reconnect window; the session may be rejected |
 | **兼容兜底：音频格式未声明时仍尝试** | Video works but the app always streams video only, while the receiver can play sound | When the receiver lists no usable media audio format, still tries PCM 48 kHz (and non-media audio types) | No sound, or the receiver may disconnect shortly after audio starts |
+| **兼容兜底：强制 PCM（跳过 AAC）** (`Fallback: force PCM (skip AAC)`, off by default) | Audio stutters or pops and you want to A/B check whether the receiver's AAC-LC decode path is responsible | Skips AAC-LC when creating an audio stream and tries PCM only (type 100, 48 kHz first); falls back to the baseline PCM 48 kHz when declared formats contain no usable PCM profile; applies on the next connection | No sound if the receiver only accepts AAC-LC, or the receiver may disconnect shortly after audio starts |
 | **Chery: ask head unit to turn off Bluetooth** (`奇瑞：连接后请车机关蓝牙`, off by default) | Troubleshooting Bluetooth interference or audio-routing conflicts on a Chery head unit | Sends `disableBluetooth` after session setup on Chery head units (matching iPhone behavior) | Turning off the ignition without disconnecting first can leave the head unit's Bluetooth turned off on the next start |
 | **Experimental: transcode immediately on size mismatch** (`实验：源画面尺寸不符时直接转码`, off by default) | The head unit stays black or stretched without sending key-frame storms when CarWith emits an H.264 SPS size different from the head-unit stream size | When valid `/info displays[0]` geometry is active and CarWith's first SPS dimensions still differ from the stream dimensions, starts on-phone H.264 transcoding immediately without waiting for `forceKeyFrame` requests | Increases phone heat, CPU/GPU load, and battery drain; applies on the next connection |
 | **Experimental: Passat return to CarPlay** (pick one, off by default; requires Vehicle profile = Volkswagen on the home page) | Passat 2025 (VW4211) only sometimes re-enters CarPlay after returning to the native UI | Rebuild on fail: rebuild the screen stream once if the car shows no touch and asks for no key frame within 3 s; Disconnect on fail: end the session after two such failures in a row; No rebuild: tapping the icon only re-asserts ownership and resends parameter sets | No vehicle evidence for any of them; try one at a time; Disconnect on fail may misfire if you do not touch the screen |
+| **Experimental: Shizuku silent temporary Wi-Fi (phone data / Automatic)** (`实验：Shizuku 静默临时 Wi-Fi（手机流量优先 / 自动）`, `compat_temporary_wifi_join`, off by default) | In Phone data mode (or Automatic with Shizuku ready at session start) you want a zero-dialog join without saving the car hotspot as the system default network | Creates a hidden temporary `allowAutojoin=false` Wi-Fi configuration through the Shizuku UserService, verifies the persisted `allowAutojoin=false` readback, attaches a Wi-Fi-only keep-alive request, and at session end removes only exact netIds created by this service; invalid input is rejected before adding | Experimental and not verified in a real vehicle; requires Shizuku and compatible ROM reflection; unavailable paths fall back to `cmd wifi connect-network` or the normal flow |
+| **Experimental: bind head-unit sockets to this attempt's network** (`实验：车机 Socket 显式绑定本轮网络`, `compat_socket_lease`, off by default) | Collecting VPN / per-app proxy interception evidence or testing explicit per-attempt network binding | Binds the timing server, audio data/sync and keepAlive UDP sockets to the attempt's verified `Network`; a bind failure logs one stable `NETWORK: socket lease bind_failed ...` diagnostic and falls back to an unbound socket without changing whether the session connects | Experimental, JVM-tested only and not bench- or vehicle-verified; other sockets remain on the existing path; applies on the next connection |
+| **Experimental: defer the CarWith entry while locked or in Doze** (`实验：锁屏或 Doze 下推迟 CarWith 入口`, `compat_carwith_entry_retry`, off by default) | Auto-connect starts while the phone is locked or in Doze and the one-shot CarWith entry is swallowed, leaving the seven ports unready | Defers the first entry request until the phone is interactive, unlocked and out of Doze, then releases it once from a power broadcast in background work (3 s throttle, at most two ready-state requests per session; seven ports ready or first video cancels the fallback) | Experimental, JVM-tested only and not vehicle-verified; if the phone stays locked for the whole listener wait the round ends as `CARWITH_ENTRY_DEFERRED`; when off (default) the entry is still requested once immediately after the first connect failure |
 
 Turn the switch off again if it does not help. When reporting a problem, mention which
 switches were on; the diagnostic log records a `COMPAT:` line or an audio fallback line.
@@ -356,6 +381,16 @@ wider than that geometry is transcoded automatically. The Generic vehicle preset
 automatic path, and software receivers (WinPlay/DiPlay) are excluded because they scale the picture
 themselves. Touch coordinates follow the HID descriptor's logical range, which can be wider than
 `displays[0]`. The first touch log line `EVENT: 触摸坐标范围 ...` records the range actually used.
+
+## Experimental USB wired CarPlay
+
+The standard APK includes the existing root-only USB NCM/FunctionFS bench experiment, but it is
+off by default. Enable **Experimental: USB wired connection (Root)** under **Settings → Car settings
+→ Display** to reveal its home-screen entry. Opening the page does not request root; starting the
+bench requires a separate confirmation. Stop or failure runs the existing USB rollback path. This
+is a bench experiment only: turning the setting off stops an active wired session. There is no
+real-vehicle USB-role evidence and no vehicle support claim.
+The remote debug bridge, its server connection and command whitelist remain remote-only.
 
 ## Architecture
 
@@ -399,13 +434,14 @@ or set `sdk.dir=/path/to/Android/sdk` in an untracked `local.properties` file.
 ```bash
 ./gradlew spotlessCheck :app:testStandardDebugUnitTest \
   :app:lintStandardDebug :app:assembleStandardDebug \
-  :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*'
+  :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' \
+  --tests 'com.mcarplay.app.usb.*'
 ```
 
 Output: `app/build/outputs/apk/standard/debug/app-standard-debug.apk`.
 Use `./gradlew spotlessApply` to format Kotlin. Run `git config core.hooksPath .githooks` once to
-check commits locally. `standard` is the normal flavor;
-`remote` contains additional development tools.
+check commits locally. `standard` is the normal flavor and contains the wired USB experiment only
+behind its default-off opt-in; `remote` adds the remote debug bridge and other development tools.
 
 Optional diagnostic-tool tests:
 

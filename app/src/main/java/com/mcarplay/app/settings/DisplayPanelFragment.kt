@@ -10,7 +10,6 @@ import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.widget.SwitchCompat
-import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.audio.AudioDuckingPrefs
@@ -20,6 +19,7 @@ import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.input.HidCalibrationMemory
 import com.mcarplay.app.ui.HidCalibrationDialog
+import com.mcarplay.app.ui.UsbNcmAutoConnector
 
 /**
  * 「车机设置」主面板：按车载交互频率分层（连接与蓝牙 → 画面与显示 → 音频平衡 →
@@ -109,9 +109,9 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         fun applyFps(fps: Int) {
             DisplayPrefs.setFps(ctx, fps)
             refreshFps(fps < 60)
-            val live = SessionController.videoSender?.isRunning == true
+            val live = SessionController.refreshSessionSnapshot().videoRunning
             hostToast(getString(if (live) R.string.sf_fps_live else R.string.sf_fps_set, fps))
-            if (live) SessionController.activeTargetFps = fps
+            if (live) SessionController.setActiveTargetFps(fps)
             refreshSummaryAndBadges()
         }
         fps30.setOnClickListener {
@@ -135,10 +135,11 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         fun percentOf(progress: Int) = DisplayPrefs.SCALE_MIN + progress * DisplayPrefs.SCALE_STEP
 
         fun refreshScaleNote() {
-            val runningNow = SessionController.videoSender?.isRunning == true
+            val snapshot = SessionController.refreshSessionSnapshot()
+            val runningNow = snapshot.videoRunning
             scaleNote.text =
                 if (runningNow) {
-                    getString(R.string.sf_scale_running, SessionController.activeScalePercent)
+                    getString(R.string.sf_scale_running, snapshot.scalePercent)
                 } else {
                     getString(R.string.lay_next_connection)
                 }
@@ -317,6 +318,15 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
         bindSwitchRow(
+            view.findViewById(R.id.rowAudioForcePcm),
+            view.findViewById(R.id.switchAudioForcePcm),
+            CompatibilityPrefs.audioForcePcm(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setAudioForcePcm(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_audio_force_pcm_on else R.string.sf_audio_force_pcm_off))
+            refreshSummaryAndBadges()
+        }
+        bindSwitchRow(
             view.findViewById(R.id.rowCheryDisableBt),
             view.findViewById(R.id.switchCheryDisableBt),
             CompatibilityPrefs.cheryDisableBluetooth(ctx),
@@ -344,19 +354,45 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
 
-        val wiredUsbSection = view.findViewById<View>(R.id.experimentalWiredUsbSection)
-        if (BuildConfig.FLAVOR == "remote") {
-            bindSwitchRow(
-                view.findViewById(R.id.rowWiredUsb),
-                view.findViewById(R.id.switchWiredUsb),
-                CompatibilityPrefs.experimentalWiredUsb(ctx),
-            ) { enabled ->
-                CompatibilityPrefs.setExperimentalWiredUsb(ctx, enabled)
-                hostToast(getString(if (enabled) R.string.sf_wired_usb_on else R.string.sf_wired_usb_off))
-                refreshSummaryAndBadges()
-            }
-        } else {
-            wiredUsbSection.visibility = View.GONE
+        bindSwitchRow(
+            view.findViewById(R.id.rowWiredUsb),
+            view.findViewById(R.id.switchWiredUsb),
+            CompatibilityPrefs.experimentalWiredUsb(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setExperimentalWiredUsb(ctx, enabled)
+            if (!enabled) UsbNcmAutoConnector.stopIfActive(ctx)
+            hostToast(getString(if (enabled) R.string.sf_wired_usb_on else R.string.sf_wired_usb_off))
+            refreshSummaryAndBadges()
+        }
+
+        bindSwitchRow(
+            view.findViewById(R.id.rowTemporaryWifiJoin),
+            view.findViewById(R.id.switchTemporaryWifiJoin),
+            CompatibilityPrefs.temporaryWifiJoin(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setTemporaryWifiJoin(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_temporary_wifi_on else R.string.sf_temporary_wifi_off))
+            refreshSummaryAndBadges()
+        }
+
+        bindSwitchRow(
+            view.findViewById(R.id.rowSocketLease),
+            view.findViewById(R.id.switchSocketLease),
+            CompatibilityPrefs.socketLeaseExperiment(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setSocketLeaseExperiment(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_socket_lease_on else R.string.sf_socket_lease_off))
+            refreshSummaryAndBadges()
+        }
+
+        bindSwitchRow(
+            view.findViewById(R.id.rowCarwithEntryRetry),
+            view.findViewById(R.id.switchCarwithEntryRetry),
+            CompatibilityPrefs.carwithEntryRetryExperiment(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setCarwithEntryRetryExperiment(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_carwith_entry_retry_on else R.string.sf_carwith_entry_retry_off))
+            refreshSummaryAndBadges()
         }
 
         // 帕萨特「回主界面再进」实验策略：四选一
@@ -467,11 +503,15 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         listOf(
             CompatibilityPrefs.plainFallback(ctx),
             CompatibilityPrefs.audioBaseline(ctx),
+            CompatibilityPrefs.audioForcePcm(ctx),
             CompatibilityPrefs.cheryDisableBluetooth(ctx),
             CompatibilityPrefs.transcodeOnGeometryMismatch(ctx),
             CompatibilityPrefs.screenReturnStrategy(ctx) != ScreenReturnStrategy.OFF,
             DisplayPrefs.hidRawLog(ctx),
-            BuildConfig.FLAVOR == "remote" && CompatibilityPrefs.experimentalWiredUsb(ctx),
+            CompatibilityPrefs.experimentalWiredUsb(ctx),
+            CompatibilityPrefs.temporaryWifiJoin(ctx),
+            CompatibilityPrefs.socketLeaseExperiment(ctx),
+            CompatibilityPrefs.carwithEntryRetryExperiment(ctx),
         ).count { it }
 
     private fun bindSwitchRow(

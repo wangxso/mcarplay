@@ -78,6 +78,12 @@
     <string name="sc_audio_all_incompatible">Audio is not compatible with this head unit; the next connection sends video only</string>
     <string name="sc_audio_profile_rejected">This audio profile caused a disconnect and was recorded; reconnecting switches profiles automatically</string>
     <string name="ma_legacy_carwith_setup">In CarWith, select Baidu CarLife and start a wireless connection, then return to mcarplay</string>
-    <string name="sc_phone_join_failed_body">Could not join “%1$s” in phone data mode. If Android already joined the hotspot, forget it in Wi-Fi settings and retry, or enable “Prefer car network” and reconnect.</string>
+    <string name="sc_phone_join_failed_body">Could not join “%1$s” in phone data mode. If Android already joined the hotspot, forget it in Wi-Fi settings and retry, or choose “Always car Wi-Fi” and reconnect.</string>
     <string name="sc_phone_join_failed_retry">Could not join the car hotspot. Check Android Wi-Fi settings or change the network preference and retry.</string>
+    <string name="sc_disconnect_other_wifi_title">Temporarily switch Wi-Fi?</string>
+    <string name="sc_disconnect_other_wifi_body">The phone is connected to another Wi-Fi (%1$s). Joining the car hotspot “%2$s” requires temporarily switching the system Wi-Fi to the car hotspot; switch back in Wi-Fi settings after this session. Continue?</string>
+    <string name="sc_disconnect_other_wifi_positive">Switch and continue</string>
+    <string name="sc_disconnect_other_wifi_negative">Cancel</string>
+    <string name="sc_no_shizuku_wifi_title">Shizuku is required to switch Wi-Fi automatically</string>
+    <string name="sc_no_shizuku_wifi_body">The phone is connected to another Wi-Fi (%1$s). Without Shizuku the app cannot disconnect it; turn off or disconnect the current Wi-Fi in system Wi-Fi settings, or join the car hotspot “%2$s”, then retry.</string>
 </resources>

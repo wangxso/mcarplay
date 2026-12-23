@@ -32,7 +32,7 @@ class AttemptEventWiringTest {
         val videoSender = StreamPipelineTestSupport.sender()
         var currentCarLife: AttemptEventCarLife? = carLife
         var registeredCount = 0
-        var registeredHandler: ((Map<*, *>) -> Unit)? = null
+        var registeredHandler: ((Map<*, *>) -> AirPlayClient.EventReply?)? = null
         var nowMs = 1_000L
         val logs = mutableListOf<String>()
         val nightModes = mutableListOf<Boolean>()
@@ -120,7 +120,7 @@ class AttemptEventWiringTest {
             val dashboardCarLife = FakeCarLife()
             val dashboardNavKeys = mutableListOf<Int>()
             var dashboardTouchSent = 0
-            lateinit var dashboardDispatch: (Map<*, *>) -> Unit
+            lateinit var dashboardDispatch: (Map<*, *>) -> AirPlayClient.EventReply?
             AttemptEventWiring { _, _, _, onCommand -> dashboardDispatch = onCommand }.wire(
                 scope = RealAttemptScope("event-wiring-dash", observation),
                 setup = setup,
@@ -157,7 +157,7 @@ class AttemptEventWiringTest {
             val carLife = FakeCarLife()
             val routedNavKeys = mutableListOf<Int>()
             var carLifeTouchSent = 0
-            lateinit var carLifeDispatch: (Map<*, *>) -> Unit
+            lateinit var carLifeDispatch: (Map<*, *>) -> AirPlayClient.EventReply?
             AttemptEventWiring { _, _, _, onCommand -> carLifeDispatch = onCommand }.wire(
                 scope = RealAttemptScope("event-wiring-carlife", observation),
                 setup = setup,
@@ -201,7 +201,7 @@ class AttemptEventWiringTest {
         val scope = RealAttemptScope("event-wiring-guard", observation)
         var stale = true
         val nightModes = mutableListOf<Boolean>()
-        lateinit var dispatch: (Map<*, *>) -> Unit
+        lateinit var dispatch: (Map<*, *>) -> AirPlayClient.EventReply?
 
         try {
             AttemptEventWiring { _, _, _, onCommand -> dispatch = onCommand }.wire(

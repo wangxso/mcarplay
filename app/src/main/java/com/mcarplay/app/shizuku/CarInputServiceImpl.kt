@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.display.VirtualDisplay
 import android.hardware.input.InputManager
+import android.net.wifi.WifiConfiguration
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -18,6 +19,7 @@ import android.view.Surface
 import android.view.SurfaceControl
 import com.mcarplay.app.audio.NavigationPlaybackState
 import java.lang.reflect.Method
+import java.util.BitSet
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -33,10 +35,24 @@ import java.util.concurrent.ConcurrentHashMap
  * 反射失败（ROM hidden API 差异）由 ping()/diag() 暴露，调用方回退 `input -d`。
  * （移植自参考项目 android-auto 的 CarInputServiceImpl）
  */
+@Suppress("DEPRECATION")
 class CarInputServiceImpl(
     private val context: Context,
 ) : ICarInput.Stub() {
     private val navigationAudio = ShellNavigationAudio(context)
+    private val temporaryWifiLock = Any()
+    private val temporaryWifiReflection = TemporaryWifiReflectiveGateway(log = { message -> fileLog(message) })
+    private val temporaryWifiCore =
+        TemporaryWifiServiceCore(
+            gateway = temporaryWifiReflection,
+            configFactory = { ssid, passphrase, securityType, _ ->
+                buildTemporaryWifiConfiguration(ssid, passphrase, securityType)
+            },
+            readField = ::readReflectiveField,
+            writeField = ::writeReflectiveField,
+            uidProvider = { android.os.Process.myUid() },
+            log = { message -> fileLog(message) },
+        )
 
     override fun openNavigationAudio(
         sampleRate: Int,
@@ -879,6 +895,155 @@ class CarInputServiceImpl(
         } finally {
             Binder.restoreCallingIdentity(identity)
         }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi", "MissingPermission")
+    override fun connectTemporaryWifi(
+        ssid: String?,
+        passphrase: String?,
+        securityType: Int,
+        channel: Int,
+    ): String {
+        if (Binder.getCallingUid() != context.applicationInfo.uid) return TemporaryWifiProtocol.encodeDenied()
+        // AIDL 跨进程允许 Java 调用方传 null：显式校验，避免 Kotlin 非空断言异常或记录原始凭据。
+        if (ssid == null) return TemporaryWifiProtocol.encodeUnavailable("invalid_ssid")
+        if (passphrase == null && securityType in 2..4) {
+            return TemporaryWifiProtocol.encodeUnavailable("invalid_passphrase")
+        }
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            synchronized(temporaryWifiLock) {
+                temporaryWifiCore.connectTemporaryWifi(
+                    wifiManagerProvider = ::shellWifiManager,
+                    ssid = ssid,
+                    passphrase = passphrase,
+                    securityType = securityType,
+                    channel = channel,
+                )
+            }
+        } catch (t: Throwable) {
+            // 只记录异常类型，绝不记录 ssid/passphrase 或异常原文。
+            fileLog("connectTemporaryWifi failed: ${t.javaClass.simpleName}")
+            TemporaryWifiProtocol.encodeUnavailable(t.javaClass.simpleName)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi", "MissingPermission")
+    override fun forgetTemporaryWifi(netId: Int): Int {
+        if (Binder.getCallingUid() != context.applicationInfo.uid) return TemporaryWifiProtocol.FORGET_PERMISSION_DENIED
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            synchronized(temporaryWifiLock) {
+                temporaryWifiCore.forgetTemporaryWifi(
+                    wifiManagerProvider = ::shellWifiManager,
+                    netId = netId,
+                )
+            }
+        } catch (t: Throwable) {
+            fileLog("forgetTemporaryWifi failed: ${t.javaClass.simpleName}")
+            TemporaryWifiProtocol.FORGET_UNAVAILABLE
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildTemporaryWifiConfiguration(
+        ssid: String,
+        passphrase: String,
+        securityType: Int,
+    ): WifiConfiguration? {
+        val keyMgmtName =
+            when (securityType) {
+                0 -> "NONE"
+                2, 3 -> "WPA_PSK"
+                4 -> "SAE"
+                else -> return null
+            }
+        val keyMgmtValue =
+            runCatching {
+                Class
+                    .forName("android.net.wifi.WifiConfiguration\$KeyMgmt")
+                    .getField(keyMgmtName)
+                    .getInt(null)
+            }.getOrElse { fallback ->
+                // AOSP 公开常量的稳定兜底值；反射被 ROM 拦截时仍可尝试连接。
+                fileLog("temporary wifi: KeyMgmt.$keyMgmtName 反射失败，使用兜底值：${fallback.javaClass.simpleName}")
+                when (securityType) {
+                    0 -> WifiConfiguration.KeyMgmt.NONE
+                    2, 3 -> WifiConfiguration.KeyMgmt.WPA_PSK
+                    4 -> WifiConfiguration.KeyMgmt.SAE
+                    else -> return null
+                }
+            }
+        return WifiConfiguration().apply {
+            SSID = TemporaryWifiProtocol.quoteSsid(ssid)
+            hiddenSSID = true
+            preSharedKey = TemporaryWifiProtocol.preSharedKeyForConfiguration(passphrase, securityType)
+            allowedKeyManagement = BitSet().apply { set(keyMgmtValue) }
+            if (securityType != 0) {
+                allowedProtocols =
+                    BitSet().apply {
+                        set(WifiConfiguration.Protocol.RSN)
+                        if (securityType != 4) set(WifiConfiguration.Protocol.WPA)
+                    }
+                allowedPairwiseCiphers =
+                    BitSet().apply {
+                        set(WifiConfiguration.PairwiseCipher.CCMP)
+                        if (securityType != 4) set(WifiConfiguration.PairwiseCipher.TKIP)
+                    }
+                allowedGroupCiphers =
+                    BitSet().apply {
+                        set(WifiConfiguration.GroupCipher.CCMP)
+                        if (securityType != 4) set(WifiConfiguration.GroupCipher.TKIP)
+                    }
+            }
+            runCatching { setMacRandomizationNone(this) }
+            priority = 0
+        }
+    }
+
+    private fun setMacRandomizationNone(config: WifiConfiguration) {
+        val constant =
+            runCatching {
+                Class
+                    .forName("android.net.wifi.WifiConfiguration")
+                    .getField("RANDOMIZATION_NONE")
+                    .getInt(null)
+            }.getOrDefault(0)
+        val method =
+            runCatching { config.javaClass.getMethod("setMacRandomizationSetting", Integer.TYPE) }.getOrNull()
+                ?: runCatching {
+                    config.javaClass.getDeclaredMethod("setMacRandomizationSetting", Integer.TYPE).apply {
+                        isAccessible = true
+                    }
+                }.getOrNull()
+        if (method != null) {
+            try {
+                method.invoke(config, constant)
+                return
+            } catch (t: Throwable) {
+                fileLog("temporary wifi: setMacRandomizationSetting failed: ${t.javaClass.simpleName}")
+            }
+        }
+        if (!writeReflectiveField(config, "macRandomizationSetting", constant)) {
+            fileLog("temporary wifi: macRandomizationSetting 字段不可用（保持 ROM 默认）")
+        }
+    }
+
+    private fun shellWifiManager(): android.net.wifi.WifiManager? {
+        val shellContext =
+            try {
+                context.createPackageContext("com.android.shell", 0)
+            } catch (t: Throwable) {
+                fileLog("temporary wifi: createPackageContext(com.android.shell) failed: ${t.javaClass.simpleName}")
+                return null
+            }
+        return runCatching {
+            shellContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+        }.getOrNull()
     }
 
     @SuppressLint("MissingPermission")

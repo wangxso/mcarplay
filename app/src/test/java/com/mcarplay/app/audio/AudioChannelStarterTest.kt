@@ -3,6 +3,7 @@ package com.mcarplay.app.audio
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.diagnostics.DiagnosticCode
+import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.session.AttemptScope
 import com.mcarplay.app.session.EventCommandRouter
 import org.junit.Assert.assertEquals
@@ -46,6 +47,7 @@ class AudioChannelStarterTest {
         var claimHook: () -> Unit = {}
         var setupHook: (AudioProfile) -> AudioSetup? = { AudioSetup(123, 40000, 40001, byteArrayOf(9), 44_100) }
         var recordHook: () -> Boolean = { true }
+        var socketLease: SocketLease? = null
         val mediaActiveGenerations = mutableListOf<Long>()
     }
 
@@ -312,6 +314,8 @@ class AudioChannelStarterTest {
                         recordCount++
                         return client.recordHook()
                     }
+
+                    override fun socketLease(client: FakeClient): SocketLease? = client.socketLease
                 },
                 source,
                 memory,
@@ -1291,6 +1295,11 @@ class AudioChannelStarterTest {
 
                             override fun injectNavigationKey(keyCode: Int) = Unit
 
+                            override fun onModesReplied(reason: String) {
+                                events += "enqueue"
+                                if (tasks.isEmpty()) assertTrue(modes.audioClaimAwaitingReturn)
+                            }
+
                             override fun enqueueModesAssert(
                                 reason: String,
                                 requestKeyFrame: Boolean,
@@ -1323,8 +1332,8 @@ class AudioChannelStarterTest {
                 )
             if (firstCommand == "requestUI") modes.onChangeModes(resources(ModeArbiter.TRANSFER_UNTAKE, 100))
             val returning = mapOf("type" to "changeModes", "params" to resources(ModeArbiter.TRANSFER_UNTAKE, 100))
-            router.onCommand(if (firstCommand == "changeModes") returning else mapOf("type" to "requestUI"))
-            router.onCommand(if (firstCommand == "changeModes") mapOf("type" to "requestUI") else returning)
+            router.onCommand(if (firstCommand == "changeModes") returning else mapOf("type" to "requestUI"))?.afterSend?.invoke()
+            router.onCommand(if (firstCommand == "changeModes") mapOf("type" to "requestUI") else returning)?.afterSend?.invoke()
             assertEquals(1, tasks.size)
             assertEquals("enqueue", events.first())
             assertTrue(events[1].startsWith("log:AUDIO:"))
@@ -1364,5 +1373,21 @@ class AudioChannelStarterTest {
         r.source.packet.invoke()
         assertEquals(listOf(r.client.generation), r.client.mediaActiveGenerations)
         assertTrue(r.trace.contains("mediaActive:${r.client.generation}"))
+    }
+
+    @Test
+    fun j17ClientSocketLeaseIsForwardedToSenderSpec() {
+        val r = Rig()
+        val lease = SocketLease(provider = null, log = {})
+        r.client.socketLease = lease
+        try {
+            assertTrue(r.record())
+            assertSame(lease, r.source.spec!!.socketLease)
+        } finally {
+            lease.close()
+        }
+        val legacy = Rig()
+        assertTrue(legacy.record())
+        assertNull("无租约客户端保持既有未绑定路径", legacy.source.spec!!.socketLease)
     }
 }

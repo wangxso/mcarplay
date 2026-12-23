@@ -4,19 +4,15 @@ package com.mcarplay.app.airplay
  * CarPlay 资源仲裁（主屏 resourceID=1、主音频 resourceID=2）的手机侧状态。
  *
  * 协议角色：车机用 `changeModes` 请求资源、用 `requestUI` 表示用户点了 CarPlay 图标；手机是仲裁方，
- * 用 `modesChanged` 报告**当前**归属（entity：1=手机，2=车机）。旧实现无论车机说什么都回「手机持有」，
- * 帕萨特 2025（VW4211）2026-11-01 实测：
- * - 22:45 一轮 `/info modes` 里车机以 userInitiated(500) 优先级/约束持有主屏，手机开场直接宣称持有
- *   被车机无视：无画面、车机持续要关键帧，点图标 7 次也切不过去；
- * - 22:46 一轮车机只以 niceToHave(100) 持有，开场宣称持有生效：出画、触控 832 条；
- * - 同一轮用户回原车主界面时车机发 `changeModes`（take 主屏，500/500），手机仍回「手机持有」，
- *   之后点图标 6 次都回不到 CarPlay。
- * 这里按报告归属：车机以 userInitiated 拿走时如实回 entity=2，用户点图标（用户发起，满足 500 约束）时
- * 再拿回 entity=1。约束 never(1000) 时不抢。
+ * 用 `modesChanged` 报告**当前**归属（entity：1=手机，2=车机）。
  *
- * 23:02:42 一轮（上一轮异常断开后车机停在原车界面）：`/info` 主屏 100/100，手机开场宣称持有，
- * 车机仍持续要关键帧；用户点图标时手机状态没变、重发同样的 modesChanged 被车机无视。用户点图标本身
- * 说明车机此刻在原车界面，所以「本就归手机」时要先报一次让出、再报拿回，让车机看到一次真实的归属切换。
+ * CarPlay 资源仲裁与状态同步规则：
+ * - Take：比较 `transferPriority >= holdingConstraintFor(requestor, isTake = true)`，仅高于等于时移交
+ *   `permanent`、更新双约束并清空借用栈；低于时静默拒绝（`status=0`，状态不变）。
+ * - Untake：不自动抢回；降级 `ACCESSORY` 的持有约束至 `Anytime(100)`，其中主屏若可拿回则由手机接管。
+ * - Borrow / Unborrow：维护借用栈（头插），按 `transferPriority >= holdingConstraintFor(requestor, isTake = false)`
+ *   决定 `active`；释放时按 `borrowID` 尾向匹配或回退最近借用，无生效借用时自动提升栈顶。
+ * - AppStates：追踪 `speechMode`、`phoneCall`、`turnByTurn`，并在 `MAIN_AUDIO` 有效归属变更时自动清零旧状态。
  */
 internal class ModeArbiter {
     enum class Entity(
@@ -26,18 +22,56 @@ internal class ModeArbiter {
         ACCESSORY(2L),
     }
 
-    private class Resource(
-        var owner: Entity = Entity.CONTROLLER,
-        var permanent: Entity = Entity.CONTROLLER,
-        var borrowed: Boolean = false,
-        var takeConstraint: Int = CONSTRAINT_ANYTIME,
-        var borrowConstraint: Int = CONSTRAINT_ANYTIME,
-        var unborrowConstraint: Int = CONSTRAINT_ANYTIME,
+    private data class BorrowRecord(
+        val entity: Entity,
+        val borrowId: String?,
+        val unborrowConstraint: Int,
+        var active: Boolean,
     )
 
-    private val resources = linkedMapOf(SCREEN to Resource(), MAIN_AUDIO to Resource())
+    private class Resource(
+        var permanent: Entity = Entity.CONTROLLER,
+        var takeConstraint: Int = CONSTRAINT_ANYTIME,
+        var borrowConstraint: Int = CONSTRAINT_ANYTIME,
+    ) {
+        val borrowers: MutableList<BorrowRecord> = mutableListOf()
+        val activeBorrow: BorrowRecord? get() = borrowers.firstOrNull { it.active }
+        val owner: Entity get() = activeBorrow?.entity ?: permanent
+        val borrowed: Boolean get() = activeBorrow != null
+
+        fun holdingConstraintFor(
+            requestor: Entity,
+            isTake: Boolean,
+        ): Int {
+            val borrower = activeBorrow
+            if (borrower != null && borrower.entity != requestor) return borrower.unborrowConstraint
+            if (requestor == permanent) return 0
+            return if (isTake) takeConstraint else borrowConstraint
+        }
+    }
+
+    private val resources =
+        linkedMapOf(
+            SCREEN to
+                Resource(
+                    permanent = Entity.CONTROLLER,
+                    takeConstraint = CONSTRAINT_USER_INITIATED,
+                    borrowConstraint = CONSTRAINT_ANYTIME,
+                ),
+            MAIN_AUDIO to
+                Resource(
+                    permanent = Entity.CONTROLLER,
+                    takeConstraint = CONSTRAINT_ANYTIME,
+                    borrowConstraint = CONSTRAINT_ANYTIME,
+                ),
+        )
     private var screenRelinquished = false
     private var audioClaimPending = false
+    private var initialScreenClaimed = false
+    private var speechEntity: Long = 0L
+    private var speechMode: Long = -1L
+    private var phoneCallEntity: Long = 0L
+    private var turnByTurnEntity: Long = 0L
 
     /** 屏幕当前是否归手机（诊断与是否值得补关键帧）。 */
     @get:Synchronized
@@ -62,6 +96,42 @@ internal class ModeArbiter {
     @Synchronized
     fun onChangeModes(params: Map<*, *>?): String = applyRequests(params, initial = false)
 
+    @Synchronized
+    fun applyChangeAndSnapshot(params: Map<*, *>): Map<String, Any?> {
+        onChangeModes(params)
+        return statePayload()
+    }
+
+    /** 校验 `changeModes` 资源请求中的 `transferType`；非法返回 `-16731L`，合法返回 `0L`。 */
+    @Synchronized
+    fun validateChangeModes(params: Map<*, *>): Long {
+        val requests = params["resources"] as? List<*> ?: return 0L
+        for (entry in requests) {
+            val request = entry as? Map<*, *> ?: continue
+            val id = (request["resourceID"] as? Number)?.toLong() ?: continue
+            if (id != SCREEN && id != MAIN_AUDIO) continue
+            val type = (request["transferType"] as? Number)?.toInt() ?: continue
+            if (type !in TRANSFER_TAKE..TRANSFER_UNBORROW) return -16731L
+        }
+        return 0L
+    }
+
+    @Synchronized
+    fun statePayload(resources: List<Map<String, Any?>> = resourcesPayload()): Map<String, Any?> =
+        linkedMapOf(
+            "appStates" to
+                listOf(
+                    linkedMapOf("appStateID" to 2L, "entity" to phoneCallEntity),
+                    linkedMapOf("appStateID" to 3L, "entity" to turnByTurnEntity),
+                    linkedMapOf(
+                        "appStateID" to 1L,
+                        "entity" to speechEntity,
+                        "speechMode" to if (speechEntity == 0L) -1L else speechMode,
+                    ),
+                ),
+            "resources" to resources,
+        )
+
     /** [onUserRequestedUi] 的结果：[retake] = 主屏本就归手机，需先报让出再报拿回。 */
     class UiRequest(
         val note: String,
@@ -82,16 +152,19 @@ internal class ModeArbiter {
         val screen = resources.getValue(SCREEN)
         if (screen.owner == Entity.CONTROLLER) {
             val audioNote = if (takeAudio) retakeMainAudioForUserRequest() else ""
+            syncAppStatesWithMainAudio()
             return UiRequest("主屏本就归手机，先报让出再拿回$audioNote", retake = true, rebuildStream = screenRelinquished)
         }
-        val constraint = if (screen.borrowed) screen.unborrowConstraint else screen.takeConstraint
+        val constraint = screen.holdingConstraintFor(Entity.CONTROLLER, isTake = true)
         if (constraint > PRIORITY_USER_INITIATED) {
             return UiRequest("车机持有主屏的约束高于 userInitiated，不抢", retake = false, allowed = false)
         }
         val audioNote = if (takeAudio) retakeMainAudioForUserRequest() else ""
-        screen.owner = Entity.CONTROLLER
         screen.permanent = Entity.CONTROLLER
-        screen.borrowed = false
+        screen.takeConstraint = CONSTRAINT_USER_INITIATED
+        screen.borrowConstraint = CONSTRAINT_ANYTIME
+        screen.borrowers.clear()
+        syncAppStatesWithMainAudio()
         val rebuild = screenRelinquished
         return UiRequest("用户点图标，拿回主屏（车机约束 $constraint ≤ userInitiated）$audioNote", retake = false, rebuildStream = rebuild)
     }
@@ -100,14 +173,14 @@ internal class ModeArbiter {
     private fun retakeMainAudioForUserRequest(): String {
         val audio = resources.getValue(MAIN_AUDIO)
         if (audio.owner == Entity.CONTROLLER) return ""
-        val constraint = if (audio.borrowed) audio.unborrowConstraint else audio.takeConstraint
+        val constraint = audio.holdingConstraintFor(Entity.CONTROLLER, isTake = true)
         if (constraint > PRIORITY_USER_INITIATED) {
             return "；主音频约束 $constraint 高于 userInitiated，不抢"
         }
-        audio.owner = Entity.CONTROLLER
         audio.permanent = Entity.CONTROLLER
-        audio.borrowed = false
         audio.takeConstraint = CONSTRAINT_ANYTIME
+        audio.borrowConstraint = CONSTRAINT_ANYTIME
+        audio.borrowers.clear()
         return "；同时拿回主音频（约束 $constraint）"
     }
 
@@ -132,15 +205,16 @@ internal class ModeArbiter {
             audioClaimPending = false
             return AudioClaim("主音频本就归手机", claimed = true)
         }
-        val constraint = if (audio.borrowed) audio.unborrowConstraint else audio.takeConstraint
+        val constraint = audio.holdingConstraintFor(Entity.CONTROLLER, isTake = true)
         if (constraint > PRIORITY_USER_INITIATED) {
             audioClaimPending = true
             return AudioClaim("车机持有主音频的约束 $constraint 高于 userInitiated，不抢占", claimed = false)
         }
-        audio.owner = Entity.CONTROLLER
         audio.permanent = Entity.CONTROLLER
-        audio.borrowed = false
         audio.takeConstraint = CONSTRAINT_ANYTIME
+        audio.borrowConstraint = CONSTRAINT_ANYTIME
+        audio.borrowers.clear()
+        syncAppStatesWithMainAudio()
         audioClaimPending = false
         return AudioClaim("音频流建立前接管主音频（车机约束 $constraint ≤ userInitiated）", claimed = true)
     }
@@ -153,11 +227,35 @@ internal class ModeArbiter {
     fun consumeAudioClaimRetry(): Boolean {
         if (!audioClaimPending) return false
         val audio = resources.getValue(MAIN_AUDIO)
-        val constraint = if (audio.borrowed) audio.unborrowConstraint else audio.takeConstraint
+        val constraint = audio.holdingConstraintFor(Entity.CONTROLLER, isTake = true)
         // 归还（owner=phone）或约束降到 userInitiated 及以下都值得重试；两者都不满足时
         // 继续等待，避免每次 changeModes 都白跑一次 SETUP。
         if (audio.owner != Entity.CONTROLLER && constraint > PRIORITY_USER_INITIATED) return false
         audioClaimPending = false
+        return true
+    }
+
+    /**
+     * 首帧就绪后的一次性 `InitialCarPlayConnection` 主屏接管（对应 iOS `_central_TakeScreen`）。
+     *
+     * 每轮最多成功/消费一次；若车机在手机接管后再次以 `userInitiated(500)` 拿走主屏，
+     * 手机绝不再自动反抢（防乒乓死循环）。
+     */
+    @Synchronized
+    fun claimScreenForInitialConnection(): Boolean {
+        if (initialScreenClaimed) return false
+        val screen = resources.getValue(SCREEN)
+        if (screen.owner == Entity.CONTROLLER) {
+            initialScreenClaimed = true
+            return false
+        }
+        val constraint = screen.holdingConstraintFor(Entity.CONTROLLER, isTake = true)
+        if (constraint > PRIORITY_USER_INITIATED) return false
+        initialScreenClaimed = true
+        screen.permanent = Entity.CONTROLLER
+        screen.takeConstraint = CONSTRAINT_USER_INITIATED
+        screen.borrowConstraint = CONSTRAINT_ANYTIME
+        screen.borrowers.clear()
         return true
     }
 
@@ -168,12 +266,13 @@ internal class ModeArbiter {
     @Synchronized
     fun onUserReturnedToCar(): String {
         for (resource in resources.values) {
-            resource.owner = Entity.ACCESSORY
             resource.permanent = Entity.ACCESSORY
-            resource.borrowed = false
             resource.takeConstraint = CONSTRAINT_ANYTIME
+            resource.borrowConstraint = CONSTRAINT_ANYTIME
+            resource.borrowers.clear()
         }
         screenRelinquished = true
+        syncAppStatesWithMainAudio()
         return describe()
     }
 
@@ -204,8 +303,8 @@ internal class ModeArbiter {
                     resource.borrowed -> "车机借用"
                     else -> "车机"
                 }
-            // 借用期间真正约束 requestUI / 音频 claim 的是 unborrowConstraint。
-            val constraint = if (resource.borrowed) resource.unborrowConstraint else resource.takeConstraint
+            // 借用期间真正约束 requestUI / 音频 claim 的是当前生效借用记录的 unborrowConstraint。
+            val constraint = resource.activeBorrow?.unborrowConstraint ?: resource.takeConstraint
             "$name=$owner(约束 $constraint)"
         }
 
@@ -213,58 +312,153 @@ internal class ModeArbiter {
         container: Map<*, *>?,
         initial: Boolean,
     ): String {
-        val requests = container?.get("resources") as? List<*> ?: return "无资源请求，保持 ${describe()}"
-        for (entry in requests) {
-            val request = entry as? Map<*, *> ?: continue
-            val resource = resources[(request["resourceID"] as? Number)?.toLong()] ?: continue
+        val requests = container?.get("resources") as? List<*>
+        val appStates = container?.get("appStates") as? List<*>
+        if (requests == null && appStates == null) return "无资源请求，保持 ${describe()}"
+
+        requests?.forEach { entry ->
+            val request = entry as? Map<*, *> ?: return@forEach
+            val id = (request["resourceID"] as? Number)?.toLong() ?: return@forEach
+            val resource = resources[id] ?: return@forEach
             val previousOwner = resource.owner
-            val type = (request["transferType"] as? Number)?.toInt() ?: continue
-            val priority = (request["transferPriority"] as? Number)?.toInt() ?: PRIORITY_NICE_TO_HAVE
-            val takeConstraint = (request["takeConstraint"] as? Number)?.toInt() ?: CONSTRAINT_ANYTIME
-            val borrowConstraint = (request["borrowConstraint"] as? Number)?.toInt() ?: CONSTRAINT_ANYTIME
-            val unborrowConstraint =
-                (request["unborrowConstraint"] as? Number)?.toInt() ?: borrowConstraint
+            val type = (request["transferType"] as? Number)?.toInt() ?: return@forEach
+            val priority =
+                (request["transferPriority"] as? Number)?.toInt()?.takeIf { it > 0 } ?: PRIORITY_NICE_TO_HAVE
+            val rawTake = (request["takeConstraint"] as? Number)?.toInt()?.takeIf { it > 0 } ?: CONSTRAINT_ANYTIME
+            val rawBorrow = (request["borrowConstraint"] as? Number)?.toInt()?.takeIf { it > 0 } ?: CONSTRAINT_ANYTIME
+            val normalizeInitialNiceToHave =
+                initial && type == TRANSFER_TAKE && priority == PRIORITY_NICE_TO_HAVE
+            val takeConstraint = if (normalizeInitialNiceToHave) CONSTRAINT_ANYTIME else rawTake
+            val borrowConstraint = if (normalizeInitialNiceToHave) CONSTRAINT_ANYTIME else rawBorrow
+
             when (type) {
                 TRANSFER_TAKE ->
-                    // 开场 niceToHave 的 take = 「没人要就先放车机」：手机要，就归手机（旧行为，22:46 一轮实测可出画）
+                    // 开场 niceToHave 的 take = 「没人要就先放车机」：手机要，就归手机（VW4211 22:46 实测）
                     if (initial && priority < PRIORITY_USER_INITIATED) {
-                        resource.owner = Entity.CONTROLLER
                         resource.permanent = Entity.CONTROLLER
-                        resource.borrowed = false
-                        resource.takeConstraint = CONSTRAINT_ANYTIME
-                    } else {
-                        resource.owner = Entity.ACCESSORY
+                        resource.takeConstraint =
+                            if (id == SCREEN) CONSTRAINT_USER_INITIATED else CONSTRAINT_ANYTIME
+                        resource.borrowConstraint = CONSTRAINT_ANYTIME
+                        resource.borrowers.clear()
+                    } else if (initial || priority >= resource.holdingConstraintFor(Entity.ACCESSORY, isTake = true)) {
                         resource.permanent = Entity.ACCESSORY
-                        resource.borrowed = false
                         resource.takeConstraint = takeConstraint
                         resource.borrowConstraint = borrowConstraint
+                        resource.borrowers.clear()
                     }
-                TRANSFER_UNTAKE -> {
-                    resource.owner = Entity.CONTROLLER
-                    resource.permanent = Entity.CONTROLLER
-                    resource.borrowed = false
-                    resource.takeConstraint = CONSTRAINT_ANYTIME
-                }
+                TRANSFER_UNTAKE ->
+                    if (initial) {
+                        resource.permanent = Entity.CONTROLLER
+                        resource.takeConstraint =
+                            if (id == SCREEN) CONSTRAINT_USER_INITIATED else CONSTRAINT_ANYTIME
+                        resource.borrowConstraint = CONSTRAINT_ANYTIME
+                        resource.borrowers.clear()
+                    } else {
+                        if (resource.permanent == Entity.ACCESSORY) {
+                            resource.takeConstraint = CONSTRAINT_ANYTIME
+                            resource.borrowConstraint = CONSTRAINT_ANYTIME
+                        }
+                        if (id == SCREEN &&
+                            resource.holdingConstraintFor(Entity.CONTROLLER, isTake = true) <= PRIORITY_USER_INITIATED
+                        ) {
+                            resource.permanent = Entity.CONTROLLER
+                            resource.takeConstraint = CONSTRAINT_USER_INITIATED
+                            resource.borrowConstraint = CONSTRAINT_ANYTIME
+                            resource.borrowers.clear()
+                        }
+                    }
                 TRANSFER_BORROW -> {
-                    resource.owner = Entity.ACCESSORY
-                    resource.borrowed = true
-                    resource.borrowConstraint = borrowConstraint
-                    resource.unborrowConstraint = unborrowConstraint
+                    val unborrowConstraint =
+                        (request["unborrowConstraint"] as? Number)?.toInt()?.takeIf { it > 0 } ?: borrowConstraint
+                    val borrowId = request["borrowID"]?.toString()
+                    val succeeded = initial || priority >= resource.holdingConstraintFor(Entity.ACCESSORY, isTake = false)
+                    resource.borrowers.add(0, BorrowRecord(Entity.ACCESSORY, borrowId, unborrowConstraint, active = succeeded))
                 }
                 TRANSFER_UNBORROW -> {
-                    resource.owner = resource.permanent
-                    resource.borrowed = false
+                    val borrowId = request["borrowID"]?.toString()
+                    val matchedById =
+                        if (borrowId != null) {
+                            (resource.borrowers.lastIndex downTo 0).firstOrNull { index ->
+                                val record = resource.borrowers[index]
+                                record.entity == Entity.ACCESSORY && record.borrowId == borrowId
+                            }
+                        } else {
+                            null
+                        }
+                    val targetIndex =
+                        matchedById
+                            ?: (resource.borrowers.lastIndex downTo 0).firstOrNull { index ->
+                                resource.borrowers[index].entity == Entity.ACCESSORY
+                            }
+                    if (targetIndex != null) {
+                        resource.borrowers.removeAt(targetIndex)
+                    }
+                    if (resource.borrowers.isNotEmpty() && resource.borrowers.none { it.active }) {
+                        resource.borrowers[0].active = true
+                    }
                 }
             }
             if (!initial &&
-                (request["resourceID"] as? Number)?.toLong() == SCREEN &&
+                id == SCREEN &&
                 previousOwner == Entity.CONTROLLER &&
                 resource.owner == Entity.ACCESSORY
             ) {
                 screenRelinquished = true
             }
         }
+        syncAppStatesWithMainAudio()
+        applyAppStates(appStates, initial)
         return describe()
+    }
+
+    private fun syncAppStatesWithMainAudio() {
+        val audioEntity = resources.getValue(MAIN_AUDIO).owner.code
+        if (speechEntity != 0L && speechEntity != audioEntity) {
+            speechEntity = 0L
+            speechMode = -1L
+        }
+        if (phoneCallEntity != 0L && phoneCallEntity != audioEntity) {
+            phoneCallEntity = 0L
+        }
+    }
+
+    private fun applyAppStates(
+        entries: List<*>?,
+        initial: Boolean,
+    ) {
+        if (entries == null) return
+        val audioOwner = resources.getValue(MAIN_AUDIO).owner
+        for (entry in entries) {
+            val map = entry as? Map<*, *> ?: continue
+            when ((map["appStateID"] as? Number)?.toLong()) {
+                1L -> {
+                    val mode = (map["speechMode"] as? Number)?.toLong() ?: 0L
+                    if (mode == -1L && (initial || speechEntity == Entity.ACCESSORY.code)) {
+                        speechEntity = 0L
+                        speechMode = -1L
+                    } else if ((mode == 1L || mode == 2L) && audioOwner == Entity.ACCESSORY) {
+                        speechEntity = Entity.ACCESSORY.code
+                        speechMode = mode
+                    }
+                }
+                2L -> {
+                    val state = map["state"] as? Boolean ?: continue
+                    if (state && audioOwner == Entity.ACCESSORY) {
+                        phoneCallEntity = Entity.ACCESSORY.code
+                    } else if (!state && (initial || phoneCallEntity == Entity.ACCESSORY.code)) {
+                        phoneCallEntity = 0L
+                    }
+                }
+                3L -> {
+                    val state = map["state"] as? Boolean ?: continue
+                    if (state) {
+                        turnByTurnEntity = Entity.ACCESSORY.code
+                    } else if (!state && (initial || turnByTurnEntity == Entity.ACCESSORY.code)) {
+                        turnByTurnEntity = 0L
+                    }
+                }
+            }
+        }
     }
 
     companion object {
@@ -277,6 +471,7 @@ internal class ModeArbiter {
         const val PRIORITY_NICE_TO_HAVE = 100
         const val PRIORITY_USER_INITIATED = 500
         const val CONSTRAINT_ANYTIME = 100
+        const val CONSTRAINT_USER_INITIATED = 500
         const val CONSTRAINT_NEVER = 1000
     }
 }

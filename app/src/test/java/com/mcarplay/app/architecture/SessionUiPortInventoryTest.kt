@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * 五通道 UI 写入经 SessionUiPort 接线后的完整清单：
- * 生产点合计 48 phase + 14 hint + 2 SSID + 2 ask + 2 dismiss，
+ * 生产点合计 49 phase + 14 hint + 2 SSID + 2 ask + 2 dismiss，
  * 另计 SessionController 装配 CarWifiJoiner 的窄 UI 桥接边（1 phase + 1 hint，惰性直传）。
  */
 private object SourceUiPortInventory {
@@ -35,6 +35,7 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "onWifiCredentials", "ui.phase(t(R.string.sc_got_credentials))"),
             UiWriteSite(JOINER, "autoJoinCarWifi", "ui.phase(t(R.string.sc_bind_failed))"),
             UiWriteSite(JOINER, "joinCarWifiSilentlyLocked", "ui.phase(t(R.string.sc_silent_join, wifi.ssid))"),
+            UiWriteSite(JOINER, "joinCarWifiTemporarily", "ui.phase(t(R.string.sc_silent_join, wifi.ssid))"),
             UiWriteSite(JOINER, "waitForCarSsid", "ui.phase(t(R.string.sc_switching, ssid))"),
             UiWriteSite(JOINER, "joinCarWifiSpecifier", "ui.phase(t(R.string.sc_bound_existing))"),
             UiWriteSite(JOINER, "joinCarWifiSpecifier", "ui.phase(t(R.string.sc_joining_no_data, wifi.ssid))"),
@@ -462,11 +463,11 @@ class SessionUiPortInventoryTest {
         val joinerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedJoiner).count()
 
         assertEquals(18, controllerProductionPhase)
-        assertEquals(27, joinerProductionPhase)
+        assertEquals(28, joinerProductionPhase)
         assertEquals(3, runnerProductionPhase)
         assertEquals(1, controllerBridgePhase)
-        assertEquals(48, SourceUiPortInventory.PHASE_WRITES.size)
-        assertEquals(48, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
+        assertEquals(49, SourceUiPortInventory.PHASE_WRITES.size)
+        assertEquals(49, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
 
         assertEquals(11, controllerProductionHint)
         assertEquals(3, joinerProductionHint)
@@ -498,8 +499,12 @@ class SessionUiPortInventoryTest {
 
     @Test
     fun channelWritesDoNotBypassThePort() {
-        val phaseAssignments = Regex("""\bphaseHint\s*=""").findAll(normalizeWhitespace(strippedController)).count()
-        assertEquals("phaseHint 只允许由 LegacySessionUiPort 的 setPhase 写入", 1, phaseAssignments)
+        // Ignore the snapshot constructor's named argument; the remaining assignment must be the legacy UI port write.
+        val phaseWrites =
+            normalizeWhitespace(strippedController)
+                .replace(Regex("""\bphaseHint\s*=\s*(?:this\.)?phaseHint\b"""), "")
+                .let { Regex("""\bphaseHint\s*=""").findAll(it).count() }
+        assertEquals("phaseHint 只允许由 LegacySessionUiPort 经 setPhase 写入", 1, phaseWrites)
         requireExactOccurrences(strippedController, "setPhase = { phaseHint = it }", 1, "SessionController")
         assertEquals(
             "CarWifiJoiner 不得直接触碰 phaseHint",

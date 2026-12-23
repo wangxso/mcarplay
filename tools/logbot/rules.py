@@ -27,7 +27,10 @@ CODE_ADVICE: dict[str, tuple[str, str]] = {
     ),
     "ENDPOINT_PENDING": ("蓝牙已连接，仍在等待接收端提供热点和地址信息，不是终止性失败。", "保持接收端在 CarPlay 等待界面，稍等后看是否继续。"),
     "LOCATION_REQUIRED": ("Android 12 加入热点需要位置权限和位置服务。", "允许位置权限并打开系统位置服务后重试。"),
-    "WIFI_PERMISSION": ("「附近 WLAN 设备」权限被拒绝（Android 13+）。", "在应用权限中允许「附近 WLAN 设备」后重试。"),
+    "WIFI_PERMISSION": (
+        "Android 13+ 缺少加入热点所需的「附近 WLAN 设备」权限。",
+        "允许「附近 WLAN 设备」后重试；要使用持久 MAC 网络建议，还需允许精确位置并开启位置服务。",
+    ),
     "WIFI_JOIN_FAILED": (
         "未能加入或绑定车机热点。",
         "确认 WLAN 已开启、附近设备权限已允许，并留意系统的「加入网络」确认框；接收端热点需正常广播。",
@@ -46,6 +49,10 @@ CODE_ADVICE: dict[str, tuple[str, str]] = {
     "CARWITH_ENTRY_BLOCKED": (
         "应用在后台时系统拦截了 CarWith 入口，CarWith 的监听端口一直没有出现。",
         "小米手机请在应用权限里允许「后台弹出界面」，或连接时保持 mcarplay 在前台，然后重连。",
+    ),
+    "CARWITH_ENTRY_DEFERRED": (
+        "手机处于锁屏或 Doze，CarWith 入口请求被推迟，七路端口未就绪。",
+        "解锁手机并退出 Doze 后重试或重新连接；若持续出现，请检查是否能在锁屏状态下完成自动连接。",
     ),
     "CARWITH_ENTRY_NOT_OBSERVED": (
         "通知监听可用，但等待七路连接期间没有观察到 CarWith 通知，端口也没有就绪。",
@@ -115,6 +122,25 @@ LOG_PATTERNS = [
         min_count=3,
     ),
     LogPattern(
+        "socket_lease_bind_failed",
+        "warn",
+        re.compile(
+            r"NETWORK: socket lease bind_failed kind=(?:tcp|udp) "
+            r"reason=(?:eperm|security|network_unreachable|socket|other) vpn=(?:true|false)"
+        ),
+        "车机 Socket 显式绑定到本轮网络失败，已回退未绑定 Socket。",
+        "若 vpn=true，VPN 或分应用代理可能拦截了车机私网流量：为 mcarplay 关闭 VPN 或加入直连例外后重连；"
+        "否则重启手机 WLAN 或车机热点后重试。该诊断来自默认关闭的 Socket 租约实验，不代表会话必然失败。",
+    ),
+    LogPattern(
+        "socket_lease_vpn_active",
+        "warn",
+        re.compile(r"NETWORK: socket lease active vpn=true"),
+        "车机 Socket 租约在 VPN/分应用代理活跃时启用。",
+        "VPN 或分应用代理可能拦截车机私网流量；若连接或音视频异常，为 mcarplay 关闭 VPN 或加入直连例外后重连。"
+        "该行来自默认关闭的 Socket 租约实验，仅说明绑定已启用，不代表绑定失败。",
+    ),
+    LogPattern(
         "refused",
         "warn",
         re.compile(r"ECONNREFUSED|Connection refused"),
@@ -150,7 +176,18 @@ LOG_PATTERNS = [
         "warn",
         re.compile(r"NETWORK: phone-private-join-failed systemOnCar=true"),
         "手机流量优先的应用专属入网失败，同时观察到系统已经连接车机热点。",
-        "在系统 WLAN 检查该热点，可手动忘记后重试，或改用「优先使用车机网络」再连接。",
+        "在系统 WLAN 检查该热点，可手动忘记后重试，或改用「始终系统 WLAN（车机网络）」再连接。",
+    ),
+    LogPattern(
+        "wifi_local_only_failure",
+        "warn",
+        re.compile(
+            r"WiFi: 应用专属网络失败阶段=(association|authentication|ip_provisioning|not_found|no_response|unknown)"
+        ),
+        "应用专属网络（WifiNetworkSpecifier）在关联、鉴权或地址分配阶段失败。",
+        "看「失败阶段=」：not_found=热点不在范围或 SSID/信道不匹配；authentication=密码或安全类型不符；"
+        "association=接入被拒；ip_provisioning=DHCP/地址分配失败；no_response=AP 无响应；unknown=系统未给出原因。"
+        "先核对系统 WLAN 与接收端热点，再重试。",
     ),
     LogPattern(
         "video_eof",
@@ -172,6 +209,20 @@ LOG_PATTERNS = [
         re.compile(r"POWER: 未豁免电池优化"),
         "mcarplay 没有被豁免电池优化。",
         "锁屏后系统可能冻结 mcarplay 并断网：在系统电池设置里把 mcarplay 设为「无限制」。",
+    ),
+    LogPattern(
+        "carwith_entry_deferred",
+        "info",
+        re.compile(r"CARLIFE: 手机处于锁屏/Doze，暂不请求 CarWith 入口"),
+        "手机处于锁屏或 Doze，CarWith 入口请求已推迟。",
+        "解锁并退出 Doze 后会自动补请求一次；若仍无画面，请检查小米「后台弹出界面」权限后重连。",
+    ),
+    LogPattern(
+        "carwith_entry_blocked_early_stop",
+        "warn",
+        re.compile(r"CARLIFE-DIAG event=STOP .*\bfailed=false\b.*\bentryBlockedSuspected=true\b"),
+        "手动停止前 CarWith 入口在后台发起且七口未就绪，疑似入口被系统拦截。",
+        "小米手机请在应用权限里允许「后台弹出界面」，或保持 mcarplay 在前台后重连。",
     ),
     LogPattern(
         "transcode",

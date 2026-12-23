@@ -1,5 +1,6 @@
 package com.mcarplay.app.airplay
 
+import com.mcarplay.app.carlife.CarLifeProtocol
 import java.util.Locale
 
 /**
@@ -139,10 +140,7 @@ internal object DisplaySurfaceReport {
         val displayGeometry = geometryOf(primaryDisplay, "displays[0]")
         val rawPixelW = displayGeometry?.width
         val rawPixelH = displayGeometry?.height
-        val panelHeightMismatch =
-            rawPixelH?.let { h ->
-                videoSurfaceGeometry(panels).any { it.geometry.height != null && it.geometry.height != h }
-            } ?: false
+        val panelHeightMismatch = hasPanelHeightMismatch(primaryDisplay, panels)
 
         val resolvedLegacyW = legacyWidth ?: rawPixelW?.takeIf { it >= MIN_DIMENSION }
         val resolvedLegacyH = legacyHeight ?: rawPixelH?.takeIf { it >= MIN_DIMENSION }
@@ -153,15 +151,9 @@ internal object DisplaySurfaceReport {
                     pixelHeight = rawPixelH,
                     physicalWidthMm = (primaryDisplay?.get("widthPhysical") as? Number)?.toDouble(),
                     physicalHeightMm = (primaryDisplay?.get("heightPhysical") as? Number)?.toDouble(),
-                    rotationDegrees =
-                        (
-                            (
-                                primaryDisplay?.get(
-                                    "rotation",
-                                ) ?: primaryDisplay?.get("rotationDegrees")
-                            ) as? Number
-                        )?.toInt() ?: 0,
+                    rotationDegrees = rotationOf(primaryDisplay),
                     viewAreas = DisplayGeometry.parseViewAreas(primaryDisplay?.get("viewAreas")),
+                    initialViewAreaIndex = initialViewAreaIndex(primaryDisplay),
                 )
             } else {
                 null
@@ -196,6 +188,132 @@ internal object DisplaySurfaceReport {
         return "legacy=$legacyText shadow=${resolved.squaredWidth}x${resolved.squaredHeight} " +
             "scale=${resolved.recommendedScale}x aspect=$aspectText rot=${resolved.effectiveRotationDegrees}" +
             "$viewAreaText$fallbackText diff=$diffText"
+    }
+
+    /**
+     * C4-3: build the one effective stream geometry shared by display negotiation and HID input.
+     *
+     * Returns null when `/info displays[0]` has no usable pixel geometry, when the same-UUID
+     * `displayPanels` video surface disagrees with `displays[0]`, or when the dimensions are
+     * outside the encoder budget. In all of those cases the caller must keep the current
+     * negotiation and touch mapping: a paired switch is only safe when the video surface is
+     * unambiguous. Physical size is optional ([DisplayGeometry.resolve] falls back to raw pixels).
+     */
+    fun streamGeometry(
+        display: Map<*, *>?,
+        panels: List<*>?,
+        displayUuid: String?,
+    ): DisplayGeometry.StreamGeometry? {
+        val width = validDimension(display?.get("widthPixels")) ?: return null
+        val height = validDimension(display?.get("heightPixels")) ?: return null
+        if (!validGeometry(width, height)) return null
+        // Any same-UUID video surface that is unusable or disagrees with displays[0] makes the
+        // video surface ambiguous; a paired video/input switch is only safe when it is unique.
+        if (hasAmbiguousVideoSurface(displayUuid, width, height, panels)) return null
+        val input =
+            DisplayGeometry.DisplayInput(
+                pixelWidth = width,
+                pixelHeight = height,
+                physicalWidthMm = (display?.get("widthPhysical") as? Number)?.toDouble(),
+                physicalHeightMm = (display?.get("heightPhysical") as? Number)?.toDouble(),
+                rotationDegrees = rotationOf(display),
+                viewAreas = DisplayGeometry.parseViewAreas(display?.get("viewAreas")),
+                initialViewAreaIndex = initialViewAreaIndex(display),
+            )
+        val resolved = DisplayGeometry.resolve(input, useInitialViewArea = true)
+        val activeViewArea = resolved.activeViewArea
+        // View areas live in the pre-rotation raw displays[0] frame. Anything extending past that
+        // frame cannot be interpreted safely, so keep the current geometry instead of guessing.
+        if (activeViewArea != null &&
+            (
+                activeViewArea.originX.toLong() + activeViewArea.width > width ||
+                    activeViewArea.originY.toLong() + activeViewArea.height > height
+            )
+        ) {
+            return null
+        }
+        // The encoded canvas is the exact value screen negotiation requests; validate it with the
+        // same CarWith request budget the encoder path uses. An over-budget canvas returns null so
+        // video and touch both stay on the current baseline instead of diverging.
+        val encoded =
+            CarLifeProtocol.vehicleResolutionRequestFor(resolved.squaredWidth, resolved.squaredHeight)
+                ?: return null
+        return DisplayGeometry.buildStreamGeometry(
+            input = input,
+            displayWidth = width,
+            displayHeight = height,
+            encodedWidth = encoded.first,
+            encodedHeight = encoded.second,
+            useInitialViewArea = true,
+        )
+    }
+
+    /**
+     * The canvas that screen negotiation should request: the effective geometry when the
+     * experiment produced a valid snapshot, otherwise the legacy value unchanged.
+     */
+    fun effectiveStreamSize(
+        legacyWidth: Int,
+        legacyHeight: Int,
+        geometry: DisplayGeometry.StreamGeometry?,
+    ): Pair<Int, Int> = if (geometry != null) geometry.encodedWidth to geometry.encodedHeight else legacyWidth to legacyHeight
+
+    /** One PII-free diagnostic line for the C4-3 snapshot. */
+    fun describeStreamGeometry(geometry: DisplayGeometry.StreamGeometry?): String = geometry?.describe() ?: "缺"
+
+    private fun rotationOf(display: Map<*, *>?): Int =
+        ((display?.get("rotation") ?: display?.get("rotationDegrees")) as? Number)?.toInt() ?: 0
+
+    private fun initialViewAreaIndex(display: Map<*, *>?): Int? {
+        val raw = display?.get("initialViewArea") as? Number ?: return null
+        val value = raw.toDouble()
+        // Reject fractional values and Int truncation (e.g. 4294967296L would silently become 0).
+        if (!value.isFinite() || value % 1.0 != 0.0 || value < 0.0 || value > Int.MAX_VALUE.toDouble()) return null
+        return value.toInt()
+    }
+
+    /**
+     * All video surfaces that claim to be this display must agree with `displays[0]`.
+     *
+     * A same-UUID surface with missing/invalid geometry, a different size, or a mixed stream list
+     * makes the video surface ambiguous. The caller then keeps the current negotiation and touch
+     * mapping rather than pairing one guess with the other side.
+     */
+    private fun hasAmbiguousVideoSurface(
+        displayUuid: String?,
+        displayWidth: Int,
+        displayHeight: Int,
+        panels: List<*>?,
+    ): Boolean {
+        if (displayUuid == null || panels == null) return false
+        for (entry in panels) {
+            val panel = entry as? Map<*, *> ?: continue
+            val streams = (panel["initialVideoStreams"] as? List<*>).orEmpty()
+            if (streams.isEmpty()) continue
+            val streamUuids = streams.map { uuidOf(it as? Map<*, *>) }.filterNotNull()
+            val pointsHere =
+                if (streamUuids.isNotEmpty()) {
+                    streamUuids.any { it == displayUuid }
+                } else {
+                    uuidOf(panel) == displayUuid
+                }
+            if (!pointsHere) continue
+            // A stream list naming both this display and another one cannot be interpreted safely.
+            if (streamUuids.isNotEmpty() && !streamUuids.all { it == displayUuid }) return true
+            val panelWidth = validDimension(panel["widthPixels"]) ?: return true
+            val panelHeight = validDimension(panel["heightPixels"]) ?: return true
+            if (!validGeometry(panelWidth, panelHeight)) return true
+            if (panelWidth != displayWidth || panelHeight != displayHeight) return true
+        }
+        return false
+    }
+
+    private fun hasPanelHeightMismatch(
+        display: Map<*, *>?,
+        panels: List<*>?,
+    ): Boolean {
+        val height = geometryOf(display, "displays[0]")?.height ?: return false
+        return videoSurfaceGeometry(panels).any { it.geometry.height != null && it.geometry.height != height }
     }
 
     /**

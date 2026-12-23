@@ -10,6 +10,9 @@ internal interface CompletionState {
     fun setSessionActive(active: Boolean)
 
     fun allowNewHandoffs()
+
+    /** Publish terminal completion after cleanup and before the completion latch is made reusable. */
+    fun completeSessionState() {}
 }
 
 internal class TeardownCoordination(
@@ -24,6 +27,7 @@ internal class TeardownCoordination(
         synchronized(ownerMonitor) {
             state.setSessionActive(false)
             if (state.completion === captured) {
+                state.completeSessionState()
                 state.allowNewHandoffs()
                 state.completion = null
             }

@@ -27,11 +27,17 @@ object WifiConnectCommand {
      * iAP2 securityType=3 是 WPA3 Transition。AOSP 的 `connect-network` 只有 wpa2/wpa3
      * 两种 PSK 配置，过渡 AP 接受 WPA2-PSK，因此这里下发 wpa2；关联后可能是 PSK 也可能是
      * SAE，live identity 对 target=3 同时接受 PSK 与 SAE，避免误判为另一张网络。
+     *
+     * [disableAutojoin] 追加 AOSP `connect-network` 的 `-d`（关闭该网络自动回连）；
+     * [hiddenSsid] 追加 `-h`（隐藏 SSID，仅 Android 13+/API 33+ 的 shell 命令支持，由调用方按版本决定）。
      */
     fun build(
         ssid: String,
         passphrase: String,
         securityType: Int,
+        macRandomization: String? = null,
+        disableAutojoin: Boolean = false,
+        hiddenSsid: Boolean = false,
     ): String? {
         if (securityType != 0 && passphrase.isEmpty()) return null
         val open = securityType == 0
@@ -41,7 +47,24 @@ object WifiConnectCommand {
                 securityType == 4 -> "wpa3"
                 else -> "wpa2"
             }
-        val credentials = if (open) "" else " " + quote(passphrase)
-        return "cmd wifi connect-network " + quote(ssid) + " " + security + credentials
+        // WPA/WPA2 的 64 位十六进制原始 PSK 必须原样作为单个参数传递（不能加引号语义改变）；
+        // 由 hex 字符组成的裸参数也不存在 shell 元字符注入风险。
+        val rawPskHex =
+            (securityType == 2 || securityType == 3) &&
+                passphrase.length == 64 &&
+                passphrase.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        val credentials = if (open) "" else " " + if (rawPskHex) passphrase else quote(passphrase)
+        val randomization =
+            when {
+                macRandomization.isNullOrBlank() -> ""
+                macRandomization in setOf("none", "persistent", "non_persistent") -> " -r $macRandomization"
+                else -> return null
+            }
+        val extraFlags =
+            buildString {
+                if (disableAutojoin) append(" -d")
+                if (hiddenSsid) append(" -h")
+            }
+        return "cmd wifi connect-network " + quote(ssid) + " " + security + credentials + randomization + extraFlags
     }
 }

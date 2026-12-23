@@ -139,6 +139,113 @@ class ReceiverCompatibilityTest {
         }
     }
 
+    /** C3-4V：即使接收端声明 HEVC，本端能力也决定提议结果；任何手动预设都不能覆盖。 */
+    @Test
+    fun hevcOfferIsConstrainedByLocalCapabilityAcrossDeclarationsAndPresets() {
+        val receivers =
+            listOf(
+                ReceiverProfile.Signals(), // 未知接收端
+                ReceiverProfile.Signals(name = "HEVC receiver", model = "HEVC", manufacturer = "Other"),
+                winPlay,
+                diPlay,
+                mib3,
+                ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo"),
+                ReceiverProfile.Signals(manufacturer = "SAIC", model = "ROEWE", srcvers = "490.0"),
+            )
+        val declarations = listOf<Boolean?>(true, false, null)
+
+        receivers.forEach { signals ->
+            declarations.forEach { declaresHevc ->
+                VehiclePreset.entries.forEach { preset ->
+                    val policy = ReceiverCompatibility.resolve(signals, preset = preset, receiverDeclaresHevc = declaresHevc)
+                    assertFalse(
+                        "${signals.model}/${signals.manufacturer} declaresHevc=$declaresHevc preset=$preset 不得提议 HEVC",
+                        policy.offerHevc,
+                    )
+                }
+            }
+            // 接收端声明只影响能力交集，不得改变 H.264 的其余协商语义。
+            assertEquals(
+                ReceiverCompatibility.resolve(signals),
+                ReceiverCompatibility.resolve(signals, receiverDeclaresHevc = true),
+            )
+            assertTrue(
+                "${signals.model}/${signals.manufacturer} 仍保留 H.264 出画协商",
+                ReceiverCompatibility.resolve(signals).preferVehicleResolution,
+            )
+        }
+    }
+
+    @Test
+    fun localVideoCapabilityOnlyContainsFormatsTheSenderActuallyProduces() {
+        val capability = ReceiverCompatibility.LocalVideoCapability
+        assertEquals(
+            setOf(ReceiverCompatibility.VideoCodec.H264),
+            capability.sendableCodecs,
+        )
+        ReceiverCompatibility.LocalVideoSendPath.entries.forEach { path ->
+            assertEquals("${path.name} 的最终码流必须是 H.264", ReceiverCompatibility.VideoCodec.H264, path.outputCodec)
+        }
+        assertFalse(capability.supportsHevc)
+        assertFalse(capability.canOfferHevc(requested = true))
+        assertFalse(capability.offerHevc(receiverDeclaresHevc = true))
+        assertFalse(capability.offerHevc(receiverDeclaresHevc = null))
+
+        // 未来实现 HEVC 后仍必须同时满足接收端声明；单独本端能力不能放宽交集。
+        val futureCodecs = setOf(ReceiverCompatibility.VideoCodec.H264, ReceiverCompatibility.VideoCodec.HEVC)
+        assertTrue(capability.offerHevc(receiverDeclaresHevc = true, codecs = futureCodecs))
+        assertFalse(capability.offerHevc(receiverDeclaresHevc = false, codecs = futureCodecs))
+        assertFalse(capability.offerHevc(receiverDeclaresHevc = null, codecs = futureCodecs))
+    }
+
+    /** C3-4V：解析器必须把 HEVC 撤回归因为本端硬约束，而不是 Generic/AUTO 默认值。 */
+    @Test
+    fun resolverAttributesHevcWithdrawalToTheLocalHardConstraint() {
+        val inputs =
+            CompatibilityInputs.fromSources(
+                bluetooth = ReceiverProfile.Signals(features = AirPlayFeatures.HK_PAIRING_AND_ENCRYPT),
+                endpointFeatures = null,
+                endpointSourceVersion = null,
+                airPlayInfo = null,
+                mediaCapabilities = "",
+                receiverInstance = "hevc-local-constraint",
+                receiverObservation = null,
+                stage = CompatibilityStage.ENDPOINT_DISCOVERY,
+                preset = VehiclePreset.AUTO,
+                cheryDisableBluetooth = false,
+                transcodeOnGeometryMismatch = false,
+            )
+        val decision = CompatibilityResolver.resolve(inputs).decision(PolicyField.OFFER_HEVC)
+        assertEquals(false, decision.value)
+        assertEquals(DecisionSource.LOCAL_HARD_CONSTRAINT, decision.source)
+        val selected = decision.candidates.filter { it.selectedAsDecisionSource }
+        assertEquals(1, selected.size)
+        assertEquals(DecisionSource.LOCAL_HARD_CONSTRAINT, selected.single().source)
+
+        // 输入侧补充的本端约束只保留为候选，不重复标记为胜出来源。
+        val withDownstreamCandidate =
+            inputs.copy(
+                hardConstraints =
+                    listOf(
+                        CompatibilityOverrideCandidate(
+                            field = PolicyField.OFFER_HEVC,
+                            value = false,
+                            source = DecisionSource.LOCAL_HARD_CONSTRAINT,
+                            evidence = "duplicate downstream candidate",
+                        ),
+                    ),
+            )
+        val candidates =
+            CompatibilityResolver
+                .resolve(withDownstreamCandidate)
+                .decision(PolicyField.OFFER_HEVC)
+                .candidates
+                .filter { it.source == DecisionSource.LOCAL_HARD_CONSTRAINT }
+        assertEquals(2, candidates.size)
+        assertEquals(1, candidates.count { it.selectedAsDecisionSource })
+        assertTrue(candidates.any { !it.selectedAsDecisionSource })
+    }
+
     /** issue #127：出画协商对所有接收端自动启用，只有手动「通用」预设关闭。 */
     @Test
     fun vehicleResolutionIsAutomaticForEveryReceiverExceptTheGenericPreset() {
@@ -180,75 +287,6 @@ class ReceiverCompatibilityTest {
         val modernOldVersion = ReceiverCompatibility.resolve(winPlay.copy(srcvers = "210.81"))
         assertEquals(ReceiverCompatibility.PairingMode.PAIR_AND_ENCRYPT, modernOldVersion.pairingMode)
         assertEquals(ReceiverCompatibility.PairingMode.PROBE, ReceiverCompatibility.resolve(ReceiverProfile.Signals()).pairingMode)
-    }
-
-    @Test
-    fun ora03DirectDiscoveryRequiresMatchingBluetoothAndMdnsEvidenceInAutoMode() {
-        val ora =
-            ReceiverProfile.Signals(
-                model = "ORA ES11",
-                manufacturer = "GWM",
-                sendIds = setOf(0xaa06, 0x5703),
-                receiveIds = setOf(0x4e09, 0x4e0a, 0x4e0b, 0x4e0c, 0x4e0d, 0x4e0e, 0x5702),
-            )
-
-        fun prefersDirect(
-            signals: ReceiverProfile.Signals = ora,
-            model: String? = "ORA ES11",
-            firmware: String? = "N220346.2",
-            sourceVersion: String? = "365.10.2",
-            preset: VehiclePreset = VehiclePreset.AUTO,
-        ) = ReceiverCompatibility.prefersOra03DirectDiscovery(signals, model, firmware, sourceVersion, preset)
-
-        assertTrue(prefersDirect())
-        assertTrue(prefersDirect(sourceVersion = " 365.10.2 "))
-        assertFalse(prefersDirect(signals = ora.copy(manufacturer = null)))
-        assertFalse(prefersDirect(signals = ora.copy(model = "Other")))
-        assertFalse(prefersDirect(signals = ora.copy(sendIds = ora.sendIds.orEmpty() + 0x4301)))
-        assertFalse(prefersDirect(signals = ora.copy(receiveIds = emptySet())))
-        assertFalse(prefersDirect(model = null))
-        assertFalse(prefersDirect(firmware = "N220346.3"))
-        assertFalse(prefersDirect(sourceVersion = "365.10.3"))
-        assertFalse(prefersDirect(preset = VehiclePreset.GENERIC))
-    }
-
-    @Test
-    fun ora03IdentityRecognizesOnlyTheObservedVehicleAndGenericSignatures() {
-        val expected = ReceiverCompatibility.ReceiverIdentity.EXPECTED
-        val generic = ReceiverCompatibility.ReceiverIdentity.GENERIC
-        val other = ReceiverCompatibility.ReceiverIdentity.OTHER
-        assertEquals(expected, ReceiverCompatibility.classifyReceiverIdentity("GWM", "ORA ES11", "N220346.2", "365.10.2"))
-        assertEquals(expected, ReceiverCompatibility.classifyReceiverIdentity("GWM", "ORA ES11", "N220346.2", " 365.10.2 "))
-        assertEquals(generic, ReceiverCompatibility.classifyReceiverIdentity("OEM", "OEM MODEL", "0.0.1", "365.10.2"))
-        assertEquals(generic, ReceiverCompatibility.classifyReceiverIdentity("OEM", "OEM MODEL", "0.0.1", " 365.10.2 "))
-        assertEquals(other, ReceiverCompatibility.classifyReceiverIdentity("OEM", "OEM MODEL", "0.0.1", "365.10.3"))
-        assertEquals(other, ReceiverCompatibility.classifyReceiverIdentity("OEM", "OEM MODEL", null, "365.10.2"))
-        assertEquals(other, ReceiverCompatibility.classifyReceiverIdentity("OEM", "Other", "0.0.1", "365.10.2"))
-        assertEquals(other, ReceiverCompatibility.classifyReceiverIdentity(null, "OEM MODEL", "0.0.1", "365.10.2"))
-    }
-
-    @Test
-    fun genericIdentityWarnsOnlyAfterConfirmationAndClearsOnNewEvidence() {
-        val expected = ReceiverCompatibility.ReceiverIdentity.EXPECTED
-        val generic = ReceiverCompatibility.ReceiverIdentity.GENERIC
-        val other = ReceiverCompatibility.ReceiverIdentity.OTHER
-        var known = false
-
-        fun observe(identity: ReceiverCompatibility.ReceiverIdentity?): ReceiverCompatibility.ReceiverIdentityDecision =
-            ReceiverCompatibility.receiverIdentityDecision(known, identity).also { known = known || it.rememberExpected }
-
-        assertFalse(observe(generic).showWarning)
-        assertFalse(known)
-        val confirmation = observe(expected)
-        assertTrue(confirmation.rememberExpected)
-        assertFalse(confirmation.showWarning)
-        assertTrue(observe(generic).showWarning)
-        assertFalse(observe(expected).showWarning)
-        assertTrue(observe(generic).showWarning)
-        assertFalse(observe(other).showWarning)
-        assertTrue(observe(generic).showWarning)
-        assertFalse(observe(null).showWarning)
-        assertTrue(known)
     }
 
     @Test
@@ -640,10 +678,61 @@ class ReceiverCompatibilityTest {
         assertFalse(ReceiverCompatibility.resolve(idMeb, preset = VehiclePreset.GENERIC).preferLegacyMfi20First)
     }
 
+    @Test
+    fun sdpAdjustmentRequiresTheManualIdrive8Preset() {
+        val reported = ReceiverProfile.Signals(name = "BMW", model = "MGU-44", manufacturer = "BMW Group")
+        val unknown = ReceiverProfile.Signals()
+        val observed =
+            listOf(
+                reported,
+                ReceiverProfile.Signals(name = "BMW 12345"),
+                ReceiverProfile.Signals(model = "MGU21", manufacturer = "BMW Group"),
+                ReceiverProfile.Signals(model = "iDrive 7", manufacturer = "BMW Group"),
+                ReceiverProfile.Signals(model = "VW4131", manufacturer = "Volkswagen"),
+                ReceiverProfile.Signals(model = "Tiggo", manufacturer = "CHERY"),
+                unknown,
+            )
+        val otherPresets = VehiclePreset.entries - VehiclePreset.BMW_IDRIVE_8
+        observed.forEach { signals ->
+            otherPresets.forEach { preset ->
+                assertFalse(ReceiverCompatibility.resolve(signals, preset = preset).adjustSdpSlots)
+            }
+        }
+        listOf(reported, unknown).forEach { signals ->
+            val auto = ReceiverCompatibility.resolve(signals, preset = VehiclePreset.AUTO)
+            val manual = ReceiverCompatibility.resolve(signals, preset = VehiclePreset.BMW_IDRIVE_8)
+            assertEquals(
+                auto.copy(adjustSdpSlots = true, rules = auto.rules + "manual.bmw-idrive-8.adjust-sdp-slots"),
+                manual,
+            )
+        }
+    }
+
+    @Test
+    fun idrive8SdpPresetKeepsTheObservedAirPlayProfileScoped() {
+        val observed = ReceiverProfile.Signals(model = "MGU-44", manufacturer = "BMW Group")
+        val policy = ReceiverCompatibility.resolve(observed, preset = VehiclePreset.AUTO)
+        assertTrue(policy.claimScreenWhenVideoReady)
+        assertFalse(policy.refreshWifiConfiguration)
+        assertEquals(32, policy.pinnedMfiChallengeLength)
+
+        listOf(
+            observed.copy(model = "MGU21"),
+            observed.copy(model = "iDrive 8"),
+            observed.copy(manufacturer = null),
+        ).forEach { signals ->
+            val manual = ReceiverCompatibility.resolve(signals, preset = VehiclePreset.BMW_IDRIVE_8)
+            assertTrue(manual.adjustSdpSlots)
+            assertFalse(manual.claimScreenWhenVideoReady)
+            assertTrue(manual.refreshWifiConfiguration)
+            assertNull(manual.pinnedMfiChallengeLength)
+        }
+    }
+
     // ---- Phase 2e：回屏策略只由「手动大众 + 保存值 + context 可用」决定 ----
 
     @Test
-    fun screenReturnMatrixCoversAllNinePresetsWithLazyPreferenceRead() {
+    fun screenReturnMatrixCoversAllPresetsWithLazyPreferenceRead() {
         assertEquals(
             "车型预设清单变化必须同步更新回屏资格矩阵",
             setOf(
@@ -656,6 +745,7 @@ class ReceiverCompatibilityTest {
                 VehiclePreset.CLASSIC_MIB3,
                 VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW,
                 VehiclePreset.MERCEDES_MB_E,
+                VehiclePreset.BMW_IDRIVE_8,
             ),
             VehiclePreset.entries.toSet(),
         )

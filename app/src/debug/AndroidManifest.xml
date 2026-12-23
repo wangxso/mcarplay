@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <application>
         <!-- Debug-only RFCOMM link for a tablet simulating a CarLife head unit. -->
         <service
@@ -7,5 +8,13 @@
             android:exported="true"
             android:permission="android.permission.DUMP"
             android:foregroundServiceType="connectedDevice" />
+
+        <!-- Debug builds allow ADB `am startservice ... -a com.mcarplay.app.action.GRACEFUL_STOP`
+             before `adb install -r`, guarded by DUMP so third-party apps cannot start/stop it. -->
+        <service
+            android:name=".service.CarPlayService"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            tools:replace="android:exported" />
     </application>
 </manifest>

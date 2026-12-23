@@ -156,6 +156,7 @@ class AttemptMediaStartupTest {
                     "claimCarLife",
                     "installScreenRecovery",
                     "onCarWithVideoStarted",
+                    "onVideoReady",
                     "startCarLife",
                     "startInitialAudio",
                 )
@@ -900,6 +901,10 @@ class AttemptMediaStartupTest {
             carLife: CarLifeSession,
         ) {
             events += "onCarWithVideoStarted"
+        }
+
+        override fun onVideoReady(client: AirPlayClient) {
+            events += "onVideoReady"
         }
 
         override fun startCarLife(carLife: CarLifeSession): Boolean {

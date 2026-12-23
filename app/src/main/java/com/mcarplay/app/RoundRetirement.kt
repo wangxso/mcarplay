@@ -57,11 +57,13 @@ internal interface RoundActions<C, S, A, B, K> {
 internal class RoundRetirement<C : Any, S : Any, A : Any, B : Any, K : Any>(
     private val slots: RoundSlots<C, S, A, B, K>,
     private val actions: RoundActions<C, S, A, B, K>,
+    private val beforeRetire: () -> Unit = {},
 ) {
     fun retire(
         closeClient: Boolean,
         preserveScreenSocket: Boolean,
     ) {
+        beforeRetire()
         slots.client?.let(actions::beginClient)
         slots.clearEndedScreen()
         slots.clearRecovery()

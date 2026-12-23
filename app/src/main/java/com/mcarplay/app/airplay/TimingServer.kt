@@ -1,5 +1,6 @@
 package com.mcarplay.app.airplay
 
+import com.mcarplay.app.net.SocketLease
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 
@@ -16,6 +17,7 @@ import java.net.DatagramSocket
  */
 class TimingServer(
     private val log: (String) -> Unit = {},
+    private val socketLease: SocketLease? = null,
 ) {
     private var socket: DatagramSocket? = null
 
@@ -39,7 +41,7 @@ class TimingServer(
         if (port != 0 && running) return true
         clockTracker = ClockOffsetTracker()
         return try {
-            val s = DatagramSocket()
+            val s = socketLease?.udp() ?: DatagramSocket()
             s.reuseAddress = true
             socket = s
             running = true

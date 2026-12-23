@@ -1,8 +1,10 @@
 package com.mcarplay.app.net
 
 import android.content.Context
+import android.net.Network
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.os.SystemClock
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DeviceIdentity
@@ -60,6 +62,7 @@ class CarPlayCtrlAdvertiser(
         private const val FORCE_COOLDOWN_MILLIS = 2_000L
     }
 
+    @Volatile
     private var serverSocket: ServerSocket? = null
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
 
@@ -129,7 +132,7 @@ class CarPlayCtrlAdvertiser(
     private var registeredWithMac: String? = null
 
     /** 本次注册时进程所处的网络（用于判断「绑定后是否需要重注册」）。 */
-    private var registeredNetwork: android.net.Network? = null
+    private var registeredNetwork: Network? = null
 
     val port: Int get() = serverSocket?.localPort ?: -1
 
@@ -143,32 +146,28 @@ class CarPlayCtrlAdvertiser(
      * 不再被车机看到（车机不再发 ctrl-int 探测 → 不开 AirPlay 窗口）。
      * SSID 变化时先注销再重新注册，让广播落到当前网络。
      *
-     * @param force true = 无条件重新注册（用于「绑定进程网络后」的时机修正：
-     *   mDNS 组播跟随 bindProcessToNetwork 的网络，注册必须发生在绑定之后）。
-     * @param network 绑定的进程网络；与上次注册时的网络不同则必须重注册（不受冷却限制）——
-     *   否则「刚注册完就切到车机热点」时那 2s 冷却会把关键的绑定后重注册吞掉。
+     * @param force 请求重新注册，同一范围内的重复请求受冷却限制。
+     * @param network 仅在已核验车机网络时指定发布范围。null 或 Android 12 使用全网络注册。
      */
     @Synchronized
     fun ensureForNetwork(
         ssid: String,
         force: Boolean = false,
-        network: android.net.Network? = null,
+        network: Network? = null,
     ): Boolean {
-        if (registered && registeredSsid == ssid && !force && !macPlaceholder) return true
+        val scope = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) network else null
+        val sameRegistration = registeredSsid == ssid && registeredNetwork == scope
         // force 冷却：绑定后的一连串「确保」调用（bindCarWifiAndRegister → 端点交接）
         // 常在同一秒内发生，逐次 unregister+register 会撞 NsdManager 的
         // listener-already-in-use 并吃 1.2s 重试，反而拖慢连接。
         // 例外：广播里的 MAC 是占位值、或进程网络已变都不能放过。
-        val sameNetwork = network == null || network == registeredNetwork
-        if (force &&
-            registered &&
-            registeredSsid == ssid &&
-            !macPlaceholder &&
-            sameNetwork &&
-            SystemClock.uptimeMillis() - registeredAtMillis < FORCE_COOLDOWN_MILLIS
-        ) {
-            log("$TAG: 跳过重复的强制重注册（${SystemClock.uptimeMillis() - registeredAtMillis}ms 前刚注册）")
-            return true
+        if (registered && sameRegistration && !macPlaceholder) {
+            val age = SystemClock.uptimeMillis() - registeredAtMillis
+            if (!force) return true
+            if (age < FORCE_COOLDOWN_MILLIS) {
+                log("$TAG: 跳过重复的强制重注册（${age}ms 前刚注册）")
+                return true
+            }
         }
         if (registered) {
             log("$TAG: 重新注册 mDNS 广播（${registeredSsid ?: "?"}${if (force) "，绑定后时机修正" else " → $ssid"}）")
@@ -180,7 +179,7 @@ class CarPlayCtrlAdvertiser(
             unregisterServiceOnly()
         }
         registeredSsid = ssid
-        registeredNetwork = network ?: registeredNetwork
+        registeredNetwork = scope
         var ok = start()
         if (!ok) {
             // 注销是异步的：极端情况下 registerService 会遇到 "listener already in use"，
@@ -223,6 +222,9 @@ class CarPlayCtrlAdvertiser(
                     serviceName = SERVICE_NAME
                     serviceType = SERVICE_TYPE
                     setPort(socket.localPort)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        registeredNetwork?.let(::setNetwork)
+                    }
                     // TXT id = 本机真实蓝牙 MAC（catplay CarPlayInviter 实证：车机按此
                     // 匹配待邀请的手机，占位值会导致车机永远不邀请 → 0x4301 永不到达）。
                     setAttribute("id", mac)
@@ -267,8 +269,11 @@ class CarPlayCtrlAdvertiser(
             if (!registered || !macPlaceholder) return
             val mac = DeviceIdentity.bluetoothMac(context, forceRetry = true)
             if (mac == DeviceIdentity.PLACEHOLDER_MAC) return@repeat
-            log("$TAG: 蓝牙 MAC 已解析为 $mac——重新注册 ctrl 广播（修复占位 id）")
-            ensureForNetwork(registeredSsid ?: "", force = true)
+            synchronized(this) {
+                if (!registered || !macPlaceholder) return
+                log("$TAG: 蓝牙 MAC 已解析为 $mac——重新注册 ctrl 广播（修复占位 id）")
+                ensureForNetwork(registeredSsid ?: "", force = true, network = registeredNetwork)
+            }
             return
         }
         log("$TAG: 30s 内未能解析真实蓝牙 MAC——ctrl 广播 id 仍是占位值，车机可能不会邀请（请启动 Shizuku 或在「本机蓝牙地址」中手动填写）")
@@ -411,8 +416,10 @@ class CarPlayCtrlAdvertiser(
     private fun createListener(): NsdManager.RegistrationListener =
         object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                // 只认当前这次注册：已被注销的旧注册迟到的回调不能把广播标成可见
-                if (activeListener === this) advertisedAtMillis = SystemClock.uptimeMillis()
+                synchronized(this@CarPlayCtrlAdvertiser) {
+                    if (activeListener !== this) return
+                    advertisedAtMillis = SystemClock.uptimeMillis()
+                }
                 log("$TAG: mDNS 注册成功 ${serviceInfo.serviceName}")
             }
 
@@ -420,8 +427,12 @@ class CarPlayCtrlAdvertiser(
                 serviceInfo: NsdServiceInfo,
                 errorCode: Int,
             ) {
-                // 重置状态：下一次 ensureForNetwork（新会话的 0x5703）会重新注册
-                registered = false
+                synchronized(this@CarPlayCtrlAdvertiser) {
+                    if (activeListener !== this) return
+                    registered = false
+                    advertisedAtMillis = 0L
+                    activeListener = null
+                }
                 log("$TAG: mDNS 注册失败 code=$errorCode（下次会话自动重试）")
             }
 

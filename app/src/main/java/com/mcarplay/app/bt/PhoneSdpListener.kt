@@ -25,12 +25,12 @@ internal class PhoneSdpListener<T : Closeable>(
     fun isCurrent(expected: T): Boolean = records === expected
 
     @Synchronized
-    fun start(): Boolean {
+    fun start(onStarted: (T) -> Unit = {}): Boolean {
         if (records != null) return true
         requested = true
         generation++
         recoveryAttempts = 0
-        return openIfNeeded()
+        return openIfNeeded(onStarted)
     }
 
     /** 蓝牙关闭时撤销公告，但保留用户本轮的连接意图；重新开启后才恢复。 */
@@ -76,7 +76,7 @@ internal class PhoneSdpListener<T : Closeable>(
         closeRecords()
     }
 
-    private fun openIfNeeded(): Boolean {
+    private fun openIfNeeded(onStarted: (T) -> Unit = {}): Boolean {
         if (records != null) return true
         val opened =
             try {
@@ -88,6 +88,7 @@ internal class PhoneSdpListener<T : Closeable>(
         records = opened
         try {
             onOpened(opened)
+            onStarted(opened)
         } catch (error: Exception) {
             closeRecords()
             throw error

@@ -26,6 +26,7 @@ object RemoteDiagnosticCollector {
     fun snapshot(context: Context): Map<String, String> {
         if (!DiagnosticExportPolicy.unredacted) return emptyMap()
         val result = linkedMapOf<String, String>()
+        val sessionSnapshot = SessionController.refreshSessionSnapshot()
 
         fun record(
             key: String,
@@ -96,7 +97,7 @@ object RemoteDiagnosticCollector {
                 .put("linkSpeed", wifi?.linkSpeed)
                 .put("supplicantState", wifi?.supplicantState?.name)
         }
-        record("wifi.lastReceiverSsid") { SessionController.lastCarWifiSsid }
+        record("wifi.lastReceiverSsid") { sessionSnapshot.lastCarWifiSsid }
         record("networks") {
             val manager = context.getSystemService(ConnectivityManager::class.java)
             JSONArray(

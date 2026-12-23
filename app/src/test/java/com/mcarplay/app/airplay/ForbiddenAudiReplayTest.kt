@@ -1,6 +1,7 @@
 package com.mcarplay.app.airplay
 
 import com.mcarplay.app.iap2.Iap2SenderSession
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -26,10 +27,26 @@ import kotlin.concurrent.thread
  */
 class ForbiddenAudiReplayTest {
     @Test
+    fun manualPairingDoesNotRedialAClosedPort() {
+        val port = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
+        val attempts = mutableListOf<Int>()
+        val client =
+            AirPlayClient(
+                endpoint(port),
+                log = {},
+                context = null,
+                retryTick = { attempts += it },
+            )
+
+        assertNull(client.runPairing(windowMillis = 3_000, retry = false))
+        assertEquals(listOf(1), attempts)
+    }
+
+    @Test
     fun `首连 403 窗口 - 标记 forbidden 并按 5s 退避重试`() {
         val server = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
-        val requestAtNs = ArrayList<Long>()
-        val lock = Any()
+        var nowMillis = 0L
+        val delays = mutableListOf<Long>()
         val acceptor =
             thread(isDaemon = true, name = "forbidden-audi") {
                 while (!server.isClosed) {
@@ -54,7 +71,6 @@ class ForbiddenAudiReplayTest {
                                         ?.get(1)
                                         ?.toIntOrNull() ?: 0
                                 if (length > 0) skipFully(input, length)
-                                synchronized(lock) { requestAtNs.add(System.nanoTime()) }
                                 // 必须回显 CSeq：客户端按 CSeq 派发应答，缺了会当 10s 超时
                                 val cseq =
                                     Regex("CSeq: *(\\d+)", RegexOption.IGNORE_CASE)
@@ -74,22 +90,19 @@ class ForbiddenAudiReplayTest {
                 }
             }
 
-        val endpoint =
-            Iap2SenderSession.CarPlayEndpoint(
-                ssid = "Audi_MMI_3315_5GHz",
-                passphrase = "",
-                channel = 0,
-                securityType = 0,
-                airPlayPort = server.localPort,
-                deviceIdentifier = null,
-                publicKey = null,
-                sourceVersion = null,
-                ipAddresses = listOf("127.0.0.1"),
-            )
-        val client = AirPlayClient(endpoint, log = {}, context = null)
+        val client = AirPlayClient(endpoint(server.localPort), log = {}, context = null)
         val keys =
             try {
-                client.runPairing(windowMillis = 12_000)
+                client.runPairing(
+                    windowMillis = 12_000,
+                    retry = true,
+                    nowMillis = { nowMillis },
+                    sleep = { delay ->
+                        check(delay > 0)
+                        delays += delay
+                        nowMillis += delay
+                    },
+                )
             } finally {
                 runCatching { server.close() }
                 runCatching { acceptor.join(1_000) }
@@ -99,18 +112,21 @@ class ForbiddenAudiReplayTest {
         assertTrue("verify/认证段的 403 也必须置位 pairingForbidden", client.pairingForbidden)
         assertTrue(client.attemptedPairing)
 
-        val stamps =
-            synchronized(lock) { requestAtNs.sorted() }.map { it / 1_000_000 }
-        assertTrue("请求过少（${stamps.size} 次）——循环未真正轮转", stamps.size >= 4)
-        // 轮次聚类：同轮内 setup→verify 两条请求间隔 <3s，轮与轮之间 ≥4.5s（5s 退避）
-        val cycles = ArrayList<Long>()
-        for (i in stamps.indices) {
-            if (i == 0 || stamps[i] - stamps[i - 1] >= 3_000) cycles.add(stamps[i])
-        }
-        assertTrue("轮次 ${cycles.size}（期望 2~4）", cycles.size in 2..4)
-        val gaps = cycles.zipWithNext { a, b -> b - a }
-        assertTrue("轮间退避不足（$gaps ms，期望 ≥4500）", gaps.all { it >= 4_500 })
+        assertEquals(listOf(5_000L, 5_000L, 5_000L), delays)
     }
+
+    private fun endpoint(port: Int) =
+        Iap2SenderSession.CarPlayEndpoint(
+            ssid = "Audi_MMI_3315_5GHz",
+            passphrase = "",
+            channel = 0,
+            securityType = 0,
+            airPlayPort = port,
+            deviceIdentifier = null,
+            publicKey = null,
+            sourceVersion = null,
+            ipAddresses = listOf("127.0.0.1"),
+        )
 
     /** 读到 HTTP 头结束（\r\n\r\n）；连接关闭返回 null。 */
     private fun readHead(input: InputStream): String? {

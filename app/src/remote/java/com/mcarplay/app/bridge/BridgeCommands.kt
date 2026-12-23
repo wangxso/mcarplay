@@ -25,10 +25,12 @@ object BridgeCommands {
         return when (name) {
             "ping" -> JSONObject().put("ok", true).put("detail", "pong ${System.currentTimeMillis()}")
 
-            "get_state" ->
+            "get_state" -> {
+                val snapshot = SessionController.refreshSessionSnapshot()
                 JSONObject()
                     .put("ok", true)
-                    .put("detail", SessionController.statusLine() + " 会话=${if (SessionController.isSessionRunning()) "运行中" else "停止"}")
+                    .put("detail", snapshot.bridgeStateDetail(SessionController.statusLine()))
+            }
 
             "get_bluetooth_diagnostics" ->
                 JSONObject()

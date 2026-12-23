@@ -28,6 +28,11 @@ class CarWifiLinkContractTest {
         var lastJoinTimeoutMillis: Long? = null
         var releaseCount: Int = 0
 
+        override fun matchesReceiverBand(
+            network: WifiId,
+            channel: Int,
+        ): Boolean = true
+
         override fun currentWifiNetwork(): WifiId? = currentNetwork ?: activeWifiNetwork
 
         override fun currentWifiSsid(): String? = liveSsid
@@ -45,7 +50,9 @@ class CarWifiLinkContractTest {
             ssid: String,
             passphrase: String,
             securityType: Int,
+            channel: Int,
             timeoutMillis: Long,
+            requireReceiverBand: Boolean,
             isCancelled: () -> Boolean,
             quickFallback: (() -> WifiId?)?,
             deepFallback: (() -> WifiId?)?,
@@ -162,7 +169,7 @@ class CarWifiLinkContractTest {
 
         assertTrue(
             "WifiCarPlayConnector 必须实现 CarWifiLink<Network>",
-            Regex("""class\s+WifiCarPlayConnector\b[^{]*:\s*CarWifiLink<Network>""").containsMatchIn(connectorCode),
+            Regex("""(?s)class\s+WifiCarPlayConnector\b.*?\)\s*:\s*CarWifiLink<Network>""").containsMatchIn(connectorCode),
         )
         assertFalse(
             "WifiCarPlayConnector 不得重复定义内嵌 JoinResult",

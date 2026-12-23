@@ -113,6 +113,22 @@ class ConnectionSessionIdentityTest {
     }
 
     @Test
+    fun sessionRoundTokenAdvancesOnlyAtExplicitBoundaries() {
+        val session =
+            ConnectionSession(
+                registry = AttemptRegistry(),
+                handoff = SessionHandoffOwnership(AtomicBoolean(false)),
+                clientSlot = FakeClientSlot(),
+                bluetooth = FakeBluetoothRequests(),
+            )
+        assertEquals(0L, session.roundToken())
+        assertEquals(1L, session.beginRound())
+        assertEquals(1L, session.roundToken())
+        assertEquals(2L, session.beginRound())
+        assertEquals(2L, session.roundToken())
+    }
+
+    @Test
     fun activateDetachAndIdentityQueriesUseOnlyTheExistingSlots() {
         val registry = AttemptRegistry()
         val slot = FakeClientSlot()

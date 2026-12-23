@@ -843,6 +843,7 @@ class Iap2BluetoothClient(
         BtSessionGate.outboundFinished(socket)
     }
 
+    @SuppressLint("MissingPermission")
     private fun noteConnectFailure(
         device: BluetoothDevice,
         name: String,

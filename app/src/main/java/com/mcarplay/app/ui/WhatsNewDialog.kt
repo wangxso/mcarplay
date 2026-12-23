@@ -15,6 +15,7 @@ object WhatsNewDialog {
     fun show(
         activity: Activity,
         pending: WhatsNew.Pending,
+        onDismiss: (() -> Unit)? = null,
     ): AlertDialog {
         val title =
             if (pending.tag == ReleaseNotes.UNRELEASED) {
@@ -30,6 +31,7 @@ object WhatsNewDialog {
                 listOf(
                     DarkMessageDialog.Action(activity.getString(R.string.whats_new_ok), DarkMessageDialog.Emphasis.PRIMARY) {},
                 ),
+            onDismiss = { onDismiss?.invoke() },
         )
     }
 

@@ -6,13 +6,14 @@
     <string name="dc_endpoint_pending">Bluetooth is connected; still waiting for the receiver to send its hotspot and address</string>
     <string name="dc_location_required">Android 12 needs the location permission and location services to join the hotspot</string>
     <string name="dc_wifi_lost">The car network was lost; check the receiver hotspot and the phone Wi-Fi, then reconnect</string>
-    <string name="dc_wifi_permission">Allow the Nearby Wi-Fi devices permission and try again</string>
-    <string name="dc_wifi_join_failed">Could not bind to the car network; check Wi-Fi, the Nearby devices permission and the system join prompt</string>
+    <string name="dc_wifi_permission">Allow Nearby Wi-Fi devices and try again; persistent-MAC suggestions also require location access</string>
+    <string name="dc_wifi_join_failed">Could not bind to the car network; check Wi-Fi, the Nearby devices and location permissions, and the system join prompt</string>
     <string name="dc_airplay_connect_failed">Could not connect to the car\'s AirPlay port; check that both devices are on the same network and the receiver\'s AirPlay service is running</string>
     <string name="dc_pairing_failed">AirPlay pairing did not complete; check the receiver\'s prompts and restart it if needed</string>
     <string name="dc_setup_failed">The CarPlay session was not set up; send a diagnostic report so the receiver\'s response can be checked</string>
     <string name="dc_carwith_failed">CarWith did not start streaming; check the component versions, the factory connection switch and permissions</string>
     <string name="dc_carwith_entry_blocked">CarWith could not be opened while the app was in the background; on Xiaomi allow \"Display pop-up windows while running in the background\", or keep mcarplay in the foreground and reconnect</string>
+    <string name="dc_carwith_entry_deferred">The phone was locked or in Doze, so the CarWith entry request was postponed and the seven ports did not become ready; unlock the phone and leave Doze, then retry or reconnect</string>
     <string name="dc_carwith_entry_not_observed">No CarWith notification was observed while waiting for the seven ports, and the listeners did not become ready; keep mcarplay in the foreground, open CarWith settings, select Baidu CarLife wireless connection manually and try again</string>
     <string name="dc_carwith_entry_status_unknown">The seven ports did not become ready, and without a bound notification listener the app cannot tell whether the CarWith entry ran; start Baidu CarLife wireless connection manually from CarWith settings. Allow mcarplay notification access to improve the next diagnosis</string>
     <string name="dc_carwith_listeners_pending">A CarWith notification was observed, but the seven ports did not become ready; open CarWith settings, select Baidu CarLife wireless connection manually and check the CarWith/CarLife component versions</string>

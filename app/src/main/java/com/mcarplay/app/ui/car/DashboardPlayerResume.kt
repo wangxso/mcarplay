@@ -1,6 +1,42 @@
 package com.mcarplay.app.ui.car
 
 import com.mcarplay.app.media.PlayerResumeStatus
+import java.util.concurrent.atomic.AtomicReference
+
+/** Brings the compact dashboard's media-key fallback onto its current Activity's main thread. */
+internal class DashboardCompactMediaKeys {
+    class Target(
+        val selectedPlayer: () -> String?,
+        val post: (() -> Unit) -> Boolean,
+        val play: (String) -> Unit,
+        val cancel: () -> Unit,
+    )
+
+    private val activeTarget = AtomicReference<Target?>()
+
+    fun attach(target: Target) = activeTarget.set(target)
+
+    fun detach(target: Target) {
+        activeTarget.compareAndSet(target, null)
+    }
+
+    fun clear() = activeTarget.set(null)
+
+    fun resumeAfterUnhandledPlay(): Boolean {
+        val target = activeTarget.get() ?: return false
+        val player = target.selectedPlayer()?.takeIf(String::isNotBlank) ?: return false
+        return target.post {
+            if (activeTarget.get() === target) target.play(player)
+        }
+    }
+
+    fun cancelPendingResume() {
+        val target = activeTarget.get() ?: return
+        target.post {
+            if (activeTarget.get() === target) target.cancel()
+        }
+    }
+}
 
 /** A single dashboard Play request. Its callbacks and retries are serialized on the UI thread. */
 internal class DashboardPlayerResume(

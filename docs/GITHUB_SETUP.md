@@ -100,9 +100,100 @@ Do not mix numbered development builds and stable builds of the same base versio
 when testing Android upgrade ordering.
 
 Tag builds also record the release tag for the [in-app updater](UPDATES.md).
-Retain `mcarplay-<base>.apk`, `SHA256SUMS.txt` and the same signing key. Forks must
-change `UpdateSource.REPOSITORY` before distributing APKs that check for updates.
-标签构建同时记录应用内更新所需的发行标签；请保持上述资产命名与签名密钥，Fork 发布前修改更新仓库常量。
+Retain `mcarplay-<base>.apk`, `SHA256SUMS.txt`, `signing-certificate.txt` and the same
+signing key. Forks must update the GitHub and Gitee `ReleaseSource` endpoints and allowed
+asset paths before distributing APKs that check for updates.
+
+标签构建同时记录应用内更新所需的发行标签。请保留 `mcarplay-<base>.apk`、
+`SHA256SUMS.txt`、`signing-certificate.txt` 和同一签名密钥。Fork 发布前须同时修改 GitHub/Gitee
+`ReleaseSource` 端点及允许的资产路径。
+
+## Gitee mirror and pipeline
+
+The signed tag workflow publishes only to GitHub. The Gitee mirror is produced by the Gitee
+Go pipeline `.workflow/release-pipeline.yml`:
+
+1. Enable Gitee Go for `wangxs12/mcarplay` and add a Gitee Go environment
+   variable `MCARPLAY_GITEE_TOKEN` (mark it sensitive; Gitee reserves the `GITEE_`
+   prefix) with the Gitee personal access token's **`projects` scope**.
+2. Create a pipeline from `.workflow/release-pipeline.yml`.
+3. After the GitHub release is published, run the pipeline with the variables `TAG` (for
+   example `v0.1.9-test.3`) and `BASE_VERSION` (for example `0.1.9`).
+4. The pipeline downloads the same signed APK, `SHA256SUMS.txt` and
+   `signing-certificate.txt` from GitHub, verifies the APK SHA-256, generates the release
+   notes from `CHANGELOG.md`, and runs the tested
+   `tools/publish_gitee_release.py` helper to create or update the matching Gitee release.
+   The pipeline maps `MCARPLAY_GITEE_TOKEN` to the helper's `GITEE_TOKEN`.
+
+Android build and signing stay in GitHub Actions; Gitee Go only mirrors the already-signed
+files. The code repository mirror is a separate operation: configure Gitee's repository
+import or pull mirror in the **GitHub → Gitee** direction. Do not build or sign the APK on
+Gitee. The GitHub repository secret `GITEE_TOKEN` is optional and is only for manual or
+local publishing.
+
+### Manual fallback
+
+If the Gitee Go pipeline is unavailable, download the signed APK, `SHA256SUMS.txt` and
+`signing-certificate.txt` from the GitHub release and upload them to the matching Gitee
+release in the web UI, or run the helper from a network with fast Gitee access. The helper
+needs a Gitee personal access token with the **`projects` scope** in the shell environment:
+
+```bash
+python tools/release_notes.py --tag v0.1.9-test.2 --output /tmp/mcarplay-release-notes.md
+GITEE_TOKEN=... python tools/publish_gitee_release.py \
+  --tag v0.1.9-test.2 \
+  --commit "$(git rev-parse v0.1.9-test.2^{})" \
+  --notes-file /tmp/mcarplay-release-notes.md \
+  --artifact-dir dist/release
+```
+
+Set `GITEE_TOKEN` through a secure prompt or secret manager; do not put its value in the
+command line or shell history. The helper checks the APK checksum and certificate report,
+skips an existing same-name attachment only after matching its downloaded SHA-256 and size,
+and verifies replacement bytes before deleting stale attachments. It refuses to publish if
+the token appears in release notes or any release file. The GitHub repository secret
+`GITEE_TOKEN` is optional and is only for such manual or local publishing; the tagged
+release workflow no longer uses it.
+
+### Gitee 镜像与流水线
+
+签名标签工作流只发布到 GitHub。Gitee 镜像由 Gitee Go 流水线
+`.workflow/release-pipeline.yml` 生成：
+
+1. 在 `wangxs12/mcarplay` 开通 Gitee Go，并在 Gitee Go 环境变量中添加
+   `MCARPLAY_GITEE_TOKEN`（标记为敏感信息；Gitee 保留 `GITEE_` 前缀），使用带
+   **`projects` scope** 的 Gitee 个人访问令牌。
+2. 从 `.workflow/release-pipeline.yml` 创建流水线。
+3. GitHub release 发布后，用变量 `TAG`（如 `v0.1.9-test.3`）和 `BASE_VERSION`（如 `0.1.9`）
+   运行流水线。
+4. 流水线从 GitHub 下载同一批签名 APK、`SHA256SUMS.txt` 和 `signing-certificate.txt`，校验
+   APK SHA-256，从 `CHANGELOG.md` 生成发行说明，再运行已测试的
+   `tools/publish_gitee_release.py` 创建或更新同标签 Gitee Release。流水线把
+   `MCARPLAY_GITEE_TOKEN` 映射为脚本读取的 `GITEE_TOKEN`。
+
+Android 构建和签名仍只在 GitHub Actions；Gitee Go 只镜像已签名文件。代码仓库镜像单独配置为
+Gitee 从 **GitHub → Gitee** 拉取/导入，不要在 Gitee 上构建或签名 APK。GitHub 仓库 secret
+`GITEE_TOKEN` 为可选项，只用于手动或本地发布。
+
+### 手动备用发布
+
+如果暂时无法使用 Gitee Go 流水线，可从 GitHub Release 下载签名 APK、`SHA256SUMS.txt` 和
+`signing-certificate.txt`，在 Gitee 网页创建或打开相同标签的 Release 并上传；或在访问 Gitee
+较快的网络中运行本地脚本。脚本需要 shell 环境中的 Gitee 个人访问令牌（**`projects` scope**）：
+
+```bash
+python tools/release_notes.py --tag v0.1.9-test.2 --output /tmp/mcarplay-release-notes.md
+GITEE_TOKEN=... python tools/publish_gitee_release.py \
+  --tag v0.1.9-test.2 \
+  --commit "$(git rev-parse v0.1.9-test.2^{})" \
+  --notes-file /tmp/mcarplay-release-notes.md \
+  --artifact-dir dist/release
+```
+
+通过安全提示或密钥管理器设置 `GITEE_TOKEN`，不要把令牌值写到命令行或 shell 历史。脚本会核对
+APK 校验值和证书报告；只有下载并比对 SHA-256 与大小后才跳过同名附件，替换时先上传并验证新文件，
+再删除旧附件；发行说明或资产包含令牌也会拒绝发布。GitHub 仓库 secret `GITEE_TOKEN` 为可选项，
+只用于这类手动或本地发布；标签工作流已不再使用。
 
 ## 中文快速操作
 
