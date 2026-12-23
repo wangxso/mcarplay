@@ -81,6 +81,45 @@ class WifiConnectCommandTest {
     }
 
     @Test
+    fun fenglandaLongHotspotUsesWpa3WhenForcedAndLeavesOtherNamesUntouched() {
+        val pass = syntheticWifiFixture("frontlander")
+        val longSsid = "Smartphone_connect_1A2B3C"
+        assertEquals(
+            "cmd wifi connect-network 'Smartphone_connect_1A2B3C' wpa3 '$pass' -r none",
+            WifiConnectCommand.build(
+                longSsid,
+                pass,
+                2,
+                macRandomization = "none",
+                forceWpa3ForLongName = true,
+            ),
+        )
+        assertEquals(
+            "cmd wifi connect-network 'Smartphone_connect_1A2B3C' wpa3 '$pass' -r none",
+            WifiConnectCommand.build(
+                longSsid,
+                pass,
+                3,
+                macRandomization = "none",
+                forceWpa3ForLongName = true,
+            ),
+        )
+        // 未开启预设、短名热点、开放热点都必须保持原行为。
+        assertEquals(
+            "cmd wifi connect-network 'Smartphone_connect_1A2B3C' wpa2 '$pass' -r none",
+            WifiConnectCommand.build(longSsid, pass, 2, macRandomization = "none"),
+        )
+        assertEquals(
+            "cmd wifi connect-network 'Smartphone_1A2B3C' wpa2 '$pass' -r none",
+            WifiConnectCommand.build("Smartphone_1A2B3C", pass, 2, macRandomization = "none", forceWpa3ForLongName = true),
+        )
+        assertEquals(
+            "cmd wifi connect-network 'Smartphone_connect_1A2B3C' open",
+            WifiConnectCommand.build(longSsid, "", 0, forceWpa3ForLongName = true),
+        )
+    }
+
+    @Test
     fun appendsMacRandomizationFlagWhenRequested() {
         assertEquals(
             "cmd wifi connect-network 'DIRECT-BMW 00001' wpa2 'secret123' -r none",

@@ -746,6 +746,7 @@ class ReceiverCompatibilityTest {
                 VehiclePreset.TRUMPCHI_GS3_IAP2_WINDOW,
                 VehiclePreset.MERCEDES_MB_E,
                 VehiclePreset.BMW_IDRIVE_8,
+                VehiclePreset.FENGLANDA_2024,
             ),
             VehiclePreset.entries.toSet(),
         )

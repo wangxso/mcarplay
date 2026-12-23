@@ -1957,6 +1957,7 @@ object SessionController {
                     // the Wi-Fi recovery windows used by manual connections.
                     automaticRetries = { true },
                     log = ::appendLog,
+                    forceWpa3LongName = ::forceWpa3ForLongNameJoinEnabled,
                 ).also { connector ->
                     // 应用专属网络被系统断开（车机熄火/离开范围）：明确告知用户，
                     // 而不是让英雄卡在「已连接」与失败之间静默摇摆
@@ -3353,7 +3354,11 @@ object SessionController {
             },
             log = ::appendLog,
             invitedWifiLabel = INVITED_WIFI_LABEL,
+            forceWpa3LongName = ::forceWpa3ForLongNameJoinEnabled,
         )
+
+    /** 手动车型预设开启时，长名 `Smartphone_connect_*` 热点强制使用 WPA3-SAE。 */
+    private fun forceWpa3ForLongNameJoinEnabled(): Boolean = ReceiverCompatibility.resolve(ReceiverProfile.Signals()).forceWpa3ForLongName
 
     private fun InternetNetwork.toCarWifiPreference(): CarWifiInternetPreference =
         when (this) {
