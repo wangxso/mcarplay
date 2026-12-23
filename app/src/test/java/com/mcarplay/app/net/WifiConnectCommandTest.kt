@@ -1,6 +1,8 @@
 package com.mcarplay.app.net
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -182,6 +184,34 @@ class WifiConnectCommandTest {
             ),
         )
         assertEquals(null, WifiConnectCommand.build("DIRECT-BMW", "", 2, disableAutojoin = true, hiddenSsid = true))
+    }
+
+    @Test
+    fun effectiveSecurityTypesFollowForcedWpa3PolicyAndKeepStrictFallback() {
+        val pass = syntheticWifiFixture("effective")
+        val longSsid = "Smartphone_connect_1A2B3C"
+        val shortSsid = "Smartphone_1A2B3C"
+
+        assertEquals(setOf(2), WifiConnectCommand.effectiveSecurityTypes(longSsid, pass, 2, false))
+        assertEquals(setOf(3, 4), WifiConnectCommand.effectiveSecurityTypes(longSsid, pass, 2, true))
+        assertEquals(setOf(3), WifiConnectCommand.effectiveSecurityTypes(longSsid, pass, 3, false))
+        assertEquals(setOf(3, 4), WifiConnectCommand.effectiveSecurityTypes(longSsid, pass, 3, true))
+        assertEquals(setOf(2), WifiConnectCommand.effectiveSecurityTypes(shortSsid, pass, 2, true))
+        assertEquals(setOf(0), WifiConnectCommand.effectiveSecurityTypes(longSsid, "", 0, true))
+        assertEquals(emptySet<Int>(), WifiConnectCommand.effectiveSecurityTypes(longSsid, pass, 99, true))
+
+        assertEquals(2, WifiConnectCommand.effectiveSavedSecurityType(longSsid, pass, 2, false))
+        assertEquals(4, WifiConnectCommand.effectiveSavedSecurityType(longSsid, pass, 2, true))
+        assertEquals(3, WifiConnectCommand.effectiveSavedSecurityType(longSsid, pass, 3, false))
+        assertEquals(4, WifiConnectCommand.effectiveSavedSecurityType(longSsid, pass, 3, true))
+        assertEquals(2, WifiConnectCommand.effectiveSavedSecurityType(shortSsid, pass, 2, true))
+        assertEquals(0, WifiConnectCommand.effectiveSavedSecurityType(longSsid, "", 0, true))
+
+        val saeToken = WifiSavedNetworks.securityCandidates(4).first()
+        assertEquals("wpa3-sae", saeToken)
+        assertFalse("未强制场景保持 WPA2 对纯 SAE 行的严格拒绝", WifiSavedNetworks.securityMatches(2, saeToken))
+        assertTrue(WifiSavedNetworks.securityMatches(4, saeToken))
+        assertTrue(WifiSavedNetworks.securityMatches(3, saeToken))
     }
 
     @Test
