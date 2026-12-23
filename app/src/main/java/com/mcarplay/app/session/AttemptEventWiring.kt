@@ -57,6 +57,7 @@ internal class AttemptEventWiring(
         enqueueModesAssert: (String, Boolean, Boolean, Boolean) -> Unit,
         runBackground: (String, () -> Unit) -> Unit,
         retryAudioAfterClaimReturned: () -> Unit,
+        rebuildAudioAfterBorrowReturned: () -> Unit = {},
         onTouchSent: () -> Unit,
         onNightModeChanged: (Boolean) -> Unit,
         hidCalibration: ((RawHidFrame) -> HidCalibrationResult)? = null,
@@ -117,6 +118,8 @@ internal class AttemptEventWiring(
                         ) = runBackground(name, task)
 
                         override fun retryAudioAfterClaimReturned() = retryAudioAfterClaimReturned()
+
+                        override fun rebuildAudioAfterBorrowReturned() = rebuildAudioAfterBorrowReturned()
 
                         override fun onTouchSent() = onTouchSent()
 

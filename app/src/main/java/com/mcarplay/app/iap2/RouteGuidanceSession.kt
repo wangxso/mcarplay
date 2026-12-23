@@ -53,6 +53,17 @@ class RouteGuidanceSession {
         return emitSnapshotForTargets(activeComponentIds.toList(), fullSnapshot = false)
     }
 
+    /**
+     * Re-emits the current guidance snapshot even when nothing changed.
+     *
+     * CarWith only sends a new cue when the maneuver or distance changes; receivers that expire
+     * stale route guidance need an unchanged repeat. No idle NO_ROUTE_SET heartbeat is sent.
+     */
+    fun onGuidanceRefresh(): List<ByteArray> {
+        if (activeComponentIds.isEmpty() || currentGuidance == null) return emptyList()
+        return emitSnapshotForTargets(activeComponentIds.toList(), fullSnapshot = true)
+    }
+
     private fun resolveTargetComponents(requested: List<UShort>): List<UShort> {
         if (registeredComponents.isEmpty()) return requested
         if (requested.isEmpty()) return registeredComponents.keys.toList()

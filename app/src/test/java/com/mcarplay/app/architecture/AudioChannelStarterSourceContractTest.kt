@@ -389,6 +389,13 @@ class AudioChannelStarterSourceContractTest {
         contains(
             body(
                 controller,
+                "rebuildAudioAfterBorrowReturned",
+            ),
+            "audioChannelStarter.rebuildAudioAfterBorrowReturned(client)",
+        )
+        contains(
+            body(
+                controller,
                 "audioCandidateKeys",
             ),
             "= audioChannelStarter.audioCandidateKeys(identity)",
@@ -525,7 +532,7 @@ class AudioChannelStarterSourceContractTest {
     }
 
     @Test
-    fun s03All26AudioTemplatesRemainExactlyOnceAtReachableProductionSites() {
+    fun s03All30AudioTemplatesRemainExactlyOnceAtReachableProductionSites() {
         val expected =
             listOf(
                 "\"AUDIO: 档位 \${profile.label} 存活 \${livedMillis / 1000}s——记为本车机可用档位\"",
@@ -554,6 +561,10 @@ class AudioChannelStarterSourceContractTest {
                 "\"AUDIO: 音频加入后会话被车机拆掉（链路协商未完成，\$shape）——不记音频档位\"",
                 "\"AUDIO: 车机已归还主音频——后台重试建立音频流\"",
                 "\"AUDIO: requestUI 重进——主音频此前未接管，后台重试建立音频流\"",
+                "\"AUDIO: 车机归还主音频——重建开关未开启，跳过重建\"",
+                "\"AUDIO: 车机归还主音频——结束旧音频流并重建\"",
+                "\"AUDIO: 车机归还主音频时已有音频通道正在建立——跳过本次重建\"",
+                "\"AUDIO: 旧音频流已结束——重建主音频流\"",
             )
         val actual =
             listOf(
@@ -563,7 +574,7 @@ class AudioChannelStarterSourceContractTest {
             ).flatMap { it.lines() }
                 .filter { it.contains("AUDIO:") }
                 .map { it.substring(it.indexOf('"'), it.lastIndexOf('"') + 1) }
-        assertEquals(26, actual.size)
+        assertEquals(30, actual.size)
         assertEquals(expected.sorted(), actual.sorted())
         listOf(
             "MODE: 已启用声音（当前无会话，下次连接时接入）",

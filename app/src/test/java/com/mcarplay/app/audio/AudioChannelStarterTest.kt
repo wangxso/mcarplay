@@ -843,6 +843,105 @@ class AudioChannelStarterTest {
         assertEquals("host", r.source.spec!!.host)
     }
 
+    @Test fun rebuildAfterBorrowReturnedReplacesRunningSenderAndBridgeOnly() {
+        val r = Rig()
+        r.source.native = true
+        assertTrue(r.start())
+        val oldSender = r.source.senders.single()
+        val oldBridge = r.source.bridges.single()
+        val firstSetupCount = r.setupCount
+        r.trace.clear()
+        r.logs.clear()
+
+        r.starter.rebuildAudioAfterBorrowReturned(r.client)
+
+        assertEquals(firstSetupCount + 1, r.setupCount)
+        assertEquals(2, r.source.senders.size)
+        assertEquals(2, r.source.bridges.size)
+        val newSender = r.source.senders[1]
+        val newBridge = r.source.bridges[1]
+        assertTrue(r.session.sender === newSender)
+        assertTrue(r.session.bridge === newBridge)
+        assertFalse(oldSender.running)
+        assertTrue(newSender.running)
+        assertFalse(oldSender === newSender)
+        assertFalse(oldBridge === newBridge)
+        val bridgeStopAt = r.trace.indexOf("bridge.stop")
+        val senderStopAt = r.trace.indexOf("sender.stop")
+        val setupAt = r.trace.indexOf("setup:${pcm.key}")
+        assertTrue("bridge.stop must precede new SETUP: ${r.trace}", bridgeStopAt >= 0 && senderStopAt > bridgeStopAt)
+        assertTrue("new SETUP must follow old stream stop: ${r.trace}", setupAt > senderStopAt)
+        assertEquals("AUDIO: 旧音频流已结束——重建主音频流", r.logs.first { it.startsWith("AUDIO: 旧音频流") })
+
+        // 未运行、非当前客户端、停止中或未开启声音时均不重建。
+        val scenarios =
+            listOf<(Rig) -> Unit>(
+                { it.session.sender = null },
+                { it.session.sender = FakeSender().apply { running = false } },
+                { it.session.clientValue = FakeClient() },
+                { it.client.stopping = true },
+                { it.session.enabledValue = false },
+                { it.session.contextValue = null },
+                { it.session.secretValue = null },
+            )
+        scenarios.forEach { configure ->
+            val rig = Rig()
+            assertTrue(rig.start())
+            val beforeSenders = rig.source.senders.size
+            val beforeSetups = rig.setupCount
+            configure(rig)
+            rig.starter.rebuildAudioAfterBorrowReturned(rig.client)
+            assertEquals(beforeSenders, rig.source.senders.size)
+            assertEquals(beforeSetups, rig.setupCount)
+            assertTrue(
+                rig.source.senders
+                    .single()
+                    .running,
+            )
+        }
+    }
+
+    @Test fun rebuildAfterBorrowReturnedDoesNotDependOnReceiverIdentity() {
+        listOf("Mercedes-Benz / MB_E-P-4 / 480.7.4", "Volkswagen / VW3161", "unknown-receiver").forEach { identity ->
+            val r = Rig()
+            r.client.identity = identity
+            r.source.native = true
+            assertTrue(r.start())
+            r.starter.rebuildAudioAfterBorrowReturned(r.client)
+            assertEquals("identity=$identity", 2, r.source.senders.size)
+            assertTrue(
+                "identity=$identity",
+                r.source.senders
+                    .last()
+                    .running,
+            )
+        }
+    }
+
+    @Test fun rebuildAfterBorrowReturnedSkipsWhileAnotherStartHoldsTheGate() {
+        val r = Rig()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        r.client.setupHook = {
+            entered.countDown()
+            assertTrue(release.await(5, TimeUnit.SECONDS))
+            AudioSetup(1, 2, 3, byteArrayOf(4), 48_000)
+        }
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val first = pool.submit<Boolean> { r.start() }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            r.starter.rebuildAudioAfterBorrowReturned(r.client)
+            assertEquals("AUDIO: 车机归还主音频时已有音频通道正在建立——跳过本次重建", r.logs.last())
+            release.countDown()
+            assertTrue(first.get(5, TimeUnit.SECONDS))
+            assertEquals(1, r.source.senders.size)
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
     @Test fun j18CandidateKeysReadsBothPolaritiesAndBaselineSeparatelyFromCurrentClient() {
         val r = Rig()
         var calls = 0
@@ -1363,6 +1462,10 @@ class AudioChannelStarterTest {
                                 r.starter.retryAudioAfterClaimReturned(r.client)
                             }
 
+                            override fun rebuildAudioAfterBorrowReturned() {
+                                r.starter.rebuildAudioAfterBorrowReturned(r.client)
+                            }
+
                             override fun onTouchSent() = Unit
                         },
                     currentVideoSender = { null },
@@ -1396,6 +1499,33 @@ class AudioChannelStarterTest {
                 release.countDown()
                 retry.get(5, TimeUnit.SECONDS)
                 assertEquals(1, r.recordCount)
+
+                // 主音频流已在运行时：车机借用后归还不是重建时机，归还时才触发重建。
+                val borrow = mapOf("type" to "changeModes", "params" to resources(ModeArbiter.TRANSFER_BORROW, 100))
+                val unborrow =
+                    mapOf(
+                        "type" to "changeModes",
+                        "params" to
+                            mapOf(
+                                "resources" to
+                                    listOf(
+                                        mapOf(
+                                            "resourceID" to ModeArbiter.MAIN_AUDIO,
+                                            "transferType" to ModeArbiter.TRANSFER_UNBORROW,
+                                        ),
+                                    ),
+                            ),
+                    )
+                val beforeBorrow = events.size
+                router.onCommand(borrow)?.afterSend?.invoke()
+                assertFalse(events.drop(beforeBorrow).any { it == "background:audio-rebuild" })
+                val beforeUnborrow = events.size
+                router.onCommand(unborrow)?.afterSend?.invoke()
+                assertTrue(events.drop(beforeUnborrow).contains("background:audio-rebuild"))
+                val sendersBeforeRebuild = r.source.senders.size
+                tasks.last().invoke()
+                assertEquals(sendersBeforeRebuild + 1, r.source.senders.size)
+
                 r.session.clientValue = FakeClient()
                 val previous = events.size
                 router.onCommand(returning)

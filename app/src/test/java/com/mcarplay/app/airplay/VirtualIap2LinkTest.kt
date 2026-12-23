@@ -1238,10 +1238,24 @@ class VirtualIap2LinkTest {
         val compId = Iap2Csm.parseParams(rgFrame.body).first { it.id == RouteGuidanceCodec.RG_COMPONENT_IDS }.asU16()
         assertEquals(3, compId)
 
-        // Stop updates -> subsequent guidance changes emit nothing
+        // Unchanged refresh re-emits the full snapshot for receivers that expire stale guidance.
+        val beforeRefresh = h.controlFrames().size
+        h.link.refreshRouteGuidance()
+        h.linkToCar()
+        assertEquals(
+            listOf(
+                Iap2MessageIds.ROUTE_GUIDANCE_UPDATE,
+                Iap2MessageIds.ROUTE_GUIDANCE_MANEUVER_UPDATE,
+                Iap2MessageIds.ROUTE_GUIDANCE_LANE_GUIDANCE_INFORMATION,
+            ),
+            h.controlFrames().drop(beforeRefresh).map { it.second },
+        )
+
+        // Stop updates -> subsequent guidance changes and refreshes emit nothing
         val beforeStop = h.controlFrames().size
         h.carSends(Iap2MessageIds.STOP_ROUTE_GUIDANCE_UPDATES, Iap2Csm.u16(0, 3))
         h.link.updateRouteGuidance(RouteGuidance(emptyList(), RouteGuidanceStateCode.ARRIVED))
+        h.link.refreshRouteGuidance()
         h.linkToCar()
         assertEquals(beforeStop, h.controlFrames().size)
     }

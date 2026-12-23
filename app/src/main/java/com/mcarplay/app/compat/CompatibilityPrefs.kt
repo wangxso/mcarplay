@@ -13,6 +13,7 @@ object CompatibilityPrefs {
     private const val KEY_VEHICLE_PRESET = "compat_vehicle_preset"
     private const val KEY_AUDIO_BASELINE = "compat_audio_baseline"
     private const val KEY_AUDIO_FORCE_PCM = "compat_audio_force_pcm"
+    private const val KEY_AUDIO_REBUILD_AFTER_BORROW = "compat_audio_rebuild_after_borrow"
 
     // 历史持久化键：中性化只改 Kotlin API，不改字符串，老安装的选择继续生效。
     private const val KEY_SCREEN_RETURN = "compat_passat_return_strategy"
@@ -33,6 +34,7 @@ object CompatibilityPrefs {
     const val PLAIN_FALLBACK_DEFAULT = false
     const val AUDIO_BASELINE_DEFAULT = false
     const val AUDIO_FORCE_PCM_DEFAULT = false
+    const val AUDIO_REBUILD_AFTER_BORROW_DEFAULT = false
     const val CHERY_DISABLE_BLUETOOTH_DEFAULT = false
     const val TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT = false
     const val CREDENTIAL_IDENTITY_DEFAULT = false
@@ -268,6 +270,29 @@ object CompatibilityPrefs {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUDIO_FORCE_PCM, enabled)
+            .apply()
+    }
+
+    /**
+     * 实验（默认关）：车机借用主音频（例如通话）并归还后，结束旧音频流并重新协商主音频 SETUP。
+     *
+     * 借用期间车机可能暂停消费，归还后旧流的 AAC 编码器/RTP 序号未必能继续出声；开启后
+     * 只在发送端仍运行时重建新流（新 streamConnectionID、密钥、编码器、序号/时间戳与 marker）。
+     * 用于 A/B 排查通话后车机无声；回滚方式是关闭本开关，关闭时归还主音频不改变现存音频流。
+     */
+    fun audioRebuildAfterBorrow(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUDIO_REBUILD_AFTER_BORROW, AUDIO_REBUILD_AFTER_BORROW_DEFAULT)
+
+    fun setAudioRebuildAfterBorrow(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUDIO_REBUILD_AFTER_BORROW, enabled)
             .apply()
     }
 

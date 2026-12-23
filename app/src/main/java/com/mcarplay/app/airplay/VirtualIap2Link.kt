@@ -1068,6 +1068,16 @@ class VirtualIap2Link(
         }
     }
 
+    /** 内容未变时补发当前导航快照，防止接收端把静止转向判定为过期。 */
+    fun refreshRouteGuidance() {
+        synchronized(lock) {
+            val frames = routeGuidanceSession.onGuidanceRefresh()
+            if (frames.isEmpty()) return
+            frames.forEach(::sendRawCsmLocked)
+            flushOutputLocked()
+        }
+    }
+
     /**
      * 控制会话应答（隧道与 MIB3 共用识别/MFi 骨架，MIB3 另有突发与订阅应答）：
      *   0x1D01 → 0x1D02 + 0xAA00；0xAA06 → 再发 0xAA00；

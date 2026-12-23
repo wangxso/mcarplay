@@ -11,6 +11,8 @@ import com.mcarplay.app.media.MediaToNowPlaying
 import com.mcarplay.app.media.NavigationGuidanceState
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -28,6 +30,7 @@ import java.util.concurrent.TimeUnit
 internal class MediaNavigationBridge(
     private val log: (String) -> Unit = {},
     private val enableCarLifeHud: Boolean = false,
+    private val hudRefreshIntervalMillis: Long = HUD_REFRESH_INTERVAL_MILLIS,
 ) {
     private val lock = Any()
     private var attachedClient: MediaNavigationTarget? = null
@@ -38,6 +41,7 @@ internal class MediaNavigationBridge(
     private var amapReceiver: AmapBroadcastReceiver? = null
     private var mediaExecutor: ExecutorService? = null
     private var navExecutor: ExecutorService? = null
+    private var hudRefresh: ScheduledExecutorService? = null
 
     fun attach(
         context: Context,
@@ -64,6 +68,17 @@ internal class MediaNavigationBridge(
                 val listener = { navDispatcher.executePush("导航") { pushNavigation(client) } }
                 hudListener = listener
                 CarLifeHudState.addListener(listener)
+                val refresh =
+                    Executors.newSingleThreadScheduledExecutor { runnable ->
+                        Thread(runnable, "media-nav-hud-refresh").apply { isDaemon = true }
+                    }
+                hudRefresh = refresh
+                refresh.scheduleWithFixedDelay(
+                    { navDispatcher.executePush("导航刷新") { refreshCarLifeHud(client) } },
+                    hudRefreshIntervalMillis,
+                    hudRefreshIntervalMillis,
+                    TimeUnit.MILLISECONDS,
+                )
             }
 
             val receiver = AmapBroadcastReceiver()
@@ -109,6 +124,8 @@ internal class MediaNavigationBridge(
         }
         attachedClient?.onNowPlayingSeek = null
         attachedClient = null
+        hudRefresh?.shutdownNow()
+        hudRefresh = null
         mediaExecutor?.shutdownNow()
         navExecutor?.shutdownNow()
         mediaExecutor = null
@@ -125,6 +142,17 @@ internal class MediaNavigationBridge(
         if (synchronized(lock) { attachedClient !== client }) return
         val carWithCue = if (enableCarLifeHud) CarLifeHudState.current?.toRouteGuidance() else null
         client.updateRouteGuidance(carWithCue ?: NavigationGuidanceState.current)
+    }
+
+    /**
+     * CarWith 结构化导航只在转向或距离变化时产生新事件；接收端若会过期静止状态，
+     * 由 #235 的导航快照补发当前路线，不新增第二套发布器，也不在清空后继续刷新。
+     */
+    private fun refreshCarLifeHud(client: MediaNavigationTarget) {
+        if (!enableCarLifeHud) return
+        if (synchronized(lock) { attachedClient !== client }) return
+        if (CarLifeHudState.current == null) return
+        client.refreshRouteGuidance()
     }
 
     private fun newDispatcher(name: String): ExecutorService =
@@ -151,5 +179,9 @@ internal class MediaNavigationBridge(
 
     private fun ExecutorService.executeSafely(task: () -> Unit) {
         runCatching { execute(Runnable(task)) }
+    }
+
+    private companion object {
+        const val HUD_REFRESH_INTERVAL_MILLIS = 4_000L
     }
 }
