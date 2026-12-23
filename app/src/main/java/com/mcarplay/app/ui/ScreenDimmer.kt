@@ -80,6 +80,9 @@ object ScreenDimmer {
 
     private val showRunnable = Runnable { showDim() }
 
+    /** 当前会话标记（同模块单测观察设置关闭/重开不得清除进行中的会话态）。 */
+    internal fun sessionActiveForTest(): Boolean = sessionActive
+
     /** 会话开始/结束（由 SessionController 在推流起停时调用）。 */
     fun setSessionActive(active: Boolean) {
         if (sessionActive == active) return
