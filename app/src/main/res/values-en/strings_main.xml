@@ -124,6 +124,10 @@
     <string name="lay_wired_usb_desc">Shows an entry on the home screen when on. Needs Root: temporarily switches USB to an NCM + FunctionFS device and restores it on stop or exit; never writes Type-C role nodes and has no real-vehicle evidence.</string>
     <string name="lay_temporary_wifi_join">Experimental: Shizuku silent temporary Wi-Fi (phone data / Automatic)</string>
     <string name="lay_temporary_wifi_join_desc">When enabled, in phone-data priority mode, or in Automatic mode when Shizuku is ready at session start (resolved to phone-data priority): creates a hidden temporary Wi-Fi configuration with allowAutojoin=false through Shizuku and joins the car hotspot with no confirmation dialog while keeping 4G/5G as the system default network; at session end only the netId created by this app is removed, never a user-saved network. Not verified in a real vehicle yet.</string>
+    <string name="lay_no_session_wake_lock">Experimental: no CPU wake lock while screen is off</string>
+    <string name="lay_no_session_wake_lock_desc">Off by default. When enabled, the session no longer acquires a CPU wake lock and keeps only the foreground-service notification and Wi-Fi streaming lock, relying on the CarWith link and network traffic to wake the CPU. This avoids HyperOS ending the process with MiResMonitor:wakelock after about 20 minutes of screen-off. A single local run on Xiaomi 15 stayed up for 70 minutes of screen-off; other devices still need validation. Applies on the next connection.</string>
+    <string name="sf_no_session_wake_lock_on">On: no CPU wake lock while screen is off (applies on the next connection)</string>
+    <string name="sf_no_session_wake_lock_off">Off: session CPU wake lock restored (applies on the next connection)</string>
     <string name="sf_wired_usb_on">Experimental USB wired entry enabled</string>
     <string name="sf_wired_usb_off">Experimental USB wired entry disabled</string>
     <string name="wired_title">USB wired CarPlay (Experimental)</string>

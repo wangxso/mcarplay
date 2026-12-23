@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.mcarplay.app.MainActivity
 import com.mcarplay.app.R
@@ -22,6 +23,7 @@ import com.mcarplay.app.carlife.CarLifeDiagnosticsHost
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.diagnostics.AutoConnectTraceResult
 import com.mcarplay.app.diagnostics.AutoConnectTraceStage
@@ -40,7 +42,9 @@ import com.mcarplay.app.util.DebugFileLog
  * 连接逻辑仍运行在 MainActivity 派生的线程里——本服务负责保住进程。
  */
 class CarPlayService : Service() {
-    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeLockPolicyInitialized = false
+    private var noSessionWakeLock = false
 
     internal var contextForTest: Context? = null
 
@@ -49,14 +53,29 @@ class CarPlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     /**
-     * 息屏保活：CPU 唤醒锁维持编码/协议线程与 TCP 存活探测的响应。
+     * 息屏保活：既有基线在连接期间持 CPU 唤醒锁，维持编码/协议线程与 TCP 存活探测的响应。
+     *
+     * 实验开关 [CompatibilityPrefs.experimentalNoSessionWakeLock]（默认关）开启时不申请 CPU
+     * 唤醒锁，只保留前台服务通知与 Wi‑Fi 推流锁，由 CarWith 链路和网络包唤醒 CPU，避免
+     * HyperOS 对后台长时持锁的 `MiResMonitor:wakelock` 清理（issue #301）。开关在服务首次
+     * 取锁时冻结，下次连接起效。
      * Wi‑Fi 低延迟锁不在这里拿：它会让入网所需的扫描失败，见 [StreamingWifiLock]。
      */
     private fun acquireLocks() {
-        if (wakeLock?.isHeld == true) return
-        val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        val ctx = effectiveContext()
+        if (!wakeLockPolicyInitialized) {
+            wakeLockPolicyInitialized = true
+            noSessionWakeLock = CompatibilityPrefs.experimentalNoSessionWakeLock(ctx)
+            if (noSessionWakeLock) {
+                powerLog("POWER: 实验策略生效——息屏不持 CPU 唤醒锁（前台服务与 Wi‑Fi 锁保持）")
+            }
+        }
+        if (noSessionWakeLock || wakeLock?.isHeld == true) return
+        val power =
+            runCatching { ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+                ?: return
         wakeLock =
-            power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "CarPlaySender:session").apply {
+            power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -65,7 +84,17 @@ class CarPlayService : Service() {
     private fun releaseLocks() {
         runCatching { wakeLock?.release() }
         wakeLock = null
+        wakeLockPolicyInitialized = false
+        noSessionWakeLock = false
         StreamingWifiLock.release()
+    }
+
+    private fun powerLog(message: String) {
+        android.util.Log.i("CarPlayService", message)
+        val ctx = effectiveContext()
+        Bg.run("power-log") {
+            runCatching { DebugFileLog.append(ctx, message) }
+        }
     }
 
     override fun onStartCommand(
@@ -308,12 +337,13 @@ class CarPlayService : Service() {
      */
     private fun declareForeground(autoRequestId: Long? = null): Boolean {
         val fgsTypes =
-            if (mediaProjection != null) {
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                if (mediaProjection != null) {
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else {
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            }
+                } else {
+                    0
+                }
         return try {
             androidx.core.app.ServiceCompat.startForeground(
                 this,
@@ -432,6 +462,7 @@ class CarPlayService : Service() {
                 NOTIFICATION_ID,
                 buildNotification(),
                 android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
             )
         } catch (error: Exception) {
@@ -468,6 +499,7 @@ class CarPlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "carplay_connection"
         private const val NOTIFICATION_ID = 1
+        private const val WAKE_LOCK_TAG = "CarPlaySender:session"
 
         /** 上车自动连接：车机蓝牙 ACL 连上时由 CarBluetoothReceiver 投递。 */
         const val ACTION_AUTO_START_SESSION = "com.mcarplay.app.action.AUTO_START"

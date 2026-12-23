@@ -376,6 +376,16 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         }
 
         bindSwitchRow(
+            view.findViewById(R.id.rowNoSessionWakeLock),
+            view.findViewById(R.id.switchNoSessionWakeLock),
+            CompatibilityPrefs.experimentalNoSessionWakeLock(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setExperimentalNoSessionWakeLock(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_no_session_wake_lock_on else R.string.sf_no_session_wake_lock_off))
+            refreshSummaryAndBadges()
+        }
+
+        bindSwitchRow(
             view.findViewById(R.id.rowSocketLease),
             view.findViewById(R.id.switchSocketLease),
             CompatibilityPrefs.socketLeaseExperiment(ctx),
@@ -510,6 +520,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             DisplayPrefs.hidRawLog(ctx),
             CompatibilityPrefs.experimentalWiredUsb(ctx),
             CompatibilityPrefs.temporaryWifiJoin(ctx),
+            CompatibilityPrefs.experimentalNoSessionWakeLock(ctx),
             CompatibilityPrefs.socketLeaseExperiment(ctx),
             CompatibilityPrefs.carwithEntryRetryExperiment(ctx),
         ).count { it }

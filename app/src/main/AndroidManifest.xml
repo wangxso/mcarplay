@@ -27,6 +27,9 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- 投屏会话持续发送/播放车机音视频，声明 mediaPlayback 前台服务类型供系统识别为可感知媒体服务。
+         注意：本地 .82 实测仅声明该类型仍会被 HyperOS 以 MiResMonitor:wakelock 清理（issue #301）。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 锁屏不断连：引导用户把本应用加入电池优化豁免（HyperOS 未豁免时锁屏约 9 秒冻结进程） -->
@@ -130,7 +133,7 @@
         <service
             android:name=".service.CarPlayService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice|mediaProjection" />
+            android:foregroundServiceType="connectedDevice|mediaPlayback|mediaProjection" />
 
         <service
             android:name=".service.ExternalHuService"
