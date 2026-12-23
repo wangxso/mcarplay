@@ -224,6 +224,9 @@ Qualcomm vendor、接收端解码、声音、触控或长时间稳定性。
    - **始终系统 WLAN（车机网络）**：允许 Android 把车机热点作为系统网络使用。
    热点有保存记录或没有外网都不阻断投屏。只有本地热点加入失败，且系统已连上车机热点时，
    才建议到 WLAN 设置检查、按需手动忘记该热点，或改用「始终系统 WLAN（车机网络）」（或无 Shizuku 的自动模式）再连。
+   手机流量优先模式下，mcarplay 不会把系统里同名的已保存热点采纳为本轮网络；会话结束时清除本应用提交的
+   持久 MAC 建议和自建的 `connect-network` 配置（不会删除用户自己保存的网络）；若系统仍把车机热点当默认网，
+   首页会说明原因并提供「去 WLAN 设置」入口。
 4. 按需开启声音。mcarplay 的 CarWith 原生音频无需额外录屏授权。
 5. 桌面测试可用另一台 Android 设备运行 [DiPlay](https://github.com/shihabal3amri/DiPlay)，
    或在 Windows 电脑上运行 [WinPlay](https://github.com/Roylyl/WinPlay)。
@@ -324,6 +327,7 @@ Debug 包通常无法覆盖更新为正式签名包；未记录发行标签的�
 | **实验：源画面尺寸不符时直接转码**（默认关） | CarWith 实际输出的 H.264 SPS 尺寸与车机流尺寸不符，且车机静默黑屏或画面比例拉伸、不发连续要关键帧请求 | 在本轮拿到合法 `/info displays[0]` 主屏几何且首个源帧 SPS 尺寸仍不符时，不等待 `forceKeyFrame` 风暴，直接启动手机端 H.264 转码 | 增加手机发热、编解码开销与耗电；下次连接起效 |
 | **实验：帕萨特回主界面再进 CarPlay**（四选一，默认关；需先在主页「车型适配」选「大众」） | 帕萨特 2025（VW4211）回原车主界面后再点 CarPlay 图标只是有概率进得去 | 失败重建：拿回主屏 3 秒内车机无触控也无要帧时重建一次主屏流；失败断开：连续两次无反应就结束本轮；不重建：点图标时不重建主屏流，只重申归属并补参数集 | 均无实车证据，每次只选一个试；失败断开可能在你没碰屏时误判而断开 |
 | **实验：Shizuku 静默临时 Wi-Fi（手机流量优先 / 自动）（`compat_temporary_wifi_join`，默认关）** | 手机流量优先（或自动且会话开始时 Shizuku 就绪）时，希望零弹窗加入且不把车机热点保存为系统默认网络 | 经 Shizuku UserService 创建隐藏的 `allowAutojoin=false` 临时 Wi-Fi 配置，回读验证持久化 `allowAutojoin=false`，附加仅 Wi-Fi 的保活请求，会话结束只按精确 netId 删除本服务创建的配置；非法输入在 add 前拒绝 | 实验功能，未经过实车验证；依赖 Shizuku 与 ROM 反射兼容；不可用路径回退 `cmd wifi connect-network` 或默认流程 |
+| **实验：息屏不持 CPU 唤醒锁（`compat_no_session_wake_lock`，默认关）** | HyperOS 在会话持有 CPU 唤醒锁且连续熄屏约 20 分钟后，以 `UserDefined:MiResMonitor:wakelock` 结束进程（issue #301） | 保留前台服务通知与 Wi-Fi 推流锁，但会话期间不申请 `CarPlaySender:session` CPU 唤醒锁，由 CarWith 链路与网络流量唤醒 CPU；关闭时保留既有的唤醒锁基线。下次连接起效 | 仅在小米 15 上一次本地测试中连续熄屏 70 分钟未断，其他机型/ROM 及音频、触控表现仍待验证；不持锁时部分设备可能在 Doze 下阻塞协议或断连 |
 | **实验：车机 Socket 显式绑定本轮网络（`compat_socket_lease`，默认关）** | 收集 VPN / 分应用代理拦截证据，或验证按轮次显式绑定网络 | 将时序服务、主音频/同步包与 keepAlive 的 UDP Socket 绑定到本轮已验证 `Network`；绑定失败只记一条稳定 `NETWORK: socket lease bind_failed ...` 诊断并回退未绑定 Socket，不改变连接成败 | 实验功能，仅通过 JVM 测试，未经过台架或实车验证；其他 Socket 仍走既有路径；下次连接起效 |
 | **实验：锁屏或 Doze 下推迟 CarWith 入口（`compat_carwith_entry_retry`，默认关）** | 自动连接启动时手机锁屏或在 Doze 中，一次性 CarWith 入口被系统吞掉，七路端口一直未就绪 | 首次入口请求推迟到亮屏解锁且退出 Doze 之后，由电源广播在后台补请求一次（3 秒节流、每会话最多两次；七口就绪或首个视频到达即取消补请求） | 实验功能，仅通过 JVM 测试，未经过实车验证；若七路等待窗口内一直未解锁，本轮以 `CARWITH_ENTRY_DEFERRED` 结束；关闭（默认）时仍在首次连接失败后立即请求一次入口 |
 

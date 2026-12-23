@@ -166,6 +166,14 @@ class MainActivity : AppCompatActivity() {
     private var lastInternetCheckAt = 0L
     private var internetHint: Int? = null
 
+    /**
+     * 车机热点仍被系统当作默认网络（手机流量优先，issue #312）：副标题给出原因，
+     * [heroWlanEntry] 提供「去 WLAN 设置」入口。只在手机流量优先且检测到该状态时显示，
+     * 不自动删除用户保存的网络。
+     */
+    private var internetWlanActionShown = false
+    private lateinit var heroWlanEntry: TextView
+
     // 启动残留屏检查进行中（英雄卡显示「检查中」）；发现的残留暂缓清理时
     // 记在 pendingResidualDisplays，状态旁的「清理残留屏」按钮可再次发起
     private var startupCheckRunning = false
@@ -1051,6 +1059,10 @@ class MainActivity : AppCompatActivity() {
             pendingResidualDisplays?.let { promptResidualDisplays(it) }
         }
         heroSubline = findViewById(R.id.heroSubline)
+        heroWlanEntry = findViewById(R.id.heroWlanEntry)
+        heroWlanEntry.setOnClickListener {
+            openWlanSettingsForInternetFix()
+        }
         reconnectGuidance = findViewById(R.id.reconnectGuidance)
         heroStats = findViewById(R.id.heroStats)
         heroProgress = findViewById(R.id.heroProgress)
@@ -1868,6 +1880,9 @@ class MainActivity : AppCompatActivity() {
                 connectedAt = SystemClock.elapsedRealtime()
                 lastInternetCheckAt = connectedAt
                 internetHint = null
+            } else {
+                // 离开连接态：互联网提示与「去 WLAN 设置」入口一并收起（issue #312）。
+                updateInternetWlanAction(false)
             }
             heroState = s
             applyHeroState(s, sessionSnapshot)
@@ -2154,10 +2169,36 @@ class MainActivity : AppCompatActivity() {
         val now = SystemClock.elapsedRealtime()
         if (now - lastInternetCheckAt >= 5_000L) {
             lastInternetCheckAt = now
-            internetHint = SessionController.projectionInternetStatus(this).hint
+            val status = SessionController.projectionInternetStatus(this)
+            internetHint = status.hint
+            updateInternetWlanAction(status.phoneModeCarHotspotDefault)
         }
         val connected = getString(R.string.ma_connected_subline, ssid, mm, ss)
         heroSubline.text = internetHint?.let { "$connected\n${getString(it)}" } ?: connected
+    }
+
+    /** 手机流量优先但系统仍用车机热点上网：显示原因与「去 WLAN 设置」入口（issue #312）。 */
+    private fun updateInternetWlanAction(show: Boolean) {
+        if (internetWlanActionShown == show) return
+        internetWlanActionShown = show
+        heroWlanEntry.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            log(
+                "NETWORK: 手机流量优先但系统仍用车机热点上网——系统 WLAN 里保存了该热点；" +
+                    "已提供「去 WLAN 设置」入口，不自动删除用户保存的网络",
+            )
+        }
+    }
+
+    /** 打开系统 WLAN 设置：让用户自行「忘记」车机热点或改用手机流量（不擅自删除）。 */
+    private fun openWlanSettingsForInternetFix() {
+        log("WiFi: 用户从首页互联网提示打开 WLAN 设置（可忘记车机热点或改用手机流量）")
+        try {
+            startActivity(android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
+        } catch (_: Exception) {
+            log("WiFi: 无法打开WLAN设置，请手动前往 设置 > WLAN")
+            snack(getString(R.string.ma_wlan_settings_failed))
+        }
     }
 
     private fun updateWiredConnectEntry() {

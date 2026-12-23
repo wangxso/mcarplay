@@ -206,7 +206,13 @@ still-redacted recent runtime history.
   streaming: interactive, keyguard locked/secure, Doze and battery-optimization
   exemption flags only. `STREAM_END_SCREEN_OFF afterScreenOffMs=…` marks a stream
   that ended while the screen was off. They locate lock-screen exits; they do not
-  change any system state.
+  change any system state. `POWER: 实验策略生效——息屏不持 CPU 唤醒锁…` marks the
+  default-off experimental switch `compat_no_session_wake_lock`: the foreground service and
+  Wi‑Fi streaming lock stay, but `CarPlayService` skips its session
+  `CarPlaySender:session` CPU wake lock; when the switch is off the established wake-lock
+  baseline remains. The screen-off hint names HyperOS `MiResMonitor:wakelock` and points at
+  the switch because long-held background CPU wake locks can be killed by that resource
+  monitor even with battery-optimization exemption (issue #301).
 - Streaming runtime-log lines (numbers and codec parameters only):
   - `VIDEO: CarWith 参数集` and the phone encoder's `参数集` lines: SPS/PPS traits (profile, constraint flags, level, POC
     type, reference frames, VUI timing and reorder depth, CABAC, 8×8 transform) plus the avcC and config-header bytes;
@@ -535,8 +541,19 @@ means the private join failed and the system was observed on the car hotspot;
 `NETWORK: phone-private-join-failed systemOnCar=unknown systemWifiPresent=true`
 means the private join failed while another system Wi-Fi network was present whose
 SSID could not be confirmed (for example without location permission); neither
-establishes that the system connection caused the failure. The application
-does not forget saved Wi-Fi or adopt that system connection from this failure prompt.
+establishes that the system connection caused the failure. In phone mode the app
+never adopts a saved same-name hotspot as its Internet connection and never forgets
+saved Wi-Fi on its own. When phone mode is active while the car hotspot is still
+Android's default route (normally because that hotspot is saved in system WLAN), the
+connected homepage explains the cause and offers an **Open WLAN settings** entry so
+the user can forget the hotspot or switch modes; it logs
+`NETWORK: 手机流量优先但系统仍用车机热点上网——系统 WLAN 里保存了该热点…` (recognized by the
+`phone_car_default` logbot rule). At the end of each phone-mode session the app also
+removes the persistent-MAC `WifiNetworkSuggestion` entries it submitted for the car
+hotspot, and removes `cmd wifi connect-network` configurations it created at a netId
+it registered from a pre-command `list-networks` difference — user-saved networks and
+configurations that existed before the command are left alone. Car-mode sessions keep
+their saved hotspot for automatic rejoin.
 With the default-off experimental `compat_socket_lease` switch enabled (Stage B currently
 covers the timing server, audio data/sync UDP and keepAlive UDP), those sockets try to bind
 explicitly to the attempt's verified `Network`. It logs `NETWORK: socket lease active vpn=<true|false>`

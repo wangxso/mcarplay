@@ -197,6 +197,38 @@ class WifiSavedNetworksTest {
     }
 
     @Test
+    fun sessionEndRegistrationIsBindingLessButScopedToItsOwnNetIdAndSecurity() {
+        // issue #312 的 G0 负例：普通 connect-network 兜底没有车机 binding，仍须能在会话末按
+        // netId 清理本应用新建的配置；用户保存的其它 netId/SSID、security 已变化的行不得被误删。
+        val registry = WifiOwnedNetworks()
+        registry.recordSessionEnd(21, "CarHotspot", setOf("wpa2-psk"))
+        assertTrue("无 binding 的会话末登记也必须可清理", registry.hasSessionEndCleanup())
+
+        val unchanged =
+            listOf(
+                SavedWifiNetwork(21, "CarHotspot", "WPA2-PSK^"),
+                SavedWifiNetwork(5, "HomeWiFi", "wpa2-psk"),
+            )
+        assertEquals(setOf(21), registry.presentOwnedIds(unchanged))
+        assertTrue(registry.stillOwned(21, unchanged))
+        assertFalse("其它 SSID/用户保存网络不在所有权内", registry.stillOwned(5, unchanged))
+        assertEquals(
+            "无 binding 的会话末登记不走 ownedIds（那是按接收端身份的通道）",
+            emptySet<Int>(),
+            registry.ownedIds("other-receiver", "CarHotspot", unchanged),
+        )
+
+        val securityChanged = listOf(SavedWifiNetwork(21, "CarHotspot", "open"))
+        assertEquals("security 变化视为用户编辑，不得清理", emptySet<Int>(), registry.presentOwnedIds(securityChanged))
+
+        // 非法输入一律不登记：不会被当成可删除的用户配置。
+        registry.recordSessionEnd(-1, "CarHotspot", setOf("wpa2-psk"))
+        registry.recordSessionEnd(22, "", setOf("wpa2-psk"))
+        registry.recordSessionEnd(23, "CarHotspot", emptySet())
+        assertFalse(registry.hasSessionEndCleanup())
+    }
+
+    @Test
     fun temporaryOwnershipRemembersCmdVersusServiceSource() {
         val registry = WifiOwnedNetworks()
         registry.recordTemporary(11, "CarHotspot", setOf("wpa2-psk"), source = TemporaryWifiOwnershipSource.CMD)

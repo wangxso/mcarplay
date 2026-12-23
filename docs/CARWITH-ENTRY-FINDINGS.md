@@ -1,5 +1,59 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-20：同一 #312 现象在 Xiaomi 17 Pro Max + CHERY Tiggo 上复现（修复前发布版，自动模式）
+
+- **报告环境（用户自报，报告已脱敏）：** 报告 `8ed60403-0840-4a32-b782-1a93e43417a5`，生成于
+  2026-12-20T08:37Z；`Xiaomi 2509FPN0BC`（17 Pro Max）/ Android 17（SDK=37，
+  build `CP2A.260605.016`），CarWith `4.0.25-20261125 (104000025)`，CarLife `8.8.5 (274)`；接收端
+  mDNS `srcvers=320.17.7 model=Tiggo`（CHERY）。App 为官方 `standard/release`，`app.version=0.1.9
+  (1090000)`，`app.apk.sha256=5a13ce56…a42f3` —— 与 `v0.1.9-test.5` 发布 APK 的 SHA-256 完全一致
+  （含 #312 修复的分支尚未发布）。导出时 `network.active=WIFI validated=true`、`network.bound=none`。
+- **互联网偏好是 `AUTO`（非显式 PHONE）：** `NETWORK: 互联网网络 自动（按 Shizuku 切换）` 之后
+  `NETWORK: 互联网优先=自动（Shizuku 就绪→手机流量优先）`，即 AUTO 在 Shizuku 就绪时解析为 PHONE。
+- **复现链与修复前代码一一对应：**
+  1. `WiFi: 车机信道 149（5745 MHz）暂未扫到唯一接入点，按 SSID 提交持久 MAC 建议` →
+     `WiFi: 提交持久 MAC 网络建议 "<NAME-1>"（无需 Shizuku）status=0 ok=true`。此时 `AUTO→PHONE`，
+     `localOnly=true`，建议本应不可作为互联网网络。
+  2. `WIFI: 交接决策=JOIN_ACCESSORY` → `WiFi: 已按已核验 Network 绑定 302` →
+     `WIFI: 已绑定当前连接的同名用户保存网络（不修改或删除系统保存项）`。这是修复前
+     `joinCarWifiBySuggestion` 的 `trustedWifiNetwork()` 采纳分支（`git show v0.1.9-test.5:app/src/main/java/com/mcarplay/app/net/CarWifiJoiner.kt`
+     第 2059–2076 行）：系统里已保存同名热点时，AUTO/PHONE 仍直接绑定该 trusted 网络。
+  3. `[16:08:09.927] NETWORK: default-route transport=WIFI validated=true preference=AUTO
+     matches=false` —— 系统默认网络确实切到车机热点（`preference` 记录的是原始偏好 `AUTO`）。
+  4. 两轮会话（`c6cea847` 138,483 帧 / 4,721 s；`d7f540d4` 11,111 帧 / 470 s，均 USER_STOP）结束后
+     没有出现任何会话末建议清除或 `forget-network`/`connect-network` 清理日志，与修复前代码
+     （建议跨会话保留、`connect-network` 仅在身份实验下登记）一致。运行日志窗口从 `16:02:05`
+     开始，首轮会话此前已运行约 4,340 s，因此**看不到该保存网络最初由谁写入**（本应用此前的
+     `connect-network`、建议被系统转存，或用户手动保存均无法由本报告区分）；日志窗口在
+     `16:15:46` 第二轮 teardown 后结束，也未覆盖“忘记热点后重连”的复发段落。
+- **与 2026-12-18 报告的关系：** 同一 G0 根因、不同手机（2210132C → 17 Pro Max）、不同 CarWith
+  版本（4.0.23 → 4.0.25）、不同偏好记录（显式 PHONE → AUTO 解析为 PHONE），接收端同为 CHERY
+  Tiggo 320.17.7。说明 #312 不限于显式 PHONE，也不需要接收端身份谓词。这是该缺陷第一份完整脱敏
+  原始报告（2026-12-18 节只有 issue 摘录），但仍是修复前构建，不构成修复验证。
+- **证据边界：** 该报告来自修复前发布版，只证明缺陷在第二台手机/更高 CarWith 版本上复现；
+  工作树修复仍需在同一手机/车机上复测（#312 的“忘记热点后 3–5 轮 `matches=true`”验收未完成）。
+
+## 2026-12-18：手机流量优先下系统仍以车机热点为默认网（#312，用户报告；本地修复未实车复测）
+
+- **报告环境（用户自报，报告已脱敏）：** Xiaomi 2210132C / Android 17（SDK=37），CarWith
+  `4.0.23-20261016 (104000023)`，CarLife `8.8.5 (274)`，CHERY Tiggo 车机；四轮手机流量优先会话中两轮
+  以 `NETWORK: default-route transport=WIFI validated=true preference=PHONE matches=false` 结束。用户称从未
+  点过「切换并继续」，也未手动保存车机热点；在系统 WLAN 删除该热点条目后短暂恢复，之后又复发。
+- **根因（G0，公共实现缺陷，不涉及接收端身份）：**
+  1. PHONE 模式的 local-only 建议路径把系统里已保存的同名车机热点 `trustedWifiNetwork` 直接采纳为本轮
+     网络，等于让系统继续用该热点上网；
+  2. 本应用提交的持久 MAC `WifiNetworkSuggestion` 跨会话保留，系统凭旧建议自动加入车机热点；
+  3. `cmd wifi connect-network` 创建的配置只在 `compat_credential_identity` 实验开启时登记，默认配置下
+     深度/legacy 兜底的系统网络会残留；
+  4. `preference=PHONE matches=false` 只有静态副标题，没有原因和可操作入口。
+- **修复（详见 `RECEIVER-COMPATIBILITY.md` 2026-12-18 与 issue #312）：** 不再采纳同名受信任网络；
+  会话开始按冻结模式记录 PHONE 标志，会话末清除本应用提交的全部持久 MAC 建议；`connect-network`
+  统一以命令前 `list-networks` 为差集基线按新建 netId 登记会话末清理；首页在 PHONE 且 `matches=false`
+  时显示“系统 WLAN 里保存了该热点”并提供「去 WLAN 设置」入口，不自动删除用户保存的网络。
+- **证据边界：** 本次只有 JVM 回归与日志/文案契约测试，**没有**在同一手机/车机上复测；#312 的
+  “忘记热点后 3–5 轮会话保持 `matches=true`”验收仍待报告用户或台架验证。报告未附原始日志，以上
+  行为归因来自报告中的 `NETWORK: default-route` 行与代码审查，不外推为其它 ROM/车机的共同根因。
+
 ## 2026-12-17：issue #305 0.1.9-test.5 通话后车机无声与仪表无导航（离线，未实车复测）
 
 - **来源：** `wangxso/mcarplay#305`，`0.1.9-test.5` 官方 standard/release（APK SHA-256 `5a13ce56e2a40bf9ab9298ebcccfc1c51a8a775885fe7ae04471f670941a42f3`），Xiaomi 24031PN0DC / Android 17 / SDK 37，CarWith `4.0.25-20261125`、CarLife `8.9.1 (279)`，接收端 Mercedes-Benz `MB_E-P-4`（固件 `E354.2_4221`，AirPlay `480.7.4`），主会话 `654fbe7f`。
@@ -3406,3 +3460,74 @@ iDrive 8 MGU21 固件分析。宝马 4 系实车验证了槽位调整可恢复�
   热点成为系统默认网络后无外网，导致有画面但手机/CarWith 无网络。官版预设因此不覆盖流量策略，
   让默认/AUTO 走不保存系统网络的应用专属/建议路径，并由 `setWpa3Passphrase` 携带 WPA3-SAE；
   该路径尚未实车复测。
+
+## 2026-12-15 issue #301：小米 15 熄屏约 21 分钟后被 `MiResMonitor:wakelock` 结束（用户报告，代码修正未上车复测）
+
+- **来源与版本：** `wangxso/mcarplay#301` 附带的脱敏报告 `f4f83e69`（不入库）。手机小米 15，HyperOS /
+  Android 17，CarWith `4.0.25`，小米 CarLife `8.8.5`；接收端为用户确认的欧拉 03 原厂车机（无线 CarPlay，
+  固件未提供）；应用为本地 standard release `0.1.9.78`（基于 dev `28bdaf5`，含 #299/#300 改动，
+  CarWith HUD 关闭）。用户当天只遇到一次，未稳定复现。
+- **时序（本地 UTC−3，退出记录为 UTC）：** 18:24:53 正常出画；18:26:11 手机熄屏，日志 `batteryExempt=1`；
+  18:47:09.467 仍在发送视频帧（`VIDEO: CarWith 帧 #39781`），约 0.3 秒后系统记录进程退出
+  `reason=13(OTHER_SYSTEM_REASON) status=0 importance=125 pssKb=64046 rssKb=199420
+  description=UserDefined:MiResMonitor:wakelock`；18:47:29 新进程启动并在 18:47:29.146 完成异常退出恢复
+  TEARDOWN，18:47:37 手动重连恢复出画。用户确认画面恢复，但未记录音频与触控状态。
+- **判断：** 旧实现从 `CarPlayService` 启动到销毁持续持有无超时的 `CarPlaySender:session`
+  `PARTIAL_WAKE_LOCK`。息屏后该锁持续不释放，与同一形态的另一应用在 HyperOS 上被 MiResMonitor 按
+  `UserDefined:MiResMonitor:wakelock` 清理的记录一致（资源监控针对后台长时持锁，FGS 优先级、电池优化豁免
+  与最近任务锁定均不能阻止）。此前 2026-10-31 艾瑞泽 8 的熄屏冻结证据是“未豁免电池优化 + 约 9 秒冻结”；
+  本次为“已豁免 + 约 21 分钟被清理”，属于不同的 HyperOS 路径。
+- **代码修正（未上车验证）：**
+  1. `CarPlayService` 的 CPU 唤醒锁改为 `SessionWakeLock` 限时租约：仅服务活跃且系统非交互（真实熄屏）时持有，
+     超时 10 分钟、每 5 分钟释放并重新建立新锁；亮屏、恢复交互或服务销毁时释放，并输出
+     `POWER: CPU 唤醒锁…` 诊断行。**该租约方案在 2026-12-19 实车复测中仍被清理，已移除；见下条。**
+  2. 推流开始时真正调用 `ScreenDimmer.setSessionActive(true)`（此前 `常亮+暗幕` 只被关闭、从未被开启），
+     并在 1px 探针窗口上按会话持 `FLAG_KEEP_SCREEN_ON`，即使 Shizuku 不可用也能阻止系统自动息屏；系统交互态下
+     屏幕本身保持 CPU 唤醒，不再依赖应用长时唤醒锁。
+  3. `CarPlayService` 前台服务类型增加 `mediaPlayback`（附带 `FOREGROUND_SERVICE_MEDIA_PLAYBACK` 权限），
+     使 HyperOS 按用户可感知的音视频前台服务处理，而不是按后台普通前台服务管控。
+- **验证边界：** 以上为根因假设与代码修正，没有在小米 15 上复测；不能由此宣称熄屏长时投屏已修复，需用户用
+  新构建观察：正常会话是否保持交互/暗幕、息屏后是否还出现 `MiResMonitor:wakelock`、`POWER: CPU 唤醒锁…`
+  与 `POWER SCREEN_OFF` 的先后，以及实际出画、声音与触控。
+
+
+## 2026-12-19/20 issue #301 复测：5 分钟续期仍被 `MiResMonitor:wakelock` 清理，"去 WakeLock" 连续熄屏 1 小时 10 分未断（用户报告）
+
+- **来源与版本：** PR #304 下用户 BaiWolf 的两条实车评论（2026-12-19、2026-12-20，脱敏日志节选仅见评论，
+  不入库）。手机与接收端同 2026-12-15 记录：小米 15（HyperOS / Android 17）+ 欧拉 03 原厂车机（无线 CarPlay，
+  固件未提供）；评论未重述 CarWith / CarLife 版本，沿用前条 `4.0.25` / `8.8.5` 仅供参考。两次本地测试包：
+  - `.82`：基于本 PR `5b6d5b1d`（5 分钟释放再续期），另带未改动唤醒锁逻辑的本地 Wi-Fi 连接/重连改动；
+  - `.83`：基于 `.82`，保留前台服务与 Wi-Fi 锁，不再申请或续期 mcarplay 自身会话 CPU 唤醒锁，并合入 #309
+    （因此不是严格单变量对照）。
+- **`.82` 两次复现时序（本地 UTC−3）：** 脱敏报告 `53c360ca`：14:53:15.977 `POWER SCREEN_OFF interactive=0
+  keyguard=1 secure=1 idle=0 batteryExempt=1`；15:08:15.979/981 电池记录 `-wake_lock`/`+wake_lock
+  "CarPlaySender:session"`（间隔 2 ms），15:13:15.980 输出 `POWER: CPU 唤醒锁已续期（…timeoutMs=600000）`；
+  15:16:57.401 仍在发送视频帧 #59581，15:16:57.759 系统记录 `reason=13 (OTHER KILLS BY SYSTEM)
+  description=UserDefined:MiResMonitor:wakelock`，15:16:57.807 `FRAMEWORK_DISCONNECT reason=DISCONNECT_UNWANTED
+  lastRssi=-41 lastFreq=5765 lastLinkSpeed=866 screenOn=false`；连续熄屏约 23 分 42 秒。脱敏报告 `fd9c484b`：
+  15:27:23.703 熄屏；此后每 5 分钟成对出现 `-wake_lock`/`+wake_lock`（间隔 1 ms），15:42:23.706、15:47:23.708
+  续期；15:49:15.203 仍在发送帧 #39211，15:49:15.371 被同一 `MiResMonitor:wakelock` 结束，15:49:15.438 断开
+  Wi-Fi（`screenOn=false`）；连续熄屏约 21 分 52 秒。两次都是系统先结束进程、随后 Wi-Fi 才断开。
+- **`.83` 对照时序（本地 UTC−3，脱敏报告 `4a1bdbb7`）：** 09:12:47.397 熄屏（`-screen`），09:15:24.884 与
+  10:15:57.985 进入 `device_idle=full`（中间 10:15:24.870 退出），持续投屏；10:22:56.310 `POWER SCREEN_ON`，
+  11:19:52.651 `POWER USER_PRESENT`；11:19:54.338 用户主动停止 `END code=USER_STOP videoFrames=228857
+  audioPacketsSent=359144`，11:19:54.728 `FRAMEWORK_DISCONNECT reason=DISCONNECT_UNWANTED`。用户汇总：连续
+  投屏 2 小时 8 分 34 秒、连续熄屏 1 小时 10 分 8 秒，未出现投屏意外中断，进入深度 Doze；本次会话电池历史
+  无 `CarPlaySender:session` 持锁记录，系统最新应用退出仍是安装 `.83` 时的 `PACKAGE UPDATED`，Wi-Fi 在用户
+  主动停止后才断开。节选只给出视频帧/音频包计数，音频与触控的主观状态未单独记录。
+- **判断：** 5 分钟释放再申请、间隔仅 1–2 毫秒仍连续三次（含 `.78`）在连续熄屏约 21–24 分钟被
+  `MiResMonitor:wakelock` 结束，说明 HyperOS 不会因极短释放把后台持锁计时清零，或按累计时长/采样判断。
+  `.83` 不持会话 CPU 唤醒锁后在同一手机与车机上撑过原复现时长并进入深度 Doze 仍持续推流，支持“CarWith 链路 +
+  Wi-Fi 推流 + 前台服务通知/Wi-Fi 锁足以让该场景保持连接”的方向；但仍是单台手机、单次运行且混入 #309，不能
+  推断所有机型都不需要 CPU 唤醒锁。
+- **代码调整（等待多机型验证）：**
+  1. 移除 `SessionWakeLock` 限时租约；在 `CompatibilityPrefs` 增加默认关闭的实验开关
+     `compat_no_session_wake_lock`（设置 → 车机设置 → 显示 →「实验：息屏不持 CPU 唤醒锁」）。开启后
+     `CarPlayService` 跳过会话 CPU 唤醒锁，只保留前台服务通知与 Wi-Fi 推流锁，并输出
+     `POWER: 实验策略生效——息屏不持 CPU 唤醒锁（前台服务与 Wi‑Fi 锁保持）`；关闭时保留既有
+     `CarPlaySender:session` 唤醒锁基线。开关在下次连接起效。
+  2. 保留 2026-12-15 的 `ScreenDimmer.setSessionActive(true)` 接入与 `FLAG_KEEP_SCREEN_ON` 修复；
+     `mediaPlayback` 前台服务类型保留，但实测 `.82` 表明它不能单独避免 `MiResMonitor:wakelock`。
+- **验证边界：** 实验策略尚未在更多机型、更多车机及长时间音频/触控场景下复测；不要据此默认移除所有机型的
+  会话 CPU 唤醒锁。需要在开启该开关后观察长时间熄屏是否仍被 `MiResMonitor:wakelock` 结束、是否出现
+  `POWER: 实验策略生效——息屏不持 CPU 唤醒锁…`、以及实际出画、声音、触控和 Doze 下的断连情况。

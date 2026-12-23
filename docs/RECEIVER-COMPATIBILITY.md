@@ -274,6 +274,39 @@ P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告
 `EndpointResolverTest.jW8_resolvedEndpointReannouncesBeforeFallbackRegardlessOfReceiver` 覆盖原欧拉画像、其他品牌及未知设备。
 实车记录见 [2026-12-15 欧拉 03 复测](CARWITH-ENTRY-FINDINGS.md)。下方 12 月 4 日盘点保留原基线描述。
 
+## 2026-12-18：手机流量优先的热点清理与提示（#312，G0 公共缺陷）
+
+- **分类与根因：** 按 **G0 公共实现缺陷** 处理，不增加任何接收端身份谓词。四个缺陷都属于本应用自己的
+  Wi-Fi 状态管理：(1) PHONE 模式的 local-only 建议路径仍把系统里已保存的同名车机热点
+  （`trustedWifiNetwork`）直接采纳为本轮网络，等价于让系统继续把车机热点当默认网；
+  (2) 本应用提交的持久 MAC 建议跨会话保留，系统会凭旧建议自动加入车机热点；
+  (3) `cmd wifi connect-network` 创建的配置只在 `compat_credential_identity` 实验开启时登记，
+  depth/legacy 兜底在默认配置下会残留系统网络；(4) `preference=PHONE matches=false` 只有静态副标题，
+  没有原因说明和可操作入口。
+- **修复：** PHONE 建议路径不再采纳同名受信任网络（只接受建议请求/应用专属网络核验过的句柄）；
+  会话开始时按冻结的有效模式记录 PHONE 标志，会话末同步清除本应用提交的全部持久 MAC 建议
+  （`networkSuggestions`/`removeNetworkSuggestions` 只作用于本应用，失败保留标记待下次重试）；
+  `connect-network` 兜底统一以命令前的 `list-networks` 为差集基线，按新建 netId 登记会话末清理
+  （`WifiOwnedNetworks.recordSessionEnd`，无需 binding，未开实验也生效）；检测到 PHONE 且
+  `matches=false` 时首页给出“系统 WLAN 保存了该热点”的原因与「去 WLAN 设置」入口。
+- **边界与负例：** CAR 静默路径保持原有“保存热点供下次自动重连”语义，会话末不清理；命令前已存在
+  同名配置、读不到保存状态或 security 变化一律不登记/不清理用户网络；App 不自动删除用户保存的
+  WLAN；建议清理只依据本进程记录过的 SSID。“切换并继续”是用户明确同意的临时旁路，因此登记
+  会话末清理，与 CAR 静默路径区分。
+- **覆盖（与接收端身份无关）：** `CarWifiJoinerTest` 新增
+  `phoneModeConfirmedSwitchRegistersSessionEndCleanupWhileCarSilentPathKeepsSavedHotspot`
+  （CAR 负例、PHONE 正例、用户已保存负例）、`j12`/`c23` 三态登记、
+  `phoneModeNeverAdoptsTrustedSavedHotspotAndFallsThroughToAppPrivateJoin`、失败形态与取消轮次登记；
+  `WifiSavedNetworksTest.sessionEndRegistrationIsBindingLessButScopedToItsOwnNetIdAndSecurity`
+  覆盖无 binding、其它 SSID 与 security 变化负例；`WifiSuggestionCleanupTest` 覆盖只清本应用
+  提交 SSID、系统侧已消失只清标记、移除异常保留重试；`ProjectionInternetStatusTest` 与
+  `InternetNetworkUiContractTest` 覆盖 PHONE/CAR/AUTO、未知/蜂窝与中英文案入口。
+  `LogContractTest` 与 `tools/logbot/rules.py`（`phone_car_default`）同步新日志短语。
+- **验证与边界：** 仅 JVM 测试（standard net/settings/architecture 子集与 Python 工具），
+  未在 Xiaomi 2210132C / Android 17（#312 的 `63ace11a…` 报告）上复测 3–5 轮会话；
+  因此不声明该手机/车机组合已修复。回滚为：恢复 PHONE 同名网络采纳、去掉会话末建议/`connect-network`
+  清理登记与首页入口；四项可独立回退。
+
 ## 2026-12-17：TI-9 接收端兼容证据索引扩编（#208，文档汇总，无新增设备测试）
 
 - **任务与基线：** 本轮修订基线为 `origin/dev @ 4c40e1f6dcad42dcae212f2f26eb66be2b566141`

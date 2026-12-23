@@ -2491,6 +2491,9 @@ object SessionController {
                 shizukuReadyAtStart = shizukuReadyAtStart,
                 temporaryWifiJoinEnabled = temporaryWifiJoinAtStart,
             )
+            // 手机流量优先：会话末清理由本应用提交的持久 MAC 建议（issue #312）。按冻结模式判定，
+            // 不用会话结束后可能已变化的实时偏好。
+            phoneModeSession.set(preferredEffectiveInternetNetwork() == InternetNetwork.PHONE)
         }
         if (automatic && !alreadyRunning) {
             ConnectionDiagnostics.autoConnect(
@@ -3535,9 +3538,10 @@ object SessionController {
     }
 
     /**
-     * 本轮 shell 兜底把热点存成了系统网络时记录的 SSID——会话终态（disconnect 与
-     * 推流 onEnded）自动 `forget` 还原。系统级保存无互联网热点会被当成默认网、
-     * 部分 ROM 连带挤掉移动数据。
+     * 旧 SSID 级会话末清理通道（`disconnect` 与推流 onEnded 共用）。`connect-network` 路径已改为
+     * 按新建 netId 登记（[CarWifiJoiner.cleanupOwnedNetworksAtSessionEnd]，issue #312），因此当前
+     * 生产代码不再写入它；字段保留为 [CarWifiState] 门面契约与未知写入方的兜底，SSID 级删除
+     * 无法区分用户保存的网络，不得恢复为新路径的登记方式。
      */
     private var shellFallbackCleanupSsid: String?
         get() = carWifiState.shellFallbackCleanupSsid
@@ -3552,8 +3556,22 @@ object SessionController {
         verifySsid: Boolean = true,
     ): Network? = carWifiJoiner.bindExistingCarWifi(connector, ssid, verifySsid)
 
+    /**
+     * 本轮会话是否以手机流量优先（PHONE）的冻结有效模式运行。会话开始时写入；会话末清理建议
+     * 必须按这个值判定，而不是按可能已变化的实时偏好（issue #312）。不是会话级冻结值本身，
+     * 因为 [sessionInternetSnapshotStore] 在 [disconnect] 早期就被清除。
+     */
+    private val phoneModeSession = AtomicBoolean(false)
+
     /** 会话终态清理 shell 兜底存的系统网络（[disconnect] 与推流 onEnded 共用）。 */
     private fun cleanupShellFallbackNetwork() {
+        // 手机流量优先：清除本应用提交的持久 MAC 建议，避免跨会话自动加入车机热点（issue #312）。
+        // 建议的移除是系统侧副作用，与是否走 owned netId 清理/SSID 兜底无关，两者都要先做。
+        // 同步执行：本方法在 teardown 后台线程运行，且新会话要等 teardown 完成才启动，
+        // 异步清理可能误删新会话刚提交的建议。
+        if (phoneModeSession.compareAndSet(true, false)) {
+            wifiConnector?.clearPhoneModeCarPlayNetworkSuggestions()
+        }
         if (carWifiJoiner.usesOwnedNetworkCleanup()) {
             // C2-3 实验：只按本进程登记的 netId 清理，不再按 SSID 删除。
             shellFallbackCleanupSsid = null
@@ -6388,6 +6406,9 @@ object SessionController {
                                                 return false
                                             }
                                             StreamingWifiLock.acquire(context)
+                                            // 会话推流期间启用「常亮+暗幕」：保持系统交互态，
+                                            // 避免自动息屏后依赖后台 CPU 唤醒锁
+                                            ScreenDimmer.setSessionActive(true)
                                             onStreamingBtCoexStarted(context)
                                             streamingDiagnosticAttempt = diagnosticAttempt
                                             ScreenLockMonitor.start(
@@ -6431,6 +6452,8 @@ object SessionController {
                                     ) {
                                         // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
                                         StreamingWifiLock.acquire(context)
+                                        // 会话推流期间启用「常亮+暗幕」，保持系统交互态，避免自动息屏（同 startDashboardVideo）
+                                        ScreenDimmer.setSessionActive(true)
                                         onStreamingBtCoexStarted(context)
                                         streamingDiagnosticAttempt = diagnosticAttempt
                                         // 锁屏/息屏/Doze 迁移写进日志与时间线（锁屏退出的定位依据，只读不改状态）

@@ -463,6 +463,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
      * 明确成功（调用点）、同一 SSID 在 before 不存在、after 恰好一个新增 netId、所有新增行
      * 的系统 security 与本轮目标一致、binding 已知。before 已有同名配置时视为用户/原地编辑
      * 不可区分，直接放弃该 SSID 的本进程所有权，避免后续删除用户配置。
+     *
+     * [alsoTrackAtSessionEnd] 为 true 时**不依赖** `compat_credential_identity` 实验：即使没有
+     * binding（普通 connect-network 兜底）也按同一 before/after 差集与 security 证据登记
+     * 会话末 netId 清理（`WifiOwnedNetworks.recordSessionEnd`）。实验关闭时该登记是
+     * `connect-network` 配置唯一的会话末清理来源；证据不足一律放弃。
      */
     private fun recordCreatedNetworks(
         wifi: Iap2SenderSession.WifiConfiguration,
@@ -471,14 +476,19 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         isCancelled: () -> Boolean = { false },
         sessionEndCleanup: Boolean = false,
         endpointFingerprint: String? = null,
+        alsoTrackAtSessionEnd: Boolean = false,
     ) {
-        if (!identityRotationEnabled() || before == null || isCancelled()) return
-        val identity = wifiIdentityOf(wifi, targetBinding, endpointFingerprint) ?: return
-        val binding = identity.targetBinding ?: return
+        if (before == null || isCancelled()) return
+        val trackAtSessionEnd = alsoTrackAtSessionEnd || identityRotationEnabled()
+        if (!trackAtSessionEnd) return
+        val identity = wifiIdentityOf(wifi, targetBinding, endpointFingerprint)
+        val binding = identity?.targetBinding
         val beforeSameIds = before.filter { it.ssid == wifi.ssid }.map { it.netId }.distinct()
         if (beforeSameIds.isNotEmpty()) {
             // 同名配置在本轮命令前已存在：可能是用户保存或用户编辑，无法证明新建。
-            ownedNetworks.ownedIds(binding, wifi.ssid, before).forEach { ownedNetworks.forget(it) }
+            if (binding != null) {
+                ownedNetworks.ownedIds(binding, wifi.ssid, before).forEach { ownedNetworks.forget(it) }
+            }
             return
         }
         if (isCancelled()) return
@@ -498,16 +508,19 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             appendLog("WIFI: [身份] 新增配置的 security 与本轮目标不一致——不登记所有权")
             return
         }
-        // 同 netId 的多行 WPA2/WPA3 transition 输出按任一兼容行即接受；所有权只记录兼容行，
-        // 后续 presentOwnedIds 仍以“任一行匹配已登记 security”复核，不会被多余过渡行丢弃。
-        ownedNetworks.record(
-            newIds.single(),
-            identity,
-            matchingSecurityRows.mapTo(LinkedHashSet()) { WifiSavedNetworks.normalizeSecurityToken(it.security) },
-            sessionEndCleanup,
-        )
-        if (sessionEndCleanup) sessionEndCleanupStarted.set(false)
-        appendLog("WIFI: [身份] 已登记 1 个 App 自建 Wi-Fi 配置（binding 与 security 已确认）")
+        val securityTokens = matchingSecurityRows.mapTo(LinkedHashSet()) { WifiSavedNetworks.normalizeSecurityToken(it.security) }
+        if (binding != null && identity != null) {
+            // 同 netId 的多行 WPA2/WPA3 transition 输出按任一兼容行即接受；所有权只记录兼容行，
+            // 后续 presentOwnedIds 仍以“任一行匹配已登记 security”复核，不会被多余过渡行丢弃。
+            // `alsoTrackAtSessionEnd` 与实验无关：身份完整时同样必须在会话末清理。
+            val cleanupAtSessionEnd = sessionEndCleanup || alsoTrackAtSessionEnd
+            ownedNetworks.record(newIds.single(), identity, securityTokens, cleanupAtSessionEnd)
+            if (cleanupAtSessionEnd) sessionEndCleanupStarted.set(false)
+            appendLog("WIFI: [身份] 已登记 1 个 App 自建 Wi-Fi 配置（binding 与 security 已确认）")
+        } else if (alsoTrackAtSessionEnd) {
+            ownedNetworks.recordSessionEnd(newIds.single(), wifi.ssid, securityTokens)
+            appendLog("WIFI: connect-network 已执行（新增系统网络已登记会话末按 netId 清除）")
+        }
     }
 
     /** 实验开启时由 SessionController 走 owned netId 清理；关闭时继续原 SSID 清理。 */
@@ -1518,6 +1531,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         targetBinding: String? = null,
         forceRejoin: Boolean = false,
         endpointFingerprint: String? = null,
+        trackSessionEnd: Boolean = false,
     ): CarWifiLink.JoinResult<N> =
         asJoinRound(callerCancelled = isCancelled) { round ->
             val roundCancelled: () -> Boolean = { isCancelled() || round.isCancelled }
@@ -1525,11 +1539,25 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             // 与 specifier 兜底路径共用同一把锁：两条路径都会 release + 重绑进程网络。
             // 持锁实现见 [joinCarWifiSilentlyLocked]。
             synchronized(wifiBindLock) {
-                joinCarWifiSilentlyLocked(wifi, sleepFn, roundCancelled, targetBinding, forceRejoin, endpointFingerprint)
+                joinCarWifiSilentlyLocked(
+                    wifi,
+                    sleepFn,
+                    roundCancelled,
+                    targetBinding,
+                    forceRejoin,
+                    endpointFingerprint,
+                    trackSessionEnd = trackSessionEnd,
+                )
             }
         }
 
-    /** [joinCarWifiSilently] 的持锁实现（调用方必须持有 [wifiBindLock]）。 */
+    /**
+     * [joinCarWifiSilently] 的持锁实现（调用方必须持有 [wifiBindLock]）。
+     *
+     * [trackSessionEnd] 为 true 时把本轮 `connect-network` 新建的系统配置登记为会话末清理
+     * （手机流量优先下用户确认的「切换并继续」；见 issue #312）。默认为 false：车机网络优先的
+     * 静默路径本就按设计保存热点供下次自动重连，会话末不得删除。
+     */
     fun joinCarWifiSilentlyLocked(
         wifi: Iap2SenderSession.WifiConfiguration,
         sleepFn: (Long) -> Unit = sleep,
@@ -1537,6 +1565,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         targetBinding: String? = null,
         forceRejoin: Boolean = false,
         endpointFingerprint: String? = null,
+        trackSessionEnd: Boolean = false,
     ): CarWifiLink.JoinResult<N> =
         asJoinRound(callerCancelled = isCancelled) { round ->
             val cancelled: () -> Boolean = { isCancelled() || round.isCancelled }
@@ -1576,6 +1605,19 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 val beforeVerified = if (requireRejoinProof) verifiedNetworkFor(wifi.ssid) else null
                 val ownedBefore = prepareOwnedNetworkForJoin(wifi, targetBinding, cancelled, endpointFingerprint)
                 if (cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
+                // 未开身份实验且不登记会话末清理（CAR 静默路径按设计保存热点）时不必读列表；
+                // 需要在会话末按 netId 清理（手机流量优先的「切换并继续」/实验）才先取差集基线。
+                // 实验关闭时用无日志的 [savedNetworkRows]，避免把「[身份]」日志混进非实验路径。
+                val preJoinRows =
+                    when {
+                        ownedBefore != null -> ownedBefore
+                        identityRotationEnabled() -> savedNetworksForIdentity()
+                        trackSessionEnd -> savedNetworkRows()
+                        else -> null
+                    }
+                if (preJoinRows == null && (trackSessionEnd || identityRotationEnabled())) {
+                    appendLog("WIFI: 无法读取 \"${wifi.ssid}\" 的系统保存状态——为防误删，不作会话末清除")
+                }
                 // 命令把连接投给 WifiService 就返回，exit=0 不代表已连上 —— 必须轮询 SSID
                 val persistentMacCommand =
                     WifiConnectCommand.build(
@@ -1599,9 +1641,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 recordCreatedNetworks(
                     wifi,
                     targetBinding,
-                    before = ownedBefore,
+                    before = preJoinRows,
                     isCancelled = { false },
                     endpointFingerprint = endpointFingerprint,
+                    alsoTrackAtSessionEnd = trackSessionEnd,
                 )
                 if (cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 if (!waitForCarSsid(wifi.ssid, CAR_WIFI_JOIN_WAIT_MS, sleepFn, cancelled)) {
@@ -1926,9 +1969,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     /**
      * specifier 重发窗也无回调后的深度兜底：`cmd wifi connect-network` 直连热点。
      *
-     * 清理登记的时机是**关键**：connect-network 返回 ok 的瞬间该热点已进系统配置，
-     * 必须立即登记 [shellFallbackCleanupSsid]。例外：该 SSID 在本轮**之前**就已保存在系统里
-     * 或保存状态不可读时**不登记**清理，防止误删用户决定保留的网络。
+     * 清理登记以命令前的 `list-networks` 为差集基线：命令成功即登记本轮新建的 netId 供会话末
+     * 清理（不依赖身份实验）。该 SSID 在本轮**之前**就已保存在系统里、或保存状态不可读时
+     * **不登记**，防止误删用户决定保留的网络。旧的 SSID 级 [shellFallbackCleanupSsid] 通道
+     * 已不再由本方法写入：所有新建配置都按 netId 登记，SSID 级删除无法区分用户网络。
      */
     fun specifierDeepFallback(
         wifi: Iap2SenderSession.WifiConfiguration,
@@ -1965,12 +2009,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             if (cancelled()) return null
             val ownedBefore = prepareOwnedNetworkForJoin(wifi, isCancelled = cancelled, endpointFingerprint = endpointFingerprint)
             if (cancelled()) return null
-            val savedIds =
-                ownedBefore
-                    ?.filter { it.ssid == wifi.ssid }
-                    ?.map { it.netId }
-                    ?.distinct()
-                    ?: savedNetworkIds(wifi.ssid)
+            // 只读一次系统列表：既是命令前的差集基线，也是“此前已保存”判定依据。
+            // 用无日志的 [savedNetworkRows]：读失败由下面的“无法读取…保存状态”统一说明。
+            val preJoinRows = ownedBefore ?: savedNetworkRows()
+            val savedIds = preJoinRows?.filter { it.ssid == wifi.ssid }?.map { it.netId }?.distinct()
             val preExisting = savedIds == null || savedIds.isNotEmpty()
             val command =
                 WifiConnectCommand.build(
@@ -1987,24 +2029,23 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 return null
             }
             // 命令已成功保存热点：取消只能阻止后续动作，不能丢失清理/所有权登记。
+            // 未开身份实验时 `prepareOwnedNetworkForJoin` 返回 null，此时也必须按 before/after
+            // netId 差集登记会话末清理——experiment 关闭不应让 connect-network 配置跨会话残留。
             recordCreatedNetworks(
                 wifi,
-                before = ownedBefore,
+                before = preJoinRows,
                 isCancelled = { false },
                 sessionEndCleanup = true,
                 endpointFingerprint = endpointFingerprint,
+                alsoTrackAtSessionEnd = true,
             )
             when {
-                savedIds == null ->
+                preJoinRows == null ->
                     appendLog("WIFI: 无法读取 \"${wifi.ssid}\" 的系统保存状态——为防误删，不作会话末清除")
                 preExisting ->
                     appendLog("WIFI: \"${wifi.ssid}\" 此前已保存在系统（用户选过保留）——不作会话末清除")
                 identityRotationEnabled() ->
                     appendLog("WIFI: [身份] 新存配置仅按 netId 归属清理，不登记 SSID 级会话末清除")
-                else -> {
-                    shellFallbackCleanupSsid = wifi.ssid
-                    appendLog("WIFI: connect-network 已执行（新存系统网络，已登记会话末自动清除）")
-                }
             }
             if (cancelled()) return null
             // 轮询切网完成（断旧网/关联/DHCP，实测 2-10s）
@@ -2072,22 +2113,18 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 return null
             }
             if (localOnly && !forceRejoin) {
+                // 手机流量优先：本轮提交的是 local-only（不可当互联网）建议。系统里同名的
+                // 用户/系统保存网络是另一张 trusted 网络，直接采用就等于让系统继续把车机热点
+                // 当默认网络（issue #312）。这里只接受建议请求/应用专属网络核验过的句柄。
                 val trustedSaved =
                     connector
                         .trustedWifiNetwork(wifi.ssid)
                         ?.takeIf { connector.matchesReceiverBand(it, wifi.channel) }
                 if (trustedSaved != null) {
-                    if (!bindVerifiedAndRegister(wifi.ssid, trustedSaved, { halted() }, null)) {
-                        appendLog("WIFI: 已连接同名的用户保存网络，但未能绑定核验过的 Network——本轮入网失败")
-                        return CarWifiLink.JoinResult.Unavailable
-                    }
-                    if (halted()) return CarWifiLink.JoinResult.Unavailable
-                    val bound = connector.currentNetwork ?: trustedSaved
-                    boundCarSsid = wifi.ssid
-                    rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
-                    reannounce(wifi.ssid, true, bound)
-                    appendLog("WIFI: 已绑定当前连接的同名用户保存网络（不修改或删除系统保存项）")
-                    return CarWifiLink.JoinResult.Joined(bound)
+                    appendLog(
+                        "NETWORK: 手机流量优先——系统保存的同名车机热点不采用为互联网网络" +
+                            "（等待本地建议或应用专属网络）",
+                    )
                 }
             }
         }
@@ -2471,6 +2508,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             targetBinding,
                             forceRejoin,
                             endpointFingerprint,
+                            // 手机流量优先下此次写入是用户临时同意的旁路：会话末必须清理，
+                            // 避免热点在本 App 被切走后成为系统默认网络（issue #312）。
+                            trackSessionEnd = true,
                         )
                     if (roundCancelled()) return
                     if (silent is CarWifiLink.JoinResult.Joined) return
@@ -2736,6 +2776,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     if (roundCancelled()) return
                     prepareOwnedNetworkForJoin(wifi, targetBinding, roundCancelled)
                 }
+            // 实验关闭时必须以命令前的列表为差集基线；改到命令成功后读取会把新建行当作 before。
+            val preJoinRows = ownedBefore ?: savedNetworkRows()
             if (roundCancelled()) return
             if (identityRotationEnabled() && isCancelled()) return
             val command =
@@ -2762,8 +2804,15 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 return
             }
             // shell 成功已产生系统网络副作用：即使随后被取消也要登记本进程所有权。
+            // 实验关闭时同样按 before/after netId 差集登记会话末清理（见 `recordCreatedNetworks`）。
             synchronized(wifiBindLock) {
-                recordCreatedNetworks(wifi, targetBinding, before = ownedBefore, isCancelled = { false })
+                recordCreatedNetworks(
+                    wifi,
+                    targetBinding,
+                    before = preJoinRows,
+                    isCancelled = { false },
+                    alsoTrackAtSessionEnd = true,
+                )
             }
             if (roundCancelled()) return
             ui.phase(t(R.string.sc_joining_may_revert, wifi.ssid))

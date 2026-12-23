@@ -156,6 +156,53 @@ class WifiSuggestionCleanupTest {
     }
 
     @Test
+    fun phoneModeSessionEndClearsOnlySubmittedSsidsAndReportsFailures() {
+        // issue #312：PHONE 会话末只清本应用提交过的 SSID；其它应用建议/用户网络不在候选列表里。
+        val existing =
+            listOf(
+                "CarHotspot-5G", // 本应用提交、仍存在 -> 移除
+                "StuckCar-AP", // 本应用提交、移除失败 -> 保留标记重试
+                "HomeWiFi", // 本应用的移除器不会被要求按它删除（不在 submittedSsids）
+            )
+        val removeCalls = mutableListOf<List<String>>()
+
+        val cleanup =
+            WifiCarPlayConnector.cleanupSubmittedSuggestions(
+                submittedSsids = listOf("CarHotspot-5G", "OldCar-AP", "StuckCar-AP"),
+                existing = existing,
+                suggestionSsid = { it },
+                remove = { matches ->
+                    removeCalls += matches
+                    "StuckCar-AP" !in matches
+                },
+            )
+
+        assertEquals(1, cleanup.removed)
+        assertEquals(
+            "系统侧已不存在的 OldCar-AP 只清本地标记；移除成功的 CarHotspot-5G 也在内；StuckCar-AP 保留重试",
+            setOf("CarHotspot-5G", "OldCar-AP"),
+            cleanup.clearedSsids,
+        )
+        assertEquals("仍有未清除的提交建议时必须报告失败以便下次重试", true, cleanup.failed)
+        assertTrue("不得对非本应用提交的 SSID 发起移除", removeCalls.flatten().none { it == "HomeWiFi" })
+    }
+
+    @Test
+    fun phoneModeSessionEndNeverTouchesOtherSsidsAndKeepsMarkersWhenSystemCallThrows() {
+        // G0 负向：未知/其它品牌接收端不需要身份判定，只按“本应用是否提交过该 SSID”决定。
+        val cleanup =
+            WifiCarPlayConnector.cleanupSubmittedSuggestions(
+                submittedSsids = listOf("CarHotspot-5G", "UnknownCar-2.4G"),
+                existing = listOf("CarHotspot-5G", "UnknownCar-2.4G", "Office-WiFi"),
+                suggestionSsid = { it },
+                remove = { throw IllegalStateException("wifi service died") },
+            )
+        assertEquals(0, cleanup.removed)
+        assertTrue("移除异常时不得声称已清除任何 SSID", cleanup.clearedSsids.isEmpty())
+        assertTrue("移除异常必须保留标记重试", cleanup.failed)
+    }
+
+    @Test
     fun mutationGateSerializesNewSuggestionSubmitAheadOfStaleClearWithLockRecheck() {
         val gate = WifiSuggestionMutationGate()
         val activeSuggestions = CopyOnWriteArrayList<String>()
