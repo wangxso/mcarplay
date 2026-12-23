@@ -24,6 +24,7 @@ import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.RouteGuidance
 import com.mcarplay.app.iap2.RouteGuidanceCodec
 import com.mcarplay.app.iap2.RouteGuidanceStateCode
+import com.mcarplay.app.iap2.asString
 import com.mcarplay.app.iap2.asU16
 import com.mcarplay.app.util.DeviceIdentity
 import org.junit.Assert.assertArrayEquals
@@ -107,12 +108,42 @@ class VirtualIap2LinkTest {
         assertEquals(2, errors.size)
     }
 
+    @Test
+    fun cadillacProbeBeforeScreenWaitsAndRepliesOnlyOnce() {
+        val h = Harness()
+        h.link.begin()
+        repeat(2) { h.link.onCarBytes(Iap2LinkEngine.MARKER) }
+        assertTrue(h.controlSent.isEmpty())
+        var armed = 0
+        repeat(2) { h.link.replyWhenProbed { armed++ } }
+        assertEquals(1, armed)
+        assertArrayEquals(Iap2LinkEngine.MARKER, h.controlSent.single())
+        assertTrue(h.eventSent.isEmpty())
+    }
+
+    @Test
+    fun cadillacProbeAfterScreenRequiresAnExactMarker() {
+        val h = Harness()
+        h.link.begin()
+        var armed = 0
+        h.link.replyWhenProbed { armed++ }
+        assertTrue(h.controlSent.isEmpty())
+        h.link.onCarBytes(Iap2LinkEngine.MARKER.clone().apply { this[5] = 0 })
+        assertEquals(0, armed)
+        assertTrue(h.controlSent.isEmpty())
+        h.link.onCarBytes(Iap2LinkEngine.MARKER)
+        assertEquals(1, armed)
+        assertArrayEquals(Iap2LinkEngine.MARKER, h.controlSent.single())
+        assertTrue(h.eventSent.isEmpty())
+    }
+
     private class Harness(
         notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
         memoryKey: String? = null,
         // 显式默认关闭：避免测试顺序改变时被进程级运行时开关带到实验路径。
         scopedMemory: Boolean = false,
         sessionCancelled: () -> Boolean = { false },
+        syncCarWithPlayback: Boolean = false,
     ) {
         var deviceUuid: String? = null
         val controlSent = ArrayList<ByteArray>()
@@ -146,6 +177,7 @@ class VirtualIap2LinkTest {
                         requiresRealBluetoothIdentity = false,
                         memoryKey = memoryKey,
                         rules = emptyList(),
+                        syncCarWithPlayback = syncCarWithPlayback,
                     )
                 },
                 memoryScopeOverride = scopedMemory,
@@ -425,6 +457,144 @@ class VirtualIap2LinkTest {
                 assertEquals(listOf(0xAA00), h.carSends(0xAA06, Iap2Csm.string(0, "serial")))
                 assertEquals(6, checkNotNull(h.lastRawFrameOf(0xAA00)).size)
             }
+        }
+    }
+
+    @Test
+    fun emptyCatalogSynchronizesOnlyWithDeclaredUpdateSupportAndMatchingId() {
+        for (supported in listOf(false, true)) {
+            val h = Harness(syncCarWithPlayback = true)
+            h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            val sends = Iap2Csm.u16List(6, intArrayOf(0x4C00, 0x4C03))
+            val receives = Iap2Csm.u16List(7, if (supported) intArrayOf(0x4C01, 0x4C04) else intArrayOf(0x4C01))
+            h.carSends(0x1D01, sends + receives)
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+            val sync = Iap2Csm.param(4, ByteArray(0))
+            assertTrue(h.carSends(0x4C03, sync).isEmpty())
+            assertEquals(listOf(0x4C01), h.carSends(0x4C00))
+            val info = h.lastRawFrameOf(0x4C01)!!
+            assertTrue(h.carSends(0x4C03, Iap2Csm.string(0, "other") + sync).isEmpty())
+            if (!supported) {
+                assertEquals(6, info.size)
+                continue
+            }
+            val group = Iap2Csm.parseParams(info.copyOfRange(6, info.size)).single()
+            assertEquals(0, group.id)
+            val description = Iap2Csm.parseParams(group.value).associateBy { it.id }
+            assertEquals("CarWith", description.getValue(0).asString())
+            val id = Iap2Csm.param(0, description.getValue(1).value)
+            assertTrue(h.carSends(0x4C03, id + id + sync).isEmpty())
+            assertTrue(h.carSends(0x4C03, id + sync + byteArrayOf(1)).isEmpty())
+            assertEquals(listOf(0x4C04), h.carSends(0x4C03, id + sync))
+            val done = h.lastRawFrameOf(0x4C04)!!
+            val reply = Iap2Csm.parseParams(done.copyOfRange(6, done.size)).associateBy { it.id }
+            assertEquals(setOf(0, 1, 6, 7), reply.keys)
+            assertTrue(reply.getValue(0).value.contentEquals(description.getValue(1).value))
+            assertEquals(
+                100,
+                reply
+                    .getValue(7)
+                    .value
+                    .single()
+                    .toInt(),
+            )
+        }
+    }
+
+    @Test
+    fun cadillacQueueStepRoutesOnlyAdjacentStepsOfTheCurrentQueue() {
+        for (enabled in listOf(false, true)) {
+            val h = Harness(syncCarWithPlayback = enabled)
+            val keys = ArrayList<Int>()
+            h.link.onMediaKey = { keys += it }
+            h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            h.carSends(0x1D01, Iap2Csm.string(0, "ClusterCar") + Iap2Csm.string(1, "ModelX"))
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+
+            fun nowPlaying(index: UInt) =
+                NowPlayingState(
+                    media =
+                        NowPlayingMediaItem(
+                            persistentId = 1uL,
+                            title = "Song",
+                            artist = "Artist",
+                        ),
+                    playback =
+                        NowPlayingPlayback(
+                            status = PlaybackStatus.PLAYING,
+                            queueIndex = index,
+                            queueCount = 5u,
+                        ),
+                )
+            h.link.updateNowPlaying(nowPlaying(1u))
+            h.linkToCar()
+            val subscription =
+                Iap2Csm.group(
+                    NowPlayingCodec.GROUP_PLAYBACK,
+                    Iap2Csm.param(NowPlayingCodec.PLAYBACK_STATUS, ByteArray(0)),
+                    Iap2Csm.param(NowPlayingCodec.PLAYBACK_QUEUE_INDEX, ByteArray(0)),
+                    Iap2Csm.param(NowPlayingCodec.PLAYBACK_QUEUE_COUNT, ByteArray(0)),
+                )
+            assertEquals(listOf(Iap2MessageIds.NOW_PLAYING_UPDATE), h.carSends(0x5000, subscription))
+            assertTrue(h.carSends(0x5003, Iap2Csm.u32(1, 2L)).isEmpty())
+            assertTrue(h.carSends(0x5003, Iap2Csm.u32(1, 2L)).isEmpty())
+            assertTrue(h.carSends(0x5003, Iap2Csm.u32(1, 4L)).isEmpty())
+            if (enabled) {
+                assertEquals(listOf(android.view.KeyEvent.KEYCODE_MEDIA_NEXT), keys)
+                h.link.updateNowPlaying(nowPlaying(2u))
+                h.linkToCar()
+                assertTrue(h.carSends(0x5003, Iap2Csm.u32(1, 1L)).isEmpty())
+                assertEquals(
+                    listOf(
+                        android.view.KeyEvent.KEYCODE_MEDIA_NEXT,
+                        android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                    ),
+                    keys,
+                )
+            } else {
+                assertTrue(keys.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun cadillacSuppressesAPausedNotificationOnTheInitialSubscription() {
+        for (enabled in listOf(false, true)) {
+            val h = Harness(syncCarWithPlayback = enabled)
+            h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            h.carSends(0x1D01, Iap2Csm.string(0, "ClusterCar") + Iap2Csm.string(1, "ModelX"))
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+            h.link.updateNowPlaying(
+                NowPlayingState(
+                    media = NowPlayingMediaItem(persistentId = 1uL, title = "Paused"),
+                    playback = NowPlayingPlayback(status = PlaybackStatus.PAUSED),
+                ),
+            )
+            h.linkToCar()
+            val subscription = Iap2Csm.group(NowPlayingCodec.GROUP_PLAYBACK, Iap2Csm.param(0, ByteArray(0)))
+            assertEquals(listOf(Iap2MessageIds.NOW_PLAYING_UPDATE), h.carSends(0x5000, subscription))
+            val frame = checkNotNull(h.lastRawFrameOf(Iap2MessageIds.NOW_PLAYING_UPDATE))
+            val playback = Iap2Csm.parseParams(frame.copyOfRange(6, frame.size)).single().value
+            val status =
+                Iap2Csm
+                    .parseParams(playback)
+                    .single()
+                    .value
+                    .single()
+                    .toInt()
+            assertEquals(if (enabled) PlaybackStatus.STOPPED.wireValue.toInt() else PlaybackStatus.PAUSED.wireValue.toInt(), status)
         }
     }
 

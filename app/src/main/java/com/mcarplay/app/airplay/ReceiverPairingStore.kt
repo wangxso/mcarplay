@@ -16,13 +16,7 @@ internal class ReceiverPairingStore(
     ): PairSetupClient.ReceiverIdentity? {
         val key = key(endpoint, controllerId) ?: return null
         val value = context?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.getString(key, null) ?: return null
-        return runCatching {
-            val stored = JSONObject(value)
-            val publicKey = Base64.getDecoder().decode(stored.getString("publicKey"))
-            val receiverId = stored.getString("pairingId")
-            if (publicKey.size != 32 || receiverId.isBlank()) return null
-            PairSetupClient.ReceiverIdentity(receiverId, publicKey)
-        }.getOrNull()
+        return decode(value)
     }
 
     fun save(
@@ -37,27 +31,38 @@ internal class ReceiverPairingStore(
                 .put("pairingId", receiver.pairingId)
                 .put("publicKey", Base64.getEncoder().encodeToString(receiver.publicKey))
                 .toString()
-        context
-            ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            ?.edit()
-            ?.putString(key, value)
-            ?.apply()
+        val prefs = context?.getSharedPreferences(PREFS, Context.MODE_PRIVATE) ?: return
+        synchronized(writeLock) { prefs.edit().putString(key, value).apply() }
     }
 
-    fun remove(
+    /** 用户确认后只删除弹窗对应的旧记录。后续握手保存的新记录不受先前弹窗影响。 */
+    fun forgetIfUnchanged(
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         controllerId: String,
-    ) {
-        val key = key(endpoint, controllerId) ?: return
-        context
-            ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            ?.edit()
-            ?.remove(key)
-            ?.apply()
+        expected: PairSetupClient.ReceiverIdentity,
+    ): Boolean {
+        val key = key(endpoint, controllerId) ?: return false
+        val prefs = context?.getSharedPreferences(PREFS, Context.MODE_PRIVATE) ?: return false
+        return synchronized(writeLock) {
+            val current = prefs.getString(key, null)?.let(::decode) ?: return@synchronized false
+            if (current.pairingId != expected.pairingId || !current.publicKey.contentEquals(expected.publicKey)) return@synchronized false
+            prefs.edit().remove(key).apply()
+            true
+        }
     }
+
+    private fun decode(value: String): PairSetupClient.ReceiverIdentity? =
+        runCatching {
+            val stored = JSONObject(value)
+            val publicKey = Base64.getDecoder().decode(stored.getString("publicKey"))
+            val receiverId = stored.getString("pairingId")
+            if (publicKey.size != 32 || receiverId.isBlank()) return null
+            PairSetupClient.ReceiverIdentity(receiverId, publicKey)
+        }.getOrNull()
 
     companion object {
         private const val PREFS = "airplay_receiver_pairings"
+        private val writeLock = Any()
 
         fun key(
             endpoint: Iap2SenderSession.CarPlayEndpoint,

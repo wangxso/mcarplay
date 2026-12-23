@@ -48,6 +48,7 @@ class CarLifeSession internal constructor(
     /** Experimental CarWith structured navigation forwarding (default off at the build layer). */
     enableCarLifeHud: Boolean = false,
     private val onHudGuidance: (CarLifeHudCue?) -> Unit = {},
+    private val preferPhoneMic: Boolean = false,
     private val entryPowerState: () -> EntryPowerState = { EntryPowerState.read(application) },
     private val entryPowerWakeRegistrar: (() -> Unit) -> AutoCloseable? = { onWake ->
         CarLifeEntryPowerWatcher.register(application, onWake)
@@ -70,6 +71,7 @@ class CarLifeSession internal constructor(
             CarLifeAuthVerifier.xiaomi(),
             CarLifeSeedExchange(),
             preferVehicleResolution = preferVehicleResolution && requestedVideoSize != null,
+            preferPhoneMic = preferPhoneMic,
         )
     private val commandRouter = CarLifeCommandRouter(stateMachine)
     private val hudSource = if (enableCarLifeHud) CarLifeHudSource() else null
@@ -666,8 +668,26 @@ class CarLifeSession internal constructor(
         }
     }
 
+    private var voiceDiagnostics = 0
+
     private fun handleCommand(frame: CarLifeFrame) {
         if (handleHudFrame(frame)) return
+        if (preferPhoneMic && frame.kind in 0x10022..0x10024 && frame.payload.isEmpty()) {
+            if (voiceDiagnostics++ < 16) {
+                val event =
+                    when (frame.kind) {
+                        0x10024 -> "CarWith 请求车机收音，请检查「使用手机麦克风」"
+                        0x10023 -> "结束收音"
+                        else -> "唤醒状态通知"
+                    }
+                val muted =
+                    runCatching {
+                        appContext.getSystemService(android.media.AudioManager::class.java)?.isMicrophoneMute
+                    }.getOrNull()
+                log("VOICE: 0x${frame.kind.toString(16)} $event 手机麦克风静音=$muted")
+            }
+            return
+        }
         val result = commandRouter.route(frame)
         result.log?.let { message -> log(message) }
         result.actions.forEach(::sendAction)

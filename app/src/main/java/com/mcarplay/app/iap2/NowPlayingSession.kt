@@ -1,5 +1,7 @@
 package com.mcarplay.app.iap2
 
+import android.view.KeyEvent
+
 /**
  * Coordinates iAP2 Now Playing subscriptions (`0x5000`/`0x5002`), incremental `0x5001` updates,
  * `0x5003` seek requests, and `FileTransferSender` artwork lifecycles.
@@ -11,6 +13,7 @@ class NowPlayingSession(
         val csmFrames: List<ByteArray> = emptyList(),
         val fileTransferDatagrams: List<ByteArray> = emptyList(),
         val seekRequestMs: Long? = null,
+        val mediaKeyCode: Int? = null,
     )
 
     var subscribed: Boolean = false
@@ -31,6 +34,8 @@ class NowPlayingSession(
     private var lastSentTransferId: UByte? = null
     private var nextTransferId: Int = FIRST_TRANSFER_ID
     private var lastProgressSentAtMs: Long = -1L
+    private var lastSnapshotState: NowPlayingState? = null
+    private var queueStepBase: NowPlayingState? = null
 
     fun onStartUpdates(
         body: ByteArray,
@@ -38,6 +43,7 @@ class NowPlayingSession(
         idleFallbackFrame: ByteArray? = null,
         fileTransferSupported: Boolean = true,
         fileTransferVersion: Int = 2,
+        suppressInitialNonPlaying: Boolean = false,
     ): Output {
         val parsed = NowPlayingCodec.parseStartNowPlayingUpdates(body) ?: return Output()
         subscribed = true
@@ -46,8 +52,13 @@ class NowPlayingSession(
         lastSentArtworkKey = null
         lastSentTransferId = null
         lastProgressSentAtMs = -1L
+        lastSnapshotState = null
+        queueStepBase = null
 
-        val state = currentState
+        val state =
+            currentState?.takeUnless {
+                suppressInitialNonPlaying && it.playback?.status != PlaybackStatus.PLAYING
+            }
         if (state == null) {
             if (parsed.isEmpty && idleFallbackFrame != null) {
                 return Output(csmFrames = listOf(idleFallbackFrame))
@@ -56,6 +67,7 @@ class NowPlayingSession(
             val filtered = NowPlayingCodec.filter(stopped, parsed)
             if (filtered.isEmpty()) return Output()
             lastSentState = filtered
+            lastSnapshotState = stopped
             return Output(csmFrames = listOf(NowPlayingCodec.encodeNowPlayingUpdate(filtered, parsed)))
         }
 
@@ -69,10 +81,18 @@ class NowPlayingSession(
         lastSentArtworkKey = null
         lastSentTransferId = null
         lastProgressSentAtMs = -1L
+        lastSnapshotState = null
+        queueStepBase = null
         return Output(fileTransferDatagrams = fileTransfer.cancelActive())
     }
 
-    fun onSetInformation(body: ByteArray): Output {
+    fun onSetInformation(
+        body: ByteArray,
+        queueStepEnabled: Boolean = false,
+    ): Output {
+        if (queueStepEnabled) {
+            queueStep(body)?.let { keyCode -> return Output(mediaKeyCode = keyCode) }
+        }
         val parsed = NowPlayingCodec.parseSetNowPlayingInformation(body) ?: return Output()
         val requestedElapsed = parsed.elapsedMs ?: return Output()
         if (!lastCanSetElapsedTime) return Output()
@@ -99,6 +119,15 @@ class NowPlayingSession(
         currentState = state
         currentArtworkJpeg = artworkJpeg
         currentArtworkKey = artworkKey
+        queueStepBase?.let { base ->
+            if (state == null ||
+                !sameTrack(state, base) ||
+                state.playback?.queueIndex != base.playback?.queueIndex ||
+                state.playback?.queueCount != base.playback?.queueCount
+            ) {
+                queueStepBase = null
+            }
+        }
 
         val sub = subscription
         if (!subscribed || sub == null) return Output()
@@ -112,6 +141,7 @@ class NowPlayingSession(
             val stopped = NowPlayingState(playback = NowPlayingPlayback(status = PlaybackStatus.STOPPED))
             val delta = NowPlayingCodec.diff(lastSentState, stopped, sub) ?: return Output(fileTransferDatagrams = ftOut)
             lastSentState = NowPlayingCodec.merge(lastSentState, delta)
+            lastSnapshotState = stopped
             delta.playback?.canSetElapsedTime?.let { lastCanSetElapsedTime = it }
             return Output(
                 csmFrames = listOf(NowPlayingCodec.encodeNowPlayingUpdate(delta, sub)),
@@ -145,6 +175,7 @@ class NowPlayingSession(
         }
         delta.playback?.canSetElapsedTime?.let { lastCanSetElapsedTime = it }
         lastSentState = NowPlayingCodec.merge(lastSentState, delta)
+        lastSnapshotState = state
         return Output(
             csmFrames = listOf(NowPlayingCodec.encodeNowPlayingUpdate(delta, sub)),
             fileTransferDatagrams = ftDatagrams,
@@ -171,6 +202,7 @@ class NowPlayingSession(
         if (filtered.playback?.elapsedMs != null) lastProgressSentAtMs = nowMs
         filtered.playback?.canSetElapsedTime?.let { lastCanSetElapsedTime = it }
         lastSentState = filtered
+        lastSnapshotState = state
         return Output(
             csmFrames = listOf(NowPlayingCodec.encodeNowPlayingUpdate(filtered, sub)),
             fileTransferDatagrams = ftDatagrams,
@@ -238,6 +270,57 @@ class NowPlayingSession(
         val prevElapsed = lastSentState?.playback?.elapsedMs ?: return false
         val jump = kotlin.math.abs(elapsed.toLong() - prevElapsed.toLong())
         return jump <= SEEK_JUMP_THRESHOLD_MS
+    }
+
+    private fun queueStep(body: ByteArray): Int? {
+        val params = Iap2Csm.parseParamsStrict(body) ?: return null
+        val param = params.singleOrNull() ?: return null
+        if (param.id != NowPlayingCodec.SET_INFO_QUEUE_INDEX) return null
+        val target = param.asU32()?.takeIf { it in 0..UInt.MAX_VALUE.toLong() }?.toUInt() ?: return null
+        val sub = subscription ?: return null
+        if (NowPlayingCodec.PLAYBACK_QUEUE_INDEX !in sub.playbackAttributes ||
+            NowPlayingCodec.PLAYBACK_QUEUE_COUNT !in sub.playbackAttributes
+        ) {
+            return null
+        }
+        val advertised = lastSnapshotState ?: return null
+        val current = currentState ?: return null
+        val advertisedPlayback = advertised.playback ?: return null
+        val currentPlayback = current.playback ?: return null
+        val index = advertisedPlayback.queueIndex ?: return null
+        val count = advertisedPlayback.queueCount ?: return null
+        if (queueStepBase != null ||
+            advertisedPlayback.status != PlaybackStatus.PLAYING ||
+            currentPlayback.status != PlaybackStatus.PLAYING ||
+            count == 0u ||
+            index >= count ||
+            target >= count ||
+            currentPlayback.queueIndex != index ||
+            currentPlayback.queueCount != count ||
+            !sameTrack(current, advertised)
+        ) {
+            return null
+        }
+        val key =
+            when (target.toLong() - index.toLong()) {
+                1L -> KeyEvent.KEYCODE_MEDIA_NEXT
+                -1L -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                else -> return null
+            }
+        queueStepBase = advertised
+        return key
+    }
+
+    private fun sameTrack(
+        a: NowPlayingState,
+        b: NowPlayingState,
+    ): Boolean {
+        val left = a.media
+        val right = b.media
+        return left?.persistentId == right?.persistentId &&
+            left?.title == right?.title &&
+            left?.artist == right?.artist &&
+            left?.durationMs == right?.durationMs
     }
 
     private fun allocateTransferId(): UByte {

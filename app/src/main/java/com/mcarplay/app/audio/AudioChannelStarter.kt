@@ -199,7 +199,9 @@ internal class AudioChannelStarter<C : Any, K : Any, P : Any, S : Any, B : Any>(
             }
             val candidates = clients.candidates(client, preferCompat = session.preferCompat, allowBaseline = session.baselineAllowed())
             val baseline = AudioProfileMemory.order(candidates, entry)
-            val preferred = detection.preferredAudio(client)
+            val pcmTrial = useNativeCarLifeAudio && !session.preferCompat && !detecting && clients.preferMediaPcm48(client)
+            val pcmKey = if (pcmTrial) mediaPcm48TrialKey(baseline, entry.rejected) else null
+            val preferred = detection.preferredAudio(client) ?: pcmKey
             val ordered = ReceiverProbePlan.audio(baseline, preferred)
             if (ordered.isEmpty()) {
                 log("AUDIO: 没有可用音频档位（候选=${candidates.map { it.label }}）——仅推视频")
@@ -208,7 +210,7 @@ internal class AudioChannelStarter<C : Any, K : Any, P : Any, S : Any, B : Any>(
             log(
                 "AUDIO: 音频档位候选=${ordered.map { it.label }}" +
                     "（本车机记忆：${AudioProfileMemory.describe(entry)}；" +
-                    "封装=${tuning.detail}）",
+                    "首选=${ordered.first().codec}；AAC 封装=${tuning.detail}）",
             )
             // 真 iPhone 在 Main audio setting up 之前先报 mainAudio controller；车机持有
             // 或借用主音频时直接 SETUP 会被 VW4131 以 400 拒绝，不能误判成三档格式都不兼容。
@@ -275,6 +277,7 @@ internal class AudioChannelStarter<C : Any, K : Any, P : Any, S : Any, B : Any>(
                         streamType = profile.streamType,
                         adtsFrames = tuning.adts,
                         controlPort = audio.controlPort,
+                        bufferExternalPcm = profile.key == pcmKey,
                         socketLease = clients.socketLease(client),
                     ),
                     source.applicationContext(context),
@@ -375,6 +378,23 @@ private data class AudioRebuild<K : Any, S : Any, B : Any>(
     val host: String?,
 )
 
+/** 只提升已列出的媒体 PCM；其它档位保持原先记忆顺序供 SETUP 失败时回退。 */
+internal fun mediaPcm48TrialKey(
+    candidates: List<AudioProfile>,
+    rejected: Set<String>,
+): String? {
+    if (candidates.none { it.codec == AudioCodec.AAC_LC && it.streamType == 102L && it.audioType == "media" }) return null
+    return candidates
+        .firstOrNull {
+            it.codec == AudioCodec.PCM &&
+                it.streamType == 100L &&
+                it.audioType == "media" &&
+                it.sampleRate == 48_000 &&
+                it.formatBit == 0x8000L &&
+                it.key !in rejected
+        }?.key
+}
+
 internal class AudioStartGate {
     private val inFlight = AtomicBoolean(false)
 
@@ -418,6 +438,8 @@ internal interface AudioClientPort<C : Any> {
     ) {}
 
     fun receiverIdentity(client: C): String
+
+    fun preferMediaPcm48(client: C): Boolean = false
 
     fun candidates(
         client: C,
@@ -469,6 +491,7 @@ internal data class AudioSenderSpec(
     val streamType: Long,
     val adtsFrames: Boolean,
     val controlPort: Int,
+    val bufferExternalPcm: Boolean = false,
     val socketLease: SocketLease? = null,
 )
 

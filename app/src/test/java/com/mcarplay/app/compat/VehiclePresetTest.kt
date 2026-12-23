@@ -69,6 +69,24 @@ class VehiclePresetTest {
     }
 
     /**
+     * 2024 款锋兰达：长名 CarPlay 热点 `Smartphone_connect_*` 是 WPA2/WPA3 过渡 AP，但 0x5703
+     * 仍报 security=2；手动选择该预设才强制 WPA3，不得影响自动/通用或其它车型。
+     */
+    @Test
+    fun fenglanda2024PresetForcesWpa3ForLongHotspotOnly() {
+        val manual = resolve(unknown, VehiclePreset.FENGLANDA_2024)
+        assertTrue(manual.forceWpa3ForLongName)
+        assertTrue("manual.fenglanda-2024.long-name-wpa3" in manual.rules)
+        assertFalse(manual.adjustSdpSlots)
+        assertFalse(resolve(unknown, VehiclePreset.AUTO).forceWpa3ForLongName)
+        assertFalse(resolve(unknown, VehiclePreset.GENERIC).forceWpa3ForLongName)
+        VehiclePreset.entries.filterNot { it == VehiclePreset.FENGLANDA_2024 }.forEach { preset ->
+            assertFalse("$preset 不应启用长名 WPA3 强制", resolve(unknown, preset).forceWpa3ForLongName)
+        }
+        assertEquals(VehiclePreset.FENGLANDA_2024, VehiclePreset.parse("FENGLANDA_2024"))
+    }
+
+    /**
      * issue #62（`MB_E-P-4 / 480.7.4`，车主称 2025 GLC）实验选项：保持 `displays[0]` 几何，
      * 打开 CarWith 功能协商里的 `DISABLE_RESOLUTION_OPTION=1`，并将隧道 MFi 固定为 32B；
      * 且**只在手动选择时**生效。

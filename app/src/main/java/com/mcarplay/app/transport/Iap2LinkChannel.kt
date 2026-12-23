@@ -54,6 +54,15 @@ class Iap2LinkChannel(
 
     val isAlive: Boolean get() = !terminated
 
+    private var wifiLossWindow: WifiLossProbeWindow? = null
+
+    internal fun watchAfterWifiLoss(stillLost: () -> Boolean): Boolean =
+        synchronized(lock) {
+            if (terminated || !readySignalled) return@synchronized false
+            wifiLossWindow = WifiLossProbeWindow(nowMillis(), stillLost)
+            true
+        }
+
     /** 测试用读线程栅栏：输入序号快照已取、引擎锁尚未获取。 */
     @Volatile
     internal var beforeInboundFeed: ((ByteArray) -> Unit)? = null
@@ -192,6 +201,15 @@ class Iap2LinkChannel(
                         log("LINK probe rx: bytes=$count")
                     }
                     dumpInbound(bytes)
+                    val window = wifiLossWindow
+                    if (window != null) {
+                        if (window.shouldRelease(bytes, nowMillis())) {
+                            log("LINK: XT5 V9 断网后收到重复探测，释放旧蓝牙通道，等待重新连接")
+                            finishLocked(null)
+                            return
+                        }
+                        if (window.finished) wifiLossWindow = null
+                    }
                     engine.feed(bytes, nowMillis(), sentSequenceAtArrival)
                     processEventsLocked()
                     drainOutputLocked()
@@ -300,6 +318,7 @@ class Iap2LinkChannel(
     private fun finishLocked(failure: IOException?) {
         if (terminated) return
         terminated = true
+        wifiLossWindow = null
         terminationReason = failure?.message
         controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）
         readyLatch.countDown()

@@ -43,6 +43,7 @@ class AudioChannelStarterTest {
         var claim = AudioClaim("claim", true, true)
         var identity = "receiver"
         var candidates: List<AudioProfile> = emptyList()
+        var pcmTrial = false
         var candidateHook: (Boolean, Boolean) -> Unit = { _, _ -> }
         var claimHook: () -> Unit = {}
         var setupHook: (AudioProfile) -> AudioSetup? = { AudioSetup(123, 40000, 40001, byteArrayOf(9), 44_100) }
@@ -273,6 +274,8 @@ class AudioChannelStarterTest {
 
                     override fun receiverIdentity(client: FakeClient) = client.identity.also { trace += "identity" }
 
+                    override fun preferMediaPcm48(client: FakeClient) = client.pcmTrial
+
                     override fun candidates(
                         client: FakeClient,
                         preferCompat: Boolean,
@@ -378,6 +381,44 @@ class AudioChannelStarterTest {
     }
 
     private fun setups(r: Rig) = r.trace.filter { it.startsWith("setup:") }
+
+    @Test
+    fun dualFormatTrialPrefersMediaPcmOverOldAacMemoryAndFallsBackOnRefusal() {
+        val aac48 = aac.copy(formatBit = 0x800000L, sampleRate = 48_000, latencyMs = 250)
+        val media = pcm.copy(latencyMs = 294)
+
+        fun trial() =
+            Rig().apply {
+                client.pcmTrial = true
+                source.native = true
+                client.candidates = listOf(aac48, media, compat)
+                memory.entry = AudioProfileMemory.Entry(working = aac48.key)
+            }
+        val accepted = trial()
+        assertTrue(accepted.start())
+        assertEquals(listOf("setup:${media.key}"), setups(accepted))
+        assertTrue(accepted.source.spec!!.bufferExternalPcm)
+        val refused = trial()
+        refused.client.setupHook = {
+            if (it == media) null else AudioSetup(123, 6000, 6011, byteArrayOf(9), it.sampleRate)
+        }
+        assertTrue(refused.start())
+        assertEquals(listOf("setup:${media.key}", "setup:${aac48.key}"), setups(refused))
+        assertFalse(refused.source.spec!!.bufferExternalPcm)
+        listOf(
+            trial().apply { preferred = aac48.key },
+            trial().apply { memory.entry = AudioProfileMemory.Entry(rejected = setOf(media.key)) },
+            trial().apply { client.candidates = listOf(aac48, compat) },
+            trial().apply { session.preferValue = true },
+            trial().apply { collecting = true },
+            trial().apply { source.native = false },
+            trial().apply { client.pcmTrial = false },
+        ).forEach {
+            assertTrue(it.start())
+            assertEquals(listOf("setup:${aac48.key}"), setups(it))
+            assertFalse(it.source.spec!!.bufferExternalPcm)
+        }
+    }
 
     @Test fun j01AndJ02CandidatesUseMemoryThenProbePreferenceWithoutRewritingFormats() {
         listOf(false, true).forEach { prefer ->

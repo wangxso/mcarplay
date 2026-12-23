@@ -70,6 +70,8 @@ internal fun localOnlyFailureStage(reason: Int): String =
 internal class WifiCarPlayConnector(
     private val context: Context,
     private val automaticRetries: () -> Boolean = { true },
+    /** 手动车型预设（锋兰达 2024）要求长名热点按 WPA3-SAE 入网。 */
+    private val forceWpa3LongName: () -> Boolean = { false },
     private val log: (String) -> Unit,
 ) : CarWifiLink<Network>,
     CarWifiLiveIdentityProbe {
@@ -589,7 +591,11 @@ internal class WifiCarPlayConnector(
             1 -> return false
             2, 3 -> {
                 if (passphrase.isEmpty()) return false
-                builder.setWpa2Passphrase(passphrase)
+                if (WifiConnectCommand.shouldForceWpa3ForLongName(ssid, passphrase, securityType, forceWpa3LongName())) {
+                    builder.setWpa3Passphrase(passphrase)
+                } else {
+                    builder.setWpa2Passphrase(passphrase)
+                }
             }
             4 -> {
                 if (passphrase.isEmpty()) return false
@@ -925,6 +931,23 @@ internal class WifiCarPlayConnector(
                     latch.countDown()
                 }
 
+                private var lastSignal: Int? = null
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities,
+                ) {
+                    if (!binding.isCurrent(this)) return
+                    lastSignal = networkCapabilities.signalStrength.takeIf { it in -126..-1 }
+                }
+
+                override fun onLosing(
+                    network: Network,
+                    maxMsToLive: Int,
+                ) {
+                    if (binding.isCurrent(this)) log("WiFi: 系统预告即将断开，剩余 ${maxMsToLive}ms，最近信号=$lastSignal")
+                }
+
                 override fun onUnavailable() {
                     if (!binding.isCurrent(this)) return
                     unavailable.set(true)
@@ -934,7 +957,7 @@ internal class WifiCarPlayConnector(
 
                 override fun onLost(network: Network) {
                     if (binding.lost(this, network)) {
-                        log("WiFi: 应用专属网络 \"$ssid\" 已断开（$network）")
+                        log("WiFi: 应用专属网络 \"$ssid\" 已断开（$network），最近信号=$lastSignal")
                         onNetworkLost?.invoke(ssid)
                     }
                 }
@@ -1016,7 +1039,11 @@ internal class WifiCarPlayConnector(
                 // WPA/WPA2 与 WPA3 过渡模式：过渡模式 AP 同时接受 WPA2-PSK
                 2, 3 -> {
                     if (passphrase.isEmpty()) return null
-                    builder.setWpa2Passphrase(passphrase)
+                    if (WifiConnectCommand.shouldForceWpa3ForLongName(ssid, passphrase, securityType, forceWpa3LongName())) {
+                        builder.setWpa3Passphrase(passphrase)
+                    } else {
+                        builder.setWpa2Passphrase(passphrase)
+                    }
                 }
                 // WPA3 仅
                 4 -> {

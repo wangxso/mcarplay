@@ -40,7 +40,11 @@ internal class EventCommandRouter(
     private val resolveScreenReturnRebuild: (Boolean) -> Boolean,
     private val inputs: EventInputs = DefaultEventInputs,
     private val hidCalibration: ((RawHidFrame) -> HidCalibrationResult)? = null,
+    private val mediaRockerUuid: String? = null,
+    private val lastMediaPcmAtMs: () -> Long = { 0L },
 ) {
+    private var lastRockerAt: Long? = null
+
     /** 每台媒体键 HID 设备一个边沿判定器；随本条 event 通道重建，旧轮按住状态不残留。 */
     private val mediaKeyEdges = HashMap<String, MediaKeyEdge>()
     private val loggedTouchRangeUuids = HashSet<String>()
@@ -65,12 +69,36 @@ internal class EventCommandRouter(
             )
         }
 
+    private fun routeMediaRocker(
+        key: Int,
+        now: Long,
+    ): Boolean {
+        val track =
+            when (key) {
+                KeyEvent.KEYCODE_DPAD_UP -> KeyEvent.KEYCODE_MEDIA_NEXT
+                KeyEvent.KEYCODE_DPAD_DOWN -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                else -> return false
+            }
+        if (!client.modes.phoneOwnsScreen || !client.modes.phoneOwnsAudio || !audioStreamRunning()) return false
+        val lastMedia = lastMediaPcmAtMs()
+        if (lastMedia <= 0L || now - lastMedia !in 0L..1_200L) return false
+        // 一批迟到的上下沿只切一次，不能再把被抑制的按键交给焦点导航。
+        val preceding = lastRockerAt
+        lastRockerAt = now
+        if (preceding != null && now - preceding in 0L..299L) return true
+        val action = if (track == KeyEvent.KEYCODE_MEDIA_NEXT) "下一首" else "上一首"
+        output.routeCarMediaKey(track, "播放中拨键 $action uuid=$mediaRockerUuid")
+        return true
+    }
+
     fun onCommand(command: Map<*, *>): AirPlayClient.EventReply? {
         if (isStaleClient() || !scope.isActive) return null
         when (command["type"]) {
             "hidSendReport" -> {
-                val uuid = command["uuid"]?.toString()
-                val report = command["hidReport"] as? ByteArray
+                val receivedAt = if (mediaRockerUuid != null) nowUptimeMillis() else null
+                val fields = hidReportFields(command)
+                val uuid = fields["uuid"]?.toString() ?: command["uuid"]?.toString()
+                val report = fields["hidReport"] as? ByteArray
                 // 车机媒体键（Consumer Control）走 hidSendReport 通路，
                 // 判定**以设备描述符为准**（不按 uuid、不按车机型号写死）：
                 // 描述符声明了 Consumer 页(0x0C)的设备才当媒体键，报告字节是
@@ -159,6 +187,15 @@ internal class EventCommandRouter(
                         null
                     }
                 if (navKeys.isNotEmpty()) {
+                    if (receivedAt != null &&
+                        uuid == mediaRockerUuid &&
+                        report?.size == 4 &&
+                        navKeys.size == 1 &&
+                        HidNavigation.isNavigationDevice(descriptor) &&
+                        routeMediaRocker(navKeys.single(), receivedAt)
+                    ) {
+                        return null
+                    }
                     navKeys.forEach(output::injectNavigationKey)
                     output.appendLog(
                         "EVENT: 旋钮/导航键 " +
@@ -269,7 +306,14 @@ internal class EventCommandRouter(
                                     targetHeight = targetHeight,
                                 )
                         if (point != null) {
-                            if (target.sendTouch(point.first, point.second, contact.down)) {
+                            val sent = target.sendTouch(point.first, point.second, contact.down)
+                            if (receivedAt != null) {
+                                val elapsed = nowUptimeMillis() - receivedAt
+                                if (!contact.down || elapsed >= 30L) {
+                                    output.appendLog("EVENT: 本机触摸转交耗时=${elapsed}ms down=${contact.down} sent=$sent")
+                                }
+                            }
+                            if (sent) {
                                 output.onTouchSent()
                             }
                         }

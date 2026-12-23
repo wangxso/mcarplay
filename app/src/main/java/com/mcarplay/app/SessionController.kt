@@ -198,6 +198,7 @@ import com.mcarplay.app.util.DebugFileLog
 import com.mcarplay.app.video.VideoSender
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** Claim 成功后把本轮初始夜间模式经当前 source 应用；null 表示接收端未声明。 */
@@ -615,6 +616,45 @@ object SessionController {
         }
         // 用户/车机主动按播放：解除观察窗口，别把它当成“自行开始”再暂停。
         if (isPlayKey) autoPlaySuppressor.disarm()
+        val trackKey = keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS || keyCode == KeyEvent.KEYCODE_MEDIA_NEXT
+        val owner = currentClient
+        if (trackKey &&
+            owner != null &&
+            sessionVideoSource == VideoSource.CAR_WITH &&
+            owner.modes.phoneOwnsAudio &&
+            owner.stagedReceiverCompatibility().syncCarWithPlayback
+        ) {
+            val generation = owner.connectionGeneration
+            autoPlayHandler.post {
+                if (currentClient !== owner || !owner.isConnectionCurrent(generation) || !owner.modes.phoneOwnsAudio) return@post
+                val context = appContext
+                val player = MediaSessionsState.nowPlaying
+                val lastPcm = nativeAudioBridge?.lastMediaPcmAtMs ?: 0L
+                val playingNow =
+                    MediaSessionsState.accessGranted &&
+                        player?.playing == true &&
+                        lastPcm > 0L &&
+                        SystemClock.uptimeMillis() - lastPcm in 0L..1_500L
+                if (context != null &&
+                    playingNow &&
+                    MediaSessionsState.controlCurrentPlayer(context, keyCode)
+                ) {
+                    appendLog("PLAYBACK: 切歌指令已交当前播放器 keyCode=$keyCode")
+                } else {
+                    appendLog("PLAYBACK: 当前播放器不可直接控制，转交 CarWith keyCode=$keyCode")
+                    sendCarMediaKey(keyCode, source)
+                }
+            }
+            return
+        }
+        sendCarMediaKey(keyCode, source)
+    }
+
+    private fun sendCarMediaKey(
+        keyCode: Int,
+        source: String,
+    ) {
+        val isPlayKey = keyCode == KeyEvent.KEYCODE_MEDIA_PLAY || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
         val hardKey = CarLifeProtocol.hardKeyFor(keyCode)
         if (hardKey != null && projectionControls.sendHardKey(hardKey)) {
             appendLog("EVENT: 车机媒体键（$source）→ CarWith 硬按键 $hardKey")
@@ -806,6 +846,7 @@ object SessionController {
                     profile = audioChannelState.profile,
                     startedAtMs = audioChannelState.startedAtMs,
                     receiverKey = audioChannelState.receiverKey,
+                    externalMediaMillis = audioSender?.externalMediaMillis,
                 )
             },
             clearState = { clearActiveAudioState() },
@@ -1946,6 +1987,35 @@ object SessionController {
         java.util.concurrent.atomic
             .AtomicLong()
 
+    private val savedPairingResetDialogId = AtomicLong()
+
+    private fun offerSavedPairingReset(
+        attempt: Attempt,
+        forget: () -> Boolean,
+    ) {
+        if (!attempt.scope.isActive) return
+        val requestId = dialogRequestIds.incrementAndGet()
+        val previous = savedPairingResetDialogId.getAndSet(requestId)
+        if (previous != 0L) ui.dismiss(previous)
+        val shown =
+            ui.ask(
+                DialogSpec(
+                    title = t(R.string.sc_pairing_reset_title),
+                    message = t(R.string.sc_pairing_reset_body),
+                    positive = t(R.string.sc_pairing_reset_action),
+                    negative = t(R.string.sc_cancel),
+                    requestId = requestId,
+                ),
+            ) { confirmed ->
+                if (savedPairingResetDialogId.compareAndSet(requestId, 0L) && confirmed == true) {
+                    Bg.run("forget-airplay-pairing") {
+                        if (forget()) ui.hint { t(R.string.sc_pairing_reset_done) }
+                    }
+                }
+            }
+        if (!shown) savedPairingResetDialogId.compareAndSet(requestId, 0L)
+    }
+
     private fun ensureSessionObjects(context: Context) {
         if (bluetoothServer != null) return
         synchronized(this) {
@@ -1957,6 +2027,7 @@ object SessionController {
                     // the Wi-Fi recovery windows used by manual connections.
                     automaticRetries = { true },
                     log = ::appendLog,
+                    forceWpa3LongName = ::forceWpa3ForLongNameJoinEnabled,
                 ).also { connector ->
                     // 应用专属网络被系统断开（车机熄火/离开范围）：明确告知用户，
                     // 而不是让英雄卡在「已连接」与失败之间静默摇摆
@@ -1971,6 +2042,20 @@ object SessionController {
                         appendLog(">>> 车机热点已断开——网络绑定、发现缓存与旧 socket 一并失效")
                         val client = currentClient
                         if (client != null) {
+                            if (client.stagedReceiverCompatibility().waitForVirtualIapProbe && !connectCancelled) {
+                                val peer = client.currentEndpoint.peerAddress ?: activePeerAddress
+                                val watching =
+                                    bluetoothServer?.watchAfterWifiLoss(peer) {
+                                        !connectCancelled &&
+                                            disconnectCompletion == null &&
+                                            wifiConnector === connector &&
+                                            connector.currentNetwork == null &&
+                                            !sessionStarting.get() &&
+                                            videoSender?.isRunning != true &&
+                                            (currentClient == null || connectionSession.isCurrentClient(client))
+                                    }
+                                appendLog("BT: XT5 V9 断网后监听旧连接重复探测=${watching == true}")
+                            }
                             client.cancelled = true
                             Bg.run("wifi-lost-close-client") { runCatching { client.close() } }
                         }
@@ -3362,7 +3447,11 @@ object SessionController {
             },
             log = ::appendLog,
             invitedWifiLabel = INVITED_WIFI_LABEL,
+            forceWpa3LongName = ::forceWpa3ForLongNameJoinEnabled,
         )
+
+    /** 手动车型预设开启时，长名 `Smartphone_connect_*` 热点强制使用 WPA3-SAE。 */
+    private fun forceWpa3ForLongNameJoinEnabled(): Boolean = ReceiverCompatibility.resolve(ReceiverProfile.Signals()).forceWpa3ForLongName
 
     private fun InternetNetwork.toCarWifiPreference(): CarWifiInternetPreference =
         when (this) {
@@ -3776,7 +3865,31 @@ object SessionController {
         timeoutMillis: Long,
         isCancelled: () -> Boolean = { connectCancelled },
         sleep: (Long) -> Unit = sessionCancelSignal::sleep,
-    ): Boolean = endpointResolver.awaitCtrlInvite(endpoint, timeoutMillis, isCancelled = isCancelled, sleep = sleep)
+    ): Boolean {
+        val signals =
+            endpoint.receiverSignals.copy(
+                features = endpoint.advertisedFeatures,
+                srcvers = endpoint.sourceVersion,
+            )
+        val requireInvite = {
+            val observedVersion =
+                endpointBrowser
+                    ?.awaitEndpoint(0)
+                    ?.attributes
+                    ?.get("srcvers")
+                    ?.toString(Charsets.UTF_8)
+                    ?.trimEnd('\u0000')
+            ReceiverCompatibility.requiresCtrlInviteBeforeMdnsFallback(signals, observedVersion)
+        }
+        return endpointResolver.awaitCtrlInvite(
+            endpoint,
+            timeoutMillis,
+            isCancelled = isCancelled,
+            requireInviteBeforeMdnsFallback = requireInvite,
+            lateInviteTimeoutMillis = 22_000L,
+            sleep = sleep,
+        )
+    }
 
     // ---- 以下方法体自 MainActivity 原样迁入（会话逻辑不依赖 Activity）----
 
@@ -3824,6 +3937,8 @@ object SessionController {
                     ) = client.recordMediaStreamActive(expectedEpoch = generation, clearSuspended = false)
 
                     override fun receiverIdentity(client: AirPlayClient) = client.receiverIdentity()
+
+                    override fun preferMediaPcm48(client: AirPlayClient) = client.stagedReceiverCompatibility().preferMediaPcm48
 
                     override fun candidates(
                         client: AirPlayClient,
@@ -3887,6 +4002,7 @@ object SessionController {
                             streamType = spec.streamType,
                             adtsFrames = spec.adtsFrames,
                             controlPort = spec.controlPort,
+                            bufferExternalPcm = spec.bufferExternalPcm,
                             onPacketSent = onPacketSent,
                             mapAudioUids = if (dashboard) DashboardMaps.installedUids(context) else intArrayOf(),
                             navigationDucking = if (dashboard) AudioDuckingPrefs.config(context) else null,
@@ -5089,6 +5205,8 @@ object SessionController {
         ).also { created ->
             created.onControlChannelClosed = { retryBufferedInvite(created) }
             created.onMilestone = onMilestone
+            created.onSavedPairingIssue = { detail -> ConnectionDiagnostics.timeline.note(attempt.diagnosticAttempt, detail) }
+            created.onSavedPairingResetAvailable = { forget -> offerSavedPairingReset(attempt, forget) }
             // 车机媒体键（iAP2 0x6802 通路）：方向盘/面板的上一曲、下一曲。
             // 放在这里而不是调用点，保证重连重建 client 时也挂得上。
             created.onMediaKey = { keyCode -> routeCarMediaKey(keyCode, "iAP2 0x6802") }
@@ -5939,6 +6057,7 @@ object SessionController {
                                             currentVideoSender = { videoSender },
                                             audioEnabled = { audioEnabledForSession },
                                             audioStreamRunning = { audioSender?.isRunning == true },
+                                            lastMediaPcmAtMs = { nativeAudioBridge?.lastMediaPcmAtMs ?: 0L },
                                             resolveScreenReturnRebuild = { requested ->
                                                 ScreenReturnPolicy.rebuildStream(currentScreenReturnPolicy(client).screenReturn, requested)
                                             },
@@ -6293,6 +6412,7 @@ object SessionController {
                                             dimensions,
                                             preferVehicleResolution = preferVehicleResolution,
                                             enableCarLifeHud = carWithRouteGuidanceEnabled(),
+                                            preferPhoneMic = currentClient?.stagedReceiverCompatibility()?.preferCarWithPhoneMic == true,
                                         )
 
                                     override fun claimCarLife(carLifeSession: CarLifeSession): Boolean {
@@ -6369,6 +6489,7 @@ object SessionController {
                                                     baseline.width to baseline.height,
                                                     preferVehicleResolution = baseline.declareDisableResolutionOption,
                                                     enableCarLifeHud = carWithRouteGuidanceEnabled(),
+                                                    preferPhoneMic = client.stagedReceiverCompatibility().preferCarWithPhoneMic,
                                                 )
                                             val restarted =
                                                 runCatching {

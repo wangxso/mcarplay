@@ -44,6 +44,8 @@ internal class ExternalAudioPacer(
     private val fillAfterNanos: Long = FILL_AFTER_NANOS,
     /** 落后超过这个时长就跳过帧槽而不是逐帧追赶。 */
     private val maxLateNanos: Long = MAX_LATE_NANOS,
+    /** 首帧到达后只预留一次采集抖动余量，之后仍按总样本数定时。 */
+    private val startupDelayNanos: Long = 0L,
 ) {
     companion object {
         /**
@@ -83,9 +85,10 @@ internal class ExternalAudioPacer(
     init {
         require(samplesPerFrame > 0 && sampleRate > 0) { "samplesPerFrame/sampleRate 必须为正" }
         require(fillAfterNanos in 0..maxLateNanos) { "fillAfterNanos 必须在 0..maxLateNanos 之间" }
+        require(startupDelayNanos >= 0L)
     }
 
-    /** 是否已发出第一个真实帧（之前不补静音）。 */
+    /** 已收到第一个真实帧，开始计时（包括可选的起播缓冲）。 */
     var started = false
         private set
 
@@ -124,7 +127,7 @@ internal class ExternalAudioPacer(
         if (!started) {
             if (!frameReady) return Step.Wait(IDLE_WAIT_NANOS)
             started = true
-            startAt = now
+            startAt = now + startupDelayNanos
         }
         val late = now - deadline(slots)
         if (late < 0) return Step.Wait(-late)
