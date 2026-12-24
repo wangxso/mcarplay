@@ -330,6 +330,7 @@ Debug 包通常无法覆盖更新为正式签名包；未记录发行标签的�
 | **实验：息屏不持 CPU 唤醒锁（`compat_no_session_wake_lock`，默认关）** | HyperOS 在会话持有 CPU 唤醒锁且连续熄屏约 20 分钟后，以 `UserDefined:MiResMonitor:wakelock` 结束进程（issue #301） | 保留前台服务通知与 Wi-Fi 推流锁，但会话期间不申请 `CarPlaySender:session` CPU 唤醒锁，由 CarWith 链路与网络流量唤醒 CPU；关闭时保留既有的唤醒锁基线。下次连接起效 | 仅在小米 15 上一次本地测试中连续熄屏 70 分钟未断，其他机型/ROM 及音频、触控表现仍待验证；不持锁时部分设备可能在 Doze 下阻塞协议或断连 |
 | **实验：车机 Socket 显式绑定本轮网络（`compat_socket_lease`，默认关）** | 收集 VPN / 分应用代理拦截证据，或验证按轮次显式绑定网络 | 将时序服务、主音频/同步包与 keepAlive 的 UDP Socket 绑定到本轮已验证 `Network`；绑定失败只记一条稳定 `NETWORK: socket lease bind_failed ...` 诊断并回退未绑定 Socket，不改变连接成败 | 实验功能，仅通过 JVM 测试，未经过台架或实车验证；其他 Socket 仍走既有路径；下次连接起效 |
 | **实验：锁屏或 Doze 下推迟 CarWith 入口（`compat_carwith_entry_retry`，默认关）** | 自动连接启动时手机锁屏或在 Doze 中，一次性 CarWith 入口被系统吞掉，七路端口一直未就绪 | 首次入口请求推迟到亮屏解锁且退出 Doze 之后，由电源广播在后台补请求一次（3 秒节流、每会话最多两次；七口就绪或首个视频到达即取消补请求） | 实验功能，仅通过 JVM 测试，未经过实车验证；若七路等待窗口内一直未解锁，本轮以 `CARWITH_ENTRY_DEFERRED` 结束；关闭（默认）时仍在首次连接失败后立即请求一次入口 |
+| **实验：返回车机后拆主屏流，重进时重建（`compat_return_to_car_screen_teardown`，默认关）** | 点 CarWith 的「返回车机」后车机停在 CarPlay 最后一帧不动，而普通应答只是空的 `modesChanged` 回复 | 仅在用户主动返回（`0x10021`）时暂停主屏流并发送 AirPlay 屏幕流 TEARDOWN（type=110），保留 CarWith 链路、控制/事件通道与音频会话；再点 CarPlay 图标（`requestUI`）或车机合法归还主屏时重新执行主屏流 SETUP/RECORD，并等待新关键帧与触控。车机主动切换模式和倒车借屏保持原路径；手动「通用」预设与「不重建」屏幕策略会强制关闭 | 实验功能，尚未实车验证；车机不重新请求画面时，视频在重进或重连前保持关闭；音频/控制时序可能与默认路径不同；下次连接起效 |
 
 没有效果请关掉。反馈问题时请说明开了哪些开关；诊断日志里会有 `COMPAT:` 行或音频兜底行。
 硬件车机声明了合法显示几何时，CarWith 画面比车机流宽超过 10% 会自动在手机端转码；

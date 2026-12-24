@@ -353,6 +353,129 @@ class AttemptScreenPlanFactoryTest {
         }
     }
 
+    @Test
+    fun userReturnTeardownPolicyGatesPhoneOwnershipAndEndedOnlyWhileUserYieldPending() {
+        val teardownPolicy =
+            ReceiverCompatibility
+                .resolve(ReceiverProfile.Signals())
+                .copy(teardownScreenOnUserReturn = true)
+        val factory = AttemptScreenPlanFactory(environmentSampleMs = 5_000L)
+        val sender = StreamPipelineTestSupport.sender()
+        val peer = AirPlayRecordLifecycleTest.Peer()
+        val liveClient = connectedClient(peer.port)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            assertTrue(
+                executor
+                    .submit(Callable { liveClient.reconnect() && liveClient.record() })
+                    .get(5, TimeUnit.SECONDS),
+            )
+            assertNotNull(peer.next())
+            liveClient.modes.onUserReturnedToCar()
+            assertTrue(liveClient.modes.screenYieldedByUserReturn)
+            assertTrue(liveClient.modes.screenNeedsRebuild)
+
+            val returnPort = FakePort(currentClient = true, currentSender = { it === sender })
+            val returnPlan =
+                factory.build(
+                    attempt = Attempt(input("10.0.0.4"), RealAttemptScope("plan-user-return", observation)),
+                    client = liveClient,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.4",
+                    screenPolicy = teardownPolicy,
+                    useDashboard = false,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = returnPort,
+                )
+            assertFalse(returnPlan.plan.phoneOwnsScreen())
+            returnPlan.plan.hooks.onSenderCreated(sender)
+            returnPlan.plan.hooks.onEnded(sender)
+            assertTrue(returnPort.logs.any { it.contains("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏") })
+            assertTrue(returnPort.endedCaptures.isEmpty())
+
+            val noRebuildPort = FakePort(currentClient = true, currentSender = { it === sender })
+            val noRebuildPlan =
+                factory.build(
+                    attempt = Attempt(input("10.0.0.4"), RealAttemptScope("plan-no-rebuild", observation)),
+                    client = liveClient,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.4",
+                    screenPolicy = teardownPolicy.copy(screenReturn = ScreenReturnStrategy.NO_REBUILD),
+                    useDashboard = false,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = noRebuildPort,
+                )
+            noRebuildPlan.plan.hooks.onSenderCreated(sender)
+            noRebuildPlan.plan.hooks.onEnded(sender)
+            assertEquals(1, noRebuildPort.endedCaptures.size)
+            assertFalse(noRebuildPort.logs.any { it.contains("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏") })
+
+            liveClient.modes.onUserRequestedUi(takeAudio = false)
+            assertTrue(liveClient.modes.phoneOwnsScreen)
+            assertTrue(liveClient.modes.screenYieldedByUserReturn)
+            val pendingPort = FakePort(currentClient = true, currentSender = { it === sender })
+            val pendingPlan =
+                factory.build(
+                    attempt = Attempt(input("10.0.0.4"), RealAttemptScope("plan-pending-return", observation)),
+                    client = liveClient,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.4",
+                    screenPolicy = teardownPolicy,
+                    useDashboard = false,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = pendingPort,
+                )
+            assertFalse("待重建的用户返回仍须暂停新帧", pendingPlan.plan.phoneOwnsScreen())
+            liveClient.modes.onScreenStreamRestored()
+            assertFalse(liveClient.modes.screenYieldedByUserReturn)
+            assertTrue("重建完成并归还主屏后可恢复输出", pendingPlan.plan.phoneOwnsScreen())
+
+            liveClient.modes.onChangeModes(
+                mapOf(
+                    "resources" to
+                        listOf(
+                            mapOf(
+                                "resourceID" to 1L,
+                                "transferType" to 1L,
+                                "transferPriority" to 500L,
+                                "takeConstraint" to 500L,
+                            ),
+                        ),
+                ),
+            )
+            liveClient.modes.onUserRequestedUi(takeAudio = false)
+            assertTrue(liveClient.modes.phoneOwnsScreen)
+            assertTrue(liveClient.modes.screenNeedsRebuild)
+            assertFalse(liveClient.modes.screenYieldedByUserReturn)
+            val borrowPort = FakePort(currentClient = true, currentSender = { it === sender })
+            val borrowPlan =
+                factory.build(
+                    attempt = Attempt(input("10.0.0.4"), RealAttemptScope("plan-borrow", observation)),
+                    client = liveClient,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.4",
+                    screenPolicy = teardownPolicy,
+                    useDashboard = false,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = borrowPort,
+                )
+            assertTrue("车机借屏归还后保持原输出归属", borrowPlan.plan.phoneOwnsScreen())
+            borrowPlan.plan.hooks.onSenderCreated(sender)
+            borrowPlan.plan.hooks.onEnded(sender)
+            assertEquals(1, borrowPort.endedCaptures.size)
+            assertFalse(borrowPort.logs.any { it.contains("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏") })
+        } finally {
+            sender.stop()
+            liveClient.close()
+            peer.close()
+            executor.shutdownNow()
+        }
+    }
+
     private fun connectedClient(port: Int): AirPlayClient {
         val endpoint =
             Iap2SenderSession.CarPlayEndpoint(

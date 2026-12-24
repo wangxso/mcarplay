@@ -662,6 +662,136 @@ class AttemptMediaStartupTest {
         }
     }
 
+    private data class StartupScreenRun(
+        val started: Boolean,
+        val suspendCalls: Int,
+        val installedRebuildOnResourceReturn: Boolean?,
+        val installedTeardownOnUserReturn: Boolean?,
+        val logs: List<String>,
+        val events: List<String>,
+    )
+
+    private fun runRelinquishedStartup(
+        screenPolicyOverride: (AirPlayClient) -> ReceiverCompatibility.Policy?,
+        relinquish: (AirPlayClient) -> Unit,
+    ): StartupScreenRun {
+        val peer = AirPlayRecordLifecycleTest.Peer()
+        val videoServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val acceptedSockets = mutableListOf<java.net.Socket>()
+        val client = connectedClient(peer.port)
+        val executor = Executors.newCachedThreadPool()
+        val senders = mutableListOf<VideoSender>()
+        val events = mutableListOf<String>()
+        try {
+            peer.reply = { request ->
+                if (request.method == "SETUP" && request.path == "/") {
+                    request.respond(
+                        200,
+                        BinaryPlist.encode(
+                            mapOf(
+                                "streams" to
+                                    listOf(
+                                        mapOf("type" to 110L, "dataPort" to videoServer.localPort.toLong()),
+                                    ),
+                            ),
+                        ),
+                    )
+                } else {
+                    request.respond(200)
+                }
+            }
+            executor.execute {
+                while (!videoServer.isClosed) {
+                    val socket = runCatching { videoServer.accept() }.getOrNull() ?: break
+                    synchronized(acceptedSockets) { acceptedSockets += socket }
+                }
+            }
+            val port =
+                FakeStartupPort(
+                    events = events,
+                    context = context,
+                    screenPolicyOverride = screenPolicyOverride(client),
+                    onNewScreenSender = { senders += it },
+                )
+            val started =
+                executor
+                    .submit(
+                        Callable {
+                            client.reconnect() &&
+                                run {
+                                    relinquish(client)
+                                    AttemptMediaStartup().start(
+                                        Attempt(input(), RealAttemptScope("startup-screen-policy", observation)),
+                                        PreparedAttempt(client, setup(), ByteArray(32)),
+                                        port,
+                                    )
+                                }
+                        },
+                    ).get(5, TimeUnit.SECONDS)
+            return StartupScreenRun(
+                started = started,
+                suspendCalls = port.suspendCalls,
+                installedRebuildOnResourceReturn = port.installedRebuildOnResourceReturn,
+                installedTeardownOnUserReturn = port.installedTeardownOnUserReturn,
+                logs = port.logs.toList(),
+                events = events.toList(),
+            )
+        } finally {
+            senders.forEach { runCatching { it.stop() } }
+            client.close()
+            synchronized(acceptedSockets) { acceptedSockets.forEach { runCatching { it.close() } } }
+            videoServer.close()
+            peer.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun startSuspendsUserReturnedScreenOnlyWhenTeardownExperimentEnabled() {
+        val defaultOff = runRelinquishedStartup({ null }) { it.modes.onUserReturnedToCar() }
+        assertTrue(defaultOff.started)
+        assertEquals(0, defaultOff.suspendCalls)
+        assertEquals(false, defaultOff.installedRebuildOnResourceReturn)
+        assertEquals(false, defaultOff.installedTeardownOnUserReturn)
+        assertFalse(defaultOff.logs.any { it.contains("SCREEN: 媒体启动期间主屏已让出——等待归还后重建") })
+
+        val enabled =
+            runRelinquishedStartup({ it.receiverCompatibility().copy(teardownScreenOnUserReturn = true) }) {
+                it.modes.onUserReturnedToCar()
+            }
+        assertTrue(enabled.started)
+        assertEquals(1, enabled.suspendCalls)
+        assertEquals(false, enabled.installedRebuildOnResourceReturn)
+        assertEquals(true, enabled.installedTeardownOnUserReturn)
+        assertTrue(enabled.events.indexOf("installScreenRecovery") in 0 until enabled.events.indexOf("suspendScreen"))
+        assertTrue(enabled.events.indexOf("suspendScreen") < enabled.events.indexOf("startCarLife"))
+        assertTrue(enabled.logs.any { it.contains("SCREEN: 媒体启动期间主屏已让出——等待归还后重建") })
+    }
+
+    @Test
+    fun startDoesNotSuspendReceiverBorrowUnderTeardownExperiment() {
+        val borrowed =
+            runRelinquishedStartup({ it.receiverCompatibility().copy(teardownScreenOnUserReturn = true) }) {
+                it.modes.onChangeModes(
+                    mapOf(
+                        "resources" to
+                            listOf(
+                                mapOf(
+                                    "resourceID" to 1L,
+                                    "transferType" to 1L,
+                                    "transferPriority" to 500L,
+                                    "takeConstraint" to 500L,
+                                ),
+                            ),
+                    ),
+                )
+            }
+        assertTrue(borrowed.started)
+        assertEquals(0, borrowed.suspendCalls)
+        assertEquals(true, borrowed.installedTeardownOnUserReturn)
+        assertFalse(borrowed.logs.any { it.contains("SCREEN: 媒体启动期间主屏已让出——等待归还后重建") })
+    }
+
     private fun connectedClient(
         port: Int,
         onLog: (String) -> Unit = {},
@@ -738,6 +868,7 @@ class AttemptMediaStartupTest {
         val logs = mutableListOf<String>()
         var builtScreenPolicy: ReceiverCompatibility.Policy? = null
         var installedRebuildOnResourceReturn: Boolean? = null
+        var installedTeardownOnUserReturn: Boolean? = null
         var suspendCalls = 0
         var suspendResult = true
 
@@ -859,10 +990,12 @@ class AttemptMediaStartupTest {
             sessionKey: ByteArray?,
             displayUuid: String?,
             rebuildOnResourceReturn: Boolean,
+            teardownOnUserReturn: Boolean,
             useDashboard: Boolean,
         ) {
             events += "installScreenRecovery"
             installedRebuildOnResourceReturn = rebuildOnResourceReturn
+            installedTeardownOnUserReturn = teardownOnUserReturn
         }
 
         override fun suspendScreen(): Boolean {

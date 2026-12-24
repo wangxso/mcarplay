@@ -4760,6 +4760,8 @@ object SessionController {
 
                     override fun screenNeedsRebuild(client: AirPlayClient) = client.modes.screenNeedsRebuild
 
+                    override fun screenYieldedByUserReturn(client: AirPlayClient) = client.modes.screenYieldedByUserReturn
+
                     override fun modesDescription(client: AirPlayClient) = client.modes.describe()
 
                     override fun assertModes(
@@ -6358,6 +6360,7 @@ object SessionController {
                                         sessionKey: ByteArray?,
                                         displayUuid: String?,
                                         rebuildOnResourceReturn: Boolean,
+                                        teardownOnUserReturn: Boolean,
                                         useDashboard: Boolean,
                                     ) {
                                         streamPipeline.installRecovery(
@@ -6368,6 +6371,7 @@ object SessionController {
                                             displayUuid = displayUuid,
                                             diagnosticAttempt = diagnosticAttempt,
                                             rebuildOnResourceReturn = rebuildOnResourceReturn,
+                                            teardownOnUserReturn = teardownOnUserReturn,
                                             dashboard =
                                                 if (useDashboard) {
                                                     object : DashboardScreenRecovery {

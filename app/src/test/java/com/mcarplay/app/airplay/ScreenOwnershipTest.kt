@@ -22,6 +22,7 @@ class ScreenOwnershipTest {
         var cancelled = false
         var ownsScreen = true
         var needsScreenRebuild = false
+        var yieldedByUserReturn = false
         var releaseResult = true
         var plainResult = true
         var onAssert: ((Boolean) -> Unit)? = null
@@ -161,6 +162,8 @@ class ScreenOwnershipTest {
 
                         override fun screenNeedsRebuild(client: FakeClient) = client.needsScreenRebuild
 
+                        override fun screenYieldedByUserReturn(client: FakeClient) = client.yieldedByUserReturn
+
                         override fun modesDescription(client: FakeClient) = "modes(${client.name})"
 
                         override fun assertModes(
@@ -265,6 +268,149 @@ class ScreenOwnershipTest {
         assertEquals(1, rig.runtime.recoveryCalls)
         assertEquals(1, rig.runtime.suspendCalls)
         assertEquals(List(3) { false to 1L }, rig.client.assertCalls)
+    }
+
+    @Test
+    fun userReturnTeardownSuspendsOnlyOnUserYieldAndProtectsReceiverBorrow() {
+        // Receiver borrow: screen relinquished, but not by user return -> no suspend even with experiment on.
+        val borrow = Rig()
+        borrow.runtime.screenReturnPolicyValue = samplePolicy(teardownOnUserReturn = true)
+        borrow.client.ownsScreen = false
+        borrow.client.needsScreenRebuild = true
+        borrow.client.yieldedByUserReturn = false
+        borrow.ownership.enqueueModesAssert(borrow.client, "reverse camera borrow", requestKeyFrame = false)
+        borrow.scheduling.runNextControl()
+        assertEquals(0, borrow.runtime.suspendCalls)
+        assertEquals(0, borrow.runtime.recoveryCalls)
+
+        // User tapped Return to Car: suspend main screen stream.
+        val userReturn = Rig()
+        userReturn.runtime.screenReturnPolicyValue = samplePolicy(teardownOnUserReturn = true)
+        userReturn.client.ownsScreen = false
+        userReturn.client.needsScreenRebuild = true
+        userReturn.client.yieldedByUserReturn = true
+        userReturn.ownership.enqueueModesAssert(userReturn.client, "CarWith return", requestKeyFrame = false)
+        userReturn.scheduling.runNextControl()
+        assertEquals(1, userReturn.runtime.suspendCalls)
+        assertEquals(0, userReturn.runtime.recoveryCalls)
+
+        // Policy off: user return keeps the existing pause-only behavior.
+        val off = Rig()
+        off.client.ownsScreen = false
+        off.client.needsScreenRebuild = true
+        off.client.yieldedByUserReturn = true
+        off.ownership.enqueueModesAssert(off.client, "CarWith return", requestKeyFrame = false)
+        off.scheduling.runNextControl()
+        assertEquals(0, off.runtime.suspendCalls)
+
+        // NO_REBUILD user preference disables the experiment.
+        val noRebuild = Rig()
+        noRebuild.runtime.screenReturnPolicyValue =
+            samplePolicy(ScreenReturnStrategy.NO_REBUILD, teardownOnUserReturn = true)
+        noRebuild.client.ownsScreen = false
+        noRebuild.client.needsScreenRebuild = true
+        noRebuild.client.yieldedByUserReturn = true
+        noRebuild.ownership.enqueueModesAssert(noRebuild.client, "CarWith return", requestKeyFrame = false)
+        noRebuild.scheduling.runNextControl()
+        assertEquals(0, noRebuild.runtime.suspendCalls)
+
+        // Failed assert (non-200/IO error) must not suspend or recover.
+        val failedAssert = Rig()
+        failedAssert.runtime.screenReturnPolicyValue = samplePolicy(teardownOnUserReturn = true)
+        failedAssert.client.ownsScreen = false
+        failedAssert.client.needsScreenRebuild = true
+        failedAssert.client.yieldedByUserReturn = true
+        failedAssert.client.plainResult = false
+        failedAssert.runtime.recoveryValue = { RecoveryOutcome.RESTORED }
+        failedAssert.ownership.enqueueModesAssert(failedAssert.client, "CarWith return", requestKeyFrame = false)
+        failedAssert.scheduling.runNextControl()
+        assertEquals(0, failedAssert.runtime.suspendCalls)
+        assertEquals(0, failedAssert.runtime.recoveryCalls)
+    }
+
+    @Test
+    fun userReturnRecoveryRebuildsOnRequestUiOrLegalReturnButNotForReceiverBorrow() {
+        val r = Rig()
+        r.runtime.screenReturnPolicyValue = samplePolicy(teardownOnUserReturn = true)
+        r.runtime.recoveryValue = {
+            r.client.needsScreenRebuild = false
+            r.client.yieldedByUserReturn = false
+            RecoveryOutcome.RESTORED
+        }
+
+        // Receiver borrow + phone retake: rebuildStream came from ModeArbiter, but experiment is user-return only.
+        r.client.ownsScreen = true
+        r.client.needsScreenRebuild = true
+        r.client.yieldedByUserReturn = false
+        r.ownership.enqueueModesAssert(
+            r.client,
+            "receiver borrow retake",
+            requestKeyFrame = true,
+            rebuildStream = true,
+        )
+        r.scheduling.runNextControl()
+        assertEquals(0, r.runtime.recoveryCalls)
+
+        // User return then requestUI: phone owns screen again and recovery rebuilds.
+        r.client.yieldedByUserReturn = true
+        r.ownership.enqueueModesAssert(
+            r.client,
+            "requestUI after user return",
+            requestKeyFrame = true,
+            rebuildStream = true,
+        )
+        r.scheduling.runNextControl()
+        assertEquals(1, r.runtime.recoveryCalls)
+        assertEquals(2, r.runtime.reprimeCount)
+        assertEquals(2, r.runtime.localKeyFrameCalls)
+
+        // Legal main-screen return without requestUI: modesAlreadyReported from changeModes reply.
+        r.client.ownsScreen = true
+        r.client.needsScreenRebuild = true
+        r.client.yieldedByUserReturn = true
+        r.ownership.enqueueModesAssert(
+            r.client,
+            "changeModes main screen return",
+            requestKeyFrame = false,
+            modesAlreadyReported = true,
+        )
+        r.scheduling.runNextControl()
+        assertEquals(2, r.runtime.recoveryCalls)
+        assertEquals(3, r.runtime.reprimeCount)
+        assertEquals(3, r.runtime.localKeyFrameCalls)
+    }
+
+    @Test
+    fun userReturnTeardownPolicyStillHonorsEmptyReplyAndSkipsRetakeReleaseDuringPendingRebuild() {
+        val r = Rig()
+        r.runtime.screenReturnPolicyValue = samplePolicy(teardownOnUserReturn = true)
+        r.client.ownsScreen = true
+        r.client.needsScreenRebuild = true
+        r.client.yieldedByUserReturn = true
+        r.client.releaseResult = true
+        r.ownership.enqueueModesAssert(
+            r.client,
+            "retake while user-return rebuild pending",
+            requestKeyFrame = true,
+            retakeScreen = true,
+            rebuildStream = true,
+        )
+        r.scheduling.runNextControl()
+        assertFalse("pending rebuild must not send release-screen first", r.client.assertCalls.any { it.first })
+        assertTrue("plain modesChanged assert still runs", r.client.assertCalls.any { !it.first })
+    }
+
+    @Test
+    fun userReturnTeardownEmptyAckCountsAsAsserted() {
+        val r = Rig()
+        r.runtime.screenReturnPolicyValue = samplePolicy(teardownOnUserReturn = true)
+        r.client.ownsScreen = false
+        r.client.needsScreenRebuild = true
+        r.client.yieldedByUserReturn = true
+        r.client.plainResult = true
+        r.ownership.enqueueModesAssert(r.client, "CarWith return", requestKeyFrame = false)
+        r.scheduling.runNextControl()
+        assertEquals(1, r.runtime.suspendCalls)
     }
 
     @Test
@@ -921,7 +1067,12 @@ class ScreenOwnershipTest {
 private fun samplePolicy(
     screenReturn: ScreenReturnStrategy = ScreenReturnStrategy.OFF,
     reconnectOnStreamingInvite: Boolean = false,
+    teardownOnUserReturn: Boolean = false,
 ): ReceiverCompatibility.Policy =
     ReceiverCompatibility
         .resolve(ReceiverProfile.Signals(), preset = VehiclePreset.GENERIC)
-        .copy(screenReturn = screenReturn, reconnectOnStreamingInvite = reconnectOnStreamingInvite)
+        .copy(
+            screenReturn = screenReturn,
+            reconnectOnStreamingInvite = reconnectOnStreamingInvite,
+            teardownScreenOnUserReturn = teardownOnUserReturn,
+        )

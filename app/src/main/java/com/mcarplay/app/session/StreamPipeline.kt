@@ -252,8 +252,13 @@ internal class StreamPipeline(
         diagnosticAttempt: String,
         port: ScreenRecoveryPort,
         rebuildOnResourceReturn: Boolean = false,
+        teardownOnUserReturn: Boolean = false,
         dashboard: DashboardScreenRecovery? = null,
     ) {
+        // 主屏流是否已由挂起路径拆掉；重复让出不重复发送 TEARDOWN，重建成功后复位。
+        val screenSuspended =
+            java.util.concurrent.atomic
+                .AtomicBoolean(false)
         recovery =
             recover@{
                 fun sourceIsCurrent(): Boolean =
@@ -282,7 +287,7 @@ internal class StreamPipeline(
                         if (!canRestore() ||
                             !sourceIsCurrent() ||
                             (dashboard == null && output?.sender !== previous) ||
-                            (previous == null && !rebuildOnResourceReturn)
+                            (previous == null && !rebuildOnResourceReturn && !teardownOnUserReturn)
                         ) {
                             return@withControllerLock false
                         }
@@ -301,9 +306,10 @@ internal class StreamPipeline(
                 )
                 dashboard?.detachEncoder()
                 previousSender?.stop()
-                if (!canRestore() || !port.teardownScreenStream(client)) return@recover failure()
+                if (!canRestore() || (!screenSuspended.get() && !port.teardownScreenStream(client))) return@recover failure()
                 if (!canRestore()) return@recover ScreenRecoveryResult.ABORTED
                 val resumed = port.runScreenStream(client, sessionKey, displayUuid) ?: return@recover failure()
+                screenSuspended.set(false)
                 if (!canRestore()) return@recover ScreenRecoveryResult.ABORTED
                 val replacement = newScreenSender(plan, resumed)
                 var restored = false
@@ -353,7 +359,7 @@ internal class StreamPipeline(
                 }
             }
         suspendScreen =
-            if (rebuildOnResourceReturn) {
+            if (rebuildOnResourceReturn || teardownOnUserReturn) {
                 suspend@{
                     fun canSuspend(): Boolean =
                         port.isScopeActive() &&
@@ -362,6 +368,8 @@ internal class StreamPipeline(
                             !port.phoneOwnsScreen(client)
 
                     if (!canSuspend()) return@suspend false
+                    // 连点「返回车机」时屏幕流已拆且无发送端，直接确认幂等，不再重复 TEARDOWN。
+                    if (screenSuspended.get() && sender == null) return@suspend true
                     var previousSender: VideoSender? = null
                     var allowed = false
                     ports.withControllerLock {
@@ -381,7 +389,9 @@ internal class StreamPipeline(
                         previousSender?.stop()
                     }
                     if (!canSuspend()) return@suspend false
-                    port.teardownScreenStream(client)
+                    val tornDown = port.teardownScreenStream(client)
+                    if (tornDown) screenSuspended.set(true)
+                    tornDown
                 }
             } else {
                 null

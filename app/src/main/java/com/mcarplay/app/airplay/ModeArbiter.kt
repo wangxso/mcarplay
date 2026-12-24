@@ -66,6 +66,7 @@ internal class ModeArbiter {
                 ),
         )
     private var screenRelinquished = false
+    private var userReturnedScreenYielded = false
     private var audioClaimPending = false
     private var initialScreenClaimed = false
     private var mainAudioBorrowReturned = false
@@ -80,6 +81,15 @@ internal class ModeArbiter {
 
     @get:Synchronized
     val screenNeedsRebuild: Boolean get() = screenRelinquished
+
+    /**
+     * 本次主屏让出是否由用户主动「返回车机」（CarWith `0x10021`）产生。
+     *
+     * 只由 [onUserReturnedToCar] 置位，[onScreenStreamRestored] 在手机重新持有主屏后清除；
+     * 车机 `changeModes` TAKE/BORROW 借屏不会置位，供默认关闭的实验开关区分主动返回与借屏。
+     */
+    @get:Synchronized
+    val screenYieldedByUserReturn: Boolean get() = userReturnedScreenYielded
 
     /** 主音频资源当前是否归手机；车机占用/借用时音频 SETUP 拒绝不是格式不兼容。 */
     @get:Synchronized
@@ -287,13 +297,17 @@ internal class ModeArbiter {
             resource.borrowers.clear()
         }
         screenRelinquished = true
+        userReturnedScreenYielded = true
         syncAppStatesWithMainAudio()
         return describe()
     }
 
     @Synchronized
     fun onScreenStreamRestored() {
-        if (phoneOwnsScreen) screenRelinquished = false
+        if (phoneOwnsScreen) {
+            screenRelinquished = false
+            userReturnedScreenYielded = false
+        }
     }
 
     /** modesChanged 的 resources 段；[releaseScreen] = 本条报主屏归车机（拿回前的让出），不改记录的归属。 */
