@@ -58,6 +58,14 @@ internal interface CarWifiLink<N : Any> {
         receiverIdentity: WifiJoinTarget? = null,
     ): Boolean
 
+    fun matchesReceiverNetwork(
+        network: N,
+        ssid: String,
+        securityType: Int,
+        channel: Int,
+        receiverIdentity: WifiJoinTarget?,
+    ): Boolean = matchesReceiverBand(network, channel, receiverIdentity)
+
     /** 已核验 SSID 对应的网络句柄；只接受绑定网络或系统 active Wi-Fi。 */
     fun currentWifiNetwork(): N?
 

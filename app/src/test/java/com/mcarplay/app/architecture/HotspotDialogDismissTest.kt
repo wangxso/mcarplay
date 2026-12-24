@@ -65,6 +65,17 @@ class HotspotDialogDismissTest {
     }
 
     @Test
+    fun backAndOutsideTapsAreSeparateFromLifecycleAndProgrammaticDismissal() {
+        val activity = KotlinSource.scan(SourceTree.mainKotlinFiles.getValue("MainActivity.kt").readText()).code
+        val dialog = activity.substringAfter("private val dialogSinkRef:").substringBefore("private val permissionLauncher")
+        assertTrue(dialog.substringBefore("var answered").contains("onChoice(null)"))
+        assertTrue(dialog.substringAfter("onCancel =").substringBefore("onDismiss =").contains("spec.onUserDismiss?.invoke()"))
+        assertTrue(dialog.substringAfter("onDismiss =").contains("if (!answered) onChoice(null)"))
+        assertTrue(activity.contains("dialogRequestIds.remove(requestId)?.dismiss()"))
+        assertTrue(activity.contains("dialogRequestIds.values.forEach { it.dismiss() }"))
+    }
+
+    @Test
     fun dismissSinkIsWiredAndClearedByTheHost() {
         val activity = SourceTree.mainKotlinFiles.getValue("MainActivity.kt").readText()
         assertTrue("MainActivity 必须注册 dialogDismissSink", activity.contains("SessionController.dialogDismissSink ="))

@@ -1,5 +1,6 @@
 package com.mcarplay.app
 
+import com.mcarplay.app.net.WifiPromptAnswer
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -34,7 +35,7 @@ internal class WifiPromptBroker<K : Any, T : Any>(
     sealed interface Claim<out K, out T> {
         /** 本轮已经为同一张网络问过同样的问题：复用答案，不再打扰用户。 */
         data class Answered<T>(
-            val answer: Boolean?,
+            val answer: WifiPromptAnswer?,
         ) : Claim<Nothing, T>
 
         /** 本请求负责展示弹窗，并在结束时通过 [finish] 交回答案。 */
@@ -42,7 +43,7 @@ internal class WifiPromptBroker<K : Any, T : Any>(
             val key: K,
             val token: T?,
             val generation: Int,
-            val future: CompletableFuture<Boolean?>,
+            val future: CompletableFuture<WifiPromptAnswer?>,
         ) : Claim<K, T>
 
         /**
@@ -50,26 +51,26 @@ internal class WifiPromptBroker<K : Any, T : Any>(
          * false 表示那是给另一张网络的答案，调用方应重新询问而不是丢弃请求。
          */
         data class Follower<T>(
-            val future: CompletableFuture<Boolean?>,
+            val future: CompletableFuture<WifiPromptAnswer?>,
             val matches: Boolean,
         ) : Claim<Nothing, T>
     }
 
     private data class Flight<T>(
         val token: T,
-        val future: CompletableFuture<Boolean?>,
+        val future: CompletableFuture<WifiPromptAnswer?>,
     )
 
     private data class Cached<T>(
         val token: T,
-        val answer: Boolean?,
+        val answer: WifiPromptAnswer?,
     )
 
     private val answers = HashMap<K, Cached<T>>()
     private val inFlight = HashMap<K, Flight<T>>()
 
     /** 没有网络快照的请求：彼此独立，不参与合并，也不会互相覆盖。 */
-    private val unkeyed = HashSet<CompletableFuture<Boolean?>>()
+    private val unkeyed = HashSet<CompletableFuture<WifiPromptAnswer?>>()
 
     private var generation = 0
 
@@ -85,13 +86,13 @@ internal class WifiPromptBroker<K : Any, T : Any>(
             inFlight[key]?.let { flight ->
                 return Claim.Follower(flight.future, tokensMatch(flight.token, token))
             }
-            val future = CompletableFuture<Boolean?>()
+            val future = CompletableFuture<WifiPromptAnswer?>()
             inFlight[key] = Flight(token, future)
             return Claim.Owner(key, token, generation, future)
         }
         // 没有网络身份时不能把确认留给另一张网络，也不能把并发请求合并——
         // 各自展示，并登记以便 clear() 统一作废。
-        val future = CompletableFuture<Boolean?>()
+        val future = CompletableFuture<WifiPromptAnswer?>()
         unkeyed.add(future)
         return Claim.Owner(key, null, generation, future)
     }
@@ -105,11 +106,11 @@ internal class WifiPromptBroker<K : Any, T : Any>(
      * 不再继续阻塞——取消后仍开着的弹窗不能把调用线程拖到超时。
      */
     fun await(
-        future: CompletableFuture<Boolean?>,
+        future: CompletableFuture<WifiPromptAnswer?>,
         timeoutMs: Long,
         isExpired: () -> Boolean = { false },
         awaitLatch: (CountDownLatch, Long) -> Boolean = { latch, ms -> latch.await(ms, TimeUnit.MILLISECONDS) },
-    ): Boolean? {
+    ): WifiPromptAnswer? {
         val done = CountDownLatch(1)
         future.whenComplete { _, _ -> done.countDown() }
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -142,7 +143,7 @@ internal class WifiPromptBroker<K : Any, T : Any>(
      */
     fun finish(
         owner: Claim.Owner<K, T>,
-        answer: Boolean?,
+        answer: WifiPromptAnswer?,
         cache: Boolean,
     ) {
         synchronized(this) {
@@ -154,7 +155,7 @@ internal class WifiPromptBroker<K : Any, T : Any>(
                 val flight = inFlight[owner.key]
                 if (flight == null || flight.future !== owner.future) return
                 inFlight.remove(owner.key)
-                if (cache) answers[owner.key] = Cached(token, answer)
+                if (cache && answer != null) answers[owner.key] = Cached(token, answer)
             }
         }
         owner.future.complete(answer)

@@ -15,6 +15,83 @@ import java.util.concurrent.CompletableFuture
 
 class ActiveReceiverObservationsTest {
     @Test
+    fun recheckingLostBindingDoesNotSupersedeNewOwnershipOrReviveCancelledConnection() {
+        val observation = ReceiverObservation("receiver", 1, 1)
+        val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("restore"), 149, 2, observation)
+        val tracker = ActiveReceiverObservations()
+        tracker.begin(observation)
+        val first = tracker.startWifiJoin(wifi)
+        first.complete(EarlyWifiJoinResult.JOINED)
+        var cancelled = false
+
+        fun reserve(
+            manual: Boolean = true,
+            live: () -> Boolean,
+        ) = tracker.startCredentialJoin(
+            wifi,
+            CompletableFuture(),
+            automaticRetry = false,
+            manualConnection = manual,
+            isCancelled = { cancelled },
+            live,
+        )
+
+        assertSame(first, reserve(false) { true })
+        assertEquals(EarlyWifiJoinResult.STOPPED, reserve(false) { false }.join())
+        assertSame(first, tracker.wifiJoin(wifi))
+        assertSame(first, reserve { true })
+        assertEquals(
+            EarlyWifiJoinResult.STOPPED,
+            reserve {
+                cancelled = true
+                false
+            }.join(),
+        )
+        assertSame(first, tracker.wifiJoin(wifi))
+        cancelled = false
+        lateinit var replacement: CompletableFuture<EarlyWifiJoinResult>
+        val late =
+            reserve {
+                replacement = reserve { false }
+                false
+            }
+        assertNotSame(first, replacement)
+        assertSame(replacement, late)
+        assertSame(replacement, reserve { error("already in flight") })
+        replacement.complete(EarlyWifiJoinResult.STOPPED)
+        assertSame(replacement, reserve { error("user stopped") })
+        tracker.end(observation)
+        assertEquals(EarlyWifiJoinResult.STOPPED, reserve { error("closed link") }.join())
+        assertNull(tracker.wifiJoin(wifi))
+    }
+
+    @Test
+    fun credentialReplacementDuringBindingProbeWinsOverLateResult() {
+        val observation = ReceiverObservation("receiver", 1, 1)
+        val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("restore"), 0, 2, observation)
+        val changed = wifi.copy(channel = 149)
+        for (live in listOf(false, true)) {
+            val tracker = ActiveReceiverObservations()
+            tracker.begin(observation)
+            tracker.startWifiJoin(wifi).complete(EarlyWifiJoinResult.JOINED)
+            val late =
+                tracker.startCredentialJoin(
+                    wifi,
+                    CompletableFuture(),
+                    automaticRetry = true,
+                    manualConnection = false,
+                    isCancelled = { false },
+                ) {
+                    tracker.startWifiJoin(changed)
+                    live
+                }
+            assertEquals(EarlyWifiJoinResult.STOPPED, late.getNow(null))
+            assertFalse(checkNotNull(tracker.wifiJoin(changed)).isDone)
+            assertNull(tracker.wifiJoin(wifi))
+        }
+    }
+
+    @Test
     fun restoredCredentialsAndRepeatedBroadcastsSharePendingAndStoppedJoinOnlyOnTheirOwnLink() {
         val observation = ReceiverObservation("receiver", 1, 1)
         val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("restore"), 36, 2, observation)

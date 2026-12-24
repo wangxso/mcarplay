@@ -1,5 +1,6 @@
 package com.mcarplay.app
 
+import com.mcarplay.app.net.WifiPromptAnswer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -17,6 +18,24 @@ class WifiPromptBrokerTest {
     private fun broker() = WifiPromptBroker<String, Token> { a, b -> a.ssid == b.ssid }
 
     @Test
+    fun dismissalIsSharedButHostLossAndLateDismissalDoNotBlockTheNextQuestion() {
+        val broker = broker()
+        val car = Token("CarAP")
+        val hostLost = broker.claim("retry", car) as WifiPromptBroker.Claim.Owner
+        broker.finish(hostLost, null, cache = false)
+        assertNull(broker.await(hostLost.future, 1_000))
+        val owner = broker.claim("retry", car) as WifiPromptBroker.Claim.Owner
+        val follower = broker.claim("retry", car) as WifiPromptBroker.Claim.Follower
+        broker.finish(hostLost, WifiPromptAnswer.DISMISSED, cache = true)
+        assertFalse(owner.future.isDone)
+        broker.finish(owner, WifiPromptAnswer.DISMISSED, cache = true)
+        assertEquals(WifiPromptAnswer.DISMISSED, broker.await(follower.future, 1_000))
+        assertEquals(WifiPromptBroker.Claim.Answered<Token>(WifiPromptAnswer.DISMISSED), broker.claim("retry", car))
+        broker.clear()
+        assertTrue(broker.claim("retry", car) is WifiPromptBroker.Claim.Owner)
+    }
+
+    @Test
     fun concurrentIdenticalQuestionSharesTheOwnersAnswer() {
         val broker = broker()
         val car = Token("CarAP")
@@ -28,18 +47,18 @@ class WifiPromptBrokerTest {
         assertSame(owner.future, followerClaim.future)
         assertTrue(followerClaim.matches)
 
-        broker.finish(owner, answer = true, cache = true)
+        broker.finish(owner, answer = WifiPromptAnswer.POSITIVE, cache = true)
 
-        assertEquals(true, broker.await(follower.future, 1_000))
+        assertEquals(WifiPromptAnswer.POSITIVE, broker.await(follower.future, 1_000))
         // 之后到达的相同问题、同一张网络也不会再弹第二次。
-        assertEquals(WifiPromptBroker.Claim.Answered<Token>(true), broker.claim("use-current", car))
+        assertEquals(WifiPromptBroker.Claim.Answered<Token>(WifiPromptAnswer.POSITIVE), broker.claim("use-current", car))
     }
 
     @Test
     fun answerForOneNetworkIsNotReusedAfterThePhoneSwitches() {
         // P1：答案只按弹窗文案缓存时，A 的确认会被静默套到 B 上。
         val broker = broker()
-        broker.finish(broker.claim("use-current", Token("CarAP")) as WifiPromptBroker.Claim.Owner, true, cache = true)
+        broker.finish(broker.claim("use-current", Token("CarAP")) as WifiPromptBroker.Claim.Owner, WifiPromptAnswer.POSITIVE, cache = true)
 
         val switched = broker.claim("use-current", Token("HomeAP"))
         assertTrue("换网后必须重新确认", switched is WifiPromptBroker.Claim.Owner)
@@ -53,8 +72,8 @@ class WifiPromptBrokerTest {
         val follower = broker.claim("use-current", Token("HomeAP")) as WifiPromptBroker.Claim.Follower
 
         assertFalse(follower.matches)
-        broker.finish(owner, answer = true, cache = true)
-        assertEquals(true, broker.await(follower.future, 1_000))
+        broker.finish(owner, answer = WifiPromptAnswer.POSITIVE, cache = true)
+        assertEquals(WifiPromptAnswer.POSITIVE, broker.await(follower.future, 1_000))
         // 调用方看到 matches=false 会丢弃该答案；A 的答案也没有被记到 B 名下。
         assertTrue(broker.claim("use-current", Token("HomeAP")) is WifiPromptBroker.Claim.Owner)
     }
@@ -70,7 +89,7 @@ class WifiPromptBrokerTest {
     @Test
     fun retryAfterASwitchAsksAgainInsteadOfReusingTheOldAnswer() {
         val broker = broker()
-        broker.finish(broker.claim("use-current", Token("CarAP")) as WifiPromptBroker.Claim.Owner, true, cache = true)
+        broker.finish(broker.claim("use-current", Token("CarAP")) as WifiPromptBroker.Claim.Owner, WifiPromptAnswer.POSITIVE, cache = true)
         assertTrue(broker.claim("use-current", Token("CarAP")) is WifiPromptBroker.Claim.Answered)
         assertTrue(broker.claim("use-current", Token("OtherAP")) is WifiPromptBroker.Claim.Owner)
     }
@@ -93,7 +112,7 @@ class WifiPromptBrokerTest {
         broker.clear()
 
         val fresh = broker.claim("use-current", car) as WifiPromptBroker.Claim.Owner
-        broker.finish(stale, answer = true, cache = true)
+        broker.finish(stale, answer = WifiPromptAnswer.POSITIVE, cache = true)
 
         assertFalse("过期回调不能兑现新的在途请求", fresh.future.isDone)
         // 新一轮必须重新询问，且旧答案没有落账。
@@ -108,7 +127,7 @@ class WifiPromptBrokerTest {
         val car = Token("CarAP")
         val stale = broker.claim("use-current", car) as WifiPromptBroker.Claim.Owner
         broker.timeout(stale)
-        broker.finish(stale, answer = true, cache = true)
+        broker.finish(stale, answer = WifiPromptAnswer.POSITIVE, cache = true)
 
         assertTrue(broker.claim("use-current", car) is WifiPromptBroker.Claim.Owner)
     }
@@ -120,7 +139,7 @@ class WifiPromptBrokerTest {
         val owner = broker.claim("use-current", car) as WifiPromptBroker.Claim.Owner
         val follower = broker.claim("use-current", car) as WifiPromptBroker.Claim.Follower
         val answered = CountDownLatch(1)
-        var followerAnswer: Boolean? = true
+        var followerAnswer: WifiPromptAnswer? = WifiPromptAnswer.POSITIVE
         val waiter =
             Thread {
                 followerAnswer = broker.await(follower.future, 5_000)
@@ -151,7 +170,7 @@ class WifiPromptBrokerTest {
         assertNull(broker.await(follower.future, 1_000))
         assertTrue(owner.future.isDone)
         // 迟到的点击仍不能落账，且新一轮必须重新询问。
-        broker.finish(owner, answer = true, cache = true)
+        broker.finish(owner, answer = WifiPromptAnswer.POSITIVE, cache = true)
         assertTrue(broker.claim("use-current", car) is WifiPromptBroker.Claim.Owner)
     }
 
@@ -162,7 +181,7 @@ class WifiPromptBrokerTest {
         val cancelled =
             java.util.concurrent.atomic
                 .AtomicBoolean(false)
-        var answer: Boolean? = true
+        var answer: WifiPromptAnswer? = WifiPromptAnswer.POSITIVE
         val waiter =
             Thread {
                 answer = broker.await(owner.future, 30_000, isExpired = { cancelled.get() })
@@ -191,11 +210,11 @@ class WifiPromptBrokerTest {
         val first = broker.claim("use-current", null) as WifiPromptBroker.Claim.Owner
         val second = broker.claim("use-current", null) as WifiPromptBroker.Claim.Owner
 
-        broker.finish(first, answer = true, cache = true)
-        broker.finish(second, answer = false, cache = true)
+        broker.finish(first, answer = WifiPromptAnswer.POSITIVE, cache = true)
+        broker.finish(second, answer = WifiPromptAnswer.NEGATIVE, cache = true)
 
-        assertEquals("先展示的弹窗答案必须生效", true, broker.await(first.future, 1_000))
-        assertEquals(false, broker.await(second.future, 1_000))
+        assertEquals("先展示的弹窗答案必须生效", WifiPromptAnswer.POSITIVE, broker.await(first.future, 1_000))
+        assertEquals(WifiPromptAnswer.NEGATIVE, broker.await(second.future, 1_000))
     }
 
     @Test
@@ -206,8 +225,8 @@ class WifiPromptBrokerTest {
         val followerB = broker.claim("use-current", Token("HomeAP")) as WifiPromptBroker.Claim.Follower
         assertFalse(followerB.matches)
 
-        broker.finish(ownerA, answer = true, cache = true)
-        assertEquals(true, broker.await(followerB.future, 1_000))
+        broker.finish(ownerA, answer = WifiPromptAnswer.POSITIVE, cache = true)
+        assertEquals(WifiPromptAnswer.POSITIVE, broker.await(followerB.future, 1_000))
 
         val retryB = broker.claim("use-current", Token("HomeAP"))
         assertTrue("换网后必须重新询问 B", retryB is WifiPromptBroker.Claim.Owner)
@@ -215,15 +234,13 @@ class WifiPromptBrokerTest {
 
     @Test
     fun aDismissedPromptForAnotherNetworkStillLetsTheNewNetworkAsk() {
-        // P2：用户用返回键关掉为 A 展示的框（答案 null），不能因此让 B 的请求
-        // 被当成「自己没人应答」；B 仍要能重新提问。
         val broker = broker()
         val ownerA = broker.claim("use-current", Token("CarAP")) as WifiPromptBroker.Claim.Owner
         val followerB = broker.claim("use-current", Token("HomeAP")) as WifiPromptBroker.Claim.Follower
         assertFalse(followerB.matches)
 
-        broker.finish(ownerA, answer = null, cache = false)
-        assertNull(broker.await(followerB.future, 1_000))
+        broker.finish(ownerA, answer = WifiPromptAnswer.DISMISSED, cache = true)
+        assertEquals(WifiPromptAnswer.DISMISSED, broker.await(followerB.future, 1_000))
 
         val round = broker.currentGeneration()
         assertTrue("A 被关闭后 B 仍可重新提问", broker.claim("use-current", Token("HomeAP")) is WifiPromptBroker.Claim.Owner)
@@ -234,7 +251,7 @@ class WifiPromptBrokerTest {
     fun questionsWithoutANetworkSnapshotAreNeverMergedOrCached() {
         val broker = broker()
         val first = broker.claim("no-network", null) as WifiPromptBroker.Claim.Owner
-        broker.finish(first, answer = true, cache = true)
+        broker.finish(first, answer = WifiPromptAnswer.POSITIVE, cache = true)
         // 没有网络身份时不能把确认留给下一张网络。
         assertTrue(broker.claim("no-network", null) is WifiPromptBroker.Claim.Owner)
         assertTrue(broker.claim("with-network", Token("CarAP")) is WifiPromptBroker.Claim.Owner)

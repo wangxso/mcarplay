@@ -39,6 +39,36 @@ internal interface CarWifiLiveIdentityProbe {
     fun currentWifiLinkIdentity(): LiveWifiIdentity?
 }
 
+internal class WifiChoiceVisibility {
+    private var pausedAt: Long? = null
+    private var resumedAt: Long? = null
+
+    @Synchronized
+    fun visibilityChanged(
+        resumed: Boolean,
+        now: Long,
+    ) {
+        if (!resumed) {
+            pausedAt = now
+            resumedAt = null
+        } else if (pausedAt != null && resumedAt == null) {
+            resumedAt = now
+        }
+    }
+
+    @Synchronized
+    fun stopped() {
+        pausedAt = null
+        resumedAt = null
+    }
+
+    @Synchronized
+    fun pending(requestedAt: Long): Boolean = resumedAt == null && pausedAt?.let { it >= requestedAt } == true
+
+    @Synchronized
+    fun returnedAt(requestedAt: Long): Long? = if (pausedAt?.let { it >= requestedAt } == true) resumedAt else null
+}
+
 /** Android 14+ 应用专属网络失败阶段；未知或新增原因不猜，统一返回 unknown。 */
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 internal fun localOnlyFailureStage(reason: Int): String =
@@ -72,6 +102,7 @@ internal class WifiCarPlayConnector(
     private val automaticRetries: () -> Boolean = { true },
     /** 手动车型预设（锋兰达 2024）要求长名热点按 WPA3-SAE 入网。 */
     private val forceWpa3LongName: () -> Boolean = { false },
+    private val choiceReturnedAt: (Long) -> Long? = { null },
     private val log: (String) -> Unit,
 ) : CarWifiLink<Network>,
     CarWifiLiveIdentityProbe {
@@ -128,16 +159,39 @@ internal class WifiCarPlayConnector(
         if (frequency > 0) return WifiIdentity.frequencyMatchesBand(frequency, band)
         val owner = binding.requestFor(network) ?: return false
         return owner is PrivateRequest &&
-            owner.verifiedBand(network, capabilities, band, receiverIdentity) &&
+            owner.verifiedTarget(network, capabilities, band, receiverIdentity) &&
             binding.requestFor(network) === owner
     }
 
+    override fun matchesReceiverNetwork(
+        network: Network,
+        ssid: String,
+        securityType: Int,
+        channel: Int,
+        receiverIdentity: WifiJoinTarget?,
+    ): Boolean {
+        val capabilities = wifiCapabilities(network) ?: return false
+        val band = WifiIdentity.bandForChannel(channel)
+        val owner = binding.requestFor(network)
+        if (owner is PrivateRequest) {
+            return owner.verifiedTarget(network, capabilities, band, receiverIdentity, ssid, securityType) &&
+                binding.requestFor(network) === owner
+        }
+        val info = capabilities.transportInfo as? WifiInfo ?: return false
+        val actual = WifiIdentity.normalizeSsid(info.ssid)
+        return (actual == null || WifiIdentity.matches(ssid, actual)) &&
+            securityType in securityTypesOf(info.currentSecurityType) &&
+            (band == null || WifiIdentity.frequencyMatchesBand(info.frequency, band))
+    }
+
     private interface PrivateRequest {
-        fun verifiedBand(
+        fun verifiedTarget(
             network: Network,
             capabilities: NetworkCapabilities,
-            band: Int,
+            band: Int?,
             identity: WifiJoinTarget?,
+            expectedSsid: String? = null,
+            expectedSecurity: Int? = null,
         ): Boolean
     }
 
@@ -867,6 +921,7 @@ internal class WifiCarPlayConnector(
                     target = built,
                     receiverIdentity = receiverIdentity,
                     onRegistered = { windowOwner = it },
+                    firstWindow = windowOwner == null,
                     timeoutMillis = windowMs,
                     isCancelled = isCancelled,
                     failure = failure,
@@ -941,6 +996,7 @@ internal class WifiCarPlayConnector(
         target: BuiltSpecifier,
         receiverIdentity: WifiJoinTarget?,
         onRegistered: (ConnectivityManager.NetworkCallback) -> Unit,
+        firstWindow: Boolean,
         timeoutMillis: Long,
         isCancelled: () -> Boolean,
         failure: AtomicReference<JoinResult<Nothing>?>,
@@ -962,14 +1018,18 @@ internal class WifiCarPlayConnector(
                 @Volatile
                 private var available: Network? = null
 
-                override fun verifiedBand(
+                override fun verifiedTarget(
                     network: Network,
                     capabilities: NetworkCapabilities,
-                    band: Int,
+                    band: Int?,
                     identity: WifiJoinTarget?,
+                    expectedSsid: String?,
+                    expectedSecurity: Int?,
                 ): Boolean {
                     val sameTarget = receiverIdentity?.matches(identity) ?: (identity == null)
                     return sameTarget &&
+                        (expectedSsid == null || expectedSsid == ssid) &&
+                        (expectedSecurity == null || expectedSecurity == target.securityType) &&
                         target.band == band &&
                         target.checkIdentity(ssid, capabilities) != IdentityCheck.CONFLICT &&
                         result.get() == network &&
@@ -1076,6 +1136,7 @@ internal class WifiCarPlayConnector(
             val deadline = requestedAt + timeoutMillis
             val holdDeadline = requestedAt + maxOf(timeoutMillis, holdLimitMillis)
             var holdLogged = false
+            var graceLogged = false
             while (true) {
                 if (!binding.isCurrent(newCallback)) {
                     failure.compareAndSet(null, JoinResult.Unavailable)
@@ -1083,7 +1144,14 @@ internal class WifiCarPlayConnector(
                 }
                 val now = SystemClock.uptimeMillis()
                 val holding = holdLogged || userChoicePending?.invoke(requestedAt) == true
-                if (!shouldKeepWaiting(now, deadline, holdDeadline, holding)) {
+                val returned =
+                    if (now >= deadline && !holding && firstWindow) {
+                        choiceReturnedAt(requestedAt)?.takeIf { it in requestedAt..deadline }
+                    } else {
+                        null
+                    }
+                val graceDeadline = returned?.let { minOf(holdDeadline, it + CHOICE_RETURN_GRACE_MS) } ?: deadline
+                if (!shouldKeepWaiting(now, maxOf(deadline, graceDeadline), holdDeadline, holding)) {
                     if (result.get() == null) {
                         if (incomplete.get()) {
                             failure.compareAndSet(null, JoinResult.Blocked.IDENTITY_UNAVAILABLE)
@@ -1097,9 +1165,14 @@ internal class WifiCarPlayConnector(
                     holdLogged = true
                     log("WiFi: Activity 生命周期提示系统选择框可能正在等待用户——继续等待，不撤回重发（未确认弹窗实际可见）")
                 }
+                if (!graceLogged && now >= deadline && now < graceDeadline) {
+                    graceLogged = true
+                    log("WiFi: 首窗即将结束时界面返回前台，短等本次申请的网络回调")
+                }
                 if (isCancelled()) return null
                 try {
-                    if (awaitLatch(latch, 200L)) break
+                    val until = if (holding) holdDeadline else maxOf(deadline, graceDeadline)
+                    if (awaitLatch(latch, minOf(200L, until - now))) break
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     failure.compareAndSet(null, JoinResult.Unavailable)
@@ -1530,6 +1603,7 @@ internal class WifiCarPlayConnector(
         internal const val SPECIFIER_FIRST_WINDOW_MS = 5_000L
         internal const val SPECIFIER_SECOND_WINDOW_MS = 20_000L
         internal const val SPECIFIER_RESEND_SETTLE_MS = 400L
+        internal const val CHOICE_RETURN_GRACE_MS = 1_000L
 
         /** 可取消的撤回间隔等待；用于让系统 WifiNetworkFactory 完成旧请求清理后再重发。 */
         internal fun awaitResendSettle(
@@ -1597,10 +1671,11 @@ internal class WifiCarPlayConnector(
                         log("WiFi: 首窗 ${windows.firstWindowMs / 1000}s 零回调——specifier 可能挂起，重发网络请求")
                     }
                     if (awaitSettle(windows.settleDelayMs)) {
-                        val remainingTotalMs =
-                            (timeoutMillis - (nowMs() - joinStartedAt)).coerceAtLeast(windows.secondWindowMs)
-                        failure = AtomicReference()
-                        network = requestWindow("重发窗", windows.secondWindowMs, remainingTotalMs, failure)
+                        val remainingTotalMs = timeoutMillis - (nowMs() - joinStartedAt)
+                        if (remainingTotalMs > 0 && !isCancelled()) {
+                            failure = AtomicReference()
+                            network = requestWindow("重发窗", minOf(windows.secondWindowMs, remainingTotalMs), remainingTotalMs, failure)
+                        }
                     }
                 }
                 if (network == null && !isCancelled() && failure.get() == null) {
@@ -1870,17 +1945,6 @@ internal class WifiCarPlayConnector(
             holdDeadline: Long,
             userChoicePending: Boolean,
         ): Boolean = now < deadline || (userChoicePending && now < holdDeadline)
-
-        /**
-         * 系统选择框是浮窗：它只让本应用 onPause、界面仍可见（不 onStop）。按 Home、切换应用、
-         * 锁屏都会 onStop，此时不能延长首窗，否则挂起无框时的快速兜底被推迟到总超时。
-         * 请求发出前已离开本应用同样无法区分，按原 5 秒首窗处理。
-         */
-        internal fun isUserChoicePending(
-            uiPausedAtMs: Long?,
-            uiStopped: Boolean,
-            requestedAtMs: Long,
-        ): Boolean = !uiStopped && uiPausedAtMs != null && uiPausedAtMs >= requestedAtMs
     }
 }
 

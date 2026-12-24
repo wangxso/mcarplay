@@ -38,6 +38,22 @@ internal data class CarWifiDialogPrompt(
     val negative: String,
 )
 
+internal enum class WifiPromptAnswer {
+    POSITIVE,
+    NEGATIVE,
+    DISMISSED,
+    ;
+
+    companion object {
+        fun fromButton(choice: Boolean?): WifiPromptAnswer? =
+            when (choice) {
+                true -> POSITIVE
+                false -> NEGATIVE
+                null -> null
+            }
+    }
+}
+
 /**
  * `cmd wifi` shell 命令执行结果的中性视图。
  */
@@ -151,6 +167,7 @@ internal class CarWifiHandoffRequest<N : Any>(
     val targetCurrent: () -> Boolean,
     val scopeActive: () -> Boolean,
     val retryCancelled: () -> Boolean,
+    val manualConnection: () -> Boolean = { false },
     val handoffCancelled: () -> Boolean,
     val freshInvite: () -> Boolean,
     val continueWithNetwork: (Boolean) -> Unit,
@@ -180,7 +197,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     private val globalCancelled: () -> Boolean,
     private val ui: CarWifiUiPort,
     private val text: (Int, Array<out Any>) -> String,
-    private val askChoice: (CarWifiDialogPrompt, T?, () -> Boolean, (CountDownLatch, Long) -> Boolean) -> Boolean?,
+    private val askChoice: (CarWifiDialogPrompt, T?, () -> Boolean, (CountDownLatch, Long) -> Boolean) -> WifiPromptAnswer?,
     private val captureToken: () -> T?,
     private val matchesToken: (T, N?, String?) -> Boolean,
     private val shellReady: () -> Boolean,
@@ -790,13 +807,19 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         shownNetwork: T? = null,
         isCancelled: () -> Boolean = { connectCancelled },
         awaitLatch: (CountDownLatch, Long) -> Boolean = this.awaitLatch,
-    ): Boolean? =
-        askChoice(
-            spec,
-            shownNetwork,
-            { isCancelled() || threadJoinRound.get()?.isCancelled == true },
-            awaitLatch,
-        )
+    ): Boolean? {
+        val round = threadJoinRound.get()
+        val answer = askChoice(spec, shownNetwork, { isCancelled() || round?.isCancelled == true }, awaitLatch)
+        return when (answer) {
+            WifiPromptAnswer.POSITIVE -> true
+            WifiPromptAnswer.NEGATIVE -> false
+            WifiPromptAnswer.DISMISSED -> {
+                round?.cancel()
+                null
+            }
+            null -> null
+        }
+    }
 
     /**
      * 校对真实 WiFi 并加入车机热点。按「互联网网络」偏好选择入网方式：
@@ -990,7 +1013,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 ) &&
                 boundNetworkFor(
                     wifi,
-                    requireReceiverBand = !allowExistingSystemWifi(internetNetwork, shellReady),
+                    localOnly = !allowExistingSystemWifi(internetNetwork, shellReady),
                     targetBinding = targetBinding,
                     endpointFingerprint = endpointFingerprint,
                 ) != null
@@ -1150,9 +1173,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 "NETWORK: 互联网优先=车机网络（允许系统级使用车机热点）"
         }
 
-    private fun requiresReceiverBand(wifi: Iap2SenderSession.WifiConfiguration): Boolean =
-        !allowExistingSystemWifi(preferredEffectiveInternetNetwork(), shellWifiReady()) &&
-            WifiIdentity.bandForChannel(wifi.channel) != null
+    private fun requiresLocalWifi(): Boolean = !allowExistingSystemWifi(preferredEffectiveInternetNetwork(), shellWifiReady())
 
     private fun joinTarget(
         wifi: Iap2SenderSession.WifiConfiguration,
@@ -1160,9 +1181,15 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         endpointFingerprint: String?,
     ): WifiJoinTarget? = wifiIdentityOf(wifi, targetBinding, endpointFingerprint)?.let { WifiJoinTarget(wifi.observation, it) }
 
+    fun hasLiveBinding(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        targetBinding: String?,
+        endpointFingerprint: String? = null,
+    ): Boolean = boundNetworkFor(wifi, requiresLocalWifi(), targetBinding, endpointFingerprint) != null
+
     private fun boundNetworkFor(
         wifi: Iap2SenderSession.WifiConfiguration,
-        requireReceiverBand: Boolean,
+        localOnly: Boolean,
         targetBinding: String? = null,
         endpointFingerprint: String? = null,
     ): N? {
@@ -1171,9 +1198,36 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (boundIdentityConflict(wifi, targetBinding, endpointFingerprint = endpointFingerprint, includePendingForce = false)) {
             return null
         }
-        return connector.currentNetwork?.takeIf {
-            !requireReceiverBand || connector.matchesReceiverBand(it, wifi.channel, joinTarget(wifi, targetBinding, endpointFingerprint))
+        val bound = connector.currentNetwork ?: return null
+        if (!localOnly) return bound
+        val target = joinTarget(wifi, targetBinding, endpointFingerprint)
+        return bound.takeIf {
+            connector.matchesReceiverNetwork(it, wifi.ssid, effectiveSavedSecurityTypeOf(wifi), wifi.channel, target) &&
+                connector.currentNetwork == it
         }
+    }
+
+    private fun bindLocalCandidate(
+        connector: CarWifiLink<N>,
+        wifi: Iap2SenderSession.WifiConfiguration,
+        network: N,
+        targetBinding: String?,
+        endpointFingerprint: String?,
+        cancelled: () -> Boolean,
+    ): Boolean {
+        val target = joinTarget(wifi, targetBinding, endpointFingerprint)
+        val security = effectiveSavedSecurityTypeOf(wifi)
+
+        fun invalid() =
+            cancelled() ||
+                connector !== wifiConnector ||
+                connector.isTrustedWifiNetwork(network) ||
+                !connector.matchesReceiverNetwork(network, wifi.ssid, security, wifi.channel, target)
+
+        return !invalid() &&
+            bindVerifiedAndRegister(wifi.ssid, network, ::invalid, null) &&
+            connector.currentNetwork == network &&
+            !invalid()
     }
 
     /**
@@ -1897,7 +1951,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                                 if (forceRejoin) {
                                     null
                                 } else {
-                                    boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint)
+                                    boundNetworkFor(wifi, !allowExistingSystemWifi, targetBinding, endpointFingerprint)
                                 }
                             if (existing != null) {
                                 appendLog("WIFI: 应用专属网络已在位——跳过重复加入")
@@ -2180,7 +2234,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 if (forceRejoin) {
                     null
                 } else {
-                    boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint)
+                    boundNetworkFor(wifi, localOnly, targetBinding, endpointFingerprint)
                 }
             if (existing != null) {
                 appendLog("WIFI: 已绑定车机热点，跳过重复绑定")
@@ -2260,7 +2314,13 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             return CarWifiLink.JoinResult.Unavailable
                         }
                     }
-                    if (bindVerifiedAndRegister(wifi.ssid, verified, { halted() }, null)) {
+                    val registered =
+                        if (localOnly) {
+                            bindLocalCandidate(connector, wifi, verified, targetBinding, endpointFingerprint, ::halted)
+                        } else {
+                            bindVerifiedAndRegister(wifi.ssid, verified, { halted() }, null)
+                        }
+                    if (registered) {
                         if (halted()) return CarWifiLink.JoinResult.Unavailable
                         appendLog("WIFI: 已通过持久 MAC 网络建议加入 \"${wifi.ssid}\"（无需 Shizuku，重连保持固定 MAC）")
                         val bound = connector.currentNetwork ?: verified
@@ -2306,7 +2366,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (connectCancelled) return
         val connector = wifiConnector ?: return
         val targetBinding = wifi.observation?.binding
-        if (boundNetworkFor(wifi, requireReceiverBand = localOnly, targetBinding = targetBinding) != null) return
+        if (boundNetworkFor(wifi, localOnly = localOnly, targetBinding = targetBinding) != null) return
         val shellReady = shellWifiReady()
         if (connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)) {
             appendLog("WIFI: 蓝牙预热持久 MAC 建议并触发全信道扫描 \"${wifi.ssid}\" ch=${wifi.channel}")
@@ -2625,6 +2685,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     )
                 if (roundCancelled()) return
                 if (disconnectChoice != null) round.endpointRetryBlocked = true
+                if (disconnectChoice == false) return
                 if (disconnectChoice == true) {
                     appendLog("WIFI: 用户确认临时切换系统 Wi-Fi 到车机热点（强制 connect-network）")
                     val silent =
@@ -2664,6 +2725,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     )
                 if (roundCancelled()) return
                 if (manualChoice != null) round.endpointRetryBlocked = true
+                if (manualChoice == false) return
                 if (manualChoice == true) {
                     appendLog("WIFI: 没有 Shizuku——提示用户手动断开当前 Wi-Fi 后重试")
                     manualJoinCarWifi(wifi, roundCancelled, sleepFn, awaitLatchFn)
@@ -3091,6 +3153,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             request.handoffCancelled() || outcome == EarlyWifiJoinResult.STOPPED -> continueWithNetwork(false)
                             outcome == EarlyWifiJoinResult.JOINED -> continueWithNetwork(true)
                             !request.scopeActive() || request.retryCancelled() -> continueWithNetwork(false)
+                            requiresLocalWifi() -> continueWithNetwork(false)
                             !fromCache -> {
                                 request.clearCachedCredentials()
                                 appendLog("WIFI: 完整车机凭据入网失败——已清除凭据缓存")
@@ -3190,7 +3253,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 }
             }
         val early = request.earlyJoin
-        if (early != null && action != WifiHandoffAction.IGNORE && action != WifiHandoffAction.JOIN_CACHED &&
+        if (early != null &&
+            action != WifiHandoffAction.IGNORE &&
+            action != WifiHandoffAction.JOIN_CACHED &&
             action != WifiHandoffAction.JOIN_ACCESSORY
         ) {
             early.thenAccept { outcome ->
@@ -3260,8 +3325,18 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     endpointFingerprint = request.endpointFingerprint,
                     targetBinding = request.targetBinding ?: wifi.observation?.binding,
                 ) { outcome ->
-                    proposed.complete(outcome)
-                    onResult(outcome)
+                    val result =
+                        if (outcome == EarlyWifiJoinResult.RETRYABLE_FAILURE &&
+                            request.source == CarWifiHandoffSource.KNOWN_SSID &&
+                            requiresLocalWifi() &&
+                            tryLateLocalBinding(wifi, request)
+                        ) {
+                            EarlyWifiJoinResult.JOINED
+                        } else {
+                            outcome
+                        }
+                    proposed.complete(result)
+                    onResult(result)
                 }
                 return
             }
@@ -3274,14 +3349,35 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     }
                     outcome == EarlyWifiJoinResult.JOINED &&
                         !request.endpointChanged &&
-                        boundNetworkFor(wifi, requiresReceiverBand(wifi), request.targetBinding, request.endpointFingerprint) != null ->
+                        hasLiveBinding(wifi, request.targetBinding, request.endpointFingerprint) ->
                         onResult(EarlyWifiJoinResult.JOINED)
-                    retryOf != null || detached() || request.retryCancelled() -> onResult(EarlyWifiJoinResult.STOPPED)
+                    retryOf != null || detached() || !request.scopeActive() -> onResult(EarlyWifiJoinResult.STOPPED)
+                    request.retryCancelled() && !(outcome == EarlyWifiJoinResult.JOINED && request.manualConnection()) ->
+                        onResult(EarlyWifiJoinResult.STOPPED)
                     else -> startOrFollow(shared)
                 }
             }
         }
         startOrFollow(null)
+    }
+
+    private fun tryLateLocalBinding(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        request: CarWifiHandoffRequest<N>,
+    ): Boolean {
+        val round = threadJoinRound.get() ?: return false
+
+        fun cancelled() =
+            round.isCancelled ||
+                request.handoffCancelled() ||
+                !request.scopeActive() ||
+                request.retryCancelled() ||
+                request.detached?.invoke() == true
+
+        if (cancelled() || request.staleCachedCredentials || request.endpointChanged || wifi.ssid != request.ssid) return false
+        val connector = wifiConnector ?: return false
+        val verified = connector.verifiedWifiNetwork(wifi.ssid) ?: return false
+        return bindLocalCandidate(connector, wifi, verified, request.targetBinding, request.endpointFingerprint, ::cancelled)
     }
 
     /** 只有完整车机凭据（或目标+SSID 匹配的缓存）才进入这里。 */
@@ -3296,12 +3392,18 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         targetBinding: String?,
         onResult: (EarlyWifiJoinResult) -> Unit,
     ) {
-        val requireReceiverBand = requiresReceiverBand(wifi)
+        val localOnly = requiresLocalWifi()
 
-        fun finish(success: Boolean) {
+        fun finish(
+            success: Boolean,
+            expected: N? = null,
+        ) {
             val round = threadJoinRound.get()
+            val verified = if (success && localOnly) boundNetworkFor(wifi, true, targetBinding, endpointFingerprint) else null
             when {
                 isCancelled() || round?.isCancelled == true -> onResult(EarlyWifiJoinResult.STOPPED)
+                success && localOnly && (verified == null || expected != null && expected != verified) ->
+                    onResult(EarlyWifiJoinResult.STOPPED)
                 success -> {
                     rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
                     onResult(EarlyWifiJoinResult.JOINED)
@@ -3314,11 +3416,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             finish(false)
             return
         }
-        if (!forceRejoin &&
-            boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint) != null
-        ) {
+        val existing = if (forceRejoin) null else boundNetworkFor(wifi, localOnly, targetBinding, endpointFingerprint)
+        if (existing != null) {
             appendLog(">>> 已绑定车机热点，跳过重复绑定")
-            finish(true)
+            finish(true, existing)
             return
         }
         val round = roundForEntry(isCancelled)
@@ -3349,7 +3450,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                                     return@withJoinRound
                                 }
                                 settled = true
-                                finish(true)
+                                finish(true, result.network)
                                 return@withJoinRound
                             }
 
@@ -3394,10 +3495,14 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                                 )
                                 settled = true
                                 val bound =
-                                    !roundCancelled() &&
-                                        !forceRejoin &&
-                                        boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint) != null
-                                finish(bound)
+                                    if (roundCancelled() ||
+                                        forceRejoin
+                                    ) {
+                                        null
+                                    } else {
+                                        boundNetworkFor(wifi, localOnly, targetBinding, endpointFingerprint)
+                                    }
+                                finish(bound != null, bound)
                                 return@withJoinRound
                             }
                         }

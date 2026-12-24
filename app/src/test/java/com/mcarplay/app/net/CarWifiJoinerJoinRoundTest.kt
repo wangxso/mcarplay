@@ -148,7 +148,7 @@ class CarWifiJoinerJoinRoundTest {
                 text = { id, args -> if (args.isEmpty()) id.toString() else "$id:${args.joinToString(",")}" },
                 askChoice = { prompt, _, isCancelled, _ ->
                     asks.incrementAndGet()
-                    onAskChoice?.invoke(prompt, isCancelled) ?: dialogAnswers.poll()
+                    WifiPromptAnswer.fromButton(onAskChoice?.invoke(prompt, isCancelled) ?: dialogAnswers.poll())
                 },
                 captureToken = { null },
                 matchesToken = { _, _, _ -> false },

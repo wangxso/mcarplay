@@ -32,23 +32,54 @@ internal class ActiveReceiverObservations {
     @Synchronized
     fun single(): ReceiverObservation? = if (unknown == 0) active.keys.singleOrNull() else null
 
+    fun startCredentialJoin(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        proposed: CompletableFuture<EarlyWifiJoinResult>,
+        automaticRetry: Boolean,
+        manualConnection: Boolean,
+        isCancelled: () -> Boolean,
+        hasLiveBinding: () -> Boolean,
+    ): CompletableFuture<EarlyWifiJoinResult> {
+        if (isCancelled()) return CompletableFuture.completedFuture(EarlyWifiJoinResult.STOPPED)
+        val previous =
+            synchronized(this) {
+                val current = wifiJoin(wifi)
+                if (current?.getNow(null) != EarlyWifiJoinResult.JOINED) {
+                    return startWifiJoin(wifi, proposed, retryBroadcast = automaticRetry)
+                }
+                current
+            }
+        val live = hasLiveBinding()
+        if (isCancelled()) return CompletableFuture.completedFuture(EarlyWifiJoinResult.STOPPED)
+        return synchronized(this) {
+            val current = wifiJoin(wifi) ?: return CompletableFuture.completedFuture(EarlyWifiJoinResult.STOPPED)
+            when {
+                current !== previous || live -> current
+                automaticRetry || manualConnection -> startWifiJoin(wifi, proposed, retryOf = previous)
+                else -> CompletableFuture.completedFuture(EarlyWifiJoinResult.STOPPED)
+            }
+        }
+    }
+
     @Synchronized
     fun startWifiJoin(
         wifi: Iap2SenderSession.WifiConfiguration,
         proposed: CompletableFuture<EarlyWifiJoinResult> = CompletableFuture(),
         retryOf: CompletableFuture<EarlyWifiJoinResult>? = null,
+        retryBroadcast: Boolean = true,
     ): CompletableFuture<EarlyWifiJoinResult> {
         val observation = wifi.observation ?: return proposed
+        if (observation !in active) return CompletableFuture.completedFuture(EarlyWifiJoinResult.STOPPED)
         val current = wifiJoin(wifi)
         if (current != null) {
             val previous = current.getNow(null)
             if (previous == null || previous == EarlyWifiJoinResult.STOPPED) return current
-            val retryBroadcast = retryOf == null && previous == EarlyWifiJoinResult.RETRYABLE_FAILURE
-            if (current !== retryOf && !retryBroadcast) return current
+            val retry = retryBroadcast && retryOf == null && previous == EarlyWifiJoinResult.RETRYABLE_FAILURE
+            if (current !== retryOf && !retry) return current
         } else if (retryOf != null) {
             return CompletableFuture.completedFuture(EarlyWifiJoinResult.STOPPED)
         }
-        if (observation in active) active[observation] = WifiJoin(wifi, proposed)
+        active[observation] = WifiJoin(wifi, proposed)
         return proposed
     }
 

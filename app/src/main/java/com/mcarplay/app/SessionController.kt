@@ -121,7 +121,9 @@ import com.mcarplay.app.net.InviteView
 import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.net.SocketLeaseFactory
 import com.mcarplay.app.net.WifiCarPlayConnector
+import com.mcarplay.app.net.WifiChoiceVisibility
 import com.mcarplay.app.net.WifiConnectionPermissions
+import com.mcarplay.app.net.WifiPromptAnswer
 import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ScreenLockMonitor
 import com.mcarplay.app.service.ScreenPowerController
@@ -1390,6 +1392,9 @@ object SessionController {
     /** Phase 4a-1b：代理现有 scope、交接、client 槽与具名 BT 请求，不新增生命周期状态。 */
     private val connectionSession = ConnectionSession(attemptRegistry, handoffOwnership, currentClientSlot, bluetoothDetachRequests)
 
+    @Volatile
+    private var manualWifiRound: Long? = null
+
     /** Phase 4a-2b：单轮事件通道装配、屏幕发送计划工厂与媒体启动编排器。 */
     private val attemptEventWiring = AttemptEventWiring()
     private val attemptScreenPlanFactory = AttemptScreenPlanFactory(environmentSampleMs = ENVIRONMENT_SAMPLE_MS)
@@ -1553,21 +1558,14 @@ object SessionController {
 
     internal fun hasUsbMediaCleanup(): Boolean = usbMediaCleanup != null
 
-    /** 主界面最近一次被盖住的时刻（uptimeMillis）；null = 主界面在前台或尚未显示。 */
-    @Volatile
-    private var uiPausedAtMs: Long? = null
-
-    /** 主界面已不可见（onStop）：被浮窗盖住时不会走到这里。 */
-    @Volatile
-    private var uiStopped: Boolean = false
+    private val wifiChoiceVisibility = WifiChoiceVisibility()
 
     fun onMainUiVisibilityChanged(resumed: Boolean) {
-        uiPausedAtMs = if (resumed) null else android.os.SystemClock.uptimeMillis()
-        if (resumed) uiStopped = false
+        wifiChoiceVisibility.visibilityChanged(resumed, SystemClock.uptimeMillis())
     }
 
     fun onMainUiStopped() {
-        uiStopped = true
+        wifiChoiceVisibility.stopped()
     }
 
     /** 用户取消连接：配对线程在关键检查点看到后中止（mDNS/配对等待无法中途打断，粒度秒级）。 */
@@ -1951,6 +1949,7 @@ object SessionController {
         val negative: String,
         /** 本次询问的标识：取消等待时只关这一次的弹窗，不误关后续轮次的提问。 */
         val requestId: Long = 0L,
+        val onUserDismiss: (() -> Unit)? = null,
     )
 
     /**
@@ -2031,6 +2030,7 @@ object SessionController {
                     // Auto-connect preference gates whether automatic sessions start; it must not weaken
                     // the Wi-Fi recovery windows used by manual connections.
                     automaticRetries = { true },
+                    choiceReturnedAt = wifiChoiceVisibility::returnedAt,
                     log = ::appendLog,
                     forceWpa3LongName = ::forceWpa3ForLongNameJoinEnabled,
                 ).also { connector ->
@@ -2423,7 +2423,7 @@ object SessionController {
         }
         val alreadyRunning = isSessionRunning()
         if (!alreadyRunning) clearStreamingInvite()
-        if (!alreadyRunning) connectionSession.beginRound()
+        if (!alreadyRunning) manualWifiRound = connectionSession.beginRound().takeUnless { automatic }
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
         var rawInternetNetworkAtStart: InternetNetwork? = null
         var temporaryWifiJoinAtStart = false
@@ -3247,8 +3247,29 @@ object SessionController {
                 val observation = wifi.observation
                 // 新回连先交付端点，等旧的 Wi-Fi 交接释放后再入网，避免重绑正在使用的网络。
                 if (handoffOwnership.wifiDetached() && !handoffOwnership.owns(observation)) return
+                val round = wifiPromptBroker.currentGeneration()
+                val sessionRound = connectionSession.roundToken()
+
+                fun cancelled() =
+                    connectCancelled ||
+                        connectionSession.roundToken() != sessionRound ||
+                        wifiPromptBroker.currentGeneration() != round ||
+                        !ReceiverDetectionRuntime.isCurrent(wifi.observation)
+
                 val join = CompletableFuture<EarlyWifiJoinResult>()
-                val shared = activeReceiverObservations.startWifiJoin(wifi, join)
+                val shared =
+                    activeReceiverObservations.startCredentialJoin(
+                        wifi,
+                        join,
+                        automaticRetry = appContext?.let(AutoConnectPrefs::enabled) == true,
+                        manualConnection = manualWifiRound == sessionRound,
+                        isCancelled = ::cancelled,
+                        hasLiveBinding = { carWifiJoiner.hasLiveBinding(wifi, wifiCacheBinding(observation)) },
+                    )
+                if (cancelled() || observation != null && !activeReceiverObservations.isActive(observation)) {
+                    join.complete(EarlyWifiJoinResult.STOPPED)
+                    return
+                }
                 val peer = activePeerAddress
                 if (observation != null && peer != null && ReceiverDetectionRuntime.binding(peer) == observation.binding) {
                     handoffOwnership.setWifiPeer(observation, peer)
@@ -3275,16 +3296,10 @@ object SessionController {
                 // 重注册，把组播落到车机所在网络（真车实测必需）。
                 advertiser.ensureForNetwork(wifi.ssid)
                 appendLog("CTRL: 广播已在启动连接时发布，此处对齐到热点 ${wifi.ssid}")
+
                 // 绑定与切换统一走自动加入流程：bindCurrentWifi 是「任意 WiFi 即成功」的盲绑，
                 // 手机连着公司 WiFi 时会误判已在车机热点（ctrl 广播落在错误网络 → 双方互等死锁），
                 // 必须先核对真实 SSID 再决定绑定或切换
-                val round = wifiPromptBroker.currentGeneration()
-
-                fun cancelled() =
-                    connectCancelled ||
-                        wifiPromptBroker.currentGeneration() != round ||
-                        !ReceiverDetectionRuntime.isCurrent(wifi.observation)
-
                 fun canPrompt() = !cancelled() && !handoffOwnership.wifiDetached(wifi.observation)
 
                 autoJoinCarWifi(
@@ -3442,9 +3457,7 @@ object SessionController {
             openWlanSettings = ::openWlanSettings,
             openWifiIdentitySettings = ::openWifiIdentitySettings,
             copyHotspotPsk = ::copyHotspotPsk,
-            userChoicePending = { requestedAt ->
-                WifiCarPlayConnector.isUserChoicePending(uiPausedAtMs, uiStopped, requestedAt)
-            },
+            userChoicePending = wifiChoiceVisibility::pending,
             log = ::appendLog,
             invitedWifiLabel = INVITED_WIFI_LABEL,
             forceWpa3LongName = ::forceWpa3ForLongNameJoinEnabled,
@@ -3690,7 +3703,7 @@ object SessionController {
 
     /**
      * 弹窗询问用户（阻塞调用线程直到选择/关闭/90 秒超时）：
-     * true=positive；false=negative；null=无人应答（调用方决定兜底）。
+     * 按钮和用户关闭分别传递，null 只表示无人应答或等待已失效。
      *
      * 同一轮里相同问题只有在**同一张网络**上才复用答案：`shownNetwork` 是弹窗展示时
      * 采样的网络快照，手机换网后不会复用它，也不会并入正为旧网络展示的弹窗
@@ -3708,7 +3721,7 @@ object SessionController {
         shownNetwork: WifiNetworkToken<Network>? = null,
         isCancelled: () -> Boolean = { connectCancelled },
         awaitLatch: (CountDownLatch, Long) -> Boolean = { latch, millis -> sessionCancelSignal.await(latch, millis) },
-    ): Boolean? {
+    ): WifiPromptAnswer? {
         val round = wifiPromptBroker.currentGeneration()
 
         fun expired(): Boolean =
@@ -3725,7 +3738,6 @@ object SessionController {
                 is WifiPromptBroker.Claim.Follower -> {
                     val answer =
                         wifiPromptBroker.await(claim.future, JOIN_DIALOG_TIMEOUT_S * 1_000, ::expired, awaitLatch)
-                    // null 不代表本请求过期：用户可能只是关掉了为**另一张网络**展示的框。
                     // 只有本请求真的被取消/跨轮才放弃；否则为当前网络重新提问。
                     if (claim.matches) return answer
                     if (expired()) return null
@@ -3735,15 +3747,21 @@ object SessionController {
                 is WifiPromptBroker.Claim.Owner -> {
                     // 本次询问的标识：提前退出时按它撤掉对应的那个弹窗。
                     val requestId = dialogRequestIds.incrementAndGet()
-                    val request = spec.copy(requestId = requestId)
                     val answered =
                         java.util.concurrent.atomic
                             .AtomicBoolean(false)
+
+                    fun finish(answer: WifiPromptAnswer?) {
+                        if (answered.compareAndSet(false, true)) {
+                            wifiPromptBroker.finish(claim, answer, cache = answer != null)
+                        }
+                    }
+                    val request = spec.copy(requestId = requestId, onUserDismiss = { finish(WifiPromptAnswer.DISMISSED) })
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        if (claim.future.isDone || expired()) return@post
                         val handled =
                             ui.ask(request) { result ->
-                                answered.set(true)
-                                wifiPromptBroker.finish(claim, result, cache = true)
+                                finish(WifiPromptAnswer.fromButton(result))
                             }
                         if (!handled) {
                             // 无 UI 宿主（Activity 销毁窗口）：宁可中止也不默认替用户决定加入
@@ -4586,7 +4604,7 @@ object SessionController {
                         // 同一张网络只问一次；答案也只能在这张网络上复用。
                         shownNetwork = shown,
                     )
-                if (choice == true && !connectCancelled && !sessionStarting.get() && stillPending()) {
+                if (choice == WifiPromptAnswer.POSITIVE && !connectCancelled && !sessionStarting.get() && stillPending()) {
                     val confirmedNetwork = wifiConnector?.currentWifiNetwork()
                     if (confirmedNetwork == null || !shown.matches(confirmedNetwork, liveWifiSsid())) {
                         promptedSsid = null
@@ -6890,6 +6908,7 @@ object SessionController {
                 targetCurrent = { scope.isCurrent },
                 scopeActive = { scope.isActive },
                 retryCancelled = { !scope.isActive || appContext?.let(AutoConnectPrefs::enabled) != true },
+                manualConnection = { manualWifiRound == connectionSession.roundToken() },
                 handoffCancelled = { connectionSession.handoffCancelled(attempt) },
                 sleep = { millis -> scope.sleep(millis) },
                 awaitLatch = { latch, millis -> scope.await(latch, millis) },
@@ -6901,7 +6920,13 @@ object SessionController {
                 detached = { handoffOwnership.wifiDetached(endpoint.observation) },
                 earlyJoin = joinWifi?.let { activeReceiverObservations.wifiJoin(it) },
                 reserveJoin = { proposed, retryOf ->
-                    if (joinWifi == null) proposed else activeReceiverObservations.startWifiJoin(joinWifi, proposed, retryOf)
+                    if (joinWifi ==
+                        null
+                    ) {
+                        proposed
+                    } else {
+                        activeReceiverObservations.startWifiJoin(joinWifi, proposed, retryOf, retryBroadcast = false)
+                    }
                 },
             ),
         )

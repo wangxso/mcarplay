@@ -77,7 +77,8 @@ class Phase4a2a2SourceContractTest {
             "val joinWifi = accessoryWifiConfig ?: cachedWifiConfig?.takeUnless { cachedLookup.stale || endpointChanged }",
             "cachedWifi = cachedWifiConfig",
             "earlyJoin = joinWifi?.let { activeReceiverObservations.wifiJoin(it) }",
-            "activeReceiverObservations.startWifiJoin(joinWifi, proposed, retryOf)",
+            "manualConnection = { manualWifiRound == connectionSession.roundToken() }",
+            "activeReceiverObservations.startWifiJoin(joinWifi, proposed, retryOf, retryBroadcast = false)",
         ).forEach { line ->
             assertTrue("join 请求缺少原接线：$line", dispatch.contains(line))
         }
@@ -145,7 +146,11 @@ class Phase4a2a2SourceContractTest {
             "wifiConnector?.networkFor(it.id)",
             "if (streaming || activeClaimed) {",
             "return",
-            "activeReceiverObservations.startWifiJoin(wifi, join)",
+            "activeReceiverObservations.startCredentialJoin(",
+            "automaticRetry = appContext?.let(AutoConnectPrefs::enabled) == true",
+            "manualConnection = manualWifiRound == sessionRound",
+            "isCancelled = ::cancelled",
+            "hasLiveBinding = { carWifiJoiner.hasLiveBinding(wifi, wifiCacheBinding(observation)) }",
             "if (shared !== join)",
             "return@synchronized pendingStartSessionEndpoint.get()",
             "autoJoinCarWifi(",

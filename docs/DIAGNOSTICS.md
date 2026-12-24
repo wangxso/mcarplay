@@ -602,15 +602,31 @@ cache eviction or SSID-only bind. A temporary frequency of zero can reuse verifi
 band information only for the original live request, handle, link and target.
 Treat a subsequent identity conflict or revocation as a failed attempt even when
 the process binding was briefly visible during handoff.
+In PHONE mode, a suggestion timeout or a temporary private join failure must preserve
+the cached target constraints. A saved, trusted network with the same SSID is
+ineligible for automatic local binding. A successful restore requires a live binding
+when handed off. If that binding vanished, a manual connection already in progress
+can replace it even with automatic connections disabled. A stopped request cannot.
+
+`首窗即将结束时界面返回前台，短等本次申请的网络回调` means the main activity
+paused after the request and resumed near the first deadline without stopping.
+The original request may wait until one second after that return within the total
+budget. A silent request with no such lifecycle signal keeps its usual five-second
+first window and 400 ms resend delay. The lifecycle signal cannot prove that a
+picker appeared. Record whether the system picker registered its match callback,
+whether it listed the target, and any user action separately from the application's
+`onAvailable`, `onCapabilitiesChanged` and `onUnavailable`. A scan result alone
+cannot establish that the picker received a matching candidate.
 
 On Android 14+, a failed local-only `WifiNetworkSpecifier` request also logs
 `WiFi: 应用专属网络失败阶段=<association|authentication|ip_provisioning|not_found|no_response|unknown>`.
 The value records the platform's failure stage for diagnostics only; retry, fallback
 and prompt behavior are unchanged.
 While mcarplay is outside `onStart`..`onStop`, the visible-dialog sink is unregistered
-so background automatic reconnects cannot leave a prompt waiting indefinitely; an
-interactive prompt in that state is treated as cancelled. Foregrounding during a
-system Wi-Fi picker still needs on-device confirmation.
+so a new prompt has no host. Host loss, programmatic dismissal and prompt expiry
+supply no user decision. Back or an outside tap on a foreground Wi-Fi failure
+prompt stops that join, including waiting endpoints with the same credentials.
+An explicit new attempt remains available.
 Bluetooth may close normally after the network iAP session takes over (WinPlay
 1.2.4 does this). An ACL disconnect must not stop a running Wi-Fi video sender.
 The auto-stop path before video starts records `BT_LINK_CLOSED`; an explicit user
