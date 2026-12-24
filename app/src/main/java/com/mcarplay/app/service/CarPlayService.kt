@@ -287,7 +287,7 @@ class CarPlayService : Service() {
                         } else {
                             CarLifeLauncher.isAvailable(app) || acquireProjectionSilently()
                         }
-                }?.let { enabled -> SessionController.setAudioEnabledForSession(enabled) }
+                }?.let { enabled -> SessionController.applyAutomaticAudioDefault(enabled) }
                 if (!stillAllowed()) {
                     cancelBeforeSession("after_audio_setup")
                     return@run

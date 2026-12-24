@@ -16,6 +16,7 @@ internal data class SessionSnapshot(
     val framesSent: Long = 0L,
     val audioActive: Boolean = false,
     val audioEnabled: Boolean = false,
+    val audioSelection: AudioSelection = AudioSelection.UNSET,
     val scalePercent: Int = 100,
     val targetFps: Int = 30,
     val lastCarWifiSsid: String? = null,
