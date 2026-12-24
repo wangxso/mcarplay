@@ -444,6 +444,7 @@ class CarWifiJoinerTest {
         var effectiveResolutionReady: Boolean? = null
 
         var temporaryExperimentEnabled: Boolean = false
+        var phoneSpecifierFirstEnabled: Boolean = false
         val temporaryWifiJoinResults = ArrayDeque<CarWifiTemporaryJoinResult>()
         var temporaryJoinHandler: ((String, String, Int, Int) -> CarWifiTemporaryJoinResult)? = null
         val temporaryJoinCalls = ArrayList<Trace.TemporaryJoin>()
@@ -576,6 +577,11 @@ class CarWifiJoinerTest {
                     liveShellReady &&
                         defaultEffectivePreference(preference, policyReady) == CarWifiInternetPreference.CAR &&
                         policyReady
+                },
+                usePhoneSpecifierFirst = { preference ->
+                    val policyReady = effectiveResolutionReady ?: shellReady
+                    phoneSpecifierFirstEnabled &&
+                        defaultEffectivePreference(preference, policyReady) == CarWifiInternetPreference.PHONE
                 },
                 bindVerifiedAndRegister = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
                     recordBind(ssid, verifiedNetwork, isCancelled, requiredCurrent, keepAlive = false)
@@ -2018,7 +2024,16 @@ class CarWifiJoinerTest {
                     """InternetNetworkPolicy\.allowSystemFallback\(\s*preference\.toInternetNetwork\(\),\s*sessionPolicyShizukuReady\(\),\s*\)""",
                 ).containsMatchIn(allowFallback),
         )
-        listOf(useSystem, allowExisting, allowFallback).forEach { body ->
+        val useSpecifierFirst = bodies.getValue("usePhoneSpecifierFirst")
+        assertTrue(
+            "specifier-first 实验必须读取会话冻结开关而非 live runtime",
+            useSpecifierFirst.contains("phoneSpecifierFirstEnabledForSession()") &&
+                !useSpecifierFirst.contains("CompatibilityPrefs.phoneSpecifierFirstRuntime") &&
+                Regex(
+                    """InternetNetworkPolicy\.usePhoneSpecifierFirst\(\s*preference\.toInternetNetwork\(\),\s*phoneSpecifierFirstEnabledForSession\(\),\s*\)""",
+                ).containsMatchIn(useSpecifierFirst),
+        )
+        listOf(useSystem, allowExisting, allowFallback, useSpecifierFirst).forEach { body ->
             assertFalse(
                 "生产闭包不得再用 Shizuku 状态重新解析 AUTO",
                 body.contains("InternetNetworkPolicy.effective("),
@@ -2061,6 +2076,7 @@ class CarWifiJoinerTest {
                 "useSystemWifi",
                 "allowExistingSystemWifi",
                 "allowSystemFallback",
+                "usePhoneSpecifierFirst",
                 "bindVerifiedAndRegister",
                 "useTemporarySilentWifi",
             )
@@ -4077,6 +4093,155 @@ class CarWifiJoinerTest {
         assertEquals(true, joined)
         assertEquals(listOf(true), h.link.suggestedLocalOnly)
         assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+    }
+
+    @Test
+    fun phoneSpecifierFirstJoinsWithSpecifierAndSkipsSuggestion() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.phoneSpecifierFirstEnabled = true
+        val car = WifiId("car")
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(car)
+        val wifi = wifiConfig()
+
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertTrue(h.logs.contains("NETWORK: 手机流量优先实验——先尝试应用专属网络（specifier-first）"))
+        val request = h.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().single()
+        assertEquals(wifi.channel, request.channel)
+        assertTrue(request.requireReceiverBand)
+        assertTrue("手机流量优先实验不得启用 connect-network 兜底", !request.hasQuickFallback && !request.hasDeepFallback)
+        assertTrue("specifier 成功后不得再提交持久 MAC 建议", h.link.suggestedSsids.isEmpty())
+        assertTrue(h.trace.none { it is Trace.ShellExec && it.command.startsWith("cmd wifi connect-network") })
+        assertTrue(h.logs.none { it.contains("已绑定当前连接的同名用户保存网络") })
+    }
+
+    @Test
+    fun phoneSpecifierFirstFallsBackToPersistentSuggestionWhenSpecifierUnavailable() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.phoneSpecifierFirstEnabled = true
+        val car = WifiId("car")
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Unavailable
+        h.link.suggestResult = true
+        h.link.verifiedBySsid["CarHotspot-5G"] = car
+        val wifi = wifiConfig()
+
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        val firstSpecifier = h.trace.indexOfFirst { it is Trace.JoinCarPlayNetwork }
+        val suggestIndex = h.trace.indexOfFirst { it is Trace.Log && it.message.contains("网络建议") }
+        assertEquals(1, h.trace.count { it is Trace.JoinCarPlayNetwork })
+        assertTrue("必须先尝试 specifier 再回退持久 MAC 建议", firstSpecifier >= 0 && suggestIndex > firstSpecifier)
+        assertTrue(h.logs.contains("WIFI: 手机流量优先实验——应用专属网络未加入，回退持久 MAC 建议"))
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(h.logs.contains("WIFI: 已通过持久 MAC 网络建议加入 \"CarHotspot-5G\"（无需 Shizuku，重连保持固定 MAC）"))
+    }
+
+    @Test
+    fun phoneSpecifierFirstDirectJoinDoesNotRepeatSpecifierAfterSuggestionRejected() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.phoneSpecifierFirstEnabled = true
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Unavailable
+        h.link.suggestResult = false
+
+        val result = h.joiner.joinCarWifi(wifiConfig(), shellReady = false)
+
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertEquals("本轮 specifier 已失败过，建议也被拒后不再重复等待", 1, h.trace.count { it is Trace.JoinCarPlayNetwork })
+        assertTrue(h.logs.contains("WIFI: 手机流量优先实验——应用专属网络未加入，回退持久 MAC 建议"))
+    }
+
+    @Test
+    fun phoneSpecifierFirstDirectJoinKeepsLegacyOrderWhenOff() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.phoneSpecifierFirstEnabled = false
+        val car = WifiId("car")
+        h.link.suggestResult = true
+        h.link.verifiedBySsid["CarHotspot-5G"] = car
+        val wifi = wifiConfig()
+
+        val result = h.joiner.joinCarWifi(wifi, shellReady = false)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(car), result)
+        assertTrue("开关关闭时直接入网路径不得先走 specifier", h.trace.none { it is Trace.JoinCarPlayNetwork })
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(h.logs.none { it.contains("specifier-first") })
+    }
+
+    @Test
+    fun phoneSpecifierFirstUnsupportedSecurityFallsBackToSuggestion() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.phoneSpecifierFirstEnabled = true
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Unsupported
+        h.link.suggestResult = true
+        h.link.verifiedBySsid["CarHotspot-5G"] = WifiId("car")
+        val wifi = wifiConfig()
+
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertTrue(h.logs.contains("WIFI: 手机流量优先实验——该热点安全类型无法使用应用专属网络，回退持久 MAC 建议"))
+        assertTrue(h.logs.none { it.contains("请到 WLAN 手动加入") })
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+    }
+
+    @Test
+    fun phoneSpecifierFirstSwitchKeepsLegacyOrderWhenOff() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.phoneSpecifierFirstEnabled = false
+        h.link.suggestResult = true
+        h.link.verifiedBySsid["CarHotspot-5G"] = WifiId("car")
+        val wifi = wifiConfig()
+
+        var joined: Boolean? = null
+        h.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+        assertEquals(true, joined)
+        assertTrue(h.trace.none { it is Trace.JoinCarPlayNetwork })
+        assertEquals(listOf(true), h.link.suggestedLocalOnly)
+        assertTrue(h.logs.none { it.contains("specifier-first") })
+    }
+
+    @Test
+    fun phoneSpecifierFirstDoesNotApplyToCarPreference() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.CAR
+        h.phoneSpecifierFirstEnabled = true
+        h.shellReady = false
+        h.link.suggestResult = true
+        h.link.verifiedBySsid["CarHotspot-5G"] = WifiId("car")
+        val wifi = wifiConfig()
+
+        h.joiner.autoJoinCarWifi(wifi)
+
+        assertTrue("车机网络优先保持 suggestion-first", h.trace.none { it is Trace.JoinCarPlayNetwork })
+        assertEquals(listOf(false), h.link.suggestedLocalOnly)
+    }
+
+    @Test
+    fun phoneSpecifierFirstDirectJoinAlsoUsesSpecifier() {
+        val h = Harness()
+        h.preference = CarWifiInternetPreference.PHONE
+        h.phoneSpecifierFirstEnabled = true
+        val car = WifiId("car")
+        h.link.nextJoinResult = CarWifiLink.JoinResult.Joined(car)
+        val wifi = wifiConfig()
+
+        val joined = h.joiner.joinCarWifi(wifi, shellReady = false)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(car), joined)
+        assertEquals(1, h.trace.count { it is Trace.JoinCarPlayNetwork })
+        assertTrue(h.link.suggestedSsids.isEmpty())
     }
 
     @Test

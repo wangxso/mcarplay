@@ -2447,6 +2447,7 @@ object SessionController {
         val previousAttempt = ConnectionDiagnostics.timeline.snapshot()
         var rawInternetNetworkAtStart: InternetNetwork? = null
         var temporaryWifiJoinAtStart = false
+        var phoneSpecifierFirstAtStart = false
         var shizukuReadyAtStart = false
         if (!alreadyRunning) {
             val selectedSource = VideoSourcePrefs.get(context)
@@ -2463,6 +2464,7 @@ object SessionController {
             sessionVideoSource = selectedSource
             rawInternetNetworkAtStart = InternetNetworkPrefs.get(context)
             temporaryWifiJoinAtStart = CompatibilityPrefs.temporaryWifiJoinRuntime
+            phoneSpecifierFirstAtStart = CompatibilityPrefs.phoneSpecifierFirstRuntime
             // 新一轮从已知对端起步；手动连接不沿用上一台车机的地址，避免失败记到别人头上。
             val selected = TargetDevicePrefs.get(context)?.address
             activePeerAddress = if (automatic) automaticPeerAddress ?: selected else selected
@@ -2490,6 +2492,7 @@ object SessionController {
                 rawPreference = rawInternetNetwork,
                 shizukuReadyAtStart = shizukuReadyAtStart,
                 temporaryWifiJoinEnabled = temporaryWifiJoinAtStart,
+                phoneSpecifierFirstEnabled = phoneSpecifierFirstAtStart,
             )
             // 手机流量优先：会话末清理由本应用提交的持久 MAC 建议（issue #312）。按冻结模式判定，
             // 不用会话结束后可能已变化的实时偏好。
@@ -3383,6 +3386,12 @@ object SessionController {
                         sessionPolicyShizukuReady(),
                     )
             },
+            usePhoneSpecifierFirst = { preference ->
+                InternetNetworkPolicy.usePhoneSpecifierFirst(
+                    preference.toInternetNetwork(),
+                    phoneSpecifierFirstEnabledForSession(),
+                )
+            },
             bindVerifiedAndRegister = { ssid, verifiedNetwork, isCancelled, requiredCurrent ->
                 bindCarWifiAndRegister(
                     ssid = ssid,
@@ -3501,6 +3510,7 @@ object SessionController {
             storedPreference = { appContext?.let(InternetNetworkPrefs::get) ?: InternetNetworkPrefs.DEFAULT },
             storedTemporaryWifiJoin = { CompatibilityPrefs.temporaryWifiJoinRuntime },
             liveShizukuReady = { shellWifiReady() },
+            storedPhoneSpecifierFirst = { CompatibilityPrefs.phoneSpecifierFirstRuntime },
         )
 
     private fun preferredInternetNetwork(): InternetNetwork = sessionInternetSnapshotStore.rawPreference()
@@ -3512,6 +3522,9 @@ object SessionController {
 
     /** 实验开关在会话开始时冻结；会话中切换只影响下次连接。 */
     private fun temporaryWifiJoinEnabledForSession(): Boolean = sessionInternetSnapshotStore.temporaryWifiJoinEnabled()
+
+    /** specifier-first 实验在会话开始时冻结；会话中切换只影响下次连接。 */
+    private fun phoneSpecifierFirstEnabledForSession(): Boolean = sessionInternetSnapshotStore.phoneSpecifierFirstEnabled()
 
     internal fun currentSessionEffectiveInternetNetwork(): InternetNetwork = preferredEffectiveInternetNetwork()
 

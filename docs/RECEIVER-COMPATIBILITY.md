@@ -274,6 +274,34 @@ P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告
 `EndpointResolverTest.jW8_resolvedEndpointReannouncesBeforeFallbackRegardlessOfReceiver` 覆盖原欧拉画像、其他品牌及未知设备。
 实车记录见 [2026-12-15 欧拉 03 复测](CARWITH-ENTRY-FINDINGS.md)。下方 12 月 4 日盘点保留原基线描述。
 
+## 2026-12-24：手机流量优先先尝试应用专属网络实验（#311，G2 行为驱动，默认关闭）
+
+- **分类与根因：** 按 **G2 运行时入网行为** 处理，不增加接收端身份谓词。issue #311 报告小米 15 / HyperOS /
+  CarWith 4.0.25 / CarLife 8.8.5 + 欧拉 03（ORA ES11，N220346.2）到家进入家庭 Wi-Fi 覆盖范围时投屏中断：
+  先收到 `WIFI_LOST`（已绑定网络断开 348），18 ms 后视频因 Broken pipe 结束，约 26 秒后持久 MAC 建议超时并
+  经用户确认临时切换到车机热点。现有日志无法区分是系统自动切到家庭 Wi-Fi 先断开车机热点，还是车机热点先掉，
+  因此不把单次现象当根因；此前用 0.1.9.73 时同车走应用专属网络未见该问题，issue 要求手机流量优先时先试
+  `WifiNetworkSpecifier`。历史检索对比：#312 是手机流量优先会话残留车机热点为系统默认网络，属于会话末清理与
+  同名受信任网络采纳缺陷；#301 是持 CPU 唤醒锁约 20 分钟被 `MiResMonitor:wakelock` 结束且此前无退出记录；
+  #311 先有 `WIFI_LOST` 且无新唤醒锁退出记录，根因证据不同。既有 G3 接收端例外均不适用。
+
+- **修复（实验，默认关）：** 新增用户开关 `compat_phone_specifier_first`（设置 → 车机设置 → 显示，默认关闭，
+  会话开始时冻结为 `SessionInternetSnapshot.phoneSpecifierFirstEnabled`，会话中切换只影响下次连接）。开启且
+  本轮冻结的有效模式为 PHONE（含 AUTO 解析为 PHONE）时，先以应用专属 `WifiNetworkSpecifier` 尝试入网；其
+  请求持有主 STA 期间系统关闭 auto-join，已验证的保存 Wi-Fi 进入范围不会触发重选。specifier 失败（`Unavailable`
+  或 `Unsupported`）后按原持久 MAC 建议顺序回退，且同一轮不再重复一次 specifier 等待。车机网络优先保持
+  suggestion-first；开关关闭时入网顺序与既有行为一致；不改变 #312 的会话末建议/配置清理。
+
+- **覆盖（与接收端身份无关）：** `CarWifiJoinerTest` 覆盖 PHONE + 开关开启先走 specifier 且不提交建议、
+  specifier 失败/安全类型不支持回退持久 MAC 建议、开关关闭保持旧顺序、CAR 模式保持 suggestion-first、
+  `joinCarWifi` 直接路径同样先走 specifier、建议被拒后不重复 specifier，以及生产闭包读取会话冻结开关的源码
+  契约；`InternetNetworkPrefsTest` 覆盖仅解析为 PHONE 且开启时生效；`SessionInternetSnapshotStoreTest` 覆盖
+  会话开始冻结与 teardown 回落；`CompatibilityPrefsPhoneSpecifierFirstTest` 覆盖默认关闭、持久化与运行时
+  同步。接收端身份不参与该决策；车机/未知接收端共用同一行为。
+
+- **验证与边界：** 仅 JVM 回归与门禁构建，尚未在 Xiaomi 15 / 欧拉 03 或其它实车复测；不放宽 #312 的验收。
+  回滚方式为关闭该开关（下次连接起效）或移除默认关闭的实验分支。
+
 ## 2026-12-18：手机流量优先的热点清理与提示（#312，G0 公共缺陷）
 
 - **分类与根因：** 按 **G0 公共实现缺陷** 处理，不增加任何接收端身份谓词。四个缺陷都属于本应用自己的

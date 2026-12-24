@@ -74,4 +74,13 @@ class InternetNetworkPrefsTest {
         assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.AUTO, shizukuReady = true, experimentEnabled = false))
         assertFalse(InternetNetworkPolicy.useTemporarySilentWifi(InternetNetwork.AUTO, shizukuReady = false, experimentEnabled = true))
     }
+
+    @Test
+    fun phoneSpecifierFirstOnlyAppliesToResolvedPhoneModeWithSwitchOn() {
+        // 生产侧传入的是已解析的冻结模式：AUTO 已解析为 PHONE/CAR，这里按解析后的值断言。
+        assertFalse(InternetNetworkPolicy.usePhoneSpecifierFirst(InternetNetwork.PHONE, specifierEnabled = false))
+        assertTrue(InternetNetworkPolicy.usePhoneSpecifierFirst(InternetNetwork.PHONE, specifierEnabled = true))
+        assertFalse(InternetNetworkPolicy.usePhoneSpecifierFirst(InternetNetwork.CAR, specifierEnabled = true))
+        assertFalse(InternetNetworkPolicy.usePhoneSpecifierFirst(InternetNetwork.CAR, specifierEnabled = false))
+    }
 }

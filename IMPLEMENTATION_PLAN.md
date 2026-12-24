@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-23。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-24。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -83,6 +83,8 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 阶段状态变化时先更新 #164，再同步本文件与架构文档；不得各自维护一套矛盾的 Phase 状态。
 
 ## 实施记录（倒序）
+
+- **12 月 24 日手机流量优先先尝试应用专属网络实验（#311，G2，默认关闭）：** 新增 `compat_phone_specifier_first`（设置 → 车机设置 → 显示，默认关闭，会话开始时冻结）。手机流量优先（含 AUTO 在 Shizuku 就绪时解析为 PHONE）先走应用专属 `WifiNetworkSpecifier`，失败回退持久 MAC 建议，同一轮不重复 specifier 等待；车机网络优先与开关关闭时保持 suggestion-first，不改变 #312 的会话末清理。动机：#311 小米 15 / HyperOS / CarWith 4.0.25 / 欧拉 03 到家进入家庭 Wi-Fi 覆盖时先 `WIFI_LOST` 后用户确认切回；现有日志无法区分系统切网与热点先掉，故仅作默认关闭实验，不加接收端身份谓词。验证：standard JVM 3,471/3,471、remote 过滤 32/32，`spotlessCheck`/`lintStandardDebug`/`assembleStandardDebug` 通过；未实车复测，不构成小米 15/欧拉 03 已修复声明。
 
 - **12 月 23 日 test.1 候选（#308/#307/#310/#309/#317/#303/#246/#318/#304/#320/#306）：** post-test.5 修复、兼容、实验与文档汇总：#246 恢复陈旧 AirPlay 配对并在接收端公钥被替换时提供定向确认清除；#303 移植凯迪拉克 XT5 无线 CarWith 连接、触控、音频、方向盘切歌与 `VOICE_MIC=1` 语音拾音偏好（不构成其他车型或当前构建的实车验收）；#317 新增丰田锋兰达 2024 手动预设与默认关闭的长热点名 WPA3-SAE 策略（首次贡献者 heisenberggit）；#318 修复手机优先会话残留车机热点默认网络并清理持久建议（issue #312）；#309 在锁屏/Doze 后解锁或退出时补发 CarWith 入口请求（issue #251）；#320 修复断流边界残留半帧 PCM 爆音（issue #296）；#306 新增默认关闭的车机归还主音频后重建音频流实验与默认关闭构建开关后的 HUD 每 4 秒刷新（issue #305）；#304 新增默认关闭的「息屏不持 CPU 唤醒锁」实验并启用常亮暗幕（issue #301）；#307 将更新检查、天气与 remote 调试桥选网统一到 `net/InternetRoute`（issue #293）；#310 将 `SocketLease` 接入 timing、音频与 AirPlay UDP 保活（Stage B，默认关闭，issue #292）；#308 扩充可追溯的接收端兼容证据知识库（docs-only，issue #208）。验证：standard JVM 3,435/3,435、过滤 remote 121/121、Python 140/140，`spotlessCheck`/`lintStandardDebug`/`assembleStandardDebug` 通过；L3 仍需按接收端/固件验证。
 

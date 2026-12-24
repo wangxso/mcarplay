@@ -124,6 +124,8 @@
     <string name="lay_wired_usb_desc">开启后主界面出现入口。需要 Root：临时切换为 NCM + FunctionFS USB 设备，停止或退出后自动恢复；不写 Type-C 角色节点，没有任何实车兼容性证据。</string>
     <string name="lay_temporary_wifi_join">实验：Shizuku 静默临时 Wi-Fi（手机流量优先 / 自动）</string>
     <string name="lay_temporary_wifi_join_desc">开启后，在「手机流量优先」，或「自动」且会话开始时 Shizuku 就绪（自动解析为手机流量优先）时，经 Shizuku 创建 allowAutojoin=false 的隐藏临时 Wi-Fi 配置零弹窗加入车机热点，保持 4G/5G 为系统默认网络；会话结束只按 netId 删除本应用创建的配置，绝不删除用户已保存网络。尚未经过实车验证。</string>
+    <string name="lay_phone_specifier_first">实验：手机流量优先先走应用专属网络（specifier 优先）</string>
+    <string name="lay_phone_specifier_first_desc">开启后，手机流量优先模式先尝试应用专属网络（WifiNetworkSpecifier），失败再回退持久 MAC 网络建议。specifier 连接期间系统不会因家/公司 Wi-Fi 进入范围把车机热点重选掉；代价是每次连接可能弹系统「加入网络」确认框。用于验证投屏中进入其他 Wi-Fi 覆盖范围时的掉线问题（#311）。默认关闭，下次连接起效。</string>
     <string name="lay_no_session_wake_lock">实验：息屏不持 CPU 唤醒锁</string>
     <string name="lay_no_session_wake_lock_desc">默认关。开启后会话期间不再申请 CPU 唤醒锁，只保留前台服务通知与 Wi-Fi 推流锁，由 CarWith 链路和网络唤醒 CPU，避免 HyperOS 在熄屏约 20 分钟后按 MiResMonitor:wakelock 结束进程。小米 15 单次本地测试连续熄屏 70 分钟未断，其他机型仍待验证；下次连接起效。</string>
     <string name="sf_no_session_wake_lock_on">已开启：息屏不持 CPU 唤醒锁（下次连接起效）</string>

@@ -28,6 +28,7 @@ object CompatibilityPrefs {
     private const val KEY_CARWITH_ENTRY_RETRY = "compat_carwith_entry_retry"
     private const val KEY_TEMPORARY_WIFI_JOIN = "compat_temporary_wifi_join"
     private const val KEY_EXPERIMENTAL_NO_SESSION_WAKE_LOCK = "compat_no_session_wake_lock"
+    private const val KEY_PHONE_SPECIFIER_FIRST = "compat_phone_specifier_first"
 
     const val EXPERIMENTAL_WIRED_USB_DEFAULT = false
     const val ENDPOINT_CANDIDATE_RACE_DEFAULT = false
@@ -43,6 +44,7 @@ object CompatibilityPrefs {
     const val CARWITH_ENTRY_RETRY_DEFAULT = false
     const val TEMPORARY_WIFI_JOIN_DEFAULT = false
     const val EXPERIMENTAL_NO_SESSION_WAKE_LOCK_DEFAULT = false
+    const val PHONE_SPECIFIER_FIRST_DEFAULT = false
 
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 在无 Context 调用处读取；启动与设置变更时同步。 */
     @Volatile
@@ -75,6 +77,19 @@ object CompatibilityPrefs {
         private set
 
     /**
+     * 进程内缓存：实验（默认关）手机流量优先模式下先走应用专属网络（`WifiNetworkSpecifier`），
+     * 持久 MAC 建议保留为回退。
+     *
+     * 实验动机见 #311：specifier 请求持有主 STA 期间系统关闭 auto-join，家/公司等已验证 Wi-Fi
+     * 进入范围时不会把车机热点重选掉；untrusted 的 localOnly 建议仍参与 auto-join，是最低优先级
+     * 候选。开关在会话开始时冻结进 [com.mcarplay.app.settings.SessionInternetSnapshot]，会话中
+     * 切换只影响下次连接；关闭时入网顺序与既有行为逐字节一致。
+     */
+    @Volatile
+    var phoneSpecifierFirstRuntime: Boolean = PHONE_SPECIFIER_FIRST_DEFAULT
+        private set
+
+    /**
      * 进程内缓存：按车机绑定/凭据摘要识别同名热点轮换（C2-3 实验）。
      *
      * 默认关；关闭时凭据缓存与入网交接保持原 SSID-only 行为。测试可直接写入内部 setter。
@@ -98,6 +113,7 @@ object CompatibilityPrefs {
         credentialIdentityRuntime = credentialIdentity(context)
         streamGeometryExperimentRuntime = streamGeometryExperiment(context)
         temporaryWifiJoinRuntime = temporaryWifiJoin(context)
+        phoneSpecifierFirstRuntime = phoneSpecifierFirst(context)
     }
 
     /** 实验：USB 有线连接入口（需 root，默认关闭）。 */
@@ -436,5 +452,29 @@ object CompatibilityPrefs {
             .edit()
             .putBoolean(KEY_EXPERIMENTAL_NO_SESSION_WAKE_LOCK, enabled)
             .apply()
+    }
+
+    /**
+     * 实验（默认关）：手机流量优先模式先走应用专属网络（`WifiNetworkSpecifier`），
+     * 失败再回退持久 MAC `WifiNetworkSuggestion`。
+     *
+     * 用于验证 #311：specifier 请求期间系统关闭 auto-join，车机热点不会因已验证 Wi-Fi
+     * 进入范围而被重选掉；关闭时保持 suggestion-first 的既有顺序。会话开始时冻结。
+     */
+    fun phoneSpecifierFirst(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PHONE_SPECIFIER_FIRST, PHONE_SPECIFIER_FIRST_DEFAULT)
+
+    fun setPhoneSpecifierFirst(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PHONE_SPECIFIER_FIRST, enabled)
+            .apply()
+        phoneSpecifierFirstRuntime = enabled
     }
 }

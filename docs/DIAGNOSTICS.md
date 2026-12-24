@@ -554,6 +554,13 @@ hotspot, and removes `cmd wifi connect-network` configurations it created at a n
 it registered from a pre-command `list-networks` difference — user-saved networks and
 configurations that existed before the command are left alone. Car-mode sessions keep
 their saved hotspot for automatic rejoin.
+With the default-off experimental `compat_phone_specifier_first` switch enabled, phone-mode
+sessions first try the app-private `WifiNetworkSpecifier` before the persistent-MAC suggestion
+and log `NETWORK: 手机流量优先实验——先尝试应用专属网络（specifier-first）`; when that attempt
+does not join, the next line is `WIFI: 手机流量优先实验——…回退持久 MAC 建议` (or the
+`Unsupported` security wording) and the persistent-MAC suggestion is tried as before. Car mode
+and the switch-off default keep the existing suggestion-first order; the switch is frozen at
+session start and applies on the next connection.
 With the default-off experimental `compat_socket_lease` switch enabled (Stage B currently
 covers the timing server, audio data/sync UDP and keepAlive UDP), those sockets try to bind
 explicitly to the attempt's verified `Network`. It logs `NETWORK: socket lease active vpn=<true|false>`

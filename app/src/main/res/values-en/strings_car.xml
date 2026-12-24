@@ -20,6 +20,8 @@
     <string name="sf_transcode_mismatch_off">Off: transcode only on a key-frame storm or a clearly wider source (applies on the next connection)</string>
     <string name="sf_temporary_wifi_on">On: try dialog-free temporary Wi-Fi join in phone-data mode, or Automatic with Shizuku ready (applies on the next connection)</string>
     <string name="sf_temporary_wifi_off">Off: keep the existing join flow</string>
+    <string name="sf_phone_specifier_first_on">On: phone-data mode tries the app-private network first and falls back to the persistent-MAC suggestion (applies on the next connection)</string>
+    <string name="sf_phone_specifier_first_off">Off: keep the persistent-MAC suggestion-first order</string>
     <string name="sf_socket_lease_on">On: bind head-unit sockets to this attempt\'s network (applies on the next connection; not vehicle-verified)</string>
     <string name="sf_socket_lease_off">Off: keep the existing socket creation path</string>
     <string name="sf_carwith_entry_retry_on">On: defer the CarWith entry while locked or in Doze and retry once after unlock (applies on the next connection; not vehicle-verified)</string>

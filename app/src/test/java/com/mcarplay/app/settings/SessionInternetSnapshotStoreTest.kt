@@ -55,6 +55,42 @@ class SessionInternetSnapshotStoreTest {
     }
 
     @Test
+    fun phoneSpecifierFirstFreezesForSessionAndFollowsLiveValueAfterTeardown() {
+        var storedSpecifierFirst = false
+        val store =
+            SessionInternetSnapshotStore(
+                storedPreference = { InternetNetwork.PHONE },
+                storedTemporaryWifiJoin = { false },
+                liveShizukuReady = { false },
+                storedPhoneSpecifierFirst = { storedSpecifierFirst },
+            )
+
+        store.startSession(
+            token = "attempt-specifier",
+            rawPreference = InternetNetwork.PHONE,
+            shizukuReadyAtStart = false,
+            temporaryWifiJoinEnabled = false,
+            phoneSpecifierFirstEnabled = true,
+        )
+        // 会话中关闭开关：本轮仍按开启执行，下一次连接才回落到默认顺序。
+        storedSpecifierFirst = false
+        assertTrue(store.phoneSpecifierFirstEnabled())
+
+        store.clearCurrent()
+        assertFalse(store.phoneSpecifierFirstEnabled())
+
+        store.startSession(
+            token = "attempt-default",
+            rawPreference = InternetNetwork.PHONE,
+            shizukuReadyAtStart = false,
+            temporaryWifiJoinEnabled = false,
+            phoneSpecifierFirstEnabled = false,
+        )
+        storedSpecifierFirst = true
+        assertFalse("会话中开启也只影响下次连接", store.phoneSpecifierFirstEnabled())
+    }
+
+    @Test
     fun autoPreferenceAndTemporarySwitchFreezeForCurrentSessionThenFollowLiveValues() {
         var storedPreference = InternetNetwork.AUTO
         var storedTemporary = true

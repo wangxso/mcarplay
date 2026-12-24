@@ -8,6 +8,7 @@ internal class SessionInternetSnapshotStore(
     private val storedPreference: () -> InternetNetwork,
     private val storedTemporaryWifiJoin: () -> Boolean,
     private val liveShizukuReady: () -> Boolean,
+    private val storedPhoneSpecifierFirst: () -> Boolean = { false },
 ) {
     @Volatile
     private var snapshot: SessionInternetSnapshot? = null
@@ -18,6 +19,7 @@ internal class SessionInternetSnapshotStore(
         rawPreference: InternetNetwork,
         shizukuReadyAtStart: Boolean,
         temporaryWifiJoinEnabled: Boolean,
+        phoneSpecifierFirstEnabled: Boolean = false,
     ) {
         snapshot =
             SessionInternetSnapshot(
@@ -26,6 +28,7 @@ internal class SessionInternetSnapshotStore(
                 shizukuReadyAtSessionStart = shizukuReadyAtStart,
                 sessionToken = token,
                 temporaryWifiJoinEnabled = temporaryWifiJoinEnabled,
+                phoneSpecifierFirstEnabled = phoneSpecifierFirstEnabled,
             )
     }
 
@@ -53,4 +56,6 @@ internal class SessionInternetSnapshotStore(
     fun policyShizukuReady(): Boolean = snapshot?.shizukuReadyAtSessionStart ?: liveShizukuReady()
 
     fun temporaryWifiJoinEnabled(): Boolean = snapshot?.temporaryWifiJoinEnabled ?: storedTemporaryWifiJoin()
+
+    fun phoneSpecifierFirstEnabled(): Boolean = snapshot?.phoneSpecifierFirstEnabled ?: storedPhoneSpecifierFirst()
 }

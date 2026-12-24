@@ -10,6 +10,8 @@ package com.mcarplay.app.settings
  *
  * [sessionToken] 标识创建快照的诊断 attempt；迟到 teardown 必须以相同 token 才能清除快照。
  * [temporaryWifiJoinEnabled] 在会话开始时冻结实验开关，会话中切换只对下次连接生效。
+ * [phoneSpecifierFirstEnabled] 同样在会话开始时冻结：specifier-first 实验只改变本轮的入网顺序，
+ * 会话中切换不能让同一轮先走 suggestion 再走 specifier。
  */
 internal data class SessionInternetSnapshot(
     val rawPreference: InternetNetwork,
@@ -17,4 +19,5 @@ internal data class SessionInternetSnapshot(
     val shizukuReadyAtSessionStart: Boolean,
     val sessionToken: String = "",
     val temporaryWifiJoinEnabled: Boolean = false,
+    val phoneSpecifierFirstEnabled: Boolean = false,
 )

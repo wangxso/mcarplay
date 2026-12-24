@@ -385,6 +385,16 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         }
 
         bindSwitchRow(
+            view.findViewById(R.id.rowPhoneSpecifierFirst),
+            view.findViewById(R.id.switchPhoneSpecifierFirst),
+            CompatibilityPrefs.phoneSpecifierFirst(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setPhoneSpecifierFirst(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_phone_specifier_first_on else R.string.sf_phone_specifier_first_off))
+            refreshSummaryAndBadges()
+        }
+
+        bindSwitchRow(
             view.findViewById(R.id.rowNoSessionWakeLock),
             view.findViewById(R.id.switchNoSessionWakeLock),
             CompatibilityPrefs.experimentalNoSessionWakeLock(ctx),
@@ -530,6 +540,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             DisplayPrefs.hidRawLog(ctx),
             CompatibilityPrefs.experimentalWiredUsb(ctx),
             CompatibilityPrefs.temporaryWifiJoin(ctx),
+            CompatibilityPrefs.phoneSpecifierFirst(ctx),
             CompatibilityPrefs.experimentalNoSessionWakeLock(ctx),
             CompatibilityPrefs.socketLeaseExperiment(ctx),
             CompatibilityPrefs.carwithEntryRetryExperiment(ctx),
