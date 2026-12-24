@@ -31,6 +31,7 @@ internal class RealAttemptScope(
 
     private val reasonRef = AtomicReference<DiagnosticCode?>(null)
     private val supersededFlag = AtomicBoolean(false)
+    private val wifiLossClaimed = AtomicBoolean(false)
     private val wakeLatch = CountDownLatch(1)
     private val awaiters = ConcurrentHashMap.newKeySet<Waiter>()
     private val resourceLock = Any()
@@ -45,6 +46,8 @@ internal class RealAttemptScope(
 
     override val isActive: Boolean
         get() = reasonRef.get() == null && isCurrent
+
+    override fun claimWifiLoss(): Boolean = isActive && wifiLossClaimed.compareAndSet(false, true)
 
     override fun cancel(reason: DiagnosticCode) {
         reasonRef.compareAndSet(null, reason)

@@ -90,6 +90,19 @@ class AttemptRunnerJoinTest {
     }
 
     @Test
+    fun lossBeforeDiscoveryStartsRecoversAndReleasesExactlyOnce() {
+        val rig = rig(ownsHandoff = true)
+        rig.join.prepareResult = false
+        rig.join.onPrepare = { rig.attempt.scope.cancel(DiagnosticCode.WIFI_LOST) }
+        assertTrue(rig.runner.joinWifi(rig.attempt) { error("No network left to discover on") })
+
+        rig.join.pendingResult!!(true)
+
+        assertEquals(listOf("dispatch", "prepareDiscovery", "recoverHandoff:WIFI_LOST", "cancelClaim"), rig.join.events)
+        assertEquals(1, rig.lifecycle.releaseCount)
+    }
+
+    @Test
     fun discoveryPrepCancellationReleasesAndCancelsTheClaimWithoutStartingPreparation() {
         val rig = rig(ownsHandoff = true)
         rig.join.prepareResult = false
@@ -184,6 +197,7 @@ class AttemptRunnerJoinTest {
         var dispatchResult = true
         var recoverResult = false
         var prepareResult = true
+        var onPrepare: () -> Unit = {}
         var pendingResult: ((Boolean) -> Unit)? = null
         var cancelClaimCount = 0
         var finishCount = 0
@@ -221,6 +235,7 @@ class AttemptRunnerJoinTest {
 
         override fun prepareDiscovery(attempt: Attempt): Boolean {
             events += "prepareDiscovery"
+            onPrepare()
             return prepareResult
         }
     }

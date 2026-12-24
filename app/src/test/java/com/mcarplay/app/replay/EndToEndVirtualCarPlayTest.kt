@@ -1196,6 +1196,8 @@ class EndToEndVirtualCarPlayTest {
         override var isActive: Boolean = true
         override var cancelReason: DiagnosticCode? = null
 
+        override fun claimWifiLoss(): Boolean = isActive
+
         override fun cancel(reason: DiagnosticCode) {
             cancelReason = reason
             isActive = false

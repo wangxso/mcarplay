@@ -98,6 +98,53 @@ class Phase4a2a2SourceContractTest {
     }
 
     @Test
+    fun callbackAndProactiveWifiLossClearInviteEvidenceBeforeWakingTheAttempt() {
+        requireOrder(
+            functionBody(controller, "private fun ensureSessionObjects("),
+            "connector.onNetworkLost",
+            "it.id == attemptId",
+            "stopOnWifiLoss(affected, ssid)",
+        )
+        requireOrder(
+            functionBody(controller, "private fun prepareAttemptDiscovery("),
+            "claimNetwork(attempt.diagnosticAttempt)",
+            "if (network == null)",
+            "stopOnWifiLoss(attempt.scope, attempt.input.endpoint.ssid)",
+        )
+        requireOrder(
+            functionBody(controller, "private fun networkForPairing("),
+            "networkFor(attempt.diagnosticAttempt)",
+            "if (network == null) stopOnWifiLoss(attempt.scope, attempt.input.endpoint.ssid)",
+        )
+        requireOrder(
+            functionBody(controller, "private fun stopOnWifiLoss("),
+            "attemptRegistry.activeScope() !== affected",
+            "affected.claimWifiLoss()",
+            "ui.phase(t(R.string.sc_hotspot_lost, ssid))",
+            "ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }",
+            "ctrlAdvertiser?.resetInviteCount()",
+            "ctrlInviteEvidence = null",
+            "endpointBrowser?.resetCache()",
+            "affected.stopDiscoveryOnWifiLoss(",
+        )
+    }
+
+    @Test
+    fun credentialJoinDefersWhileCurrentAttemptHoldsUsableWifiClaim() {
+        val join = functionBody(controller, "private fun startWifiCredentialJoin(")
+        requireOrder(
+            join,
+            "val streaming = videoSender?.isRunning == true",
+            "val activeClaimed =",
+            "attemptRegistry",
+            ".activeScope()",
+            "wifiConnector?.networkFor(it.id)",
+            "if (streaming || activeClaimed) {",
+            "return",
+        )
+    }
+
+    @Test
     fun runnerOwnsProtocolJoinCallbacksAndSynchronousReturn() {
         val join = functionBody(runner, "fun joinWifi(")
         requireOrder(

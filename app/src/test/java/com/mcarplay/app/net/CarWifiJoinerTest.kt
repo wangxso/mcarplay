@@ -4157,6 +4157,49 @@ class CarWifiJoinerTest {
     }
 
     @Test
+    fun lateEndpointRevalidatesEarlyJoinBeforeReusingTheNetwork() {
+        val wifi = wifiConfig(channel = 157)
+        val first = WifiId("early")
+        val replacement = WifiId("rejoined")
+        for (network in listOf(first, null, WifiId("wrong band"))) {
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.state.boundCarSsid = wifi.ssid
+            harness.link.currentNetwork = network
+            if (network != null) harness.link.frequencies[network] = if (network == first) 5785 else 2462
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(replacement)
+            val handoff = harness.handoff()
+            val early = CompletableFuture.completedFuture(true)
+
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+
+            assertEquals(listOf(true), handoff.results)
+            assertEquals(if (network == first) first else replacement, harness.link.currentNetwork)
+            assertEquals(if (network == first) 0 else 1, harness.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().size)
+            assertTrue(handoff.clears.isEmpty())
+        }
+    }
+
+    @Test
+    fun staleEarlySuccessCannotBypassCancellationOrStartDisallowedRetries() {
+        val wifi = wifiConfig()
+        for (cancelled in listOf(false, true)) {
+            val harness = Harness()
+            val handoff = harness.handoff()
+            val early = CompletableFuture<Boolean>()
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+            handoff.handoffCancelled = cancelled
+            handoff.retryCancelled = !cancelled
+            early.complete(true)
+
+            assertEquals(listOf(false), handoff.results)
+            assertTrue(handoff.clears.isEmpty())
+            assertTrue(harness.backgroundNames().isEmpty())
+        }
+    }
+
+    @Test
     fun cancellationDuringSuggestionSubmissionReleasesItsRequest() {
         val h = Harness()
         h.preference = CarWifiInternetPreference.PHONE

@@ -8,10 +8,14 @@ import com.mcarplay.app.airplay.PairVerifyClient
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.diagnostics.ConnectionStage
+import com.mcarplay.app.diagnostics.ConnectionTimeline
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.iap2.ReceiverProfile
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,11 +32,60 @@ class AttemptRunnerTest {
 
     @Test
     fun a3PrepareRunsDiscoveryPairingSetupInOrder() {
+        runPreparation(invited = true)
+    }
+
+    @Test
+    fun inviteTimeoutWithIntactWifiStillResolvesAndPairs() {
+        runPreparation(invited = false)
+    }
+
+    @Test
+    fun wifiLostDuringClientPublicationRetiresItBeforePairing() {
+        runPreparation(invited = true, loseDuringPublication = true)
+    }
+
+    @Test
+    fun missingBindingAfterRecoveryStopsBeforeClientPublication() {
+        runPreparation(invited = true, missingBinding = true)
+    }
+
+    @Test
+    fun lossDuringEndpointRefreshStopsTheRealPairingLoopBeforeDialing() {
+        lateinit var client: AirPlayClient
+        val timeline = ConnectionTimeline(sink = {})
+        val scope = RealAttemptScope(timeline.begin("test"), observation)
+        timeline.stage(scope.id, ConnectionStage.DISCOVERY)
+        var ticks = 0
+        client =
+            AirPlayClient(
+                endpoint(),
+                log = {},
+                endpointRefresher = {
+                    scope.stopDiscoveryOnWifiLoss(timeline)
+                    client.cancelled = true
+                    null
+                },
+                retryTick = { ticks++ },
+            )
+
+        assertNull(client.runPairing(120_000L, retry = true, nowMillis = { 0L }, sleep = { error("unexpected retry") }))
+        assertEquals(0, ticks)
+        assertEquals(DiagnosticCode.WIFI_LOST, timeline.snapshot()!!.code)
+    }
+
+    private fun runPreparation(
+        invited: Boolean,
+        loseDuringPublication: Boolean = false,
+        missingBinding: Boolean = false,
+    ) {
         val events = mutableListOf<String>()
-        lateinit var scope: RealAttemptScope
+        val timeline = ConnectionTimeline(sink = {})
+        val scope = RealAttemptScope(timeline.begin("test"), observation)
+        timeline.stage(scope.id, ConnectionStage.DISCOVERY)
         var drainSawPublishedBinding = false
         val registry = AttemptRegistry()
-        val slot = FakeClientSlot()
+        val slot = FakeClientSlot { if (loseDuringPublication) scope.stopDiscoveryOnWifiLoss(timeline) }
         val session =
             ConnectionSession(
                 registry = registry,
@@ -51,7 +104,7 @@ class AttemptRunnerTest {
                     timeoutMillis: Long,
                 ): Boolean {
                     events += "awaitInvite"
-                    return true
+                    return invited
                 }
 
                 override fun resolve(
@@ -85,10 +138,14 @@ class AttemptRunnerTest {
                     attempt: Attempt,
                     endpoint: Iap2SenderSession.CarPlayEndpoint,
                     onMilestone: (ConnectionMilestone, String) -> Unit,
-                ): AirPlayClient {
+                ): AirPlayClient? {
                     events += "create"
+                    if (missingBinding) {
+                        scope.stopDiscoveryOnWifiLoss(timeline)
+                        return null
+                    }
                     return AirPlayClient(endpoint, log = {}).also {
-                        onMilestone(ConnectionMilestone.AIRPLAY_CONNECTED, "connected")
+                        if (!loseDuringPublication) onMilestone(ConnectionMilestone.AIRPLAY_CONNECTED, "connected")
                     }
                 }
 
@@ -125,6 +182,8 @@ class AttemptRunnerTest {
 
                 override fun retireRound() {
                     events += "retireRound"
+                    slot.current?.close()
+                    slot.current = null
                 }
 
                 override fun setBtSessionActive(active: Boolean) {
@@ -156,12 +215,20 @@ class AttemptRunnerTest {
                 pairingUpgradeWindowMs = 30_000L,
                 initialSetupWindowMs = 30_000L,
             )
-        scope = RealAttemptScope("attempt-runner", observation)
         val attempt = session.activateAttempt(input(), scope)
         val facts = AttemptRunFacts()
 
         val prepared = runner.prepare(attempt, facts)
 
+        if (loseDuringPublication || missingBinding) {
+            assertNull(prepared)
+            assertNull(slot.current)
+            assertFalse(facts.airPlayConnected.get())
+            assertFalse("drainPending" in events)
+            assertFalse("runPairing" in events)
+            assertEquals(DiagnosticCode.WIFI_LOST, scope.cancelReason)
+            return
+        }
         assertNotNull(prepared)
         assertSame(scope, registry.activeScope())
         assertSame(scope, registry.scopeForClient(prepared!!.client))
@@ -191,6 +258,149 @@ class AttemptRunnerTest {
     @Test
     fun cancelledAttemptStopsBeforeDiscoveryAndReleasesHandoff() {
         val released = AtomicBoolean(false)
+        val scope = RealAttemptScope("attempt-cancelled", observation)
+        scope.cancel(DiagnosticCode.USER_STOP)
+        val attempt = Attempt(input(), scope)
+        val output = RecordingOutput()
+        val runner = discoveryRunner(NoopNetwork, output, released)
+
+        assertNull(runner.prepare(attempt, AttemptRunFacts()))
+        assertTrue(released.get())
+        assertTrue(output.logs.contains("AIRPLAY: 用户已取消——中止配对"))
+    }
+
+    @Test
+    fun wifiLossDuringInviteOrResolutionStopsBeforePairingAcrossReceivers() {
+        val receivers =
+            listOf(
+                ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo"),
+                ReceiverProfile.Signals(),
+                ReceiverProfile.Signals(manufacturer = "BMW Group", model = "MGU-44"),
+            )
+        for (receiver in receivers) {
+            for (loseDuringInvite in listOf(true, false)) {
+                val timeline = ConnectionTimeline(sink = {})
+                val scope = RealAttemptScope(timeline.begin("test"), observation)
+                timeline.milestone(scope.id, ConnectionMilestone.WIFI_JOINED)
+                timeline.stage(scope.id, ConnectionStage.DISCOVERY)
+                val endpoint = endpoint().copy(receiverSignals = receiver, ipAddresses = emptyList())
+                val attempt = Attempt(input().copy(endpoint = endpoint), scope)
+                val output = RecordingOutput()
+                var resolves = 0
+                val network =
+                    object : AttemptNetworkPort by NoopNetwork {
+                        override fun awaitInvite(
+                            attempt: Attempt,
+                            timeoutMillis: Long,
+                        ): Boolean {
+                            if (loseDuringInvite) scope.stopDiscoveryOnWifiLoss(timeline)
+                            return false
+                        }
+
+                        override fun resolve(
+                            attempt: Attempt,
+                            allowGatewayFallback: Boolean,
+                        ): Iap2SenderSession.CarPlayEndpoint {
+                            resolves++
+                            scope.stopDiscoveryOnWifiLoss(timeline)
+                            return endpoint.copy(ipAddresses = listOf("192.0.2.1"), airPlayPort = 7000)
+                        }
+
+                        override fun mergePending(
+                            attempt: Attempt,
+                            resolved: Iap2SenderSession.CarPlayEndpoint,
+                        ): Iap2SenderSession.CarPlayEndpoint = error("lost binding must not consume late endpoints")
+                    }
+                val runner = discoveryRunner(network, output)
+
+                assertNull(runner.prepare(attempt, AttemptRunFacts()))
+
+                assertEquals(if (loseDuringInvite) 0 else 1, resolves)
+                assertEquals(DiagnosticCode.WIFI_LOST, scope.cancelReason)
+                assertTrue(scope.isCurrent)
+                assertFalse(scope.isActive)
+                timeline.abandon(scope.id, cancelled = true)
+                assertEquals("failed", timeline.snapshot()!!.status)
+                assertEquals(DiagnosticCode.WIFI_LOST, timeline.snapshot()!!.code)
+                assertTrue(output.milestones.isEmpty())
+                assertTrue(output.logs.none { it.contains("用户已取消") })
+            }
+        }
+    }
+
+    @Test
+    fun staleLossDoesNotEndAnotherAttemptOrStopStreaming() {
+        val timeline = ConnectionTimeline(sink = {})
+        val old = RealAttemptScope(timeline.begin("old"), observation)
+        val current = RealAttemptScope(timeline.begin("new"), observation)
+        timeline.stage(current.id, ConnectionStage.DISCOVERY)
+        old.stopDiscoveryOnWifiLoss(timeline)
+        assertEquals("waiting", timeline.snapshot()!!.status)
+        assertTrue(current.isActive)
+        timeline.media(current.id, video = true, bytes = 1)
+        current.stopDiscoveryOnWifiLoss(timeline)
+        assertEquals("streaming", timeline.snapshot()!!.status)
+        assertTrue(current.isActive)
+    }
+
+    @Test
+    fun wifiLossKeepsDetachedPeerForRecoveryOnlyUntilSuperseded() {
+        val timeline = ConnectionTimeline(sink = {})
+        val scope = RealAttemptScope(timeline.begin("test"), observation)
+        timeline.stage(scope.id, ConnectionStage.DISCOVERY)
+        val handoff = SessionHandoffOwnership(AtomicBoolean(false))
+        assertTrue(handoff.begin(observation, wifiPeer = "peer"))
+        assertTrue(handoff.keepWifiAfterLinkLoss(observation))
+
+        scope.stopDiscoveryOnWifiLoss(timeline)
+
+        assertTrue(scope.canRecoverWifiLoss)
+        assertEquals("peer", handoff.detachedWifiPeer(observation))
+        timeline.retryBluetooth(scope.id)
+        assertEquals(ConnectionStage.BLUETOOTH, timeline.snapshot()!!.stage)
+        scope.supersede()
+        assertFalse(scope.canRecoverWifiLoss)
+    }
+
+    @Test
+    fun userCancellationWhileReportingLossRemainsUserStop() {
+        lateinit var scope: RealAttemptScope
+        val timeline =
+            ConnectionTimeline(sink = { line ->
+                if (line.contains("WARNING")) scope.cancel(DiagnosticCode.USER_STOP)
+            })
+        scope = RealAttemptScope(timeline.begin("test"), observation)
+        timeline.stage(scope.id, ConnectionStage.DISCOVERY)
+
+        scope.stopDiscoveryOnWifiLoss(timeline)
+        timeline.abandon(scope.id, cancelled = true, cancelReason = scope.cancelReason)
+
+        assertEquals(DiagnosticCode.USER_STOP, timeline.snapshot()!!.code)
+        assertFalse(scope.canRecoverWifiLoss)
+    }
+
+    @Test
+    fun pairingCleanupDuringCancellationPreservesFirstWifiLoss() {
+        val timeline = ConnectionTimeline(sink = {})
+        val scope = RealAttemptScope(timeline.begin("test"), observation)
+        timeline.stage(scope.id, ConnectionStage.DISCOVERY)
+        scope.own(
+            AutoCloseable {
+                timeline.abandon(scope.id, !scope.isActive, cancelReason = scope.cancelReason)
+            },
+        )
+
+        scope.stopDiscoveryOnWifiLoss(timeline)
+
+        assertEquals("failed", timeline.snapshot()!!.status)
+        assertEquals(DiagnosticCode.WIFI_LOST, timeline.snapshot()!!.code)
+    }
+
+    private fun discoveryRunner(
+        network: AttemptNetworkPort,
+        output: RecordingOutput,
+        released: AtomicBoolean = AtomicBoolean(false),
+    ): AttemptRunner {
         val session =
             ConnectionSession(
                 AttemptRegistry(),
@@ -198,14 +408,10 @@ class AttemptRunnerTest {
                 FakeClientSlot(),
                 FakeBluetoothRequests(),
             )
-        val scope = RealAttemptScope("attempt-cancelled", observation)
-        scope.cancel(DiagnosticCode.USER_STOP)
-        val attempt = Attempt(input(), scope)
-        val output = RecordingOutput()
         val runner =
             AttemptRunner(
                 session = session,
-                network = NoopNetwork,
+                network = network,
                 join = NoopJoin,
                 clients = NoopClients,
                 lifecycle =
@@ -235,10 +441,7 @@ class AttemptRunnerTest {
                 pairingUpgradeWindowMs = 30_000L,
                 initialSetupWindowMs = 30_000L,
             )
-
-        assertEquals(null, runner.prepare(attempt, AttemptRunFacts()))
-        assertTrue(released.get())
-        assertTrue(output.logs.contains("AIRPLAY: 用户已取消——中止配对"))
+        return runner
     }
 
     private fun input(): AttemptInput =
@@ -285,8 +488,14 @@ class AttemptRunnerTest {
             maxFps = 30,
         )
 
-    private class FakeClientSlot : CurrentClientSlot {
+    private class FakeClientSlot(
+        private val onPublish: () -> Unit = {},
+    ) : CurrentClientSlot {
         override var current: AirPlayClient? = null
+            set(value) {
+                field = value
+                if (value != null) onPublish()
+            }
     }
 
     private class FakeBluetoothRequests : BluetoothDetachRequests {

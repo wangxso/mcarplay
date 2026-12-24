@@ -52,6 +52,11 @@ internal class DualCheckAttemptScope(
             return legacyValue
         }
 
+    override fun claimWifiLoss(): Boolean {
+        reportActivityGuard("claimWifiLoss")
+        return real.claimWifiLoss()
+    }
+
     override fun cancel(reason: DiagnosticCode) {
         real.cancel(reason)
     }
@@ -79,7 +84,7 @@ internal class DualCheckAttemptScope(
         return real.sleep(ms)
     }
 
-    /** 四个活动性守卫入口共用的双判：只比较不改变返回值，执行侧仍是 [real]。 */
+    /** 各活动性守卫入口共用的双判：只比较不改变返回值，执行侧仍是 [real]。 */
     private fun reportActivityGuard(member: String) {
         val legacyValue = legacy.isActive
         val realValue = real.isActive

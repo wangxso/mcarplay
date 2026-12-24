@@ -84,6 +84,7 @@
     <string name="blocker_iap2_auth">Bluetooth is up; iAP2 identification or authentication is not finished</string>
     <string name="blocker_wifi_info">iAP2 authenticated; waiting for the head unit\'s hotspot details</string>
     <string name="blocker_wifi_join">Joining the head unit\'s hotspot</string>
+    <string name="blocker_wifi_lost">Lost the connection to the car network</string>
     <string name="blocker_receiver_discovery">On the car network; waiting for the head unit\'s invite or AirPlay announcement</string>
     <string name="blocker_receiver_address">Invite received; resolving the AirPlay address</string>
     <string name="blocker_airplay_port">Not yet connected to the head unit\'s AirPlay port</string>

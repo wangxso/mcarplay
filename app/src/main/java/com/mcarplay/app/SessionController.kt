@@ -175,6 +175,8 @@ import com.mcarplay.app.session.SessionStateCommit
 import com.mcarplay.app.session.SessionStateSnapshot
 import com.mcarplay.app.session.SessionUiPort
 import com.mcarplay.app.session.StreamPipeline
+import com.mcarplay.app.session.canRecoverWifiLoss
+import com.mcarplay.app.session.stopDiscoveryOnWifiLoss
 import com.mcarplay.app.settings.DashboardMaps
 import com.mcarplay.app.settings.DisplayPrefs
 import com.mcarplay.app.settings.InternetNetwork
@@ -2031,34 +2033,9 @@ object SessionController {
                 ).also { connector ->
                     // 应用专属网络被系统断开（车机熄火/离开范围）：明确告知用户，
                     // 而不是让英雄卡在「已连接」与失败之间静默摇摆
-                    connector.onNetworkLost = { ssid ->
-                        ConnectionDiagnostics.issueCurrent(DiagnosticCode.WIFI_LOST)
-                        boundCarSsid = null
-                        ctrlAdvertiser?.resetInviteCount()
-                        ctrlInviteEvidence = null
-                        endpointBrowser?.resetCache()
-                        ui.phase(t(R.string.sc_hotspot_lost, ssid))
-                        ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }
-                        appendLog(">>> 车机热点已断开——网络绑定、发现缓存与旧 socket 一并失效")
-                        val client = currentClient
-                        if (client != null) {
-                            if (client.stagedReceiverCompatibility().waitForVirtualIapProbe && !connectCancelled) {
-                                val peer = client.currentEndpoint.peerAddress ?: activePeerAddress
-                                val watching =
-                                    bluetoothServer?.watchAfterWifiLoss(peer) {
-                                        !connectCancelled &&
-                                            disconnectCompletion == null &&
-                                            wifiConnector === connector &&
-                                            connector.currentNetwork == null &&
-                                            !sessionStarting.get() &&
-                                            videoSender?.isRunning != true &&
-                                            (currentClient == null || connectionSession.isCurrentClient(client))
-                                    }
-                                appendLog("BT: XT5 V9 断网后监听旧连接重复探测=${watching == true}")
-                            }
-                            client.cancelled = true
-                            Bg.run("wifi-lost-close-client") { runCatching { client.close() } }
-                        }
+                    connector.onNetworkLost = lost@{ ssid, attemptId ->
+                        val affected = attemptRegistry.activeScope()?.takeIf { it.id == attemptId } ?: return@lost
+                        stopOnWifiLoss(affected, ssid)
                     }
                 }
             val wifiCredentialHook: (Iap2SenderSession.WifiConfiguration) -> Unit =
@@ -3246,12 +3223,22 @@ object SessionController {
                 // Phase 1，2026-10-15 实测「连上后自动断开」循环的推手之一）：此时再走绑定
                 // 流程会 release+重绑进程网络（扰动正在推流的 socket）、force 重注册 ctrl
                 // mDNS（DiPlay 视为手机重新上线、再拉一轮 RFCOMM）。只刷新密码缓存。
-                if (videoSender?.isRunning == true) {
+                // 发现/配对阶段若本轮已占用可用的 WiFi 绑定，同样不能为冗余凭据重绑网络：
+                // 新请求会撤掉正在使用的回调；保持当前绑定与 claim，等本轮失败/取消后再入网。
+                val streaming = videoSender?.isRunning == true
+                val activeClaimed =
+                    !streaming &&
+                        attemptRegistry
+                            .activeScope()
+                            ?.takeIf { it.isActive }
+                            ?.let { wifiConnector?.networkFor(it.id) } != null
+                if (streaming || activeClaimed) {
                     if (wifi.ssid.isNotBlank() && accessoryCredential) {
                         carWifiState.remember(wifi.ssid, wifi.passphrase)
                         rememberAccessoryWifi(wifi, wifiCacheBinding(wifi.observation))
                     }
-                    appendLog("$sourceLabel 冗余凭据（会话推流中）——保持现有 WiFi 绑定与 ctrl 广播不变")
+                    val reason = if (streaming) "会话推流中" else "本轮已绑定 WiFi"
+                    appendLog("$sourceLabel 冗余凭据（$reason）——保持现有 WiFi 绑定与 ctrl 广播不变")
                     return
                 }
                 val observation = wifi.observation
@@ -5176,6 +5163,54 @@ object SessionController {
         fallback: Iap2SenderSession.CarPlayEndpoint,
     ): Iap2SenderSession.CarPlayEndpoint = EndpointResolver.preferEndpoint(late, fallback)
 
+    private fun stopOnWifiLoss(
+        affected: AttemptScope,
+        lostSsid: String? = null,
+    ) {
+        if (usbMediaEndpoint != null ||
+            connectCancelled ||
+            !affected.isActive ||
+            attemptRegistry.activeScope() !== affected
+        ) {
+            return
+        }
+        if (!affected.claimWifiLoss()) return
+        if (!affected.isActive || attemptRegistry.activeScope() !== affected) return
+        val ssid = usableKnownCarSsid(lostSsid, knownCarHotspotSsid()) ?: ""
+        ui.phase(t(R.string.sc_hotspot_lost, ssid))
+        ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }
+        boundCarSsid = null
+        ctrlAdvertiser?.resetInviteCount()
+        ctrlInviteEvidence = null
+        endpointBrowser?.resetCache()
+        appendLog(">>> 车机热点已断开——网络绑定、发现缓存与旧 socket 一并失效")
+        affected.stopDiscoveryOnWifiLoss(ConnectionDiagnostics.timeline)
+        val client = currentClient?.takeIf { attemptRegistry.scopeForClient(it) === affected } ?: return
+        if (client.stagedReceiverCompatibility().waitForVirtualIapProbe && !connectCancelled) {
+            val peer = client.currentEndpoint.peerAddress ?: activePeerAddress
+            val connector = wifiConnector
+            val watching =
+                bluetoothServer?.watchAfterWifiLoss(peer) {
+                    !connectCancelled &&
+                        disconnectCompletion == null &&
+                        wifiConnector === connector &&
+                        connector?.currentNetwork == null &&
+                        !sessionStarting.get() &&
+                        videoSender?.isRunning != true &&
+                        (currentClient == null || connectionSession.isCurrentClient(client))
+                }
+            appendLog("BT: XT5 V9 断网后监听旧连接重复探测=${watching == true}")
+        }
+        client.cancelled = true
+        Bg.run("wifi-lost-close-client") { runCatching { client.close() } }
+    }
+
+    private fun networkForPairing(attempt: Attempt): Network? {
+        val network = wifiConnector?.networkFor(attempt.diagnosticAttempt)
+        if (network == null) stopOnWifiLoss(attempt.scope, attempt.input.endpoint.ssid)
+        return network
+    }
+
     private fun createAttemptClient(
         attempt: Attempt,
         effectiveEndpoint: Iap2SenderSession.CarPlayEndpoint,
@@ -5191,7 +5226,9 @@ object SessionController {
             linkGeneration = ReceiverProfile.linkGenerationOf(effectiveEndpoint.receiverSignals),
             endpointRefresher =
                 if (usb == null) {
-                    { current -> enrichEndpointFromBrowser(current, attempt.input.source) }
+                    { current ->
+                        if (networkForPairing(attempt) == null) null else enrichEndpointFromBrowser(current, attempt.input.source)
+                    }
                 } else {
                     null
                 },
@@ -5201,13 +5238,14 @@ object SessionController {
             socketLease = attempt.input.socketLease,
             retryTick =
                 if (usb == null) {
-                    { attemptNumber ->
+                    tick@{ attemptNumber ->
+                        val network = networkForPairing(attempt) ?: return@tick
                         // 配对重试期间车机仍可能没探测到 ctrl（Bonjour 漏掉首次公告）：
                         // 周期性强制重播一次，并把 mDNS 现状写进日志。
                         ctrlAdvertiser?.ensureForNetwork(
                             attempt.input.endpoint.ssid,
                             force = true,
-                            network = wifiConnector?.currentNetwork,
+                            network = network,
                         )
                         val invites = ctrlAdvertiser?.inviteCount ?: 0
                         val found = endpointBrowser?.awaitEndpoint(0)
@@ -5641,9 +5679,13 @@ object SessionController {
                 recoverWifiHandoffFailure(
                     recordFailure = {
                         recordAutoReconnectOutcome(diagnosticAttempt, code, peerAddress) ||
-                            (retry && scope.isActive && reconnectAttribution.block(peerAddress) != null)
+                            (retry && (scope.isActive || scope.canRecoverWifiLoss) && reconnectAttribution.block(peerAddress) != null)
                     },
-                    retryBluetooth = { retry && scope.isActive && retryAfterWifiHandoff(endpoint.observation, diagnosticAttempt) },
+                    retryBluetooth = {
+                        retry &&
+                            (scope.isActive || scope.canRecoverWifiLoss) &&
+                            retryAfterWifiHandoff(endpoint.observation, diagnosticAttempt)
+                    },
                     stop = {
                         appContext?.let { app ->
                             Bg.run("auto-reconnect-trip") { disconnect(app, code ?: DiagnosticCode.CONNECTION_INCOMPLETE) }
@@ -5764,21 +5806,21 @@ object SessionController {
                             attempt: Attempt,
                             endpoint: Iap2SenderSession.CarPlayEndpoint,
                             onMilestone: (ConnectionMilestone, String) -> Unit,
-                        ): AirPlayClient {
+                        ): AirPlayClient? {
                             if (usb == null) {
-                                wifiConnector?.currentNetwork?.let { network ->
-                                    dirtyRecovery(attempt.input.context).recoverBeforePairing(
-                                        scope = attempt.scope,
-                                        endpoint = endpoint,
-                                        fallbackPeer = attempt.input.peerAddress,
-                                        socketFactory = { network.socketFactory.createSocket() },
-                                        stillBound = {
-                                            currentClient == null &&
-                                                wifiConnector?.currentNetwork == network &&
-                                                !connectionSession.handoffCancelled(attempt)
-                                        },
-                                    )
-                                }
+                                val network = networkForPairing(attempt) ?: return null
+                                dirtyRecovery(attempt.input.context).recoverBeforePairing(
+                                    scope = attempt.scope,
+                                    endpoint = endpoint,
+                                    fallbackPeer = attempt.input.peerAddress,
+                                    socketFactory = { network.socketFactory.createSocket() },
+                                    stillBound = {
+                                        currentClient == null &&
+                                            wifiConnector?.networkFor(attempt.diagnosticAttempt) == network &&
+                                            !connectionSession.handoffCancelled(attempt)
+                                    },
+                                )
+                                if (networkForPairing(attempt) == null) return null
                             }
                             return createAttemptClient(attempt, endpoint, onMilestone, usb)
                         }
@@ -6590,6 +6632,7 @@ object SessionController {
                                 diagnosticAttempt,
                                 !scope.isActive,
                                 if (!facts.airPlayConnected.get() && scope.isActive) DiagnosticCode.AIRPLAY_CONNECT_FAILED else null,
+                                cancelReason = scope.cancelReason,
                             )
                             // 配对/加入/异常等失败都从这里收尾，且不经过 disconnect：按实际结束码记账。
                             val abandonCode = ConnectionDiagnostics.timeline.snapshot()?.code
@@ -6868,11 +6911,12 @@ object SessionController {
 
     private fun prepareAttemptDiscovery(attempt: Attempt): Boolean =
         wifiHandoffGuard.runIfActive({ connectionSession.handoffCancelled(attempt) }) {
-            ctrlAdvertiser?.ensureForNetwork(
-                attempt.input.endpoint.ssid,
-                force = true,
-                network = wifiConnector?.currentNetwork,
-            )
+            val network = wifiConnector?.claimNetwork(attempt.diagnosticAttempt)
+            if (network == null) {
+                stopOnWifiLoss(attempt.scope, attempt.input.endpoint.ssid)
+                return@runIfActive
+            }
+            ctrlAdvertiser?.ensureForNetwork(attempt.input.endpoint.ssid, force = true, network = network)
             endpointBrowser?.restart()
         }
 

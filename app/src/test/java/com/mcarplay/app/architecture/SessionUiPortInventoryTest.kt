@@ -25,7 +25,7 @@ private object SourceUiPortInventory {
         listOf(
             UiWriteSite(CONTROLLER, "cancelConnecting", "ui.phase(t(R.string.sc_cancelled))"),
             UiWriteSite(CONTROLLER, "onSenderLinkClosed", "ui.phase(closedHint)"),
-            UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.phase(t(R.string.sc_hotspot_lost, ssid))"),
+            UiWriteSite(CONTROLLER, "stopOnWifiLoss", "ui.phase(t(R.string.sc_hotspot_lost, ssid))"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.phase(t(R.string.sc_tap_phone_on_receiver, name))"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.phase(t(R.string.sc_bt_listener_conflict))"),
             UiWriteSite(CONTROLLER, "retryAfterWifiHandoff", "ui.phase(t(R.string.sc_bt_ready))"),
@@ -87,7 +87,7 @@ private object SourceUiPortInventory {
     val HINT_WRITES =
         listOf(
             UiWriteSite(CONTROLLER, "startConnection", "ui.hint { t(R.string.car_dashboard_unavailable) }"),
-            UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }"),
+            UiWriteSite(CONTROLLER, "stopOnWifiLoss", "ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_tap_phone_on_receiver_hint, name) }"),
             UiWriteSite(CONTROLLER, "ensureSessionObjects", "ui.hint { t(R.string.sc_bt_listener_conflict_hint) }"),
             UiWriteSite(JOINER, "waitForWifiEnabled", "ui.hint { t(R.string.sc_turn_on_wifi) }"),
@@ -346,7 +346,13 @@ class SessionUiPortInventoryTest {
         )
         requireOrder(
             SourceUiPortInventory.CONTROLLER,
-            "ensureSessionObjects",
+            "stopOnWifiLoss",
+            "affected.claimWifiLoss()",
+            "ui.phase(t(R.string.sc_hotspot_lost, ssid))",
+        )
+        requireOrder(
+            SourceUiPortInventory.CONTROLLER,
+            "stopOnWifiLoss",
             "ui.phase(t(R.string.sc_hotspot_lost, ssid))",
             "ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }",
         )

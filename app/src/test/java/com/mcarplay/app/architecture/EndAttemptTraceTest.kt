@@ -987,8 +987,13 @@ class EndAttemptTraceTest {
             "lifecycle.setBtSessionActive(true)",
             "pair-start 默认参数",
         )
-        requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-cancel 默认参数")
-        requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "lifecycle.releaseHandoff(attempt)", "pair-hack 默认参数")
+        requireOrder(pairingScope, "if (scope.isCurrent) lifecycle.retireRound()", "handleCancellation(attempt)", "pair-cancel 默认参数")
+        requireOrder(
+            runnerFunction("handleCancellation"),
+            "if (attempt.scope.cancelReason == DiagnosticCode.WIFI_LOST) return",
+            "lifecycle.releaseHandoff(attempt)",
+            "Wi-Fi 丢失要保留交接归属直到 finally 完成重试判断，其余取消照常释放",
+        )
         val recordScope = lambdaAfter(mediaStartup, "if (!client.record())")
         requireContains(recordScope, "port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)", "record 失败委托 port.failMediaStartup")
         requireContains(normalize(controller), "failMediaStartup(code, detail)", "Controller 端口转发 failMediaStartup")
@@ -1022,7 +1027,7 @@ class EndAttemptTraceTest {
         requireOrder(fallback, "session.publishClient(attempt, client)", "network.drainPending(client)", "接管后补投端点")
         requireOrder(fallback, "network.drainPending(client)", "keys = clients.runPairing(client)", "补投后再配对")
         requireOrder(fallback, "keys = clients.runPairing(client)", "!scope.isActive", "配对后再检查 scope")
-        requireOrder(fallback, "!scope.isActive", "lifecycle.releaseHandoff(attempt)", "失效才释放 handoff")
+        requireOrder(fallback, "!scope.isActive", "handleCancellation(attempt)", "失效才处理交接取消")
         requireContains(fallback, "session.retireBluetoothForPairingRetry()", "配对退役使用具名请求")
         assertFalse("配对线程不得绕过具名请求", fallback.contains("detachActiveBtSessions(eaStopReason = null)"))
         listOf("bluetoothServer?.stop()", "bluetoothClient?.stop()").forEach { needle ->

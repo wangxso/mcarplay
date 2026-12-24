@@ -180,9 +180,16 @@ class SessionUiPortSourceContractTest {
 
     @Test
     fun hotspotLostWritesPhaseHintAndUiHintInOrder() {
-        val code = KotlinSource.scan(controller.substringAfter("connector.onNetworkLost = ")).code
+        val code = code("stopOnWifiLoss")
+        requireContains(code, "affected.claimWifiLoss()", "热点丢失必须先原子占用一次性副作用")
         requireContains(code, "ui.phase(t(R.string.sc_hotspot_lost, ssid))", "热点丢失必须写 phaseHint")
         requireContains(code, "ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }", "热点丢失必须弹 uiHint")
+        requireOrder(
+            code,
+            "affected.claimWifiLoss()",
+            "ui.phase(t(R.string.sc_hotspot_lost",
+            "热点丢失首次占用先于 phaseHint",
+        )
         requireOrder(
             code,
             "ui.phase(t(R.string.sc_hotspot_lost",

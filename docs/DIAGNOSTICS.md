@@ -78,7 +78,11 @@ still-redacted recent runtime history.
   per stage, `*` on the current one), `MILESTONES` (offset from the attempt start, or
   `none`) and, while waiting or after a failure, `BLOCKED_AT <STAGE>:<STEP>` naming the
   missing step (for example `PAIRING:HOMEKIT_PAIRING` after TCP connected but before
-  pair-verify). The main card shows the same layers as a stepper; after 30 s from
+  pair-verify). Loss of the bound Wi-Fi during receiver discovery ends that attempt
+  with `WIFI_LOST` and `BLOCKED_AT DISCOVERY:WIFI_LOST`. `WIFI_JOINED` stays in
+  `MILESTONES` as a historical event. The card hides the last milestone on Wi-Fi
+  loss so an earlier join cannot be mistaken for the current network state.
+  The main card shows the same layers as a stepper. After 30 s from
   `BT_LINK` without `RECORD` it shows a generic receiver-reset hint. Only an exact
   `CHERY / Tiggo / 320.17.7` fingerprint shows the observed Chery Arrizo 8
   connection-window hint. That head unit measured 30.002 s from its own `TimerThread begin`, then

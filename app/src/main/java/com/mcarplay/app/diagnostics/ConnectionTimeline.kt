@@ -254,6 +254,14 @@ class ConnectionTimeline(
         emit("WARNING", detail)
     }
 
+    internal fun wifiLostDuringDiscovery(attempt: String): Boolean =
+        mutate {
+            if (id != attempt || !active()) return@mutate false
+            code = DiagnosticCode.WIFI_LOST
+            emit("WARNING")
+            stage == ConnectionStage.DISCOVERY && status == "waiting"
+        }
+
     fun note(
         attempt: String,
         detail: String,
@@ -278,6 +286,7 @@ class ConnectionTimeline(
         cancelled: Boolean,
         fallback: DiagnosticCode? = null,
         detail: String = "",
+        cancelReason: DiagnosticCode? = null,
     ) = mutate {
         if (id != attempt || !active()) return@mutate
         // 已有具体错误（如 WIFI_LOST）不能被通用阶段回退覆盖；但等待态/非致命告警
@@ -285,6 +294,7 @@ class ConnectionTimeline(
         val causeCode = code?.takeIf { it !in NON_TERMINAL_ISSUES }
         val reason =
             when {
+                cancelReason == DiagnosticCode.WIFI_LOST -> DiagnosticCode.WIFI_LOST
                 cancelled && code == DiagnosticCode.BT_LINK_CLOSED -> DiagnosticCode.BT_LINK_CLOSED
                 cancelled -> DiagnosticCode.USER_STOP
                 causeCode != null -> causeCode

@@ -69,6 +69,36 @@ class ConnectionProgressTest {
     }
 
     @Test
+    fun wifiLossReplacesTheDiscoveryHintAndKeepsTheHistoricalJoin() {
+        val id = timeline.begin("receiver")
+        timeline.stage(id, ConnectionStage.BLUETOOTH)
+        now = 4_767
+        timeline.milestone(id, M.BT_LINK)
+        now = 5_634
+        timeline.stage(id, ConnectionStage.WIFI)
+        now = 5_661
+        timeline.milestone(id, M.WIFI_JOINED)
+        timeline.stage(id, ConnectionStage.DISCOVERY)
+        assertEquals(Blocker.RECEIVER_DISCOVERY, progress()!!.blocker)
+        assertEquals(M.WIFI_JOINED to 5_661L, progress()!!.latest)
+
+        now = 7_511
+        timeline.issue(id, DiagnosticCode.WIFI_LOST)
+        assertEquals(Blocker.WIFI_LOST, progress()!!.blocker)
+        timeline.finish(id, DiagnosticCode.WIFI_LOST, failed = true)
+        now = 36_080
+        val result = progress()!!
+        assertEquals(Blocker.WIFI_LOST, result.blocker)
+        assertNull(result.latest)
+        assertEquals(StepState.FAILED, result.steps[2].state)
+        assertEquals(1_850L, result.steps[2].durationMs)
+        assertFalse(result.pastHeadUnitWindow)
+        val report = ConnectionProgress.reportLines(timeline.snapshot()!!)
+        assertTrue(report.contains("WIFI_JOINED=+5661ms"))
+        assertTrue(report.contains("BLOCKED_AT DISCOVERY:WIFI_LOST"))
+    }
+
+    @Test
     fun failureKeepsTheBlockerButDropsTheLiveCounter() {
         val id = timeline.begin("receiver")
         timeline.stage(id, ConnectionStage.PAIRING)

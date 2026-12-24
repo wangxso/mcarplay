@@ -1,9 +1,11 @@
 package com.mcarplay.app.session
 
 import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.diagnostics.ConnectionTimeline
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 编排层专用的轮次取消控制流异常（严禁泄漏到引擎包）。 */
 internal class AttemptCancelled(
@@ -31,6 +33,12 @@ interface AttemptScope {
 
     /** 首次触发取消的诊断原因；未取消或仅被取代时为 null。 */
     val cancelReason: DiagnosticCode?
+
+    /**
+     * 原子占用本轮 Wi-Fi 丢失的一次性副作用入口：仅首次调用返回 true。
+     * 并发回调与主动探测同时报告丢失时，缓存清理、客户端关闭与 UI 提示都必须只执行一次。
+     */
+    fun claimWifiLoss(): Boolean
 
     /** 幂等、单调取消：首次 reason 胜出，唤醒所有 sleep/await 并逆序关闭已登记资源。 */
     fun cancel(reason: DiagnosticCode)
@@ -71,6 +79,10 @@ internal class LegacyAttemptScope(
 
     override val cancelReason: DiagnosticCode?
         get() = null
+
+    private val wifiLossClaimed = AtomicBoolean(false)
+
+    override fun claimWifiLoss(): Boolean = isActive && wifiLossClaimed.compareAndSet(false, true)
 
     override fun cancel(reason: DiagnosticCode) = Unit
 
@@ -117,3 +129,12 @@ internal fun attemptHandoffCancelled(
     scope: AttemptScope,
     ownsHandoff: () -> Boolean,
 ): Boolean = !scope.isActive || !ownsHandoff()
+
+internal fun AttemptScope.stopDiscoveryOnWifiLoss(timeline: ConnectionTimeline) {
+    if (!isActive || !timeline.wifiLostDuringDiscovery(id)) return
+    cancel(DiagnosticCode.WIFI_LOST)
+    if (cancelReason == DiagnosticCode.WIFI_LOST) timeline.finish(id, DiagnosticCode.WIFI_LOST, failed = true)
+}
+
+internal val AttemptScope.canRecoverWifiLoss: Boolean
+    get() = cancelReason == DiagnosticCode.WIFI_LOST && isCurrent

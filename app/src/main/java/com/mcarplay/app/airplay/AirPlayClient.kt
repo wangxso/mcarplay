@@ -793,10 +793,12 @@ class AirPlayClient(
             endpointRefresher?.invoke(endpoint)?.let { refreshed ->
                 updateEndpoint(refreshed, "配对期间 mDNS 刷新")
             }
+            if (cancelled) break
             // 低频钩子：主控据此重新公告 ctrl mDNS（车机 Bonjour 可能漏掉首次公告）
             if (attempt == 1 || attempt % RETRY_TICK_ATTEMPTS == 0) {
                 runCatching { retryTick?.invoke(attempt) }
             }
+            if (cancelled) break
             close()
             if (!ensureConnected(2_000)) {
                 if (!retry) break

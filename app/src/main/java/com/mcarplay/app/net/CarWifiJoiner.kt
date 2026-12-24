@@ -1127,6 +1127,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 "NETWORK: 互联网优先=车机网络（允许系统级使用车机热点）"
         }
 
+    private fun requiresReceiverBand(wifi: Iap2SenderSession.WifiConfiguration): Boolean =
+        !allowExistingSystemWifi(preferredEffectiveInternetNetwork(), shellWifiReady()) &&
+            WifiIdentity.bandForChannel(wifi.channel) != null
+
     private fun boundNetworkFor(
         wifi: Iap2SenderSession.WifiConfiguration,
         requireReceiverBand: Boolean,
@@ -3024,8 +3028,16 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             startFallback()
                         } else {
                             early.thenAccept { success ->
-                                if (success || request.handoffCancelled() || isDetached() || request.retryCancelled()) {
-                                    joined(success)
+                                val wifi = requireNotNull(request.accessoryWifi)
+                                if (request.handoffCancelled()) {
+                                    continueWithNetwork(false)
+                                } else if (success &&
+                                    !endpointChanged &&
+                                    boundNetworkFor(wifi, requiresReceiverBand(wifi), requestBinding, request.endpointFingerprint) != null
+                                ) {
+                                    joined(true)
+                                } else if (isDetached() || request.retryCancelled()) {
+                                    if (success) continueWithNetwork(false) else joined(false)
                                 } else {
                                     startFallback()
                                 }
@@ -3215,9 +3227,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         onResult: (Boolean) -> Unit,
     ) {
         val targetBinding = wifi.observation?.binding
-        val requireReceiverBand =
-            !allowExistingSystemWifi(preferredEffectiveInternetNetwork(), shellWifiReady()) &&
-                WifiIdentity.bandForChannel(wifi.channel) != null
+        val requireReceiverBand = requiresReceiverBand(wifi)
         val finish: (Boolean) -> Unit = { success ->
             if (success) rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
             onResult(success)

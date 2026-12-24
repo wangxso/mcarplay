@@ -1379,6 +1379,8 @@ class AudioChannelStarterTest {
                             override val isActive = true
                             override val cancelReason: DiagnosticCode? = null
 
+                            override fun claimWifiLoss(): Boolean = isActive
+
                             override fun cancel(reason: DiagnosticCode) = Unit
 
                             override fun checkActive() = Unit
