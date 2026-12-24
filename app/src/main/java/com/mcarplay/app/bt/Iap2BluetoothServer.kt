@@ -21,6 +21,9 @@ import com.mcarplay.app.transport.StreamDuplexStream
 import com.mcarplay.app.util.Bg
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -66,6 +69,7 @@ class Iap2BluetoothServer(
          */
         val IPHONE_IAP2_UUID: UUID = PhoneSdpRecords.IPHONE_IAP2_UUID
         private const val SESSION_TIMEOUT_MILLIS = 60_000L
+        private const val ACCEPT_READY_TIMEOUT_MS = 1_000L
     }
 
     enum class StartResult {
@@ -118,6 +122,9 @@ class Iap2BluetoothServer(
             onOpened = ::listenRecords,
             onClosed = { diagnostics.serverStopped(diagnosticsEpoch) },
         )
+
+    @Volatile
+    private var acceptReadiness: AcceptLoopReadiness? = null
 
     @Volatile
     private var activeChannel: Iap2LinkChannel? = null
@@ -173,6 +180,7 @@ class Iap2BluetoothServer(
                         !isSdpCancelled() && listener.isCurrent(records)
                     }
                 }
+                acceptReadiness?.awaitReady(ACCEPT_READY_TIMEOUT_MS)
                 StartResult.STARTED
             } catch (error: IOException) {
                 log("BT: 监听失败 - ${BluetoothFailure.describe(error)}")
@@ -289,21 +297,41 @@ class Iap2BluetoothServer(
 
     private fun listenRecords(records: PhoneSdpRecords<BluetoothServerSocket>) {
         val diagnosticEpoch = diagnosticsEpoch
-        diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, listening = true)
-        diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.CARPLAY, listening = true)
-        diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.WIRELESS_IAP, listening = true)
-        Thread({
-            acceptLoop(records, diagnosticEpoch, records.wirelessIap, BluetoothDiagnostics.Service.WIRELESS_IAP)
-        }, "wireless-iap-accept").apply {
-            isDaemon = true
-            start()
+        val readiness =
+            AcceptLoopReadiness(
+                expected = 3,
+                isCurrent = { listener.isCurrent(records) },
+                publish = {
+                    diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, listening = true)
+                    diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.CARPLAY, listening = true)
+                    diagnostics.listener(diagnosticEpoch, BluetoothDiagnostics.Service.WIRELESS_IAP, listening = true)
+                    log("BT: 监听 iAP2 并发布无线 CarPlay 手机能力，等待接收端回连…")
+                },
+            )
+        acceptReadiness = readiness
+        startAcceptThread("wireless-iap-accept") {
+            acceptLoop(
+                records,
+                diagnosticEpoch,
+                records.wirelessIap,
+                BluetoothDiagnostics.Service.WIRELESS_IAP,
+                onReady = readiness::markReady,
+            )
         }
-        log("BT: 监听 iAP2 并发布无线 CarPlay 手机能力，等待接收端回连…")
-        Thread({ acceptLoop(records, diagnosticEpoch) }, "iap2-bt-accept").apply {
-            isDaemon = true
-            start()
+        startAcceptThread("iap2-bt-accept") {
+            acceptLoop(records, diagnosticEpoch, onReady = readiness::markReady)
         }
-        Thread({ acceptCapabilityLoop(records, diagnosticEpoch) }, "carplay-sdp-accept").apply {
+        startAcceptThread("carplay-sdp-accept") {
+            acceptCapabilityLoop(records, diagnosticEpoch, onReady = readiness::markReady)
+        }
+        readiness.start()
+    }
+
+    private fun startAcceptThread(
+        name: String,
+        loop: () -> Unit,
+    ) {
+        Thread(loop, name).apply {
             isDaemon = true
             start()
         }
@@ -320,7 +348,9 @@ class Iap2BluetoothServer(
                         if (!listenerLease.isCurrent(leaseToken)) return@run
                         // 手动停止、蓝牙再次关闭或另一任务已恢复时，旧任务直接退役。
                         if (listener.recover(token)) {
-                            log("BT: 已恢复本机 iAP2/CarPlay 公告（不代表车机已识别）")
+                            if (acceptReadiness?.awaitReady(ACCEPT_READY_TIMEOUT_MS) != false) {
+                                log("BT: 已恢复本机 iAP2/CarPlay 公告（不代表车机已识别）")
+                            }
                         }
                         return@run
                     } catch (_: InterruptedException) {
@@ -376,8 +406,14 @@ class Iap2BluetoothServer(
         diagnosticEpoch: Long,
         server: BluetoothServerSocket = records.iap2,
         service: BluetoothDiagnostics.Service = BluetoothDiagnostics.Service.IAP2,
+        onReady: () -> Unit = {},
     ) {
+        var readySignaled = false
         while (listener.isCurrent(records)) {
+            if (!readySignaled) {
+                readySignaled = true
+                onReady()
+            }
             val socket: BluetoothSocket =
                 try {
                     server.accept()
@@ -451,8 +487,14 @@ class Iap2BluetoothServer(
     private fun acceptCapabilityLoop(
         records: PhoneSdpRecords<BluetoothServerSocket>,
         diagnosticEpoch: Long,
+        onReady: () -> Unit = {},
     ) {
+        var readySignaled = false
         while (listener.isCurrent(records)) {
+            if (!readySignaled) {
+                readySignaled = true
+                onReady()
+            }
             try {
                 records.carPlay.accept().use { socket ->
                     if (listener.isCurrent(records)) {
@@ -575,5 +617,64 @@ class Iap2BluetoothServer(
         detachCurrentSession()
         listenerLease.close()
         log("BT: 监听已停止")
+    }
+}
+
+/**
+ * 三个蓝牙 accept loop 都进入监听循环后才发布「监听就绪」日志与诊断状态。
+ * 日志是台架判断手机可回连的就绪信号，不能在 accept 线程真正启动前发出。
+ */
+internal class AcceptLoopReadiness(
+    expected: Int,
+    private val isCurrent: () -> Boolean,
+    private val publish: () -> Unit,
+    private val pollIntervalMs: Long = 50L,
+) {
+    private val ready = CountDownLatch(expected)
+    private val published = AtomicBoolean(false)
+
+    fun markReady() {
+        ready.countDown()
+    }
+
+    /** 监听线程启动后异步等待三个 accept loop 全部进入循环；超时不会丢失就绪信号。 */
+    fun start() {
+        Thread({
+            while (true) {
+                val allReady =
+                    try {
+                        ready.await(pollIntervalMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return@Thread
+                    }
+                if (allReady) {
+                    publishIfCurrent()
+                    return@Thread
+                }
+                if (!isCurrent()) return@Thread
+            }
+        }, "bt-listener-ready").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** 启动/恢复调用方有界等待；即使这里超时，[start] 的后台等待仍会在 loop 真正就绪后发布。 */
+    fun awaitReady(timeoutMs: Long): Boolean {
+        val allReady =
+            try {
+                ready.await(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        return allReady && publishIfCurrent()
+    }
+
+    private fun publishIfCurrent(): Boolean {
+        if (!isCurrent()) return false
+        if (published.compareAndSet(false, true)) publish()
+        return true
     }
 }
