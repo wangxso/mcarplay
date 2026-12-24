@@ -336,6 +336,15 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             refreshSummaryAndBadges()
         }
         bindSwitchRow(
+            view.findViewById(R.id.rowReturnToCarTeardown),
+            view.findViewById(R.id.switchReturnToCarTeardown),
+            CompatibilityPrefs.returnToCarScreenTeardown(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setReturnToCarScreenTeardown(ctx, enabled)
+            hostToast(getString(if (enabled) R.string.sf_return_to_car_teardown_on else R.string.sf_return_to_car_teardown_off))
+            refreshSummaryAndBadges()
+        }
+        bindSwitchRow(
             view.findViewById(R.id.rowCheryDisableBt),
             view.findViewById(R.id.switchCheryDisableBt),
             CompatibilityPrefs.cheryDisableBluetooth(ctx),
@@ -524,6 +533,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             CompatibilityPrefs.audioBaseline(ctx),
             CompatibilityPrefs.audioForcePcm(ctx),
             CompatibilityPrefs.audioRebuildAfterBorrow(ctx),
+            CompatibilityPrefs.returnToCarScreenTeardown(ctx),
             CompatibilityPrefs.cheryDisableBluetooth(ctx),
             CompatibilityPrefs.transcodeOnGeometryMismatch(ctx),
             CompatibilityPrefs.screenReturnStrategy(ctx) != ScreenReturnStrategy.OFF,

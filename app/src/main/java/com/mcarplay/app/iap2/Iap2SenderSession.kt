@@ -407,6 +407,7 @@ class Iap2SenderSession(
                         preset = VehiclePresetRuntime.current,
                         cheryDisableBluetooth = CompatibilityPrefs.cheryDisableBluetoothRuntime,
                         transcodeOnGeometryMismatch = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+                        teardownScreenOnUserReturn = CompatibilityPrefs.returnToCarScreenTeardownRuntime,
                     ),
                     PolicyFreezeBoundary.IAP2_IDENTIFIED,
                     "iAP2 识别完成",

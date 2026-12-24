@@ -159,6 +159,9 @@ internal class AttemptScreenPlanFactory(
         val rebuildScreenOnReturn =
             screenPolicy.rebuildScreenOnResourceReturn &&
                 screenPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
+        val teardownOnUserReturn =
+            screenPolicy.teardownScreenOnUserReturn &&
+                screenPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
         val screenPlan =
             ScreenSenderPlan(
                 host = host,
@@ -172,7 +175,12 @@ internal class AttemptScreenPlanFactory(
                 paceScreenBursts = screenPolicy.paceScreenBursts && !useDashboard,
                 phoneOwnsScreen = {
                     client.modes.phoneOwnsScreen &&
-                        !(rebuildScreenOnReturn && client.modes.screenNeedsRebuild)
+                        !(rebuildScreenOnReturn && client.modes.screenNeedsRebuild) &&
+                        !(
+                            teardownOnUserReturn &&
+                                client.modes.screenYieldedByUserReturn &&
+                                client.modes.screenNeedsRebuild
+                        )
                 },
                 transcodeOnGeometryMismatch =
                     setup.displayFromInfo &&
@@ -229,7 +237,10 @@ internal class AttemptScreenPlanFactory(
                         override fun onEnded(sender: VideoSender) {
                             val (sessionNetwork, inviteBeforeStream) =
                                 senderContext.remove(sender) ?: (null to null)
-                            if (rebuildScreenOnReturn &&
+                            if ((
+                                    rebuildScreenOnReturn ||
+                                        (teardownOnUserReturn && client.modes.screenYieldedByUserReturn)
+                                ) &&
                                 client.modes.screenNeedsRebuild &&
                                 port.isCurrentClient() &&
                                 port.isCurrentVideoSender(sender) &&

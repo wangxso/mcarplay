@@ -130,6 +130,28 @@ class CompatibilityResolverPhasePolicyTest {
             frozen.withSettings(PolicySettings(VehiclePreset.AUTO, cheryDisableBluetooth = false, transcodeOnGeometryMismatch = true))
         assertTrue("a runtime transcode switch must enter the frozen snapshot", transcoded.policy.transcodeOnGeometryMismatch)
         assertEquals(legacy(inputs.copy(transcodeOnGeometryMismatch = true)), transcoded.policy)
+
+        val teardownSettings =
+            PolicySettings(
+                VehiclePreset.AUTO,
+                cheryDisableBluetooth = false,
+                transcodeOnGeometryMismatch = false,
+                teardownScreenOnUserReturn = true,
+            )
+        val teardown = frozen.withSettings(teardownSettings)
+        assertTrue("the user-return teardown switch must enter the frozen snapshot", teardown.policy.teardownScreenOnUserReturn)
+        assertTrue("compat.teardown-screen-on-user-return" in teardown.policy.rules)
+        assertEquals(legacy(inputs.copy(teardownScreenOnUserReturn = true)), teardown.policy)
+        val decision = teardown.resolved.decision(PolicyField.TEARDOWN_SCREEN_ON_USER_RETURN)
+        assertEquals(DecisionSource.USER_OPTION, decision.source)
+        assertEquals(true, decision.value)
+        assertTrue(decision.evidence.contains("returnToCarScreenTeardown"))
+        assertTrue(decision.candidates.any { it.source == DecisionSource.USER_OPTION && it.value == true })
+        assertEquals(
+            "unchanged teardown setting keeps the same immutable snapshot",
+            teardown,
+            teardown.withSettings(teardownSettings),
+        )
         assertSame("unchanged settings must keep the same immutable snapshot", frozen, frozen.withSettings(inputs.policySettings()))
     }
 
@@ -234,6 +256,7 @@ class CompatibilityResolverPhasePolicyTest {
             preset = inputs.preset,
             cheryDisableBluetooth = inputs.cheryDisableBluetooth,
             transcodeOnGeometryMismatch = inputs.transcodeOnGeometryMismatch,
+            teardownScreenOnUserReturn = inputs.teardownScreenOnUserReturn,
         )
 
     private fun airplayInfoPhase(): PhaseCase =

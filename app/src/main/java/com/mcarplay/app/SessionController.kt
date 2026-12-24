@@ -13,6 +13,7 @@ import com.mcarplay.app.airplay.AirPlayNightMode
 import com.mcarplay.app.airplay.DisplaySurfaceReport
 import com.mcarplay.app.airplay.ExplicitStartClaimRetryTracker
 import com.mcarplay.app.airplay.ExplicitStartScreenClaim
+import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.airplay.PairVerifyClient
 import com.mcarplay.app.airplay.RecoveryOutcome
 import com.mcarplay.app.airplay.ScreenOwnership
@@ -966,7 +967,7 @@ object SessionController {
     internal fun returnDashboardToCar(source: DashboardProjection): Boolean {
         val client = currentClient ?: return false
         if (dashboardProjection.get() !== source || connectCancelled || !client.sessionActive) return false
-        val note = client.modes.onUserReturnedToCar()
+        val note = client.modes.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
         enqueueModesAssert(client, "自绘 UI 返回车机（→ $note）", requestKeyFrame = false)
         return true
     }
@@ -4760,6 +4761,8 @@ object SessionController {
 
                     override fun screenNeedsRebuild(client: AirPlayClient) = client.modes.screenNeedsRebuild
 
+                    override fun screenYieldedByUserReturn(client: AirPlayClient) = client.modes.screenYieldedByUserReturn
+
                     override fun modesDescription(client: AirPlayClient) = client.modes.describe()
 
                     override fun assertModes(
@@ -6358,6 +6361,7 @@ object SessionController {
                                         sessionKey: ByteArray?,
                                         displayUuid: String?,
                                         rebuildOnResourceReturn: Boolean,
+                                        teardownOnUserReturn: Boolean,
                                         useDashboard: Boolean,
                                     ) {
                                         streamPipeline.installRecovery(
@@ -6368,6 +6372,7 @@ object SessionController {
                                             displayUuid = displayUuid,
                                             diagnosticAttempt = diagnosticAttempt,
                                             rebuildOnResourceReturn = rebuildOnResourceReturn,
+                                            teardownOnUserReturn = teardownOnUserReturn,
                                             dashboard =
                                                 if (useDashboard) {
                                                     object : DashboardScreenRecovery {

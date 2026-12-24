@@ -148,10 +148,15 @@ internal class ScreenOwnership<C : Any>(
             val policy = runtime.receiverPolicy(client)
             val screenReturnPolicy = runtime.screenReturnPolicy(client)
             val rebuildOnResourceReturn = screenReturnPolicy.rebuildScreenOnResourceReturn
+            val teardownOnUserReturn =
+                screenReturnPolicy.teardownScreenOnUserReturn &&
+                    screenReturnPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
+            val userReturnYielded = teardownOnUserReturn && clients.screenYieldedByUserReturn(client)
             if (request.retakeScreen &&
                 !policy.claimScreenWhenVideoReady &&
                 clients.phoneOwnsScreen(client) &&
-                !(rebuildOnResourceReturn && clients.screenNeedsRebuild(client))
+                !(rebuildOnResourceReturn && clients.screenNeedsRebuild(client)) &&
+                !(userReturnYielded && clients.screenNeedsRebuild(client))
             ) {
                 if (clients.assertModes(client, releaseScreen = true, expectedEpoch = connectionGeneration)) {
                     try {
@@ -175,8 +180,9 @@ internal class ScreenOwnership<C : Any>(
             ) {
                 return@control
             }
-            val resourceReturned = rebuildOnResourceReturn && clients.screenNeedsRebuild(client)
-            val rebuildScreen = request.rebuildStream || resourceReturned
+            val resourceReturned = (rebuildOnResourceReturn || userReturnYielded) && clients.screenNeedsRebuild(client)
+            val rebuildAllowed = !teardownOnUserReturn || rebuildOnResourceReturn || userReturnYielded
+            val rebuildScreen = (request.rebuildStream || resourceReturned) && rebuildAllowed
             val restoreScreen =
                 (request.requestKeyFrame || resourceReturned) && asserted && clients.phoneOwnsScreen(client)
             val recovery = runtime.readRecovery()
@@ -189,7 +195,7 @@ internal class ScreenOwnership<C : Any>(
                     }
                     RecoveryOutcome.RESTORED -> Unit
                 }
-            } else if (rebuildOnResourceReturn &&
+            } else if ((rebuildOnResourceReturn || userReturnYielded) &&
                 asserted &&
                 clients.screenNeedsRebuild(client) &&
                 !clients.phoneOwnsScreen(client)
@@ -350,6 +356,9 @@ internal interface ScreenOwnershipClient<C : Any> {
     fun phoneOwnsScreen(client: C): Boolean
 
     fun screenNeedsRebuild(client: C): Boolean = false
+
+    /** 主屏是否由用户主动「返回车机」让出（区别于车机 `changeModes` TAKE/BORROW 借屏）。 */
+    fun screenYieldedByUserReturn(client: C): Boolean = false
 
     fun modesDescription(client: C): String
 

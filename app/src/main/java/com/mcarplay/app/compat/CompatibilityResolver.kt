@@ -19,6 +19,7 @@ internal object CompatibilityResolver {
             preset = VehiclePreset.GENERIC,
             cheryDisableBluetooth = false,
             transcodeOnGeometryMismatch = false,
+            teardownScreenOnUserReturn = false,
         )
 
     /**
@@ -170,6 +171,7 @@ internal object CompatibilityResolver {
             preset = preset,
             cheryDisableBluetooth = cheryDisableBluetooth,
             transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
+            teardownScreenOnUserReturn = teardownScreenOnUserReturn,
         )
 
     private fun sourceFor(
@@ -226,6 +228,7 @@ internal object CompatibilityResolver {
                 }
 
             PolicyField.TRANSCODE_ON_GEOMETRY_MISMATCH -> inputs.transcodeOnGeometryMismatch
+            PolicyField.TEARDOWN_SCREEN_ON_USER_RETURN -> inputs.teardownScreenOnUserReturn
             else -> null
         }
 
@@ -245,6 +248,9 @@ internal object CompatibilityResolver {
 
             PolicyField.TRANSCODE_ON_GEOMETRY_MISMATCH ->
                 "CompatibilityPrefs.transcodeOnGeometryMismatch=true".takeIf { inputs.transcodeOnGeometryMismatch }
+
+            PolicyField.TEARDOWN_SCREEN_ON_USER_RETURN ->
+                "CompatibilityPrefs.returnToCarScreenTeardown=true".takeIf { inputs.teardownScreenOnUserReturn }
 
             else -> null
         }
@@ -295,6 +301,7 @@ internal object CompatibilityResolver {
             PolicyField.AUTO_REQUEST_CARPLAY_UI -> active("bicv.gse-ev3.475.8.3.auto-request-ui")
             PolicyField.TRANSCODE_FROM_START -> active("saic.roewe.490.0.transcode-from-start")
             PolicyField.TRANSCODE_ON_GEOMETRY_MISMATCH -> active("compat.transcode-on-geometry-mismatch")
+            PolicyField.TEARDOWN_SCREEN_ON_USER_RETURN -> active("compat.teardown-screen-on-user-return")
             PolicyField.PREFER_LEGACY_MFI_20_FIRST -> "legacy MFi-20 receiver identity markers".takeIf { policy.preferLegacyMfi20First }
             PolicyField.ARRIZO8_CONNECT_WINDOW_HINT ->
                 "exact CHERY/TIGGO/320.17.7 predicate".takeIf { policy.arrizo8ConnectWindowHint }
