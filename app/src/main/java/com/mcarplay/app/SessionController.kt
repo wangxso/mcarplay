@@ -144,6 +144,7 @@ import com.mcarplay.app.session.AttemptRunner
 import com.mcarplay.app.session.AttemptScope
 import com.mcarplay.app.session.AttemptScreenPlanFactory
 import com.mcarplay.app.session.AttemptScreenPlanPort
+import com.mcarplay.app.session.AudioSelection
 import com.mcarplay.app.session.BluetoothDetachRequests
 import com.mcarplay.app.session.BuiltScreenPlan
 import com.mcarplay.app.session.CarLifeStreamPorts
@@ -1129,8 +1130,22 @@ object SessionController {
         return sessionSnapshot()
     }
 
+    /** 用户（首页按钮/启动弹窗）明确选择本次会话是否开启车机侧声音。 */
     internal fun setAudioEnabledForSession(enabled: Boolean) {
+        audioSelectionForSession = if (enabled) AudioSelection.ENABLED else AudioSelection.VIDEO_ONLY
         audioEnabledForSession = enabled
+    }
+
+    /** 自动连接的新会话默认策略：只决定本会话是否出声，不把默认静音记成用户明确选择「仅视频」。 */
+    internal fun applyAutomaticAudioDefault(enabled: Boolean) {
+        audioSelectionForSession = if (enabled) AudioSelection.ENABLED else AudioSelection.UNSET
+        audioEnabledForSession = enabled
+    }
+
+    /** 清除本次会话的音频选择，避免断开后的残留被当成下一次手动连接的选择。 */
+    internal fun resetAudioSelectionForSession() {
+        audioSelectionForSession = AudioSelection.UNSET
+        audioEnabledForSession = false
     }
 
     internal fun setActiveTargetFps(fps: Int) {
@@ -1163,6 +1178,7 @@ object SessionController {
             framesSent = framesSent,
             audioActive = audioEnabledForSession && audioSender?.isRunning == true,
             audioEnabled = audioEnabledForSession,
+            audioSelection = audioSelectionForSession,
             scalePercent = activeScalePercent,
             targetFps = activeTargetFps,
             lastCarWifiSsid = lastCarWifiSsid,
@@ -1328,13 +1344,17 @@ object SessionController {
     @Volatile
     private var currentAudioHost: String? = null
 
-    /** 本次会话是否在车机侧播放声音（由「启动连接」弹窗选择）。 */
+    /** 本次会话是否在车机侧播放声音（由「启动连接」弹窗或首页已开启选择）。 */
     @Volatile
     private var audioEnabledForSession: Boolean = false
         set(value) {
             field = value
             publishSessionSnapshot()
         }
+
+    /** 与 [audioEnabledForSession] 并用：区分未选择和明确仅视频，并随会话结束清除。 */
+    @Volatile
+    private var audioSelectionForSession: AudioSelection = AudioSelection.UNSET
 
     /** 接收端最近一次明确提供的日夜模式；新连接清空，避免把上一台车机的状态带到下一台。 */
     @Volatile
@@ -2188,6 +2208,7 @@ object SessionController {
         usbMediaEndpoint = endpoint
         usbMediaCleanup = cleanup
         usbMediaStartedCallback = onMediaStarted
+        audioSelectionForSession = if (audioEnabled) AudioSelection.ENABLED else AudioSelection.UNSET
         audioEnabledForSession = audioEnabled
         appendLog(
             "USB-BENCH: ${endpoint.interfaceName} scope=${endpoint.scopeId ?: "auto"} " +
@@ -2723,6 +2744,8 @@ object SessionController {
             // An interface waiter may still be polling. Release the shared start gate here so it
             // exits without being able to reopen a session after this disconnect.
             setSessionStarting(false)
+            // 终态收尾清除本次选择；preserveDetection 的内部重试沿用原选择。
+            if (!preserveDetection) resetAudioSelectionForSession()
             retireSession(closeClient = false, preserveScreenSocket = true)
             BtSessionGate.sessionActive = true
             // BT 控制会话只在这里（用户终态）退役，socket close 让保活读循环立刻退出：

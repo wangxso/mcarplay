@@ -56,7 +56,9 @@ import com.mcarplay.app.net.WifiConnectionPermissions
 import com.mcarplay.app.service.BatteryExemption
 import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ExternalHuService
+import com.mcarplay.app.session.AudioStartDecision
 import com.mcarplay.app.session.SessionSnapshot
+import com.mcarplay.app.session.audioStartDecision
 import com.mcarplay.app.settings.InternetNetwork
 import com.mcarplay.app.settings.InternetNetworkPrefs
 import com.mcarplay.app.settings.MediaPrefs
@@ -337,14 +339,14 @@ class MainActivity : AppCompatActivity() {
             if (granted) {
                 launchAudioProjection()
             } else {
-                pendingStartAfterProjection.set(false)
+                abortPendingAudioStart()
                 snack(getString(R.string.car_dashboard_audio_denied))
             }
         }
 
     private val dashboardSignalPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            showAudioChoiceDialog()
+            resumeConnectionChecks()
         }
 
     private val projectionLauncher =
@@ -352,7 +354,7 @@ class MainActivity : AppCompatActivity() {
             val data = result.data
             if (result.resultCode != RESULT_OK || data == null) {
                 log("MODE: 投屏权限被拒绝（车机侧声音不可用）")
-                pendingStartAfterProjection.set(false)
+                abortPendingAudioStart()
                 snack(getString(R.string.car_dashboard_audio_denied))
                 return@registerForActivityResult
             }
@@ -372,7 +374,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (CarPlayService.mediaProjection == null) {
                     log("MODE: 投影 5 秒未就绪（服务异常？），音频通道本次未启动")
-                    pendingStartAfterProjection.set(false)
+                    abortPendingAudioStart()
                     return@run
                 }
                 SessionController.maybeStartAudioNow(applicationContext)
@@ -387,6 +389,13 @@ class MainActivity : AppCompatActivity() {
     private val pendingStartAfterProjection =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
+
+    /** 启动流程在音频授权前中止（拒绝/超时）：不保留已选开启，下次启动重新选择。 */
+    private fun abortPendingAudioStart() {
+        if (pendingStartAfterProjection.getAndSet(false)) {
+            SessionController.resetAudioSelectionForSession()
+        }
+    }
 
     /**
      * 「启动连接」前的音频选择弹窗：
@@ -898,8 +907,18 @@ class MainActivity : AppCompatActivity() {
             if (pendingDetectionTarget != null) {
                 beginWithAudio(enabled = true)
             } else if (!requestDashboardSignalPermission()) {
-                showAudioChoiceDialog()
+                continueWithChosenAudio()
             }
+        }
+    }
+
+    /** 沿用首页按钮或选择弹窗已经确认的声音选择；只有尚未选择时才弹一次选择框。 */
+    private fun continueWithChosenAudio() {
+        val snapshot = SessionController.refreshSessionSnapshot()
+        when (audioStartDecision(snapshot.audioSelection, snapshot.audioEnabled)) {
+            AudioStartDecision.ASK -> showAudioChoiceDialog()
+            AudioStartDecision.START_ENABLED -> beginWithAudio(enabled = true)
+            AudioStartDecision.START_VIDEO_ONLY -> beginWithAudio(enabled = false)
         }
     }
 
