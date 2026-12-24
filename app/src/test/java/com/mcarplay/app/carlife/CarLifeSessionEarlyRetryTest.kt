@@ -126,6 +126,55 @@ class CarLifeSessionEarlyRetryTest {
     }
 
     @Test
+    fun bufferedCommandAfterEarlyRetryRequestDoesNotAdvanceOldAttempt() {
+        val attempts = AtomicInteger()
+        val logs = CopyOnWriteArrayList<String>()
+        val ended = CopyOnWriteArrayList<String>()
+        val outputs = ConcurrentHashMap<Int, ByteArrayOutputStream>()
+        val releaseVideoFailure = CountDownLatch(1)
+        val heldCommand = HeldFrameInputStream(CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_PROTOCOL_MATCH))
+        val session =
+            newSession(attempts, logs, ended) { attempt, port ->
+                val input =
+                    when {
+                        attempt == 1 && port == CarLifeChannel.VIDEO.port ->
+                            FailingInputStream("Connection reset", releaseVideoFailure)
+                        attempt == 1 && port == CarLifeChannel.COMMAND.port -> heldCommand
+                        else -> BlockingInputStream()
+                    }
+                TestSocket(input, outputFor(outputs, attempt))
+            }
+
+        val source = launch(session)
+        try {
+            waitUntil("first attempt did not start handshake") {
+                logs.count { it.contains("七路连接完成，开始协议握手") } >= 1
+            }
+            releaseVideoFailure.countDown()
+            waitUntil("early retry was not requested") { logs.any { it.contains("重试七路连接") } }
+            heldCommand.release()
+            waitUntil("second attempt did not advance") {
+                attempts.get() == 2 &&
+                    stateOf(session) == CarLifeStateMachine.State.VERSION_SENT &&
+                    (outputs[2]?.size() ?: 0) > 0
+            }
+
+            assertTrue("buffered command must not end the session: $ended", ended.isEmpty())
+            assertEquals(2, attempts.get())
+            assertEquals(0L, commandFrames(session))
+            assertEquals(CarLifeProtocol.HU_PROTOCOL_VERSION, firstCommandKind(outputs.getValue(1).toByteArray()))
+            assertEquals(CarLifeProtocol.HU_PROTOCOL_VERSION, firstCommandKind(outputs.getValue(2).toByteArray()))
+        } finally {
+            releaseVideoFailure.countDown()
+            heldCommand.release()
+            session.stop()
+            source.join(2_000)
+        }
+        assertFalse(source.isAlive)
+        assertTrue(ended.isEmpty())
+    }
+
+    @Test
     fun manualUserStopDisablesEarlyRetry() {
         val attempts = AtomicInteger()
         val logs = CopyOnWriteArrayList<String>()
@@ -345,6 +394,43 @@ class CarLifeSessionEarlyRetryTest {
                 }
                 return count
             }
+        }
+    }
+
+    private class HeldFrameInputStream(
+        frame: ByteArray,
+    ) : BlockingInputStream() {
+        private val release = CountDownLatch(1)
+        private val frame = frame.copyOf()
+        private var offset = 0
+
+        fun release() {
+            release.countDown()
+        }
+
+        override fun read(): Int {
+            val single = ByteArray(1)
+            val read = read(single, 0, 1)
+            return if (read < 0) -1 else single[0].toInt() and 0xFF
+        }
+
+        override fun read(
+            b: ByteArray,
+            off: Int,
+            len: Int,
+        ): Int {
+            if (len == 0) return 0
+            try {
+                release.await()
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("interrupted", error)
+            }
+            if (offset >= frame.size) return -1
+            val count = minOf(len, frame.size - offset)
+            frame.copyInto(b, off, offset, offset + count)
+            offset += count
+            return count
         }
     }
 

@@ -424,6 +424,7 @@ class CarLifeSession internal constructor(
             startChannelReader(CarLifeChannel.VOICE, activeConnector, generation)
             startChannelReader(CarLifeChannel.DATA, activeConnector, generation)
             readCommandLoop(activeConnector, generation)
+            if (isEarlyRetryRequested(generation)) return AttemptOutcome.EARLY_RETRY
             return AttemptOutcome.DONE
         } catch (error: Exception) {
             if (!running.get()) return AttemptOutcome.DONE
@@ -733,7 +734,7 @@ class CarLifeSession internal constructor(
             val frame = readCarLifeSocket(input, CarLifeChannel.COMMAND.port)
             if (generation != attemptGeneration || !running.get()) return
             synchronized(earlyRetryLock) {
-                if (generation != attemptGeneration) return
+                if (generation != attemptGeneration || earlyRetryRequested) return
                 commandFramesReceived++
             }
             handleCommand(frame, generation)
