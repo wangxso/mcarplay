@@ -85,6 +85,34 @@ class CarLifeStateMachine(
         )
     }
 
+    /**
+     * CarWith 冷启动时服务可能先接受七口再 reset 旧连接，此时只发过版本探测、尚未收到
+     * 任何协议响应。只允许在这个早期阶段重置状态机以进行有界重连；一旦收到对端命令或
+     * 进入认证/加密/视频阶段，返回 false，由会话按真正失败结束。
+     */
+    fun resetForEarlyRetry(): Boolean {
+        if (state != State.CONNECTED && state != State.VERSION_SENT) return false
+        if (
+            authRequested ||
+            authResponseAccepted ||
+            peerAuthAccepted ||
+            featureRequested ||
+            featureResponseSent ||
+            rsaPublished ||
+            seedAccepted ||
+            encryptReadyReceived ||
+            videoInitSent ||
+            videoStartSent ||
+            payloadCipher != null
+        ) {
+            return false
+        }
+        versionSent = false
+        authChallenge = null
+        state = State.CONNECTED
+        return true
+    }
+
     fun onProtocolMatched(): List<Action> {
         if (state != State.VERSION_SENT) return fail()
         state = State.PROTOCOL_MATCHED
