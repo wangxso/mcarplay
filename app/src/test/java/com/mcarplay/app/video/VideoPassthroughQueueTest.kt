@@ -241,6 +241,48 @@ class VideoPassthroughQueueTest {
         }
     }
 
+    @Test
+    fun everyIdrInlinesSpsBeforePpsAndSliceRegardlessOfReprime() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val sender = sender(receiver = receiver, externalSource = { true })
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use { car ->
+                    car.soTimeout = 2_000
+                    assertTrue("the first IDR already carries inline SPS/PPS", sender.submitExternalFrame(keyFrame(0)))
+                    assertTrue(
+                        sender.submitExternalFrame(
+                            ExternalVideoFrame(
+                                byteArrayOf(0, 0, 0, 1, 0x41, 1),
+                                keyFrame = false,
+                                timestampUs = 1,
+                            ),
+                        ),
+                    )
+                    // 与真实 CarWith 一致：后续 IDR 不内联参数集，解析器缓存随帧携带
+                    assertTrue(
+                        sender.submitExternalFrame(
+                            ExternalVideoFrame(
+                                byteArrayOf(0, 0, 0, 1, 0x65, 2),
+                                keyFrame = true,
+                                timestampUs = 2,
+                                sps = byteArrayOf(0x67, 0x42, 0, 0x1f),
+                                pps = byteArrayOf(0x68, 0xce.toByte(), 6, 0xe2.toByte()),
+                            ),
+                        ),
+                    )
+
+                    val frames = readVideoFrames(car, expected = 3)
+                    assertEquals(listOf(7, 8, 5), frames[0].nalTypes)
+                    assertEquals(listOf(1), frames[1].nalTypes)
+                    assertEquals("later IDR must inline cached SPS+PPS before the slice", listOf(7, 8, 5), frames[2].nalTypes)
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
     /**
      * 第一次在**推流线程**上调用时阻塞在门控上（模拟写不出去），之后立即放行。
      *
@@ -287,6 +329,7 @@ class VideoPassthroughQueueTest {
 
     private data class VideoFrame(
         val sliceTag: Int,
+        val nalTypes: List<Int> = emptyList(),
     )
 
     /** 从数据口读 [expected] 个视频帧（跳过 keepAlive/config），解密后返回每帧的切片 tag。 */
@@ -305,9 +348,22 @@ class VideoPassthroughQueueTest {
             if (opcode != 0) continue
             val plain = AirPlayCrypto.chachaOpen(key, AirPlayCrypto.nonce64(counter), body, header)
             counter++
-            frames += VideoFrame(sliceTagOf(plain))
+            frames += VideoFrame(sliceTagOf(plain), nalTypesOf(plain))
         }
         return frames
+    }
+
+    private fun nalTypesOf(plain: ByteArray): List<Int> {
+        val types = ArrayList<Int>()
+        var offset = 0
+        while (offset + 4 <= plain.size) {
+            val length = ByteBuffer.wrap(plain, offset, 4).int
+            offset += 4
+            if (length <= 0 || offset + length > plain.size) break
+            types += plain[offset].toInt() and 0x1F
+            offset += length
+        }
+        return types
     }
 
     /** 长度前缀 NAL 序列里取视频切片（type 1/5）的第二个字节，作为测试标记。 */

@@ -258,6 +258,8 @@ class VideoSender(
     private var bytesSinceKeepAlive = 0L
     private var keepAliveCount = 0L
     private var cachedVideoConfig: ByteArray? = null
+    private var encoderSps: ByteArray? = null
+    private var encoderPps: ByteArray? = null
 
     /** 主屏拿回后，下一个 CarWith IDR 前重发 VideoConfig 并内联 SPS/PPS（见 [reprimeOnNextKeyFrame]）。 */
     private val reprimePending = AtomicBoolean(false)
@@ -1424,14 +1426,21 @@ class VideoSender(
                     maybeSendKeepAlive(output)
                     continue
                 }
-                if (frame.keyFrame && reprimePending.compareAndSet(true, false)) {
+                if (frame.keyFrame) {
+                    // 每个 IDR 访问单元都在切片前内联 SPS+PPS：CarWith 只有首个 IDR 自带参数集，
+                    // 后续 IDR 用解析器缓存补齐（与重发 VideoConfig 使用同一份缓存）。
                     val inlined = withParameterSets(nalUnits, frame.sps, frame.pps)
-                    log(
-                        "VIDEO: 主屏拿回后重发 VideoConfig" +
-                            if (inlined.size > nalUnits.size) "，本 IDR 补内联 SPS/PPS（来自解析器缓存）" else "（本 IDR 已带 SPS/PPS）",
-                    )
+                    if (reprimePending.compareAndSet(true, false)) {
+                        val filled =
+                            if (inlined.size > nalUnits.size) {
+                                "，本 IDR 补内联 SPS/PPS（来自解析器缓存）"
+                            } else {
+                                "（本 IDR 已带 SPS/PPS）"
+                            }
+                        log("VIDEO: 主屏拿回后重发 VideoConfig$filled")
+                        cachedVideoConfig = null
+                    }
                     nalUnits = inlined
-                    cachedVideoConfig = null
                 }
                 val sps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
                 val pps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
@@ -1699,7 +1708,7 @@ class VideoSender(
         }
     }
 
-    private fun sendVideoConfig(
+    internal fun sendVideoConfig(
         buffer: java.nio.ByteBuffer,
         size: Int,
         output: java.io.OutputStream,
@@ -1715,6 +1724,8 @@ class VideoSender(
                 log("VIDEO: csd 缺少 SPS/PPS（${nalUnits.size} 个 NAL），跳过 config")
                 return
             }
+            encoderSps = rawSps
+            encoderPps = pps
             val body = buildAvcC(rawSps, pps)
             // 头部必须与 catplay `ScreenFrame::config` 一致，否则部分车机（Audi/DELPHI 实测：
             // 连接与触摸都正常、车机屏全黑）会把后续加密帧按明文 NAL 解析 → 解码失败：
@@ -1744,7 +1755,7 @@ class VideoSender(
         }
 
     /** 返回已发出的明文字节数（0 = 丢弃）。 */
-    private fun sendVideoFrame(
+    internal fun sendVideoFrame(
         buffer: java.nio.ByteBuffer,
         size: Int,
         keyFrame: Boolean,
@@ -1758,8 +1769,12 @@ class VideoSender(
             }
             val annexB = ByteArray(size)
             buffer.get(annexB)
-            val nalUnits = splitAnnexB(annexB)
-            if (nalUnits.isEmpty()) return 0
+            val rawUnits = splitAnnexB(annexB)
+            if (rawUnits.isEmpty()) return 0
+            // 编码器 csd 通常只随首个 VideoConfig 发送，后续关键帧未必内嵌参数集；
+            // 每个 IDR 访问单元都补齐内联 SPS+PPS，保持与透传路径一致的随机访问点。
+            val nalUnits =
+                if (keyFrame) withParameterSets(rawUnits, encoderSps, encoderPps) else rawUnits
 
             // 关键帧内嵌的 SPS 同步打 level 补丁：车机会用帧内 SPS 更新解码器参数，
             // 只改 csd 不改帧内 SPS 的话，收到第一个关键帧就又变回低 level 了

@@ -50,9 +50,13 @@ class CarLifeStateMachine(
     var foregroundAcknowledged = false
         private set
 
-    /** Set only after a valid seed and peer ENCRYPT_READY. */
+    /** Installed after a valid seed; command frames use it only once ENCRYPT_READY is accepted. */
     var payloadCipher: CarLifePayloadCipher? = null
         private set
+
+    /** CarLife 8.6.8 may send plaintext commands (e.g. MODULE_STATUS) between seed and READY. */
+    val commandDecryptionActive: Boolean
+        get() = encryptReadyReceived && state != State.FAILED
 
     var videoFormat: CarLifeProtocol.VideoFormat? = null
         private set
@@ -131,10 +135,13 @@ class CarLifeStateMachine(
         ) + sendFeaturesIfAuthenticated()
     }
 
-    /** Channel admission may arrive before the phone's challenge response. */
+    /**
+     * Channel admission may arrive before the phone's challenge response. Once RSA is
+     * published it must wait for ENCRYPT_READY; otherwise a late plaintext admission
+     * would be accepted in the seed-to-READY window.
+     */
     fun onPeerAuthResult(payload: ByteArray): List<Action> {
-        val admissionPending =
-            awaitingAuthentication() || state == State.FEATURES_READY || state == State.RSA_PUBLISHED || state == State.ENCRYPTED
+        val admissionPending = awaitingAuthentication() || state == State.FEATURES_READY || state == State.ENCRYPTED
         if (!admissionPending || peerAuthAccepted || CarLifeProtocol.firstIntField(payload, 1) != 1) return fail()
         peerAuthAccepted = true
         return listOf(Action(CarLifeProtocol.HU_MD_AUTH_RESULT_ACK)) + sendFeaturesIfAuthenticated()
