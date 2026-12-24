@@ -588,10 +588,18 @@ class EndToEndVirtualCarPlayTest {
                 assertNotSame("重连后控制面必须切到新 source", round1Source, round2Source)
                 assertSame(round2Sender, streamPipeline.outputSender())
 
+                val round2PacketsBefore = rtspReceiver.receivedScreenPackets.size
                 pushPipelineVideo(round2, firstTimestamp = 1)
                 assertTrue(
                     "重连后必须重新出画",
-                    rtspReceiver.awaitScreenPackets(minCount = rtspReceiver.receivedScreenPackets.size + 1, timeoutMs = 15_000L),
+                    rtspReceiver.awaitScreenPackets(minCount = round2PacketsBefore + 1, timeoutMs = 15_000L),
+                )
+                assertTrue(
+                    "重连后必须重发 VideoConfig 并出现新的 opcode=0 视频帧",
+                    awaitCondition(15_000L) {
+                        val round2Packets = rtspReceiver.receivedScreenPackets.drop(round2PacketsBefore)
+                        round2Packets.any { it.opcode == 1 } && round2Packets.any { it.opcode == 0 }
+                    },
                 )
                 val round2Output = streamPipeline.currentOutput()!!
                 val joinsBefore = round2Output.gate.joins
@@ -607,13 +615,13 @@ class EndToEndVirtualCarPlayTest {
                 )
 
                 val mediaBefore = ports.media.toList()
-                val packetsBeforeStale = rtspReceiver.receivedScreenPackets.size
+                val mediaPacketsBeforeStale = mediaPacketCount(rtspReceiver)
                 pushPipelineVideo(round1, firstTimestamp = 3)
                 failCarLifeSession(round1, "旧轮迟到结束")
                 assertEquals("旧轮视频不得进入新轮门控", joinsBefore, round2Output.gate.joins)
                 assertEquals("旧轮视频不得占用新轮时间线", framesBefore, ports.sourceFrames)
                 assertEquals("旧轮音频不得进入新轮时间线", mediaBefore, ports.media.toList())
-                assertEquals("旧轮迟到帧不得再写虚拟接收端", packetsBeforeStale, rtspReceiver.receivedScreenPackets.size)
+                assertEquals("旧轮迟到帧不得再写虚拟接收端", mediaPacketsBeforeStale, mediaPacketCount(rtspReceiver))
                 assertTrue("旧轮结束不得停新 sender", round2Sender.isRunning)
                 assertSame("新轮租约不得被旧轮结束释放", round2, streamPipeline.currentFormalSession())
                 assertSame("新轮输出必须仍指向新 sender", round2Sender, streamPipeline.currentOutput()!!.sender)
