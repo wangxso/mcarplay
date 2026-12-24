@@ -39,6 +39,13 @@ internal class NetworkBinding<N : Any, R : Any>(
     fun isCurrent(owner: R): Boolean = request === owner
 
     @Synchronized
+    fun retireForRebind(owner: R): Boolean {
+        if (request !== owner) return false
+        replaceRequest(null, preserveClaim = true)
+        return true
+    }
+
+    @Synchronized
     fun claim(id: String): N? = current()?.also { consumer = id }
 
     @Synchronized

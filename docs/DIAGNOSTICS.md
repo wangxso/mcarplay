@@ -575,6 +575,19 @@ The `socket_lease_bind_failed` logbot rule explains the VPN / per-app proxy hint
 is off (the default), no lease is created and no new lines are emitted.
 This is JVM-verified only and has no vehicle or bench evidence yet; other sockets remain on the
 existing path until later stages.
+For #313, `已连接其他系统 Wi-Fi，改用应用专属网络` identifies the effective PHONE
+path with a confirmed different system WLAN. `WiFi: 申请应用专属网络` records the
+request window and whether a BSSID was pinned or a band must be checked. Only
+`WiFi: 已加入应用专属网络（热点核验通过 bindProcessToNetwork=true 新句柄=true …）`
+records a verified specifier binding to a handle absent from the pre-request snapshot.
+`新句柄=false` indicates a previously visible handle and `unknown` an unavailable
+snapshot. A new handle alone cannot establish radio concurrency. Check for subsequent
+loss or revocation and confirm `WIFI_JOINED`, first video and the default route separately.
+`跳过重复绑定`, `跳过重复加入`, `已通过持久 MAC 网络建议加入` and `用户确认临时切换系统 Wi-Fi`
+identify reuse, suggestion or user-authorized system paths. An unreadable identity
+cannot pass the callback check. On devices that redact the SSID, check precise-location
+permission and location services before comparing runs.
+
 On Android 14+, a failed local-only `WifiNetworkSpecifier` request also logs
 `WiFi: 应用专属网络失败阶段=<association|authentication|ip_provisioning|not_found|no_response|unknown>`.
 The value records the platform's failure stage for diagnostics only; retry, fallback

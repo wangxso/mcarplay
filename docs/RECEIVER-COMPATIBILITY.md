@@ -1,6 +1,6 @@
 # CarPlay 接收端兼容策略
 
-更新：2026-12-17。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
+更新：2026-12-24。本文件描述代码中的兼容设计与证据范围，不是设备支持清单。软件接收端冒烟、协议回放和 JVM 测试不等于真实车机验收。
 
 逐接收端实例、固件、候选 SHA、手机系统和场景的画面/声音/触控/重连结果、证据层级、反例与复核期限，
 统一见 [`VEHICLE-COVERAGE.md` 的「接收端兼容证据知识库」](VEHICLE-COVERAGE.md#接收端兼容证据知识库)
@@ -273,6 +273,29 @@ Cadillac 端点等待由 `C3G-P01`/`P09`/`P19`/`P22` 通用路径覆盖；Porsch
 P19/P22 不再有欧拉分支，统一使用新鲜邀请优先、一次重公告、mDNS 有界兜底的通用流程，阈值不变。
 `EndpointResolverTest.jW8_resolvedEndpointReannouncesBeforeFallbackRegardlessOfReceiver` 覆盖原欧拉画像、其他品牌及未知设备。
 实车记录见 [2026-12-15 欧拉 03 复测](CARWITH-ENTRY-FINDINGS.md)。下方 12 月 4 日盘点保留原基线描述。
+
+## 2026-12-24：已连其他 Wi-Fi 时申请车机专属网络（#313）
+
+- **G0，专属请求与绑定。** [#313 的台架对照](https://github.com/wangxso/mcarplay/issues/313#issuecomment-7993219608)
+  记录了 `WifiNetworkFactory` 拒绝指定频段。WinPlay 实际下发 `channel=0`，对照包手动指定了 5 GHz，
+  四组跨两个构建，不能把这次拒绝归因于隐藏 SSID 或推断所有 ROM 的行为。`802d4a62` 在信道已知且
+  未发现唯一接入点时才指定频段，手机优先的 `requireReceiverBand` 又阻止去掉频段重试。
+  专属请求现在保留精确 SSID、隐藏探测和安全类型，近期扫描能唯一匹配时仍锁定 BSSID。频段只用来
+  核对回调。`onAvailable` 只登记候选，收到相同句柄的 Wi-Fi 能力、核对 SSID、指定的 BSSID、已知频段和
+  安全类型，并复查可用性、代次与取消后才绑定。明确拒绝不再重发，撤销只清理该请求拥有的绑定。
+- **G2，首次入网路径。** #313 的本地实验跳过了持久 MAC 建议。默认流程中，即使没有信道，已接受的
+  建议也可能因系统保留其他 Wi-Fi 而等待 12 秒后直接提示切网。参见 #265、#266 和
+  [12 月 13 日 Pixel 5 / WinPlay 记录](CARWITH-ENTRY-FINDINGS.md#2026-12-13pixel-5--hyperos-连接-winplay-时的-wi-fi-权限与切换问题)。
+  仅有效模式为 PHONE、允许交互申请、未强制重入网且系统受信任 Wi-Fi 明确为其他网络时，先复用已核验绑定，
+  否则撤回本应用的目标建议，走专属请求。建议超时后再查一次，覆盖等待期间才切到其他 Wi-Fi 的情况。
+  未知状态、目标同名、被动准备、CAR 和无 Shizuku 的 AUTO 保留建议策略。用户确认的临时切换与无
+  Shizuku 的手动入口保留，不自动断开其他 WLAN。#287 / #295 已处理旧轮持锁，#312 处理会话末残留，
+  #311 / #330 关注投屏中断流，#336 关注已建链的网络所有权，均不能证明本轮首次入网成功。
+- **回归与验收。** `CarWifiJoinerTest` 用未知、ORA、BMW 的合成绑定覆盖有无信道、PHONE 与 AUTO、
+  建议超时、拒绝与复用。`WifiNetworkObservationTest` 模拟框架拒绝带频段的请求、错网、撤销、取消、
+  旧轮回调和系统授权等待。`WifiJoinHoldTest`、`CarWifiJoinerJoinRoundTest`、`WifiSuggestionCleanupTest`
+  继续检查零回调重发、抢占和建议清理。台架应从已连其他 Wi-Fi、目标未连接开始，按
+  [诊断标记](DIAGNOSTICS.md) 区分新专属句柄、复用、持久建议和系统切换。无车型条件，尚无本候选的台架或实车结论。
 
 ## 2026-12-18：手机流量优先的热点清理与提示（#312，G0 公共缺陷）
 

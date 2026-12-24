@@ -3990,6 +3990,109 @@ class CarWifiJoinerTest {
     }
 
     @Test
+    fun otherSystemWifiUsesPrivateJoinForPhoneAndResolvedAutoAcrossReceivers() {
+        val receivers =
+            listOf(
+                wifiConfig(channel = 0),
+                wifiConfig(channel = 153).copy(observation = ReceiverObservation("ORA", 1, 1)),
+                wifiConfig(channel = 36).copy(observation = ReceiverObservation("BMW", 1, 1)),
+            )
+        for (wifi in receivers) {
+            for (preference in listOf(CarWifiInternetPreference.PHONE, CarWifiInternetPreference.AUTO)) {
+                val harness = Harness()
+                harness.preference = preference
+                harness.shellReady = preference == CarWifiInternetPreference.AUTO
+                harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+                harness.link.apiSsid = "Office"
+                harness.link.suggestResult = true
+                val target = WifiId("private")
+                harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(target)
+                var joined = false
+
+                harness.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+                assertTrue(joined)
+                assertEquals(target, harness.link.currentNetwork)
+                assertTrue(harness.link.suggestedSsids.isEmpty())
+                assertEquals(0, harness.sleepCount)
+                val request = harness.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().single()
+                assertEquals(wifi.channel, request.channel)
+                assertEquals(wifi.channel != 0, request.requireReceiverBand)
+                assertFalse(request.hasDeepFallback || request.hasQuickFallback)
+                assertTrue(harness.trace.none { it is Trace.Ask || it is Trace.OpenWlanSettings })
+                assertTrue(harness.trace.filterIsInstance<Trace.ShellExec>().all { it.command == "cmd wifi status" })
+
+                assertEquals(CarWifiLink.JoinResult.Joined(target), harness.joiner.joinCarWifi(wifi, harness.shellReady))
+                assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+                assertTrue(harness.link.suggestedSsids.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun otherWifiDetectedAtPhoneSuggestionTimeoutWithdrawsOnlyTargetBeforePrivateJoin() {
+        val wifi = wifiConfig(channel = 0)
+        val harness = Harness()
+        harness.preference = CarWifiInternetPreference.PHONE
+        harness.link.suggestResult = true
+        harness.onSleep = { _, _ -> harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER }
+        val target = WifiId("private")
+        harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(target)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(target), harness.joiner.joinCarWifi(wifi, shellReady = true))
+
+        assertEquals(listOf(wifi.ssid), harness.link.suggestedSsids)
+        val cleanup = harness.trace.filterIsInstance<Trace.ClearCarPlaySuggestions>().single()
+        assertEquals(Trace.ClearCarPlaySuggestions(wifi.ssid), cleanup)
+        val request = harness.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().single()
+        assertTrue(harness.trace.indexOf(cleanup) < harness.trace.indexOf(request))
+        assertEquals(target, harness.link.currentNetwork)
+        assertTrue(harness.trace.none { it is Trace.Ask })
+    }
+
+    @Test
+    fun otherWifiDoesNotOverridePassivePreparationOrAutoWithoutShizuku() {
+        val wifi = wifiConfig()
+        for (preference in listOf(CarWifiInternetPreference.PHONE, CarWifiInternetPreference.AUTO)) {
+            val harness = Harness()
+            harness.preference = preference
+            harness.shellReady = false
+            harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+            harness.link.suggestResult = true
+            val passive = preference == CarWifiInternetPreference.PHONE
+
+            harness.joiner.autoJoinCarWifi(wifi, allowSpecifier = !passive)
+
+            assertEquals(listOf(passive), harness.link.suggestedLocalOnly)
+            assertTrue(harness.trace.none { it is Trace.JoinCarPlayNetwork || it is Trace.ClearCarPlaySuggestions })
+        }
+    }
+
+    @Test
+    fun otherWifiPrivateFailureNeverForcesASwitchWithoutConsent() {
+        val wifi = wifiConfig(channel = 0)
+        for (shellReady in listOf(true, false)) {
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = shellReady
+            harness.link.apiSsid = "Office"
+            harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+            harness.link.suggestResult = true
+            harness.dialogAnswers.addLast(false)
+            var joined = true
+
+            harness.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+            assertFalse(joined)
+            assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            assertTrue(harness.trace.filterIsInstance<Trace.ShellExec>().all { it.command == "cmd wifi status" })
+            assertTrue(harness.trace.none { it is Trace.Reannounce || it is Trace.OpenWlanSettings })
+            assertNull(harness.state.boundCarSsid)
+            assertNull(harness.link.currentNetwork)
+        }
+    }
+
+    @Test
     fun acceptedSuggestionTimeoutOffersManualWifiSwitchWithoutShizuku() {
         val h = Harness()
         h.preference = CarWifiInternetPreference.CAR

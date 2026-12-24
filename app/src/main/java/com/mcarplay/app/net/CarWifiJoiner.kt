@@ -893,13 +893,12 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 if (halted()) return false
                 appendLog("WIFI: [临时静默] 未成功——回退手机流量优先默认流程")
             }
-            // 2) 非 Shizuku 持久 MAC 路径：通过系统网络建议（WifiNetworkSuggestion）以按 SSID 固定 MAC 加入热点；
-            //    建议被接受后保持同一入网身份；关联失败结束本轮，不切换到临时随机 MAC。
             if (halted()) return false
             val suggested =
                 joinCarWifiBySuggestion(
                     wifi,
                     localOnly = !allowExistingSystemWifi(internetNetwork, shellReady),
+                    allowSpecifier = allowSpecifier,
                     shellReady = shellReady,
                     round = round,
                     targetBinding = targetBinding,
@@ -1923,12 +1922,12 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     }
                 }
             if (result is CarWifiLink.JoinResult.Joined) {
-                if (roundCancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
+                if (roundCancelled() || connector.currentNetwork != result.network) return@asJoinRound CarWifiLink.JoinResult.Unavailable
                 boundCarSsid = wifi.ssid
                 rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
                 ui.phase(t(R.string.sc_joined))
                 // 关键时机：bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播
-                reannounce(wifi.ssid, true, connector.currentNetwork)
+                reannounce(wifi.ssid, true, result.network)
                 appendLog(">>> WiFi 已加入车机热点（应用专属网络），ctrl 广播已重新注册，等待车机 ctrl 邀请")
             } else if (allowExistingSystemWifi && !roundCancelled()) {
                 appendLog("WIFI: 应用专属网络加入未成功（${result.javaClass.simpleName}）")
@@ -2105,13 +2104,14 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     /**
      * 非 Shizuku 持久 MAC 入网：提交 `WifiNetworkSuggestion`（Android 默认按 SSID 固定持久 MAC，
      * 避免 `WifiNetworkSpecifier` 每次生成全新随机 MAC 导致车机重连不认设备），短等系统关联后核验绑定。
-     * null 表示未提交建议，允许调用方选用其他入网方式；已提交后的失败终止本轮入网。
+     * null 表示未提交建议或已撤回与其他系统 Wi-Fi 竞争的本地建议，允许调用方发起应用专属请求。
      */
     private fun joinCarWifiBySuggestion(
         wifi: Iap2SenderSession.WifiConfiguration,
         localOnly: Boolean,
         shellReady: Boolean,
         round: WifiJoinRound,
+        allowSpecifier: Boolean = true,
         targetBinding: String? = null,
         forceRejoin: Boolean = false,
         endpointFingerprint: String? = null,
@@ -2121,6 +2121,19 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         val connector = wifiConnector ?: return null
 
         fun halted(): Boolean = isCancelled() || round.isCancelled
+
+        fun otherSystemWifi(): Boolean =
+            localOnly && allowSpecifier && !forceRejoin && !halted() &&
+                connector.systemActiveWifiState(wifi.ssid) == CarWifiLink.SystemWifiState.OTHER
+
+        fun withdrawForPrivateJoin(): CarWifiLink.JoinResult<N>? {
+            connector.clearCarPlayNetworkSuggestions(wifi.ssid) { !halted() }
+            if (halted()) return CarWifiLink.JoinResult.Unavailable
+            appendLog("WIFI: 手机流量优先且已连接其他系统 Wi-Fi，改用应用专属网络")
+            return null
+        }
+
+        val preferPrivateJoin = otherSystemWifi()
         val requireReceiverBand = localOnly && WifiIdentity.bandForChannel(wifi.channel) != null
         var beforeBound: N? = null
         var beforeVerified: N? = null
@@ -2133,13 +2146,15 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 } else {
                     boundNetworkFor(wifi, requireReceiverBand, targetBinding, endpointFingerprint)
                 }
+            if (existing != null) {
+                appendLog("WIFI: 已绑定车机热点，跳过重复绑定")
+                return CarWifiLink.JoinResult.Joined(existing)
+            }
+            if (preferPrivateJoin) return withdrawForPrivateJoin()
             beforeBound = if (forceRejoin) connector.currentNetwork else null
             beforeVerified = if (forceRejoin) verifiedNetworkFor(wifi.ssid) else null
             val suggestionAccepted =
                 connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)
-            if (existing != null) {
-                return CarWifiLink.JoinResult.Joined(existing)
-            }
             if (!suggestionAccepted) {
                 return null
             }
@@ -2231,8 +2246,13 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (halted()) {
             return CarWifiLink.JoinResult.Unavailable
         }
+        val switchToPrivate = otherSystemWifi()
         synchronized(wifiBindLock) {
             if (halted()) return CarWifiLink.JoinResult.Unavailable
+            if (switchToPrivate) {
+                appendLog("WIFI: 持久 MAC 网络建议 ${SUGGESTION_JOIN_WAIT_MS / 1000}s 内未关联，撤回本应用的目标建议")
+                return withdrawForPrivateJoin()
+            }
             connector.release()
         }
         appendLog("WIFI: 持久 MAC 网络建议 ${SUGGESTION_JOIN_WAIT_MS / 1000}s 内未关联，本轮入网失败")
