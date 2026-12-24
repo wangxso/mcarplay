@@ -584,9 +584,17 @@ records a verified specifier binding to a handle absent from the pre-request sna
 snapshot. A new handle alone cannot establish radio concurrency. Check for subsequent
 loss or revocation and confirm `WIFI_JOINED`, first video and the default route separately.
 `跳过重复绑定`, `跳过重复加入`, `已通过持久 MAC 网络建议加入` and `用户确认临时切换系统 Wi-Fi`
-identify reuse, suggestion or user-authorized system paths. An unreadable identity
-cannot pass the callback check. On devices that redact the SSID, check precise-location
-permission and location services before comparing runs.
+identify reuse, suggestion or user-authorized system paths.
+
+`无法读取完整热点身份，未绑定应用专属网络` means that the first identity check
+could not finish. Nearby Wi-Fi access alone on Android 13+ can leave the SSID masked.
+Use **Check location settings** to inspect the app's precise location permission or
+enable location services, then reconnect. Once the same handle has passed the full
+check, a later masked field alone does not indicate network loss. A conflicting
+SSID, pinned BSSID, band or security type still revokes it, as does `onLost`.
+`早期入网已停止，同凭据端点不再自动申请` means the waiting endpoint honored
+the earlier stop. Android's `onUnavailable` alone cannot distinguish a user denial
+from an out-of-range hotspot. The user can still explicitly retry.
 
 On Android 14+, a failed local-only `WifiNetworkSpecifier` request also logs
 `WiFi: 应用专属网络失败阶段=<association|authentication|ip_provisioning|not_found|no_response|unknown>`.

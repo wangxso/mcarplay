@@ -114,12 +114,14 @@ import com.mcarplay.app.net.CarWifiTemporaryJoinResult
 import com.mcarplay.app.net.CarWifiUiPort
 import com.mcarplay.app.net.CtrlInviteGate
 import com.mcarplay.app.net.DiscoveredEndpoint
+import com.mcarplay.app.net.EarlyWifiJoinResult
 import com.mcarplay.app.net.EndpointHosts
 import com.mcarplay.app.net.EndpointResolver
 import com.mcarplay.app.net.InviteView
 import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.net.SocketLeaseFactory
 import com.mcarplay.app.net.WifiCarPlayConnector
+import com.mcarplay.app.net.WifiConnectionPermissions
 import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ScreenLockMonitor
 import com.mcarplay.app.service.ScreenPowerController
@@ -198,6 +200,7 @@ import com.mcarplay.app.usb.UsbMediaEndpoint
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
 import com.mcarplay.app.video.VideoSender
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -3284,7 +3287,8 @@ object SessionController {
                     cancelled = ::cancelled,
                     canPrompt = ::canPrompt,
                     targetBinding = wifiCacheBinding(wifi.observation),
-                ) { joined -> join.complete(joined) }
+                    earlyJoin = join,
+                )
                 pendingStartSessionEndpoint.get()?.takeIf { observation != null && it.endpoint.observation == observation }
             }
         if (pending != null) {
@@ -3431,6 +3435,7 @@ object SessionController {
             sleep = { millis -> sessionCancelSignal.sleep(millis) },
             awaitLatch = { latch, millis -> sessionCancelSignal.await(latch, millis) },
             openWlanSettings = ::openWlanSettings,
+            openWifiIdentitySettings = ::openWifiIdentitySettings,
             copyHotspotPsk = ::copyHotspotPsk,
             userChoicePending = { requestedAt ->
                 WifiCarPlayConnector.isUserChoicePending(uiPausedAtMs, uiStopped, requestedAt)
@@ -3471,9 +3476,9 @@ object SessionController {
         cancelled: () -> Boolean,
         canPrompt: () -> Boolean,
         targetBinding: String?,
-        onResult: (Boolean) -> Unit,
+        earlyJoin: CompletableFuture<EarlyWifiJoinResult>,
     ) {
-        carWifiJoiner.autoJoinCarWifi(wifi, cancelled, canPrompt, targetBinding, onResult = onResult)
+        carWifiJoiner.autoJoinCarWifi(wifi, cancelled, canPrompt, targetBinding, earlyJoin = earlyJoin)
     }
 
     /** 端点先于 0x5703 到达（或上一轮换网失败）时的入网入口，遵循「互联网网络」偏好。 */
@@ -3755,6 +3760,14 @@ object SessionController {
             }
         }
         return null
+    }
+
+    private fun openWifiIdentitySettings() {
+        val context = appContext ?: return
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching { context.startActivity(WifiConnectionPermissions.identitySettingsIntent(context)) }
+                .onFailure { appendLog("WIFI: 无法打开位置设置，请在应用权限中开启精确位置并检查位置服务") }
+        }
     }
 
     private fun openWlanSettings() {

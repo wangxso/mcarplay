@@ -297,9 +297,11 @@ class CarWifiJoinerJoinRoundTest {
         override fun bindCurrentWifi(
             ssidHint: String?,
             expectedSsid: String?,
-            onResult: (Boolean) -> Unit,
-        ) {
-            onResult(false)
+            isCancelled: () -> Boolean,
+            onResult: (WifiId?) -> Unit,
+        ): AutoCloseable {
+            onResult(null)
+            return AutoCloseable {}
         }
 
         override fun bindVerifiedNetwork(

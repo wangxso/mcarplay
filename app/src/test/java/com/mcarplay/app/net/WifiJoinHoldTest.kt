@@ -176,9 +176,9 @@ class WifiJoinHoldTest {
                 timeoutMillis = 40_000L,
                 nowMs = { 0L },
                 isCancelled = { false },
-                requestWindow = { label, _, _, unavailable ->
+                requestWindow = { label, _, _, failure ->
                     events += "req:$label"
-                    unavailable.set(true)
+                    failure.set(JoinResult.Blocked.NOT_ALLOWED)
                     null
                 },
                 release = { events += "release" },
@@ -197,7 +197,7 @@ class WifiJoinHoldTest {
                 log = {},
             )
 
-        assertEquals(JoinResult.Unavailable, result)
+        assertEquals(JoinResult.Blocked.NOT_ALLOWED, result)
         assertEquals(listOf("req:首窗", "release"), events)
     }
 

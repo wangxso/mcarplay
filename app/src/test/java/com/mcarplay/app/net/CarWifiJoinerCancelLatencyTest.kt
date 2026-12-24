@@ -60,8 +60,9 @@ class CarWifiJoinerCancelLatencyTest {
         override fun bindCurrentWifi(
             ssidHint: String?,
             expectedSsid: String?,
-            onResult: (Boolean) -> Unit,
-        ) = Unit
+            isCancelled: () -> Boolean,
+            onResult: (WifiId?) -> Unit,
+        ): AutoCloseable = AutoCloseable {}
 
         override fun bindVerifiedNetwork(
             network: WifiId,

@@ -2,13 +2,14 @@ package com.mcarplay.app
 
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.net.EarlyWifiJoinResult
 import java.util.concurrent.CompletableFuture
 
 /** 同时有多个候选或身份未知时，不能把 Wi-Fi 邀请猜成属于其中某一条 RFCOMM 链路。 */
 internal class ActiveReceiverObservations {
     private data class WifiJoin(
         val configuration: Iap2SenderSession.WifiConfiguration,
-        val result: CompletableFuture<Boolean>,
+        val result: CompletableFuture<EarlyWifiJoinResult>,
     )
 
     private val active = mutableMapOf<ReceiverObservation, WifiJoin?>()
@@ -28,8 +29,8 @@ internal class ActiveReceiverObservations {
     fun single(): ReceiverObservation? = if (unknown == 0) active.keys.singleOrNull() else null
 
     @Synchronized
-    fun startWifiJoin(wifi: Iap2SenderSession.WifiConfiguration): CompletableFuture<Boolean> {
-        val result = CompletableFuture<Boolean>()
+    fun startWifiJoin(wifi: Iap2SenderSession.WifiConfiguration): CompletableFuture<EarlyWifiJoinResult> {
+        val result = CompletableFuture<EarlyWifiJoinResult>()
         val observation = wifi.observation
         if (observation != null && observation in active) active[observation] = WifiJoin(wifi, result)
         return result
@@ -42,7 +43,7 @@ internal class ActiveReceiverObservations {
     ): Boolean = active.any { (observation, join) -> join != null && observation.binding == binding && isCurrent(observation) }
 
     @Synchronized
-    fun wifiJoin(wifi: Iap2SenderSession.WifiConfiguration): CompletableFuture<Boolean>? =
+    fun wifiJoin(wifi: Iap2SenderSession.WifiConfiguration): CompletableFuture<EarlyWifiJoinResult>? =
         active[wifi.observation]?.takeIf { it.configuration == wifi }?.result
 
     /**

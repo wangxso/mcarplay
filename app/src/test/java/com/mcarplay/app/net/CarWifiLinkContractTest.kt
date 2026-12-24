@@ -65,6 +65,7 @@ class CarWifiLinkContractTest {
             val result =
                 when (val preset = nextJoinResult) {
                     is CarWifiLink.JoinResult.Joined -> preset
+                    is CarWifiLink.JoinResult.Blocked -> preset
                     CarWifiLink.JoinResult.Unsupported -> preset
                     CarWifiLink.JoinResult.Unavailable -> {
                         val fallback = quickFallback?.invoke() ?: deepFallback?.invoke()
@@ -80,9 +81,11 @@ class CarWifiLinkContractTest {
         override fun bindCurrentWifi(
             ssidHint: String?,
             expectedSsid: String?,
-            onResult: (Boolean) -> Unit,
-        ) {
-            onResult(bindCurrentResult)
+            isCancelled: () -> Boolean,
+            onResult: (WifiId?) -> Unit,
+        ): AutoCloseable {
+            onResult(currentNetwork.takeIf { bindCurrentResult })
+            return AutoCloseable {}
         }
 
         override fun bindVerifiedNetwork(
@@ -154,7 +157,7 @@ class CarWifiLinkContractTest {
         assertEquals(WifiId("wifi-verified"), link.currentNetwork)
 
         var currentBound = false
-        link.bindCurrentWifi(ssidHint = "CarPlay-Hotspot") { currentBound = it }
+        link.bindCurrentWifi(ssidHint = "CarPlay-Hotspot") { currentBound = it != null }
         assertFalse(currentBound)
 
         link.release()

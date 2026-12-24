@@ -17,8 +17,13 @@ internal interface CarWifiLink<N : Any> {
             val network: N,
         ) : JoinResult<N>
 
-        /** 系统未允许（用户拒绝/热点不在范围/超时）。可重试。 */
         data object Unavailable : JoinResult<Nothing>
+
+        enum class Blocked : JoinResult<Nothing> {
+            NOT_ALLOWED,
+            IDENTITY_UNAVAILABLE,
+            IDENTITY_CONFLICT,
+        }
 
         /** 该安全类型无法用 WifiNetworkSpecifier 表达（WEP）——调用方走旧路径。 */
         data object Unsupported : JoinResult<Nothing>
@@ -129,8 +134,9 @@ internal interface CarWifiLink<N : Any> {
     fun bindCurrentWifi(
         ssidHint: String? = null,
         expectedSsid: String? = null,
-        onResult: (Boolean) -> Unit = {},
-    )
+        isCancelled: () -> Boolean = { false },
+        onResult: (N?) -> Unit = {},
+    ): AutoCloseable
 
     /** 直接绑定已由调用方核验过的 [network]，不再发通配 requestNetwork。 */
     fun bindVerifiedNetwork(

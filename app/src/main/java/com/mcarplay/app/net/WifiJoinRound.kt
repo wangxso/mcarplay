@@ -17,6 +17,8 @@ internal class WifiJoinRound(
 ) {
     private val cancelled = AtomicBoolean(false)
 
+    var endpointRetryBlocked = false
+
     val isCancelled: Boolean
         get() = cancelled.get()
 

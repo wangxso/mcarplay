@@ -512,10 +512,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Android 12/12L 的 WifiNetworkSpecifier 需要精确位置权限与位置服务。Android 13+ 的 Nearby 权限
-     * 足以使用 specifier；精确位置只增强持久 MAC 网络建议，拒绝后回退到 specifier。
-     */
     private fun ensureWifiLocationReady(onReady: () -> Unit) {
         val requested = WifiConnectionPermissions.requiredRuntimePermissions(Build.VERSION.SDK_INT)
         val missingEssential =
@@ -566,7 +562,6 @@ class MainActivity : AppCompatActivity() {
         onReady()
     }
 
-    /** WLAN 必需权限授权后自动继续启动连接；被拒绝的精确位置只关闭持久 MAC 建议路径。 */
     private val pendingStartAfterLocationPermission =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
