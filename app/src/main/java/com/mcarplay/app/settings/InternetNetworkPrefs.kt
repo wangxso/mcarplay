@@ -91,4 +91,21 @@ object InternetNetworkPolicy {
         shizukuReady: Boolean,
         experimentEnabled: Boolean,
     ): Boolean = effective(network, shizukuReady) == InternetNetwork.PHONE && shizukuReady && experimentEnabled
+
+    /**
+     * Experimental phone-priority specifier-first join (default off): resolved phone-priority
+     * mode tries the app-private `WifiNetworkSpecifier` before the persistent-MAC suggestion.
+     *
+     * [network] must be the resolved preference (AUTO already frozen to PHONE/CAR), matching the
+     * other join-order predicates. Rationale (#311): while a specifier request holds the primary
+     * STA, `WifiNetworkFactory` disables auto-join (`setSpecificNetworkRequestInProgress`), so a
+     * validated saved network that comes into range cannot make the system drop the car hotspot.
+     * An untrusted local-only suggestion stays auto-joinable and is the lowest-ranked Wi-Fi
+     * candidate, so it can be re-selected away mid-session. The persistent-MAC suggestion
+     * remains the fallback when the specifier is unavailable; car mode keeps suggestion first.
+     */
+    fun usePhoneSpecifierFirst(
+        network: InternetNetwork,
+        specifierEnabled: Boolean,
+    ): Boolean = network == InternetNetwork.PHONE && specifierEnabled
 }
