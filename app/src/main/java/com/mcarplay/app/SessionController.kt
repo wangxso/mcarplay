@@ -2035,10 +2035,7 @@ object SessionController {
                     // 而不是让英雄卡在「已连接」与失败之间静默摇摆
                     connector.onNetworkLost = lost@{ ssid, attemptId ->
                         val affected = attemptRegistry.activeScope()?.takeIf { it.id == attemptId } ?: return@lost
-                        if (usbMediaEndpoint != null || connectCancelled || !affected.isActive) return@lost
-                        ui.phase(t(R.string.sc_hotspot_lost, ssid))
-                        ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }
-                        stopOnWifiLoss(affected)
+                        stopOnWifiLoss(affected, ssid)
                     }
                 }
             val wifiCredentialHook: (Iap2SenderSession.WifiConfiguration) -> Unit =
@@ -3226,12 +3223,22 @@ object SessionController {
                 // Phase 1，2026-10-15 实测「连上后自动断开」循环的推手之一）：此时再走绑定
                 // 流程会 release+重绑进程网络（扰动正在推流的 socket）、force 重注册 ctrl
                 // mDNS（DiPlay 视为手机重新上线、再拉一轮 RFCOMM）。只刷新密码缓存。
-                if (videoSender?.isRunning == true) {
+                // 发现/配对阶段若本轮已占用可用的 WiFi 绑定，同样不能为冗余凭据重绑网络：
+                // 新请求会撤掉正在使用的回调；保持当前绑定与 claim，等本轮失败/取消后再入网。
+                val streaming = videoSender?.isRunning == true
+                val activeClaimed =
+                    !streaming &&
+                        attemptRegistry
+                            .activeScope()
+                            ?.takeIf { it.isActive }
+                            ?.let { wifiConnector?.networkFor(it.id) } != null
+                if (streaming || activeClaimed) {
                     if (wifi.ssid.isNotBlank() && accessoryCredential) {
                         carWifiState.remember(wifi.ssid, wifi.passphrase)
                         rememberAccessoryWifi(wifi, wifiCacheBinding(wifi.observation))
                     }
-                    appendLog("$sourceLabel 冗余凭据（会话推流中）——保持现有 WiFi 绑定与 ctrl 广播不变")
+                    val reason = if (streaming) "会话推流中" else "本轮已绑定 WiFi"
+                    appendLog("$sourceLabel 冗余凭据（$reason）——保持现有 WiFi 绑定与 ctrl 广播不变")
                     return
                 }
                 val observation = wifi.observation
@@ -5156,8 +5163,22 @@ object SessionController {
         fallback: Iap2SenderSession.CarPlayEndpoint,
     ): Iap2SenderSession.CarPlayEndpoint = EndpointResolver.preferEndpoint(late, fallback)
 
-    private fun stopOnWifiLoss(affected: AttemptScope) {
+    private fun stopOnWifiLoss(
+        affected: AttemptScope,
+        lostSsid: String? = null,
+    ) {
+        if (usbMediaEndpoint != null ||
+            connectCancelled ||
+            !affected.isActive ||
+            attemptRegistry.activeScope() !== affected
+        ) {
+            return
+        }
+        if (!affected.claimWifiLoss()) return
         if (!affected.isActive || attemptRegistry.activeScope() !== affected) return
+        val ssid = usableKnownCarSsid(lostSsid, knownCarHotspotSsid()) ?: ""
+        ui.phase(t(R.string.sc_hotspot_lost, ssid))
+        ui.hint { t(R.string.sc_hotspot_lost_hint, ssid) }
         boundCarSsid = null
         ctrlAdvertiser?.resetInviteCount()
         ctrlInviteEvidence = null
@@ -5186,7 +5207,7 @@ object SessionController {
 
     private fun networkForPairing(attempt: Attempt): Network? {
         val network = wifiConnector?.networkFor(attempt.diagnosticAttempt)
-        if (network == null) stopOnWifiLoss(attempt.scope)
+        if (network == null) stopOnWifiLoss(attempt.scope, attempt.input.endpoint.ssid)
         return network
     }
 
@@ -6892,7 +6913,7 @@ object SessionController {
         wifiHandoffGuard.runIfActive({ connectionSession.handoffCancelled(attempt) }) {
             val network = wifiConnector?.claimNetwork(attempt.diagnosticAttempt)
             if (network == null) {
-                stopOnWifiLoss(attempt.scope)
+                stopOnWifiLoss(attempt.scope, attempt.input.endpoint.ssid)
                 return@runIfActive
             }
             ctrlAdvertiser?.ensureForNetwork(attempt.input.endpoint.ssid, force = true, network = network)

@@ -1,6 +1,6 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新：2026-12-23。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新：2026-12-24。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
@@ -86,8 +86,8 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 
 - **12 月 23 日 test.1 候选（#308/#307/#310/#309/#317/#303/#246/#318/#304/#320/#306）：** post-test.5 修复、兼容、实验与文档汇总：#246 恢复陈旧 AirPlay 配对并在接收端公钥被替换时提供定向确认清除；#303 移植凯迪拉克 XT5 无线 CarWith 连接、触控、音频、方向盘切歌与 `VOICE_MIC=1` 语音拾音偏好（不构成其他车型或当前构建的实车验收）；#317 新增丰田锋兰达 2024 手动预设与默认关闭的长热点名 WPA3-SAE 策略（首次贡献者 heisenberggit）；#318 修复手机优先会话残留车机热点默认网络并清理持久建议（issue #312）；#309 在锁屏/Doze 后解锁或退出时补发 CarWith 入口请求（issue #251）；#320 修复断流边界残留半帧 PCM 爆音（issue #296）；#306 新增默认关闭的车机归还主音频后重建音频流实验与默认关闭构建开关后的 HUD 每 4 秒刷新（issue #305）；#304 新增默认关闭的「息屏不持 CPU 唤醒锁」实验并启用常亮暗幕（issue #301）；#307 将更新检查、天气与 remote 调试桥选网统一到 `net/InternetRoute`（issue #293）；#310 将 `SocketLease` 接入 timing、音频与 AirPlay UDP 保活（Stage B，默认关闭，issue #292）；#308 扩充可追溯的接收端兼容证据知识库（docs-only，issue #208）。验证：standard JVM 3,435/3,435、过滤 remote 121/121、Python 140/140，`spotlessCheck`/`lintStandardDebug`/`assembleStandardDebug` 通过；L3 仍需按接收端/固件验证。
 
-- **12 月 20 日，发现阶段断网（G0）**。已绑定网络丢失时停止本轮发现，保留 `WIFI_LOST` 并撤下“已入网”的等待提示。
-  晚到端点和配对前重新核验绑定。standard JVM 3,393/3,393、过滤 remote 121/121、Python 诊断测试 44/44，
+- **12 月 24 日，发现阶段断网（G0，PR #314）**。已绑定网络丢失时停止本轮发现，保留 `WIFI_LOST` 并撤下“已入网”的等待提示。
+  晚到端点和配对前重新核验绑定；同轮入网/重绑保留当前占用轮的绑定与 claim，只有真实丢失才结束本轮；丢失副作用与 UI 提示按 attempt 原子首次占用，过期回调不再覆盖新轮次，主动探测与回调提示一致。standard JVM 3,486/3,486、过滤 remote 121/121、Python 诊断测试 140/140，
   `spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。小米 14 的三轮失败时序和复测步骤见
   [设备记录](docs/CARWITH-ENTRY-FINDINGS.md)。实际掉线原因与修复后重连待实车核对。
 

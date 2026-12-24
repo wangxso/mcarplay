@@ -1566,6 +1566,8 @@ class EventCommandRouterTest {
         override val isCurrent: Boolean = true
         override val cancelReason: DiagnosticCode? = null
 
+        override fun claimWifiLoss(): Boolean = isActive
+
         override val isActive: Boolean
             get() {
                 activeReads++

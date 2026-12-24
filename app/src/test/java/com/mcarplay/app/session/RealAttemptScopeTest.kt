@@ -10,6 +10,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -47,6 +49,37 @@ class RealAttemptScopeTest {
         assertFalse(scope.isActive)
         assertTrue(scope.isCurrent)
         assertEquals("首次取消原因必须胜出", DiagnosticCode.USER_STOP, scope.cancelReason)
+    }
+
+    @Test
+    fun wifiLossClaimIsAtomicFirstCallerOnly() {
+        val pool = Executors.newFixedThreadPool(8)
+        try {
+            repeat(30) { round ->
+                val scope = RealAttemptScope(id = "loss-claim-$round", observation = obs)
+                val gate = CyclicBarrier(8)
+                val winners = AtomicInteger(0)
+                val futures =
+                    (1..8).map {
+                        pool.submit {
+                            gate.await()
+                            if (scope.claimWifiLoss()) winners.incrementAndGet()
+                        }
+                    }
+                futures.forEach { it.get(2, TimeUnit.SECONDS) }
+                assertEquals("round $round 只能有一个首次占用者", 1, winners.get())
+                assertFalse("同一轮重复占用必须失败", scope.claimWifiLoss())
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun inactiveScopeCannotClaimWifiLoss() {
+        val scope = RealAttemptScope(id = "loss-claim-inactive", observation = obs)
+        scope.cancel(DiagnosticCode.WIFI_LOST)
+        assertFalse(scope.claimWifiLoss())
     }
 
     @Test

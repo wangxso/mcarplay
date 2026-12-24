@@ -12,14 +12,22 @@ internal class NetworkBinding<N : Any, R : Any>(
     /** current() 主动清掉、但同一请求的 onLost 尚未到达的网络；onLost 到达时仍需通知一次。 */
     private var invalidated: N? = null
 
+    /**
+     * 替换回调请求。默认清空网络和 consumer；[preserveClaim] 为 true 且已有 attempt 占用时，
+     * 保留已绑定网络与 claim，直到新请求回调成功绑定，避免同轮重绑被误判为 Wi-Fi 丢失。
+     */
     @Synchronized
     fun replaceRequest(
         next: R?,
         verifiedNetwork: N? = null,
+        preserveClaim: Boolean = false,
     ): R? {
         val previous = request
         request = next
-        if (next == null || verifiedNetwork == null || network != verifiedNetwork) {
+        val keepBinding =
+            (preserveClaim && consumer != null && network != null) ||
+                (next != null && verifiedNetwork != null && network == verifiedNetwork)
+        if (!keepBinding) {
             clearNetwork()
             consumer = null
         }

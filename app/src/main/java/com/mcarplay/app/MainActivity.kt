@@ -1894,9 +1894,10 @@ class MainActivity : AppCompatActivity() {
             val waitingForReconnect = diagnosis?.status == "failed"
             heroProgress.visibility = if (waitingForReconnect) View.GONE else View.VISIBLE
             heroStateText.text = getString(if (waitingForReconnect) R.string.ma_hero_waiting_reconnect else R.string.ma_hero_connecting)
+            val reconnectAdvice = diagnosis?.code?.let { DiagnosticText.advice(this, it) }
             heroSubline.text =
                 if (waitingForReconnect) {
-                    diagnosis?.code?.let { DiagnosticText.advice(this, it) }
+                    reconnectAdvice
                 } else {
                     sessionSnapshot.phaseHint ?: getString(R.string.ma_connecting_hint)
                 }

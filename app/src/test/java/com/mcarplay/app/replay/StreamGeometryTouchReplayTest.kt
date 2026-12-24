@@ -334,6 +334,8 @@ class StreamGeometryTouchReplayTest {
         override val cancelReason: DiagnosticCode? = null
         override val isActive: Boolean = true
 
+        override fun claimWifiLoss(): Boolean = isActive
+
         override fun cancel(reason: DiagnosticCode) = Unit
 
         override fun checkActive() = Unit

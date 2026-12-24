@@ -810,7 +810,7 @@ internal class WifiCarPlayConnector(
         val built =
             buildSpecifier(ssid, passphrase, securityType, channel)
                 ?: return if (requireReceiverBand) JoinResult.Unavailable else JoinResult.Unsupported
-        release()
+        releaseForRebind()
         var request =
             NetworkRequest
                 .Builder()
@@ -864,7 +864,7 @@ internal class WifiCarPlayConnector(
                     val unbanded = buildSpecifier(ssid, passphrase, securityType, channel, constrainBand = false)
                     if (unbanded != null) {
                         log("WiFi: 系统未允许频段约束请求——去掉频段约束重试一次")
-                        release()
+                        releaseForRebind()
                         unavailable.set(false)
                         activeRequest =
                             NetworkRequest
@@ -888,7 +888,7 @@ internal class WifiCarPlayConnector(
                 }
                 network
             },
-            release = ::release,
+            release = ::releaseForRebind,
             quickFallback = quickFallback,
             awaitSettle = { settleDelayMs ->
                 awaitResendSettle(
@@ -1009,7 +1009,7 @@ internal class WifiCarPlayConnector(
             }
         // 先撤上一任回调：快速兜底的 bindCurrentWifi 与本请求共用 callback 槽位，
         // 直接覆盖会让旧 callback 滞留在 ConnectivityManager 里直到 disconnect。
-        binding.replaceRequest(newCallback)?.let {
+        binding.replaceRequest(newCallback, preserveClaim = true)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
         val requestedAt = SystemClock.uptimeMillis()
@@ -1188,7 +1188,7 @@ internal class WifiCarPlayConnector(
         expectedSsid: String?,
         onResult: (Boolean) -> Unit,
     ) {
-        release()
+        releaseForRebind()
         val request =
             NetworkRequest
                 .Builder()
@@ -1251,7 +1251,7 @@ internal class WifiCarPlayConnector(
                     if (bound && reported.compareAndSet(false, true)) onResult(true)
                 }
             }
-        binding.replaceRequest(newCallback)?.let {
+        binding.replaceRequest(newCallback, preserveClaim = true)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
         connectivityManager.requestNetwork(request, newCallback)
@@ -1370,6 +1370,18 @@ internal class WifiCarPlayConnector(
     private fun releaseBinding() {
         verifiedKeepAlive.releaseAll()
         binding.replaceRequest(null)?.let {
+            runCatching { connectivityManager.unregisterNetworkCallback(it) }
+        }
+    }
+
+    /**
+     * 发起新一轮 join 请求前释放旧回调、保活与建议请求，但保留当前 attempt 已占用的
+     * Network/claim，直到新回调绑定成功或真正的丢失/不可用被观察到。
+     */
+    private fun releaseForRebind() {
+        verifiedKeepAlive.releaseAll()
+        releaseSuggestion()
+        binding.replaceRequest(null, preserveClaim = true)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
     }

@@ -65,6 +65,61 @@ class NetworkBindingTest {
     }
 
     @Test
+    fun joinRequestReplacementPreservesClaimUntilNewRequestBinds() {
+        val environment = Environment()
+        val oldOwner = Any()
+        val newOwner = Any()
+        val first = environment.liveNetwork(111)
+        val second = environment.liveNetwork(112)
+        environment.binding.replaceRequest(oldOwner)
+        assertTrue(environment.binding.bind(oldOwner, first))
+        assertSame(first, environment.binding.claim("attempt-A"))
+
+        assertSame(oldOwner, environment.binding.replaceRequest(newOwner, preserveClaim = true))
+        assertSame("旧绑定在新请求完成前仍属于本轮", first, environment.binding.currentFor("attempt-A"))
+        assertFalse("退役回调不能再绑定", environment.binding.bind(oldOwner, first))
+
+        assertTrue(environment.binding.bind(newOwner, second))
+        assertSame("重绑完成后 claim 跟随新网络", second, environment.binding.currentFor("attempt-A"))
+        val losses = mutableListOf<String?>()
+        assertTrue(environment.binding.lost(newOwner, second) { losses += it })
+        assertEquals(listOf("attempt-A"), losses)
+        assertNull(environment.binding.currentFor("attempt-A"))
+    }
+
+    @Test
+    fun joinRequestReplacementWithoutConsumerDoesNotKeepStaleNetwork() {
+        val environment = Environment()
+        val owner = Any()
+        val network = environment.liveNetwork(111)
+        environment.binding.replaceRequest(owner)
+        assertTrue(environment.binding.bind(owner, network))
+
+        assertSame(owner, environment.binding.replaceRequest(Any(), preserveClaim = true))
+        assertNull(environment.binding.current())
+        assertEquals(listOf(network, null), environment.bindings)
+    }
+
+    @Test
+    fun joinRequestReplacementAfterInvalidationDropsClaim() {
+        val environment = Environment()
+        val oldOwner = Any()
+        val newOwner = Any()
+        val first = environment.liveNetwork(111)
+        environment.binding.replaceRequest(oldOwner)
+        assertTrue(environment.binding.bind(oldOwner, first))
+        assertSame(first, environment.binding.claim("attempt-A"))
+        environment.liveIds.clear()
+        assertNull(environment.binding.currentFor("attempt-A"))
+
+        assertSame(oldOwner, environment.binding.replaceRequest(newOwner, preserveClaim = true))
+        val second = environment.liveNetwork(112)
+        assertTrue(environment.binding.bind(newOwner, second))
+        assertNull("已失效网络不得把 claim 带入新请求", environment.binding.currentFor("attempt-A"))
+        assertSame(second, environment.bindings.last())
+    }
+
+    @Test
     fun retiredRequestCannotBindOrClearReplacementNetwork() {
         val environment = Environment()
         val oldOwner = Any()

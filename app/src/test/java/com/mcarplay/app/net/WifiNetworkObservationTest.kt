@@ -7,6 +7,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
+import android.net.wifi.WifiNetworkSpecifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -176,6 +177,58 @@ class WifiNetworkObservationTest {
     }
 
     @Test
+    fun activeAttemptClaimSurvivesBindCurrentWifiReplacementAndRealLossStillNotifies() {
+        val target = connectivity.addWifi(101, "Car hotspot", trusted = true)
+        val affected = mutableListOf<String?>()
+        connector.onNetworkLost = { _, attemptId -> affected += attemptId }
+        assertTrue(connector.bindVerifiedNetwork(target, "Car hotspot"))
+        assertEquals(target, connector.claimNetwork("attempt-A"))
+
+        val results = mutableListOf<Boolean>()
+        connector.bindCurrentWifi(ssidHint = "Car hotspot", expectedSsid = "Car hotspot") { results += it }
+
+        assertEquals(listOf(true), results)
+        assertEquals("重绑请求不得清掉 active attempt 的 claim", target, connector.networkFor("attempt-A"))
+        assertTrue(affected.isEmpty())
+
+        connectivity.lose(target)
+        assertEquals("真实 onLost 仍只通知原 claim", listOf<String?>("attempt-A"), affected)
+        assertNull(connector.networkFor("attempt-A"))
+    }
+
+    @Test
+    fun activeAttemptClaimSurvivesSpecifierJoinReplacementAndRealLossStillNotifies() {
+        val target = connectivity.addWifi(101, "Car hotspot", trusted = true)
+        val affected = mutableListOf<String?>()
+        connector.onNetworkLost = { _, attemptId -> affected += attemptId }
+        assertTrue(connector.bindVerifiedNetwork(target, "Car hotspot"))
+        assertEquals(target, connector.claimNetwork("attempt-B"))
+
+        val joined =
+            connector.joinCarPlayNetwork(
+                ssid = "Car hotspot",
+                passphrase = "test-passphrase",
+                securityType = 2,
+                channel = 0,
+                timeoutMillis = 2_000L,
+                requireReceiverBand = false,
+                isCancelled = { false },
+                quickFallback = null,
+                deepFallback = null,
+                userChoicePending = null,
+                awaitLatch = { latch, ms -> latch.await(ms, java.util.concurrent.TimeUnit.MILLISECONDS) },
+            )
+
+        assertTrue("替换入网应成功: $joined", joined is CarWifiLink.JoinResult.Joined)
+        assertEquals("替换入网不得清掉 active attempt 的 claim", target, connector.networkFor("attempt-B"))
+        assertTrue(affected.isEmpty())
+
+        connectivity.lose(target)
+        assertEquals("真实 onLost 仍只通知原 claim", listOf<String?>("attempt-B"), affected)
+        assertNull(connector.networkFor("attempt-B"))
+    }
+
+    @Test
     fun pairingCheckDetectsLostWifiWithoutWaitingForOnLost() {
         val target = connectivity.addWifi(101, "Car hotspot", trusted = true)
         val affected = mutableListOf<String?>()
@@ -274,7 +327,7 @@ class WifiNetworkObservationTest {
             registeredPassiveCallbacks += callback
             listeners[callback] = request
             networks.forEach { (network, capabilities) ->
-                if (request.canBeSatisfiedBy(capabilities)) callback.onCapabilitiesChanged(network, capabilities)
+                if (canSatisfy(request, capabilities)) callback.onCapabilitiesChanged(network, capabilities)
             }
         }
 
@@ -287,8 +340,9 @@ class WifiNetworkObservationTest {
             requests += request
             activeRequests += request
             activeCallbacks += callback
+            listeners[callback] = request
             networks.forEach { (network, capabilities) ->
-                if (request.canBeSatisfiedBy(capabilities)) {
+                if (canSatisfy(request, capabilities)) {
                     callback.onAvailable(network)
                     callback.onCapabilitiesChanged(network, capabilities)
                 }
@@ -319,12 +373,27 @@ class WifiNetworkObservationTest {
             return network
         }
 
+        private fun canSatisfy(
+            request: NetworkRequest,
+            capabilities: NetworkCapabilities,
+        ): Boolean {
+            if (request.canBeSatisfiedBy(capabilities)) return true
+            val specifier = request.networkSpecifier as? WifiNetworkSpecifier ?: return false
+            val ssid =
+                (capabilities.transportInfo as? WifiInfo)
+                    ?.ssid
+                    ?.removeSurrounding("\"")
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: return false
+            return specifier.toString().contains(ssid)
+        }
+
         fun lose(network: Network) {
             val capabilities = networks.remove(network) ?: return
             setNetworkCapabilities(network, null)
             if (active == network) active = null
             listeners.toMap().forEach { (callback, request) ->
-                if (request.canBeSatisfiedBy(capabilities)) callback.onLost(network)
+                if (canSatisfy(request, capabilities)) callback.onLost(network)
             }
         }
     }
