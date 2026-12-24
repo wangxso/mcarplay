@@ -61,6 +61,8 @@ class CarLifeSession internal constructor(
     /** 实验（默认关）：锁屏/Doze 下推迟 CarWith 入口并在电源恢复后补发。关闭时保持旧的一次性请求。 */
     private val entryRetryExperiment: Boolean =
         runCatching { CompatibilityPrefs.carwithEntryRetryExperiment(application) }.getOrDefault(false),
+    private val earlyHandshakeRetryDelayMs: Long = EARLY_HANDSHAKE_RETRY_DELAY_MS,
+    private val earlyHandshakeRetryMaxAttempts: Int = EARLY_HANDSHAKE_RETRY_MAX_ATTEMPTS,
 ) {
     private val appContext: Application = application
     internal val lease = CarLifeSessionLease()
@@ -123,6 +125,18 @@ class CarLifeSession internal constructor(
 
     @Volatile
     private var manualUserStopRequested = false
+
+    private val earlyRetryLock = Any()
+
+    @Volatile
+    private var attemptGeneration = 0L
+
+    @Volatile
+    private var earlyRetryRequested = false
+
+    private var earlyRetryCount = 0
+
+    private enum class AttemptOutcome { DONE, EARLY_RETRY }
 
     @Volatile
     private var lastChannelSummary = "not_started"
@@ -196,6 +210,10 @@ class CarLifeSession internal constructor(
 
     fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return true
+        synchronized(earlyRetryLock) {
+            earlyRetryRequested = false
+            earlyRetryCount = 0
+        }
         startedAtMs = monotonicMs()
         notificationBaseline = notificationSnapshot()
         ConnectionDiagnostics.runtimeLog(
@@ -330,20 +348,57 @@ class CarLifeSession internal constructor(
 
     private fun connectAndRead() {
         val host = "127.0.0.1"
+        val deadlineMs = monotonicMs() + LISTENER_WAIT_MS
+        var retryIndex = 0
+        while (running.get()) {
+            val generation =
+                synchronized(earlyRetryLock) {
+                    attemptGeneration++
+                    earlyRetryRequested = false
+                    attemptGeneration
+                }
+            val outcome =
+                runConnectionAttempt(
+                    host = host,
+                    generation = generation,
+                    allowEntryRequest = retryIndex == 0,
+                    deadlineMs = deadlineMs,
+                )
+            if (outcome != AttemptOutcome.EARLY_RETRY) return
+            retryIndex++
+            if (!running.get()) return
+            val delayMs = earlyHandshakeRetryDelayMs.coerceAtLeast(0L)
+            if (delayMs > 0L) {
+                try {
+                    Thread.sleep(delayMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                }
+            }
+        }
+    }
+
+    private fun runConnectionAttempt(
+        host: String,
+        generation: Long,
+        allowEntryRequest: Boolean,
+        deadlineMs: Long,
+    ): AttemptOutcome {
         val activeConnector =
             connectorFactory(host) { port ->
                 connectCarLifeSocket(host, port, CONNECT_TIMEOUT_MS)
             }
         activeConnector.onAttemptFailed = { attempt, _ ->
-            if (launchStrategy == CarLifeLaunchStrategy.COMPATIBLE && attempt == 1) {
+            if (allowEntryRequest && launchStrategy == CarLifeLaunchStrategy.COMPATIBLE && attempt == 1) {
                 requestCompatibleEntry()
             }
         }
         connector = activeConnector
         try {
-            activeConnector.connectAll(LISTENER_WAIT_MS)
+            activeConnector.connectAll((deadlineMs - monotonicMs()).coerceAtLeast(1L))
             markSevenPortsReady()
-            if (!running.get()) return
+            if (!running.get()) return AttemptOutcome.DONE
             if (entryResult == CarLifeLauncher.EntryLaunchResult.NOT_REQUESTED) {
                 entryResult = CarLifeLauncher.EntryLaunchResult.ATTACHED
                 entryRoute = EntryRoute.ATTACHED
@@ -358,22 +413,37 @@ class CarLifeSession internal constructor(
                     "notification=[${notificationProbeSummary()}]",
             )
             log("CARLIFE: 七路连接完成，开始协议握手")
-            stateMachine.onConnected().forEach(::sendAction)
-            startChannelReader(CarLifeChannel.VIDEO)
-            startChannelReader(CarLifeChannel.MEDIA)
-            startChannelReader(CarLifeChannel.TTS)
-            startChannelReader(CarLifeChannel.VOICE)
-            startChannelReader(CarLifeChannel.DATA)
-            readCommandLoop(activeConnector)
-        } catch (error: Exception) {
-            if (running.get()) {
-                DiagnosticExportPolicy.exception("CARLIFE_CONNECT_AND_READ", error)
-                fail(error)
+            if (!stateMachine.resetForEarlyRetry()) {
+                fail("CarLife 握手状态已推进，不能重试")
+                return AttemptOutcome.DONE
             }
+            stateMachine.onConnected().forEach { sendAction(it, generation) }
+            startChannelReader(CarLifeChannel.VIDEO, activeConnector, generation)
+            startChannelReader(CarLifeChannel.MEDIA, activeConnector, generation)
+            startChannelReader(CarLifeChannel.TTS, activeConnector, generation)
+            startChannelReader(CarLifeChannel.VOICE, activeConnector, generation)
+            startChannelReader(CarLifeChannel.DATA, activeConnector, generation)
+            readCommandLoop(activeConnector, generation)
+            if (isEarlyRetryRequested(generation)) return AttemptOutcome.EARLY_RETRY
+            return AttemptOutcome.DONE
+        } catch (error: Exception) {
+            if (!running.get()) return AttemptOutcome.DONE
+            if (isEarlyRetryRequested(generation)) return AttemptOutcome.EARLY_RETRY
+            if (tryRequestEarlyHandshakeRetry(generation, "CarLife 命令通道读取失败", error)) {
+                return AttemptOutcome.EARLY_RETRY
+            }
+            DiagnosticExportPolicy.exception("CARLIFE_CONNECT_AND_READ", error)
+            fail(error)
+            return AttemptOutcome.DONE
         } finally {
             // A peer close is already reported by the channel reader. Only
             // report an unexpected return from the command loop here.
-            if (running.get() && stateMachine.state != CarLifeStateMachine.State.FAILED) {
+            if (
+                running.get() &&
+                generation == attemptGeneration &&
+                !isEarlyRetryRequested(generation) &&
+                stateMachine.state != CarLifeStateMachine.State.FAILED
+            ) {
                 fail("CarLife 命令通道已结束")
             }
         }
@@ -652,15 +722,22 @@ class CarLifeSession internal constructor(
             }
     }
 
-    private fun readCommandLoop(activeConnector: CarLifeChannelConnector) {
+    private fun readCommandLoop(
+        activeConnector: CarLifeChannelConnector,
+        generation: Long,
+    ) {
         val socket =
             activeConnector.socket(CarLifeChannel.COMMAND)
                 ?: throw EOFException("CarLife command channel is missing")
         val input = socket.getInputStream()
-        while (running.get()) {
+        while (running.get() && generation == attemptGeneration) {
             val frame = readCarLifeSocket(input, CarLifeChannel.COMMAND.port)
-            commandFramesReceived++
-            handleCommand(frame)
+            if (generation != attemptGeneration || !running.get()) return
+            synchronized(earlyRetryLock) {
+                if (generation != attemptGeneration || earlyRetryRequested) return
+                commandFramesReceived++
+            }
+            handleCommand(frame, generation)
             if (stateMachine.state == CarLifeStateMachine.State.FAILED) {
                 fail("CarLife 握手失败（未发送伪造成功结果）")
                 return
@@ -671,6 +748,13 @@ class CarLifeSession internal constructor(
     private var voiceDiagnostics = 0
 
     private fun handleCommand(frame: CarLifeFrame) {
+        handleCommand(frame, attemptGeneration)
+    }
+
+    private fun handleCommand(
+        frame: CarLifeFrame,
+        generation: Long,
+    ) {
         if (handleHudFrame(frame)) return
         if (preferPhoneMic && frame.kind in 0x10022..0x10024 && frame.payload.isEmpty()) {
             if (voiceDiagnostics++ < 16) {
@@ -690,14 +774,14 @@ class CarLifeSession internal constructor(
         }
         val result = commandRouter.route(frame)
         result.log?.let { message -> log(message) }
-        result.actions.forEach(::sendAction)
+        result.actions.forEach { sendAction(it, generation) }
         if (result.returnToCar) onReturnToCar()
         if (frame.kind == CarLifeProtocol.MD_PROTOCOL_MATCH && !result.failed) startHeartbeat()
         if (result.encryptionReady) {
             log("CARLIFE: AES 已就绪，请求视频初始化")
             val (width, height) = requestedVideoSize ?: (CarLifeProtocol.DEFAULT_WIDTH to CarLifeProtocol.DEFAULT_HEIGHT)
             log("CARLIFE: 请求编码尺寸 ${width}x$height（以 VIDEO_INIT_DONE 返回为准）")
-            stateMachine.requestVideoInit(width, height).forEach(::sendAction)
+            stateMachine.requestVideoInit(width, height).forEach { sendAction(it, generation) }
             startHeartbeat()
         }
         if (frame.kind == CarLifeProtocol.VIDEO_ENCODER_INIT_DONE &&
@@ -731,14 +815,18 @@ class CarLifeSession internal constructor(
         }
     }
 
-    private fun startChannelReader(channel: CarLifeChannel) {
-        val activeConnector = connector ?: return
+    private fun startChannelReader(
+        channel: CarLifeChannel,
+        activeConnector: CarLifeChannelConnector,
+        generation: Long,
+    ) {
         thread(name = "carlife-read-${channel.name.lowercase()}", isDaemon = true) {
             val socket = activeConnector.socket(channel) ?: return@thread
             try {
                 val input = socket.getInputStream()
-                while (running.get()) {
+                while (running.get() && generation == attemptGeneration) {
                     val frame = readCarLifeSocket(input, channel.port)
+                    if (generation != attemptGeneration || !running.get()) return@thread
                     if (channel == CarLifeChannel.VIDEO) {
                         handleVideo(frame)
                     } else if (channel == CarLifeChannel.DATA) {
@@ -748,13 +836,13 @@ class CarLifeSession internal constructor(
                     }
                 }
             } catch (_: EOFException) {
-                connectionClosed(channel)
+                connectionClosed(channel, generation)
             } catch (error: Exception) {
-                if (running.get()) {
+                if (running.get() && generation == attemptGeneration) {
                     DiagnosticExportPolicy.exception("CARLIFE_READ_${channel.name}", error)
                     log("CARLIFE: ${channel.name} 读取失败：${error.message}")
                 }
-                connectionClosed(channel)
+                connectionClosed(channel, generation)
             }
         }
     }
@@ -855,10 +943,16 @@ class CarLifeSession internal constructor(
         onAudioEvent(channel, event)
     }
 
-    private fun sendAction(action: CarLifeStateMachine.Action) {
+    private fun sendAction(
+        action: CarLifeStateMachine.Action,
+        generation: Long = attemptGeneration,
+    ) {
+        if (!running.get() || generation != attemptGeneration) return
         val socket = connector?.socket(CarLifeChannel.COMMAND)
         if (socket == null) {
-            fail("CarLife 命令通道未连接")
+            if (!tryRequestEarlyHandshakeRetry(generation, "CarLife 命令通道未连接")) {
+                fail("CarLife 命令通道未连接")
+            }
             return
         }
         try {
@@ -885,7 +979,9 @@ class CarLifeSession internal constructor(
             }
         } catch (error: Exception) {
             DiagnosticExportPolicy.exception("CARLIFE_SEND_COMMAND", error)
-            fail("CarLife 命令发送失败：${error.message}")
+            if (!tryRequestEarlyHandshakeRetry(generation, "CarLife 命令发送失败", error)) {
+                fail("CarLife 命令发送失败：${error.message}")
+            }
         }
     }
 
@@ -1013,9 +1109,18 @@ class CarLifeSession internal constructor(
     }
 
     private fun connectionClosed(channel: CarLifeChannel) {
-        if (!running.get()) return
+        connectionClosed(channel, attemptGeneration)
+    }
+
+    private fun connectionClosed(
+        channel: CarLifeChannel,
+        generation: Long,
+    ) {
+        if (!running.get() || generation != attemptGeneration) return
         if (channel == CarLifeChannel.COMMAND || channel == CarLifeChannel.VIDEO) {
-            fail("CarLife 关键通道 ${channel.name} 已断开")
+            val message = "CarLife 关键通道 ${channel.name} 已断开"
+            if (tryRequestEarlyHandshakeRetry(generation, message)) return
+            fail(message)
         } else {
             if (channel == CarLifeChannel.DATA) {
                 synchronized(hudLock) {
@@ -1025,6 +1130,53 @@ class CarLifeSession internal constructor(
             }
             log("CARLIFE: 非关键通道 ${channel.name} 已断开")
         }
+    }
+
+    private fun isEarlyRetryRequested(generation: Long): Boolean =
+        synchronized(earlyRetryLock) {
+            generation == attemptGeneration && earlyRetryRequested
+        }
+
+    private fun canRetryEarlyHandshake(): Boolean {
+        if (manualUserStopRequested || endReported) return false
+        if (commandFramesReceived > 0L || stats.snapshot().frames > 0L) return false
+        val state = stateMachine.state
+        if (state != CarLifeStateMachine.State.CONNECTED && state != CarLifeStateMachine.State.VERSION_SENT) return false
+        return connector?.progressSnapshot()?.allConnectedOnce == true
+    }
+
+    /**
+     * CarWith 冷启动时旧服务可能先接受七口再 reset。只有尚未收到任何 CarLife 命令/视频、
+     * 状态机仍停在版本探测、应用仍在前台且不是用户停止时，才关闭当前七口并在有界预算内重试。
+     */
+    private fun tryRequestEarlyHandshakeRetry(
+        generation: Long,
+        reason: String,
+        error: Exception? = null,
+    ): Boolean {
+        val foreground = isAppInForeground()
+        val retry: Int
+        val maxAttempts: Int
+        val target: CarLifeChannelConnector?
+        synchronized(earlyRetryLock) {
+            if (generation != attemptGeneration || !running.get()) return false
+            if (earlyRetryRequested) return true
+            if (!foreground || !canRetryEarlyHandshake()) return false
+            val max = earlyHandshakeRetryMaxAttempts.coerceAtLeast(0)
+            if (earlyRetryCount >= max) return false
+            earlyRetryCount++
+            retry = earlyRetryCount
+            maxAttempts = max
+            earlyRetryRequested = true
+            target = connector
+        }
+        error?.let { DiagnosticExportPolicy.exception("CARLIFE_EARLY_HANDSHAKE_RETRY", it) }
+        ConnectionDiagnostics.runtimeLog(
+            "CARLIFE-DIAG run=$sourceRun event=EARLY_HANDSHAKE_RETRY attempt=$retry/$maxAttempts reason=$reason",
+        )
+        log("CARLIFE: 七路已连上但握手前断开（$reason），${earlyHandshakeRetryDelayMs}ms 后重试七路连接（$retry/$maxAttempts）")
+        runCatching { target?.close() }
+        return true
     }
 
     private fun fail(error: Exception) {
@@ -1160,6 +1312,10 @@ class CarLifeSession internal constructor(
 
         const val CONNECT_TIMEOUT_MS = 800
         const val LISTENER_WAIT_MS = 25_000L
+
+        /** 七口刚连上、尚未收到任何协议响应时的冷启动早期重置重试上限。 */
+        const val EARLY_HANDSHAKE_RETRY_MAX_ATTEMPTS = 2
+        const val EARLY_HANDSHAKE_RETRY_DELAY_MS = 400L
 
         /** 附着已有七口后等待首个视频帧的时长；超时才补请求入口。 */
         const val ATTACHED_FIRST_FRAME_WAIT_MS = 8_000L
