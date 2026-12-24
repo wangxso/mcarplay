@@ -3,6 +3,7 @@ package com.mcarplay.app.session
 import android.app.Application
 import android.view.Surface
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.audio.CarLifeAudioBridge
 import com.mcarplay.app.carlife.CarLifeAudioEvent
 import com.mcarplay.app.carlife.CarLifeChannel
@@ -563,7 +564,7 @@ internal class StreamPipeline(
     internal fun handleReturnToCar(session: CarLifeSession) {
         if (formal !== session) return
         val client = ports.currentClient() ?: return
-        val note = client.modes.onUserReturnedToCar()
+        val note = client.modes.onUserReturnedToCar(ModeArbiter.UserReturnSource.CAR_WITH)
         ports.enqueueModesAssert(client, "CarWith 返回车机（→ $note）", requestKeyFrame = false)
     }
 }

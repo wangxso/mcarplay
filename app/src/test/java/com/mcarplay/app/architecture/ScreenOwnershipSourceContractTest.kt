@@ -305,4 +305,26 @@ class ScreenOwnershipSourceContractTest {
         )
         assertTrue("本地补帧保持 fromReceiver=false 语义由控制器提供", controller.contains("requestKeyFrame(fromReceiver = false) == true"))
     }
+
+    @Test
+    fun returnSourcesAreDistinguishedAtProductionCallSites() {
+        val dashboardReturn = rawBlock(controller, "internal fun returnDashboardToCar(", "internal fun selectVideoSource")
+        assertTrue(
+            "自绘桌面返回必须显式标记 DASHBOARD 来源",
+            dashboardReturn.contains("onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)"),
+        )
+        assertFalse(
+            "自绘桌面返回不得标记 CAR_WITH",
+            dashboardReturn.contains("onUserReturnedToCar(ModeArbiter.UserReturnSource.CAR_WITH)"),
+        )
+        val carWithReturn = rawBlock(pipeline, "internal fun handleReturnToCar(", "/** 正式 CarLife 源本轮")
+        assertTrue(
+            "CarWith 0x10021 必须显式标记 CAR_WITH 来源",
+            carWithReturn.contains("onUserReturnedToCar(ModeArbiter.UserReturnSource.CAR_WITH)"),
+        )
+        assertFalse(
+            "CarWith 返回不得标记 DASHBOARD",
+            carWithReturn.contains("onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)"),
+        )
+    }
 }

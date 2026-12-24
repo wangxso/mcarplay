@@ -7,6 +7,7 @@ import com.mcarplay.app.VideoEndCapture
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest
 import com.mcarplay.app.airplay.DisplaySurfaceReport
+import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.compat.ReceiverCompatibility
 import com.mcarplay.app.compat.ReceiverObservation
@@ -468,6 +469,73 @@ class AttemptScreenPlanFactoryTest {
             borrowPlan.plan.hooks.onEnded(sender)
             assertEquals(1, borrowPort.endedCaptures.size)
             assertFalse(borrowPort.logs.any { it.contains("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏") })
+        } finally {
+            sender.stop()
+            liveClient.close()
+            peer.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun dashboardReturnWithTeardownPolicyKeepsOriginalOwnershipAndEndedPath() {
+        val teardownPolicy =
+            ReceiverCompatibility
+                .resolve(ReceiverProfile.Signals())
+                .copy(teardownScreenOnUserReturn = true)
+        val factory = AttemptScreenPlanFactory(environmentSampleMs = 5_000L)
+        val sender = StreamPipelineTestSupport.sender()
+        val peer = AirPlayRecordLifecycleTest.Peer()
+        val liveClient = connectedClient(peer.port)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            assertTrue(
+                executor
+                    .submit(Callable { liveClient.reconnect() && liveClient.record() })
+                    .get(5, TimeUnit.SECONDS),
+            )
+            assertNotNull(peer.next())
+            liveClient.modes.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+            assertTrue(liveClient.modes.screenNeedsRebuild)
+            assertFalse("自绘桌面返回不得标记 CarWith 用户返回实验", liveClient.modes.screenYieldedByUserReturn)
+            assertFalse(liveClient.modes.phoneOwnsScreen)
+
+            val returnPort = FakePort(currentClient = true, currentSender = { it === sender })
+            val returnPlan =
+                factory.build(
+                    attempt = Attempt(input("10.0.0.4"), RealAttemptScope("plan-dashboard-return", observation)),
+                    client = liveClient,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.4",
+                    screenPolicy = teardownPolicy,
+                    useDashboard = true,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = returnPort,
+                )
+            assertFalse(returnPlan.plan.phoneOwnsScreen())
+            returnPlan.plan.hooks.onSenderCreated(sender)
+            returnPlan.plan.hooks.onEnded(sender)
+            assertEquals("自绘桌面返回不套用用户返回的 onEnded 保护", 1, returnPort.endedCaptures.size)
+            assertFalse(returnPort.logs.any { it.contains("SCREEN: 主屏让出后视频端口已关闭，等待车机归还主屏") })
+
+            liveClient.modes.onUserRequestedUi(takeAudio = false)
+            assertTrue(liveClient.modes.phoneOwnsScreen)
+            assertFalse(liveClient.modes.screenYieldedByUserReturn)
+            val reentryPort = FakePort(currentClient = true, currentSender = { it === sender })
+            val reentryPlan =
+                factory.build(
+                    attempt = Attempt(input("10.0.0.4"), RealAttemptScope("plan-dashboard-reentry", observation)),
+                    client = liveClient,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.4",
+                    screenPolicy = teardownPolicy,
+                    useDashboard = true,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = reentryPort,
+                )
+            assertTrue("自绘桌面重进保持原输出归属", reentryPlan.plan.phoneOwnsScreen())
         } finally {
             sender.stop()
             liveClient.close()

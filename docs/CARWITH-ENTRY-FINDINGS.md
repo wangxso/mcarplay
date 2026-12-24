@@ -23,7 +23,10 @@
   拆主屏流，重进时重建」，默认关）。仅当用户主动「返回车机」（`0x10021`）让出主屏时，挂起并发送主屏流
   `TEARDOWN type=110`，保留 CarWith 链路、控制/事件与音频会话；再次 `requestUI` 或车机合法归还主屏时重新
   `SETUP/RECORD` 主屏流并等待新 IDR 与触控。车机 `changeModes` TAKE/BORROW 借屏（含倒车影像）不触发；
-  手动「通用」预设与 `NO_REBUILD` 强制关闭。未采用并放弃的方向：全局启用奔驰 `rebuildScreenOnResourceReturn`
+  手动「通用」预设与 `NO_REBUILD` 强制关闭。触发来源由 `ModeArbiter.UserReturnSource` 显式区分：只有
+  `StreamPipeline.handleReturnToCar` 的 CarWith `0x10021` 传 `CAR_WITH` 并置位实验标记；
+  `SessionController.returnDashboardToCar`（自绘桌面返回）传 `DASHBOARD`，不置位并覆盖清除该标记，沿用
+  原有让屏/重进路径，不拆主屏流。未采用并放弃的方向：全局启用奔驰 `rebuildScreenOnResourceReturn`
   （会把身份专用默认路径泄漏给所有接收端）、在空应答/触控/超时后强制 `changeModes` 抢回主屏（会干扰合法借屏
   与车机 UI）、或直接结束整个会话（过宽，会中断仍工作的控制/音频）。开关默认关闭，CHERY 等现有返回→重进
   路径逐字节不变。
@@ -32,12 +35,16 @@
   重新 `SETUP type=110` 且不重复 `RECORD`；新发送端收到后续 CarWith 源帧（触控仍走原 CarWith 源）。
   `ModeArbiterTest`/`ScreenOwnershipTest`/`ScreenOwnershipIntegrationTest`/`AttemptMediaStartupTest`/
   `AttemptScreenPlanFactoryTest`/`StreamPipelineScreenTest` 覆盖主动返回、合法归还、倒车借屏保护与启动/恢复
-  门控；`ReceiverCompatibilityTest`/`CompatibilityResolverPhasePolicyTest`/
+  门控，并验证开关开启时自绘桌面返回（`DASHBOARD` 来源）不拆流、不额外恢复，保持原归属/`onEnded`/重进路径；
+  `ScreenOwnershipSourceContractTest` 锁定两处生产入口分别传 `CAR_WITH` 与 `DASHBOARD`。
+  `ReceiverCompatibilityTest`/`CompatibilityResolverPhasePolicyTest`/
   `CompatibilityPrefsReturnToCarTeardownTest` 覆盖默认关、未知/奔驰/CHERY/其他品牌与普通负例、Generic 与
   NO_REBUILD 关闭、冻结策略一致。本轮执行
   `./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`
-  通过：standard 3506 项（0 失败、0 跳过）、remote bridge/USB 121 项（0 失败、0 跳过）。以上为 JVM/回环证据，
-  不是实车兼容结论。
+  通过：standard 3511 项（0 失败、0 跳过）、remote bridge/USB 121 项（0 失败、0 跳过）。同时修复既有
+  `AttemptMediaStartupTest` 顺序断言中数据口 accept 线程与隧道 `SETUP type=130` 线程的调度竞态（CI push
+  运行 `51554000688` 失败、同一 SHA 的 PR 运行 `51554017892` 通过），改用 `CountDownLatch` 等待数据口
+  accept 事件后再记录隧道 SETUP，不改生产协议顺序。以上为 JVM/回环证据，不是实车兼容结论。
 - **待实车验证（Lantonda）：** 开启开关后重连；点「返回车机」确认车机离开 CarPlay 回到原车桌面且不冻结；
   确认 CarWith、触控/旋钮与音频正常；再点 CarPlay 图标确认重建后有新画面且触控有效；重复点返回，并测试倒车
   借屏/倒车影像后主屏归还保持既有路径；导出脱敏报告并登记设备、HyperOS、CarWith/CarLife、接收端与固件版本。

@@ -5,6 +5,7 @@ import android.content.Context
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest
 import com.mcarplay.app.airplay.BinaryPlist
+import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarWithVideoNegotiation
 import com.mcarplay.app.compat.ReceiverCompatibility
@@ -26,6 +27,7 @@ import org.robolectric.RuntimeEnvironment
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -51,6 +53,7 @@ class AttemptMediaStartupTest {
         val acceptedSockets = mutableListOf<java.net.Socket>()
         val peerMethods = mutableListOf<String>()
         val createdSender = AtomicReference<VideoSender?>()
+        val dataPortAccepted = CountDownLatch(1)
         val executor = Executors.newCachedThreadPool()
 
         try {
@@ -85,6 +88,9 @@ class AttemptMediaStartupTest {
                             }
 
                             130L -> {
+                                // 数据口由独立 accept 线程记录；隧道 SETUP 前等待该事件，
+                                // 避免断言依赖两个线程的调度先后（CI 偶发顺序错位）。
+                                dataPortAccepted.await(5, TimeUnit.SECONDS)
                                 events += "SETUP_TUNNEL"
                                 request.respond(
                                     200,
@@ -107,6 +113,7 @@ class AttemptMediaStartupTest {
                     val s = videoServer.accept()
                     synchronized(acceptedSockets) { acceptedSockets += s }
                     events += "DATA_PORT_ACCEPTED"
+                    dataPortAccepted.countDown()
                 }
             }
             executor.execute {
@@ -757,7 +764,7 @@ class AttemptMediaStartupTest {
 
         val enabled =
             runRelinquishedStartup({ it.receiverCompatibility().copy(teardownScreenOnUserReturn = true) }) {
-                it.modes.onUserReturnedToCar()
+                it.modes.onUserReturnedToCar(ModeArbiter.UserReturnSource.CAR_WITH)
             }
         assertTrue(enabled.started)
         assertEquals(1, enabled.suspendCalls)
@@ -766,6 +773,15 @@ class AttemptMediaStartupTest {
         assertTrue(enabled.events.indexOf("installScreenRecovery") in 0 until enabled.events.indexOf("suspendScreen"))
         assertTrue(enabled.events.indexOf("suspendScreen") < enabled.events.indexOf("startCarLife"))
         assertTrue(enabled.logs.any { it.contains("SCREEN: 媒体启动期间主屏已让出——等待归还后重建") })
+
+        val dashboard =
+            runRelinquishedStartup({ it.receiverCompatibility().copy(teardownScreenOnUserReturn = true) }) {
+                it.modes.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+            }
+        assertTrue(dashboard.started)
+        assertEquals("自绘桌面返回不得触发实验性启动挂起", 0, dashboard.suspendCalls)
+        assertEquals(true, dashboard.installedTeardownOnUserReturn)
+        assertFalse(dashboard.logs.any { it.contains("SCREEN: 媒体启动期间主屏已让出——等待归还后重建") })
     }
 
     @Test

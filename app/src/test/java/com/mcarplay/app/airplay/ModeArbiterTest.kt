@@ -142,6 +142,28 @@ class ModeArbiterTest {
     }
 
     @Test
+    fun dashboardReturnDoesNotSetCarWithUserReturnFact() {
+        val arbiter = ModeArbiter()
+        arbiter.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+        assertFalse(arbiter.phoneOwnsScreen)
+        assertTrue(arbiter.screenNeedsRebuild)
+        assertFalse("自绘桌面返回不得标记 CarWith 用户返回实验", arbiter.screenYieldedByUserReturn)
+        val ui = arbiter.onUserRequestedUi(takeAudio = false)
+        assertTrue("自绘桌面返回后重进沿用原重建标记", ui.rebuildStream)
+        assertFalse(arbiter.screenYieldedByUserReturn)
+        arbiter.onScreenStreamRestored()
+        assertFalse(arbiter.screenNeedsRebuild)
+
+        // CarWith 0x10021 才置位；随后自绘桌面返回覆盖本次让出来源并清除标记。
+        arbiter.onUserReturnedToCar(ModeArbiter.UserReturnSource.CAR_WITH)
+        assertTrue(arbiter.screenYieldedByUserReturn)
+        arbiter.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+        assertFalse(arbiter.screenYieldedByUserReturn)
+        assertTrue(arbiter.screenNeedsRebuild)
+        assertFalse(arbiter.phoneOwnsScreen)
+    }
+
+    @Test
     fun initialUiRequestDoesNotRebuildStream() {
         val arbiter = ModeArbiter()
         arbiter.applyInitial(mapOf("resources" to listOf(resource(1, 1, 500, 500))))

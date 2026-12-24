@@ -171,6 +171,59 @@ class ReturnToCarScreenTeardownProtocolTest {
         }
     }
 
+    @Test
+    fun dashboardReturnDoesNotTeardownStreamUnderExperimentAndKeepsOriginalPath() {
+        val fixture = Fixture()
+        try {
+            val initial = fixture.connectAndStartScreen()
+            val hooks = RecordingScreenHooks()
+            val plan = StreamPipelineTestSupport.plan(hooks)
+            val original = fixture.startPipelineWithSender(plan, initial)
+            val sourceBefore = fixture.pipeline.currentFormalSource()
+
+            // 自绘桌面返回与 SessionController.returnDashboardToCar 相同：DASHBOARD 来源 + 仅声明让出。
+            fixture.client.modes.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+            fixture.ownership.enqueueModesAssert(fixture.client, "自绘 UI 返回车机", requestKeyFrame = false)
+            fixture.runControl()
+            val modesOnReturn = fixture.peer.next()!!
+            assertEquals("modesChanged", fixture.plistBody(modesOnReturn)["type"])
+            assertNull("自绘桌面返回不得触发实验性 TEARDOWN", fixture.peer.next(300))
+            assertEquals(0, fixture.teardownCalls)
+            assertFalse(fixture.client.modes.screenYieldedByUserReturn)
+            assertTrue(fixture.client.modes.screenNeedsRebuild)
+            assertFalse(fixture.client.modes.phoneOwnsScreen)
+            assertSame("自绘桌面返回不得停止现有屏幕流发送端", original, fixture.pipeline.sender)
+            assertTrue(original.isRunning)
+            assertTrue(fixture.client.sessionActive)
+            assertSame(sourceBefore, fixture.pipeline.currentFormalSource())
+            assertTrue(hooks.ended.isEmpty())
+
+            // 自绘桌面重进：沿用原 requestUI 路径，不拆流、不重新 SETUP、不替换发送端。
+            val ui = fixture.client.modes.onUserRequestedUi(takeAudio = false)
+            assertTrue(ui.allowed)
+            assertTrue(ui.rebuildStream)
+            fixture.ownership.enqueueModesAssert(
+                fixture.client,
+                "自绘桌面重进 requestUI",
+                requestKeyFrame = ui.allowed,
+                retakeScreen = ui.retake,
+                rebuildStream = ScreenReturnPolicy.rebuildStream(fixture.policy.screenReturn, ui.rebuildStream),
+            )
+            fixture.runControl()
+            val modesOnReentry = fixture.peer.next()!!
+            assertEquals("modesChanged", fixture.plistBody(modesOnReentry)["type"])
+            assertNull("自绘桌面重进不得拆流或重新 SETUP", fixture.peer.next(300))
+            assertEquals(0, fixture.teardownCalls)
+            assertSame("自绘桌面重进保持原屏幕流发送端", original, fixture.pipeline.sender)
+            assertTrue(original.isRunning)
+            assertTrue(fixture.client.modes.phoneOwnsScreen)
+            assertSame(sourceBefore, fixture.pipeline.currentFormalSource())
+            assertTrue(fixture.client.sessionActive)
+        } finally {
+            fixture.close()
+        }
+    }
+
     private class Fixture(
         private val modesReplyStatus: Int = 200,
     ) : java.io.Closeable {

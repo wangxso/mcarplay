@@ -344,6 +344,42 @@ class ScreenOwnershipIntegrationTest {
     }
 
     @Test
+    fun dashboardReturnDoesNotTriggerExperimentAndKeepsOriginalReentryPath() {
+        val h = Harness()
+        h.teardownOnUserReturn = true
+        h.recovery = { RecoveryOutcome.RESTORED }
+        h.modes.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+        assertTrue(h.modes.screenNeedsRebuild)
+        assertFalse(h.modes.phoneOwnsScreen)
+        assertFalse("自绘桌面返回不属于 CarWith 用户返回实验", h.modes.screenYieldedByUserReturn)
+
+        h.ownership.enqueueModesAssert(h.token, "自绘 UI 返回车机", requestKeyFrame = false)
+        h.runNextControl()
+        assertEquals("自绘桌面返回不得拆主屏流", 0, h.suspendCalls)
+        assertEquals(0, h.recoveryCalls)
+        assertFalse(h.modes.phoneOwnsScreen)
+
+        val ui = h.modes.onUserRequestedUi(takeAudio = false)
+        assertTrue("自绘桌面返回后重进保持原有重建标记", ui.rebuildStream)
+        h.ownership.enqueueModesAssert(
+            h.token,
+            "自绘桌面重进 requestUI",
+            requestKeyFrame = ui.allowed,
+            retakeScreen = ui.retake,
+            rebuildStream =
+                com.mcarplay.app.compat.ScreenReturnPolicy
+                    .rebuildStream(h.screenReturn, ui.rebuildStream),
+        )
+        h.runNextControl()
+        assertEquals("自绘桌面重进保持原路径，不额外拆流或重建", 0, h.recoveryCalls)
+        assertEquals(0, h.suspendCalls)
+        assertTrue(h.modes.phoneOwnsScreen)
+        assertFalse(h.modes.screenYieldedByUserReturn)
+        assertEquals(1, h.reprimeCount)
+        assertEquals(1, h.localFrameCalls)
+    }
+
+    @Test
     fun userReturnTeardownIsDisabledByNoRebuildPreference() {
         val h = Harness()
         h.teardownOnUserReturn = true
