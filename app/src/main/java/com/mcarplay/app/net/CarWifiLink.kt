@@ -1,7 +1,20 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.iap2.WifiNetworkIdentity
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+
+internal class WifiJoinTarget(
+    private val observation: ReceiverObservation?,
+    private val identity: WifiNetworkIdentity,
+) {
+    fun matches(other: WifiJoinTarget?): Boolean =
+        other != null &&
+            observation == other.observation &&
+            identity.targetBinding == other.identity.targetBinding &&
+            identity.sameNetworkAs(other.identity)
+}
 
 /**
  * 车机 Wi-Fi 入网与进程网络绑定机制抽象（Phase 2c-1）。
@@ -42,6 +55,7 @@ internal interface CarWifiLink<N : Any> {
     fun matchesReceiverBand(
         network: N,
         channel: Int,
+        receiverIdentity: WifiJoinTarget? = null,
     ): Boolean
 
     /** 已核验 SSID 对应的网络句柄；只接受绑定网络或系统 active Wi-Fi。 */
@@ -121,6 +135,7 @@ internal interface CarWifiLink<N : Any> {
         passphrase: String,
         securityType: Int,
         channel: Int = 0,
+        receiverIdentity: WifiJoinTarget? = null,
         timeoutMillis: Long = 120_000L,
         requireReceiverBand: Boolean = false,
         isCancelled: () -> Boolean = { false },

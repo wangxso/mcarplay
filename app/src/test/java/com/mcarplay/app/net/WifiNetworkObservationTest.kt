@@ -15,6 +15,7 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.net.wifi.WifiSsid
 import android.os.SystemClock
 import android.provider.Settings
+import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession.WifiConfiguration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -383,16 +384,151 @@ class WifiNetworkObservationTest {
     }
 
     @Test
-    fun inFlightFirstWindowRejectionCannotPoisonResend() {
-        val firstInLog = CountDownLatch(1)
-        val resumeFirst = CountDownLatch(1)
+    fun lateEndpointKeepsItsVerifiedPrivateRequestButChangedTargetMustRevalidate() {
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        val wifi = WifiConfiguration("Car hotspot", syntheticWifiFixture("private"), 36, 2, ReceiverObservation("ORA", 1, 1))
+        val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE) {}
+        val first = joiner.joinCarWifiSpecifier(wifi, allowExistingSystemWifi = false)
+        assertEquals(CarWifiLink.JoinResult.Joined(target), first)
+        val owner = connectivity.activeCallbacks.single()
+        connectivity.addWifi(102, wifi.ssid, trusted = false, frequency = 0)
+        owner.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+        val outcomes = mutableListOf<Boolean>()
+
+        fun handoff(configuration: WifiConfiguration) {
+            joiner.dispatchHandoff(
+                CarWifiHandoffRequest(
+                    sourceLabel = "endpoint",
+                    source = CarWifiHandoffSource.ACCESSORY,
+                    ssid = configuration.ssid,
+                    accessoryWifi = configuration,
+                    cachedWifi = null,
+                    targetBinding = configuration.observation?.binding,
+                    verifiedCurrentNetwork = null,
+                    requireCurrentBinding = false,
+                    pendingEndpoint = null,
+                    targetCurrent = { true },
+                    scopeActive = { true },
+                    retryCancelled = { configuration != wifi },
+                    handoffCancelled = { false },
+                    freshInvite = { false },
+                    continueWithNetwork = { outcomes += it },
+                    releaseHandoff = {},
+                    clearCachedCredentials = { error("unexpected clear") },
+                    earlyJoin = CompletableFuture.completedFuture(EarlyWifiJoinResult.JOINED),
+                ),
+            )
+        }
+        handoff(wifi)
+        handoff(wifi.copy(observation = ReceiverObservation("BMW", 1, 1)))
+        handoff(wifi.copy(observation = ReceiverObservation("ORA", 1, 2)))
+        handoff(wifi.copy(passphrase = syntheticWifiFixture("changed")))
+        handoff(wifi.copy(channel = 1))
+        assertEquals(listOf(true, false, false, false, false), outcomes)
+        assertEquals(1, connectivity.activeRequests.size)
+        assertEquals(owner, connectivity.activeCallbacks.single())
+        assertEquals(target, manager.boundNetworkForProcess)
+        connector.release()
+    }
+
+    @Test
+    fun verifiedBandSurvivesTemporaryRedactionOnlyOnTheSameLiveRequestAndHandle() {
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        val other = connectivity.addWifi(103, "Other", trusted = true, frequency = 0)
+        assertEquals(CarWifiLink.JoinResult.Joined(target), privateJoin(36))
+        val callback = connectivity.activeCallbacks.single()
+        connectivity.addWifi(102, "Car hotspot", trusted = false, frequency = 0)
+        callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+
+        assertTrue(connector.matchesReceiverBand(target, 36))
+        assertFalse(connector.matchesReceiverBand(other, 36))
+        assertFalse(connector.matchesReceiverBand(target, 1))
+        assertEquals(target, connector.currentNetwork)
+        connector.release()
+        assertFalse(connector.matchesReceiverBand(target, 36))
+        assertEquals(CarWifiLink.JoinResult.Blocked.IDENTITY_UNAVAILABLE, privateJoin(36))
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun conflictDuringSuccessLogMustNotReturnJoinedOrLeaveABinding() {
+        val inLog = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val client =
+            WifiCarPlayConnector(application) { message ->
+                if ("已加入应用专属网络" in message) {
+                    inLog.countDown()
+                    check(resume.await(5, TimeUnit.SECONDS))
+                }
+            }
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        val joined = CompletableFuture.supplyAsync { privateJoin(36, client) }
+        try {
+            assertTrue(inLog.await(5, TimeUnit.SECONDS))
+            assertEquals(target, manager.boundNetworkForProcess)
+            val callback = connectivity.activeCallbacks.single()
+            connectivity.addWifi(102, "Car hotspot", trusted = false, frequency = 2412)
+            callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+            assertNull(manager.boundNetworkForProcess)
+            resume.countDown()
+            assertEquals(CarWifiLink.JoinResult.Blocked.IDENTITY_CONFLICT, joined.get(5, TimeUnit.SECONDS))
+            assertTrue(connectivity.activeCallbacks.isEmpty())
+        } finally {
+            resume.countDown()
+            client.release()
+        }
+    }
+
+    @Test
+    fun sameWindowConflictMustRevokeMatchBeforeBlockingInLog() {
+        val inLog = CountDownLatch(1)
+        val resume = CountDownLatch(1)
         val client =
             WifiCarPlayConnector(application) { message ->
                 if ("未通过热点身份" in message) {
-                    firstInLog.countDown()
-                    check(resumeFirst.await(5, TimeUnit.SECONDS))
+                    inLog.countDown()
+                    check(resume.await(5, TimeUnit.SECONDS))
                 }
             }
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        lateinit var rejected: CompletableFuture<Void>
+        connectivity.onSpecifier = { _, callback ->
+            callback.onAvailable(target)
+            callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+            connectivity.addWifi(102, "Car hotspot", trusted = false, frequency = 2412)
+            val conflict = checkNotNull(manager.getNetworkCapabilities(target))
+            rejected = CompletableFuture.runAsync { callback.onCapabilitiesChanged(target, conflict) }
+            assertTrue(inLog.await(5, TimeUnit.SECONDS))
+        }
+
+        try {
+            assertEquals(CarWifiLink.JoinResult.Blocked.IDENTITY_CONFLICT, privateJoin(36, client))
+            assertNull(manager.boundNetworkForProcess)
+            assertEquals(1, connectivity.activeRequests.size)
+        } finally {
+            resume.countDown()
+            rejected.get(5, TimeUnit.SECONDS)
+            client.release()
+        }
+    }
+
+    @Implements(NetworkCapabilities::class)
+    class PausedCapabilities : ShadowNetworkCapabilities() {
+        var onRead: () -> Unit = {}
+
+        @Implementation
+        fun getSignalStrength(): Int {
+            onRead()
+            return -50
+        }
+    }
+
+    @Test
+    @Config(shadows = [PausedCapabilities::class])
+    fun inFlightFirstWindowRejectionCannotPoisonResend() {
+        val readingFirst = CountDownLatch(1)
+        val resumeFirst = CountDownLatch(1)
+        val client = WifiCarPlayConnector(application, log = {})
         val other = connectivity.addWifi(101, "Other", trusted = true)
         val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
         lateinit var rejected: CompletableFuture<Void>
@@ -400,8 +536,12 @@ class WifiNetworkObservationTest {
             if (connectivity.activeRequests.size == 1) {
                 callback.onAvailable(other)
                 val capabilities = checkNotNull(manager.getNetworkCapabilities(other))
+                (shadowOf(capabilities) as PausedCapabilities).onRead = {
+                    readingFirst.countDown()
+                    check(resumeFirst.await(5, TimeUnit.SECONDS))
+                }
                 rejected = CompletableFuture.runAsync { callback.onCapabilitiesChanged(other, capabilities) }
-                assertTrue(firstInLog.await(5, TimeUnit.SECONDS))
+                assertTrue(readingFirst.await(5, TimeUnit.SECONDS))
             } else {
                 resumeFirst.countDown()
                 rejected.get(5, TimeUnit.SECONDS)
@@ -423,6 +563,7 @@ class WifiNetworkObservationTest {
 
     private fun fallbackJoiner(
         client: WifiCarPlayConnector,
+        preference: CarWifiInternetPreference = CarWifiInternetPreference.CAR,
         paused: () -> Unit,
     ) = CarWifiJoiner<Network, Any>(
         link = { client },
@@ -447,7 +588,7 @@ class WifiNetworkObservationTest {
                     if (connectivity.activeRequests.isEmpty()) "Wifi is enabled" else "Wifi is connected to \"Car hotspot\"",
                 )
             },
-        readPreference = { CarWifiInternetPreference.CAR },
+        readPreference = { preference },
         bindVerifiedAndRegister = { _, _, _, _ -> false },
         verifiedNetworkFor = { null },
         reannounce = { _, _, _ -> },

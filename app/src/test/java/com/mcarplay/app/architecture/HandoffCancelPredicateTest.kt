@@ -229,15 +229,23 @@ class HandoffCancelPredicateTest {
     fun accessoryHandoffPassesTheHandoffPredicate() {
         val controllerCode = KotlinSource.scan(controller).code
         val joinerCode = KotlinSource.scan(joiner).code
-        val directCalls =
-            Regex(
-                """joinAccessoryWifi\(request\.accessoryWifi!!, request\.handoffCancelled, sleepFn, awaitLatchFn\)|""" +
-                    """joinAccessoryWifi\(cachedConfiguration, request\.handoffCancelled, sleepFn, awaitLatchFn\)""",
-            ).findAll(joinerCode).count()
+        val credentialJoin = joinerCode.substringAfter("private fun joinHandoffWifi(").substringBefore("private fun joinAccessoryWifi(")
+        assertTrue(
+            "完整凭据与缓存必须共用可取消的交接入口",
+            joinerCode.contains("val wifi = requireNotNull(if (fromCache) cached else request.accessoryWifi)") &&
+                joinerCode.contains("joinHandoffWifi(wifi, request, sleepFn, awaitLatchFn)"),
+        )
+        assertTrue(
+            "首次与重试都必须传 handoffCancelled 与可取消等待端口",
+            credentialJoin.contains("if (request.handoffCancelled())") &&
+                Regex(
+                    """joinAccessoryWifi\(\s*wifi = wifi,\s*isCancelled = request\.handoffCancelled,\s*""" +
+                        """sleepFn = sleepFn,\s*awaitLatchFn = awaitLatchFn,""",
+                ).containsMatchIn(credentialJoin),
+        )
         val namedParams =
             Regex("""isCancelled\s*=\s*request\.handoffCancelled""").findAll(joinerCode).count()
-        assertTrue("joinAccessoryWifi 两处直接调用必须传 handoffCancelled 与可取消等待端口", directCalls == 2)
-        assertTrue("交接绑定/确认/手动路径必须至少三处显式传 handoffCancelled", namedParams >= 3)
+        assertTrue("交接加入/绑定/确认/手动路径必须至少四处显式传 handoffCancelled", namedParams >= 4)
         assertTrue(
             "SessionController 必须把 scope/handoff 判据接到握手请求",
             controllerCode.contains("handoffCancelled = { connectionSession.handoffCancelled(attempt) }") &&

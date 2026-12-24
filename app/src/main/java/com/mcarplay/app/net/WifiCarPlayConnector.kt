@@ -119,10 +119,26 @@ internal class WifiCarPlayConnector(
     override fun matchesReceiverBand(
         network: Network,
         channel: Int,
+        receiverIdentity: WifiJoinTarget?,
     ): Boolean {
         val band = WifiIdentity.bandForChannel(channel) ?: return true
-        val info = connectivityManager.getNetworkCapabilities(network)?.transportInfo as? WifiInfo ?: return false
-        return WifiIdentity.frequencyMatchesBand(info.frequency, band)
+        val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
+        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return false
+        val frequency = (capabilities.transportInfo as? WifiInfo)?.frequency ?: 0
+        if (frequency > 0) return WifiIdentity.frequencyMatchesBand(frequency, band)
+        val owner = binding.requestFor(network) ?: return false
+        return owner is PrivateRequest &&
+            owner.verifiedBand(network, capabilities, band, receiverIdentity) &&
+            binding.requestFor(network) === owner
+    }
+
+    private interface PrivateRequest {
+        fun verifiedBand(
+            network: Network,
+            capabilities: NetworkCapabilities,
+            band: Int,
+            identity: WifiJoinTarget?,
+        ): Boolean
     }
 
     // 建议网络的需求独立于进程绑定；绑定已核验句柄时不能撤回这个需求。
@@ -795,6 +811,7 @@ internal class WifiCarPlayConnector(
         passphrase: String,
         securityType: Int,
         channel: Int,
+        receiverIdentity: WifiJoinTarget?,
         timeoutMillis: Long,
         requireReceiverBand: Boolean,
         isCancelled: () -> Boolean,
@@ -848,6 +865,7 @@ internal class WifiCarPlayConnector(
                     ssid = ssid,
                     request = request,
                     target = built,
+                    receiverIdentity = receiverIdentity,
                     onRegistered = { windowOwner = it },
                     timeoutMillis = windowMs,
                     isCancelled = isCancelled,
@@ -921,6 +939,7 @@ internal class WifiCarPlayConnector(
         ssid: String,
         request: NetworkRequest,
         target: BuiltSpecifier,
+        receiverIdentity: WifiJoinTarget?,
         onRegistered: (ConnectivityManager.NetworkCallback) -> Unit,
         timeoutMillis: Long,
         isCancelled: () -> Boolean,
@@ -939,8 +958,23 @@ internal class WifiCarPlayConnector(
 
         fun elapsedMs(): Long = (SystemClock.uptimeMillis() - requestedAtMs.get()).coerceAtLeast(0L)
         val newCallback =
-            object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+            object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO), PrivateRequest {
+                @Volatile
                 private var available: Network? = null
+
+                override fun verifiedBand(
+                    network: Network,
+                    capabilities: NetworkCapabilities,
+                    band: Int,
+                    identity: WifiJoinTarget?,
+                ): Boolean {
+                    val sameTarget = receiverIdentity?.matches(identity) ?: (identity == null)
+                    return sameTarget &&
+                        target.band == band &&
+                        target.checkIdentity(ssid, capabilities) != IdentityCheck.CONFLICT &&
+                        result.get() == network &&
+                        failure.get() == null
+                }
 
                 override fun onAvailable(network: Network) {
                     if (!binding.isCurrent(this) || failure.get() != null) return
@@ -961,8 +995,8 @@ internal class WifiCarPlayConnector(
                     lastSignal = networkCapabilities.signalStrength.takeIf { it in -126..-1 }
                     when (target.checkIdentity(ssid, networkCapabilities)) {
                         IdentityCheck.CONFLICT -> {
-                            log("WiFi: 应用专属网络未通过热点身份、频段或安全类型核验")
                             revoke(network, JoinResult.Blocked.IDENTITY_CONFLICT)
+                            log("WiFi: 应用专属网络未通过热点身份、频段或安全类型核验")
                         }
                         IdentityCheck.INCOMPLETE -> {
                             if (result.get() == network) return
@@ -972,6 +1006,7 @@ internal class WifiCarPlayConnector(
                             }
                         }
                         IdentityCheck.MATCH -> {
+                            if (failure.get() != null || !binding.isCurrent(this)) return
                             result.set(network)
                             latch.countDown()
                         }
@@ -1019,6 +1054,7 @@ internal class WifiCarPlayConnector(
         val requestedAt = SystemClock.uptimeMillis()
         requestedAtMs.set(requestedAt)
         val failureObservation = observeLocalOnlyFailures(target.specifier)
+        val joined: Network
         try {
             val accepted =
                 try {
@@ -1085,13 +1121,19 @@ internal class WifiCarPlayConnector(
             }
             val newHandle = previousNetworks?.let { network !in it }?.toString() ?: "unknown"
             log("WiFi: 已加入应用专属网络（热点核验通过 bindProcessToNetwork=true 新句柄=$newHandle $windowLabel+${elapsedMs()}ms）")
-            return network
+            joined = network
         } finally {
             failureObservation?.close()
             if (failure.get() == JoinResult.Blocked.IDENTITY_UNAVAILABLE) {
                 log("WiFi: 无法读取完整热点身份，未绑定应用专属网络，请检查精确位置权限与位置服务")
             }
         }
+        if (isCancelled() || currentNetwork != joined || binding.requestFor(joined) !== newCallback || failure.get() != null) {
+            binding.lost(newCallback, joined)
+            failure.compareAndSet(null, JoinResult.Unavailable)
+            return null
+        }
+        return joined
     }
 
     private enum class IdentityCheck { MATCH, INCOMPLETE, CONFLICT }
@@ -1571,7 +1613,7 @@ internal class WifiCarPlayConnector(
                     }
                 }
             }
-            if (network == null) {
+            if (network == null || failure.get() != null) {
                 if (automaticRetries) {
                     log(
                         "WiFi: 等待加入 \"$ssid\" 失败（首窗 ${windows.firstWindowMs / 1000}s + " +

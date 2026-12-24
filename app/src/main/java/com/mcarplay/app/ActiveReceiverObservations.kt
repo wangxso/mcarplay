@@ -7,7 +7,7 @@ import java.util.concurrent.CompletableFuture
 
 /** 同时有多个候选或身份未知时，不能把 Wi-Fi 邀请猜成属于其中某一条 RFCOMM 链路。 */
 internal class ActiveReceiverObservations {
-    private data class WifiJoin(
+    private class WifiJoin(
         val configuration: Iap2SenderSession.WifiConfiguration,
         val result: CompletableFuture<EarlyWifiJoinResult>,
     )
@@ -17,7 +17,11 @@ internal class ActiveReceiverObservations {
 
     @Synchronized
     fun begin(observation: ReceiverObservation?) {
-        if (observation == null) unknown++ else active[observation] = null
+        if (observation == null) {
+            unknown++
+        } else if (observation !in active) {
+            active[observation] = null
+        }
     }
 
     @Synchronized
@@ -29,11 +33,23 @@ internal class ActiveReceiverObservations {
     fun single(): ReceiverObservation? = if (unknown == 0) active.keys.singleOrNull() else null
 
     @Synchronized
-    fun startWifiJoin(wifi: Iap2SenderSession.WifiConfiguration): CompletableFuture<EarlyWifiJoinResult> {
-        val result = CompletableFuture<EarlyWifiJoinResult>()
-        val observation = wifi.observation
-        if (observation != null && observation in active) active[observation] = WifiJoin(wifi, result)
-        return result
+    fun startWifiJoin(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        proposed: CompletableFuture<EarlyWifiJoinResult> = CompletableFuture(),
+        retryOf: CompletableFuture<EarlyWifiJoinResult>? = null,
+    ): CompletableFuture<EarlyWifiJoinResult> {
+        val observation = wifi.observation ?: return proposed
+        val current = wifiJoin(wifi)
+        if (current != null) {
+            val previous = current.getNow(null)
+            if (previous == null || previous == EarlyWifiJoinResult.STOPPED) return current
+            val retryBroadcast = retryOf == null && previous == EarlyWifiJoinResult.RETRYABLE_FAILURE
+            if (current !== retryOf && !retryBroadcast) return current
+        } else if (retryOf != null) {
+            return CompletableFuture.completedFuture(EarlyWifiJoinResult.STOPPED)
+        }
+        if (observation in active) active[observation] = WifiJoin(wifi, proposed)
+        return proposed
     }
 
     @Synchronized

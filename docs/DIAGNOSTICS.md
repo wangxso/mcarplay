@@ -595,6 +595,13 @@ SSID, pinned BSSID, band or security type still revokes it, as does `onLost`.
 `早期入网已停止，同凭据端点不再自动申请` means the waiting endpoint honored
 the earlier stop. Android's `onUnavailable` alone cannot distinguish a user denial
 from an out-of-range hotspot. The user can still explicitly retry.
+`同一蓝牙链路重复下发相同热点凭据——沿用已有入网结果` means a repeated broadcast
+matched a join on that Bluetooth link. A cached `KNOWN_SSID` endpoint and a full
+endpoint share that result. After a stop, check that there is no second request,
+cache eviction or SSID-only bind. A temporary frequency of zero can reuse verified
+band information only for the original live request, handle, link and target.
+Treat a subsequent identity conflict or revocation as a failed attempt even when
+the process binding was briefly visible during handoff.
 
 On Android 14+, a failed local-only `WifiNetworkSpecifier` request also logs
 `WiFi: 应用专属网络失败阶段=<association|authentication|ip_provisioning|not_found|no_response|unknown>`.

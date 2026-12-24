@@ -2,13 +2,93 @@ package com.mcarplay.app
 
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.net.EarlyWifiJoinResult
+import com.mcarplay.app.net.syntheticWifiFixture
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CompletableFuture
 
 class ActiveReceiverObservationsTest {
+    @Test
+    fun restoredCredentialsAndRepeatedBroadcastsSharePendingAndStoppedJoinOnlyOnTheirOwnLink() {
+        val observation = ReceiverObservation("receiver", 1, 1)
+        val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("restore"), 36, 2, observation)
+        val tracker = ActiveReceiverObservations()
+        tracker.begin(observation)
+        val restored = tracker.startWifiJoin(wifi)
+        assertSame(restored, tracker.startWifiJoin(wifi.copy()))
+        restored.complete(EarlyWifiJoinResult.STOPPED)
+        tracker.begin(observation)
+        assertSame(restored, tracker.startWifiJoin(wifi.copy()))
+        assertSame(restored, tracker.wifiJoin(wifi.copy()))
+        val next = ReceiverObservation("receiver", 1, 2)
+        tracker.begin(next)
+        assertNotSame(restored, tracker.startWifiJoin(wifi.copy(observation = next)))
+        tracker.end(observation)
+        tracker.begin(observation)
+        assertNotSame(restored, tracker.startWifiJoin(wifi))
+    }
+
+    @Test
+    fun retryCanReplaceItsOwnTransientFailureButCannotReopenAStopOrSupersedeNewCredentials() {
+        val tracker = ActiveReceiverObservations()
+        val observation = ReceiverObservation("receiver", 1, 1)
+        val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("restore"), 36, 2, observation)
+        tracker.begin(observation)
+        val first = tracker.startWifiJoin(wifi)
+        first.complete(EarlyWifiJoinResult.RETRYABLE_FAILURE)
+        val retry = CompletableFuture<EarlyWifiJoinResult>()
+        assertSame(retry, tracker.startWifiJoin(wifi, retry, first))
+        assertSame(retry, tracker.startWifiJoin(wifi, retryOf = first))
+        retry.complete(EarlyWifiJoinResult.STOPPED)
+        assertSame(retry, tracker.startWifiJoin(wifi, retryOf = retry))
+        val changed = wifi.copy(passphrase = syntheticWifiFixture("changed"))
+        val replacement = tracker.startWifiJoin(changed)
+        assertEquals(EarlyWifiJoinResult.STOPPED, tracker.startWifiJoin(wifi, retryOf = first).join())
+        assertSame(replacement, tracker.wifiJoin(changed))
+        assertNull(tracker.wifiJoin(wifi))
+    }
+
+    @Test
+    fun transientRestoreFailureCanRecoverOnANewBroadcastWithoutWaitingForAnEndpoint() {
+        val tracker = ActiveReceiverObservations()
+        val observation = ReceiverObservation("receiver", 1, 1)
+        val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("restore"), 36, 2, observation)
+        tracker.begin(observation)
+        val first = tracker.startWifiJoin(wifi)
+        first.complete(EarlyWifiJoinResult.RETRYABLE_FAILURE)
+        val retry = tracker.startWifiJoin(wifi)
+        assertNotSame(first, retry)
+        assertFalse(retry.isDone)
+        assertSame(retry, tracker.startWifiJoin(wifi))
+    }
+
+    @Test
+    fun stoppedRestoreDoesNotCoverChangedCredentialsOrDestination() {
+        val observation = ReceiverObservation("receiver", 1, 1)
+        val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("restore"), 36, 2, observation)
+        for (changed in listOf(
+            wifi.copy(ssid = "new"),
+            wifi.copy(passphrase = syntheticWifiFixture("changed")),
+            wifi.copy(channel = 0),
+            wifi.copy(securityType = 3),
+            wifi.copy(observation = ReceiverObservation("other", 1, 1)),
+        )) {
+            val tracker = ActiveReceiverObservations()
+            tracker.begin(observation)
+            if (changed.observation != observation) tracker.begin(changed.observation)
+            val first = tracker.startWifiJoin(wifi)
+            first.complete(EarlyWifiJoinResult.STOPPED)
+            assertNotSame(first, tracker.startWifiJoin(changed))
+            assertFalse(checkNotNull(tracker.wifiJoin(changed)).isDone)
+        }
+    }
+
     @Test
     fun earlyWifiJoinIsReusedOnlyByTheLinkThatDeliveredTheCredentials() {
         val tracker = ActiveReceiverObservations()

@@ -31,6 +31,7 @@ class CarWifiLinkContractTest {
         override fun matchesReceiverBand(
             network: WifiId,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
         ): Boolean = true
 
         override fun currentWifiNetwork(): WifiId? = currentNetwork ?: activeWifiNetwork
@@ -51,6 +52,7 @@ class CarWifiLinkContractTest {
             passphrase: String,
             securityType: Int,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
             timeoutMillis: Long,
             requireReceiverBand: Boolean,
             isCancelled: () -> Boolean,

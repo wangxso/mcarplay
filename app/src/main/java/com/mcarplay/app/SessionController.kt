@@ -3247,7 +3247,8 @@ object SessionController {
                 val observation = wifi.observation
                 // 新回连先交付端点，等旧的 Wi-Fi 交接释放后再入网，避免重绑正在使用的网络。
                 if (handoffOwnership.wifiDetached() && !handoffOwnership.owns(observation)) return
-                val join = activeReceiverObservations.startWifiJoin(wifi)
+                val join = CompletableFuture<EarlyWifiJoinResult>()
+                val shared = activeReceiverObservations.startWifiJoin(wifi, join)
                 val peer = activePeerAddress
                 if (observation != null && peer != null && ReceiverDetectionRuntime.binding(peer) == observation.binding) {
                     handoffOwnership.setWifiPeer(observation, peer)
@@ -3256,6 +3257,10 @@ object SessionController {
                 if (wifi.ssid.isNotBlank()) {
                     carWifiState.remember(wifi.ssid, wifi.passphrase)
                     if (accessoryCredential) rememberAccessoryWifi(wifi, wifiCacheBinding(wifi.observation))
+                }
+                if (shared !== join) {
+                    appendLog("WIFI: 同一蓝牙链路重复下发相同热点凭据——沿用已有入网结果")
+                    return@synchronized pendingStartSessionEndpoint.get()?.takeIf { it.endpoint.observation == observation }
                 }
                 if (accessoryCredential) {
                     ConnectionDiagnostics.milestoneCurrent(ConnectionMilestone.WIFI_CREDENTIALS, "source=0x5703")
@@ -6857,6 +6862,8 @@ object SessionController {
                 null
             }
         val accessoryWifiConfig = endpoint.accessoryWifiOrNull()?.copy(observation = endpoint.observation)
+        val cachedWifiConfig = cachedLookup.configuration?.copy(observation = endpoint.observation)
+        val joinWifi = accessoryWifiConfig ?: cachedWifiConfig?.takeUnless { cachedLookup.stale || endpointChanged }
         return carWifiJoiner.dispatchHandoff(
             CarWifiHandoffRequest(
                 sourceLabel = source,
@@ -6869,7 +6876,7 @@ object SessionController {
                     },
                 ssid = endpoint.ssid,
                 accessoryWifi = accessoryWifiConfig,
-                cachedWifi = cachedLookup.configuration,
+                cachedWifi = cachedWifiConfig,
                 staleCachedCredentials = cachedLookup.stale,
                 targetBinding = targetBinding,
                 endpointChanged = endpointChanged,
@@ -6892,7 +6899,10 @@ object SessionController {
                 clearCachedCredentials = { wifiCredentialCache.clear() },
                 inviteNetwork = { verifiedInviteNetwork(endpoint.observation) },
                 detached = { handoffOwnership.wifiDetached(endpoint.observation) },
-                earlyJoin = accessoryWifiConfig?.let { activeReceiverObservations.wifiJoin(it) },
+                earlyJoin = joinWifi?.let { activeReceiverObservations.wifiJoin(it) },
+                reserveJoin = { proposed, retryOf ->
+                    if (joinWifi == null) proposed else activeReceiverObservations.startWifiJoin(joinWifi, proposed, retryOf)
+                },
             ),
         )
     }

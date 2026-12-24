@@ -3,7 +3,6 @@ package com.mcarplay.app.net
 import androidx.annotation.StringRes
 import com.mcarplay.app.R
 import com.mcarplay.app.compat.CompatibilityPrefs
-import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.WIFI_CHANNEL_MAX
 import com.mcarplay.app.iap2.WifiBindingMatch
@@ -162,6 +161,10 @@ internal class CarWifiHandoffRequest<N : Any>(
     val awaitLatch: ((CountDownLatch, Long) -> Boolean)? = null,
     val detached: (() -> Boolean)? = null,
     val earlyJoin: CompletableFuture<EarlyWifiJoinResult>? = null,
+    val reserveJoin: (
+        CompletableFuture<EarlyWifiJoinResult>,
+        CompletableFuture<EarlyWifiJoinResult>?,
+    ) -> CompletableFuture<EarlyWifiJoinResult> = { proposed, _ -> proposed },
 )
 
 /**
@@ -246,7 +249,6 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     /** autoJoinCarWifi 的调用方 binding 在当前线程内透传，避免为单一路径扩大公开签名。 */
     private val pendingTargetBinding = ThreadLocal<String?>()
 
-    /** handoff 端点身份变化时只对紧邻的 joinAccessoryWifi 生效，保持既有源码调用形状。 */
     private val pendingForceRejoin = ThreadLocal<Boolean>()
     private val pendingEndpointFingerprint = ThreadLocal<String?>()
     private val activeForceRejoin = ThreadLocal<Boolean>()
@@ -1152,6 +1154,12 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         !allowExistingSystemWifi(preferredEffectiveInternetNetwork(), shellWifiReady()) &&
             WifiIdentity.bandForChannel(wifi.channel) != null
 
+    private fun joinTarget(
+        wifi: Iap2SenderSession.WifiConfiguration,
+        targetBinding: String?,
+        endpointFingerprint: String?,
+    ): WifiJoinTarget? = wifiIdentityOf(wifi, targetBinding, endpointFingerprint)?.let { WifiJoinTarget(wifi.observation, it) }
+
     private fun boundNetworkFor(
         wifi: Iap2SenderSession.WifiConfiguration,
         requireReceiverBand: Boolean,
@@ -1163,7 +1171,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (boundIdentityConflict(wifi, targetBinding, endpointFingerprint = endpointFingerprint, includePendingForce = false)) {
             return null
         }
-        return connector.currentNetwork?.takeIf { !requireReceiverBand || connector.matchesReceiverBand(it, wifi.channel) }
+        return connector.currentNetwork?.takeIf {
+            !requireReceiverBand || connector.matchesReceiverBand(it, wifi.channel, joinTarget(wifi, targetBinding, endpointFingerprint))
+        }
     }
 
     /**
@@ -1898,6 +1908,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                                     passphrase = wifi.passphrase,
                                     securityType = wifi.securityType,
                                     channel = wifi.channel,
+                                    receiverIdentity = joinTarget(wifi, targetBinding, endpointFingerprint),
                                     timeoutMillis = SPECIFIER_JOIN_TIMEOUT_MS,
                                     requireReceiverBand = requireReceiverBand,
                                     isCancelled = roundCancelled,
@@ -3070,94 +3081,29 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             cached: Iap2SenderSession.WifiConfiguration?,
         ): Boolean =
             when (nextAction) {
-                WifiHandoffAction.JOIN_ACCESSORY -> {
-                    val joined: (Boolean) -> Unit = { success ->
-                        if (!success && request.scopeActive()) {
-                            request.clearCachedCredentials()
-                            appendLog("WIFI: 完整车机凭据入网失败——已清除凭据缓存")
-                        }
-                        continueWithNetwork(success)
-                    }
-                    val early = request.earlyJoin
-                    val detached = request.detached
-                    if (early == null && detached == null) {
-                        pendingForceRejoin.set(endpointChanged)
-                        pendingEndpointFingerprint.set(request.endpointFingerprint)
-                        joinAccessoryWifi(request.accessoryWifi!!, request.handoffCancelled, sleepFn, awaitLatchFn) {
-                            joined(it)
-                        }
-                        pendingForceRejoin.remove()
-                        pendingEndpointFingerprint.remove()
-                    } else {
-                        val isDetached = detached ?: { false }
-                        val startFallback = {
-                            runJoinAccessoryWifi(
-                                request.accessoryWifi!!,
-                                request.handoffCancelled,
-                                sleepFn,
-                                awaitLatchFn,
-                                detached = isDetached,
-                                forceRejoin = endpointChanged,
-                                endpointFingerprint = request.endpointFingerprint,
-                                onResult = joined,
-                            )
-                        }
-                        if (early == null) {
-                            startFallback()
-                        } else {
-                            early.thenAccept { outcome ->
-                                val success = outcome == EarlyWifiJoinResult.JOINED
-                                val wifi = requireNotNull(request.accessoryWifi)
-                                if (request.handoffCancelled()) {
-                                    continueWithNetwork(false)
-                                } else if (outcome == EarlyWifiJoinResult.STOPPED) {
-                                    appendLog("WIFI: 早期入网已停止，同凭据端点不再自动申请")
-                                    continueWithNetwork(false)
-                                } else if (success &&
-                                    !endpointChanged &&
-                                    boundNetworkFor(wifi, requiresReceiverBand(wifi), requestBinding, request.endpointFingerprint) != null
-                                ) {
-                                    joined(true)
-                                } else if (isDetached() || request.retryCancelled()) {
-                                    if (success) continueWithNetwork(false) else joined(false)
-                                } else {
-                                    startFallback()
-                                }
+                WifiHandoffAction.JOIN_ACCESSORY,
+                WifiHandoffAction.JOIN_CACHED,
+                -> {
+                    val fromCache = nextAction == WifiHandoffAction.JOIN_CACHED
+                    val wifi = requireNotNull(if (fromCache) cached else request.accessoryWifi)
+                    joinHandoffWifi(wifi, request, sleepFn, awaitLatchFn) { outcome ->
+                        when {
+                            request.handoffCancelled() || outcome == EarlyWifiJoinResult.STOPPED -> continueWithNetwork(false)
+                            outcome == EarlyWifiJoinResult.JOINED -> continueWithNetwork(true)
+                            !request.scopeActive() || request.retryCancelled() -> continueWithNetwork(false)
+                            !fromCache -> {
+                                request.clearCachedCredentials()
+                                appendLog("WIFI: 完整车机凭据入网失败——已清除凭据缓存")
+                                continueWithNetwork(false)
+                            }
+                            else -> {
+                                request.clearCachedCredentials()
+                                val retry = decideHandoff(CarWifiHandoffSource.KNOWN_SSID, liveTargetMatches(), cachedCredentials = false)
+                                appendLog("WIFI: 缓存热点凭据入网失败——已清除并回退=$retry")
+                                dispatchWifiAction(retry, null)
                             }
                         }
                     }
-                    true
-                }
-
-                WifiHandoffAction.JOIN_CACHED -> {
-                    var cachedConfiguration = requireNotNull(cached)
-                    // 缓存本身不带 observation；用本轮目标 binding 补上，供已绑定短路/直接绑定核对。
-                    if (cachedConfiguration.observation == null && requestBinding != null) {
-                        cachedConfiguration = cachedConfiguration.copy(observation = ReceiverObservation(requestBinding, 0, 0))
-                    }
-                    pendingForceRejoin.set(endpointChanged)
-                    pendingEndpointFingerprint.set(request.endpointFingerprint)
-                    joinAccessoryWifi(cachedConfiguration, request.handoffCancelled, sleepFn, awaitLatchFn) { success ->
-                        if (success) {
-                            continueWithNetwork(true)
-                            return@joinAccessoryWifi
-                        }
-                        if (request.retryCancelled()) {
-                            continueWithNetwork(false)
-                            return@joinAccessoryWifi
-                        }
-                        request.clearCachedCredentials()
-                        val retry =
-                            decideHandoff(CarWifiHandoffSource.KNOWN_SSID, liveTargetMatches(), cachedCredentials = false)
-                        appendLog("WIFI: 缓存热点凭据入网失败——已清除并回退=$retry")
-                        if (retry == WifiHandoffAction.JOIN_CACHED) {
-                            continueWithNetwork(false)
-                        } else {
-                            dispatchWifiAction(retry, null)
-                        }
-                    }
-                    pendingForceRejoin.remove()
-                    pendingEndpointFingerprint.remove()
                     true
                 }
 
@@ -3243,6 +3189,19 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     false
                 }
             }
+        val early = request.earlyJoin
+        if (early != null && action != WifiHandoffAction.IGNORE && action != WifiHandoffAction.JOIN_CACHED &&
+            action != WifiHandoffAction.JOIN_ACCESSORY
+        ) {
+            early.thenAccept { outcome ->
+                if (outcome == EarlyWifiJoinResult.STOPPED || request.handoffCancelled()) {
+                    continueWithNetwork(false)
+                } else {
+                    dispatchWifiAction(action, cachedWifi)
+                }
+            }
+            return true
+        }
         return dispatchWifiAction(action, cachedWifi)
     }
 
@@ -3274,31 +3233,59 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             CarWifiHandoffSource.NONE -> WifiCredentialSource.NONE
         }
 
-    /** 只有完整车机凭据（或目标+SSID 匹配的缓存）才进入这里。 */
-    private fun joinAccessoryWifi(
+    private fun joinHandoffWifi(
         wifi: Iap2SenderSession.WifiConfiguration,
-        isCancelled: () -> Boolean,
-        sleepFn: (Long) -> Unit = sleep,
-        awaitLatchFn: (CountDownLatch, Long) -> Boolean = awaitLatch,
-        onResult: (Boolean) -> Unit,
+        request: CarWifiHandoffRequest<N>,
+        sleepFn: (Long) -> Unit,
+        awaitLatchFn: (CountDownLatch, Long) -> Boolean,
+        onResult: (EarlyWifiJoinResult) -> Unit,
     ) {
-        val forceRejoin = pendingForceRejoin.get() == true
-        val endpointFingerprint = pendingEndpointFingerprint.get()
-        pendingForceRejoin.remove()
-        pendingEndpointFingerprint.remove()
-        runJoinAccessoryWifi(
-            wifi,
-            isCancelled,
-            sleepFn,
-            awaitLatchFn,
-            detached = { false },
-            forceRejoin = forceRejoin,
-            endpointFingerprint = endpointFingerprint,
-            onResult = onResult,
-        )
+        val detached = request.detached ?: { false }
+
+        fun startOrFollow(retryOf: CompletableFuture<EarlyWifiJoinResult>?) {
+            if (request.handoffCancelled()) {
+                onResult(EarlyWifiJoinResult.STOPPED)
+                return
+            }
+            val proposed = CompletableFuture<EarlyWifiJoinResult>()
+            val shared = request.earlyJoin?.takeIf { retryOf == null } ?: request.reserveJoin(proposed, retryOf)
+            if (shared === proposed) {
+                joinAccessoryWifi(
+                    wifi = wifi,
+                    isCancelled = request.handoffCancelled,
+                    sleepFn = sleepFn,
+                    awaitLatchFn = awaitLatchFn,
+                    detached = detached,
+                    forceRejoin = request.endpointChanged,
+                    endpointFingerprint = request.endpointFingerprint,
+                    targetBinding = request.targetBinding ?: wifi.observation?.binding,
+                ) { outcome ->
+                    proposed.complete(outcome)
+                    onResult(outcome)
+                }
+                return
+            }
+            shared.thenAccept { outcome ->
+                when {
+                    request.handoffCancelled() -> onResult(EarlyWifiJoinResult.STOPPED)
+                    outcome == EarlyWifiJoinResult.STOPPED -> {
+                        appendLog("WIFI: 早期入网已停止，同凭据端点不再自动申请")
+                        onResult(EarlyWifiJoinResult.STOPPED)
+                    }
+                    outcome == EarlyWifiJoinResult.JOINED &&
+                        !request.endpointChanged &&
+                        boundNetworkFor(wifi, requiresReceiverBand(wifi), request.targetBinding, request.endpointFingerprint) != null ->
+                        onResult(EarlyWifiJoinResult.JOINED)
+                    retryOf != null || detached() || request.retryCancelled() -> onResult(EarlyWifiJoinResult.STOPPED)
+                    else -> startOrFollow(shared)
+                }
+            }
+        }
+        startOrFollow(null)
     }
 
-    private fun runJoinAccessoryWifi(
+    /** 只有完整车机凭据（或目标+SSID 匹配的缓存）才进入这里。 */
+    private fun joinAccessoryWifi(
         wifi: Iap2SenderSession.WifiConfiguration,
         isCancelled: () -> Boolean,
         sleepFn: (Long) -> Unit,
@@ -3306,13 +3293,22 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         detached: () -> Boolean,
         forceRejoin: Boolean = false,
         endpointFingerprint: String? = null,
-        onResult: (Boolean) -> Unit,
+        targetBinding: String?,
+        onResult: (EarlyWifiJoinResult) -> Unit,
     ) {
-        val targetBinding = wifi.observation?.binding
         val requireReceiverBand = requiresReceiverBand(wifi)
-        val finish: (Boolean) -> Unit = { success ->
-            if (success) rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
-            onResult(success)
+
+        fun finish(success: Boolean) {
+            val round = threadJoinRound.get()
+            when {
+                isCancelled() || round?.isCancelled == true -> onResult(EarlyWifiJoinResult.STOPPED)
+                success -> {
+                    rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
+                    onResult(EarlyWifiJoinResult.JOINED)
+                }
+                round?.endpointRetryBlocked == true || detached() -> onResult(EarlyWifiJoinResult.STOPPED)
+                else -> onResult(EarlyWifiJoinResult.RETRYABLE_FAILURE)
+            }
         }
         if (isCancelled()) {
             finish(false)
@@ -3341,6 +3337,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                                     sleepFn,
                                     roundCancelled,
                                     awaitLatchFn,
+                                    targetBinding = targetBinding,
                                     forceRejoin = forceRejoin,
                                     endpointFingerprint = endpointFingerprint,
                                 )
@@ -3373,6 +3370,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                             CarWifiLink.JoinResult.Unavailable,
                             is CarWifiLink.JoinResult.Blocked,
                             -> {
+                                if (result is CarWifiLink.JoinResult.Blocked) round.endpointRetryBlocked = true
                                 if (roundCancelled()) {
                                     settled = true
                                     finish(false)
@@ -3390,7 +3388,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                                     { roundCancelled() || detached() },
                                     sleepFn,
                                     awaitLatchFn,
-                                    targetBinding = wifi.observation?.binding,
+                                    targetBinding = targetBinding,
                                     forceRejoin = forceRejoin,
                                     endpointFingerprint = endpointFingerprint,
                                 )

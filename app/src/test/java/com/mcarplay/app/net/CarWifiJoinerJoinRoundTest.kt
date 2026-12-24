@@ -251,6 +251,7 @@ class CarWifiJoinerJoinRoundTest {
         override fun matchesReceiverBand(
             network: WifiId,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
         ): Boolean = true
 
         override fun currentWifiNetwork(): WifiId? = currentNetwork
@@ -283,6 +284,7 @@ class CarWifiJoinerJoinRoundTest {
             passphrase: String,
             securityType: Int,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
             timeoutMillis: Long,
             requireReceiverBand: Boolean,
             isCancelled: () -> Boolean,
