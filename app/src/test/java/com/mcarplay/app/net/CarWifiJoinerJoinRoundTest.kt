@@ -272,6 +272,7 @@ class CarWifiJoinerJoinRoundTest {
             securityType: Int,
             channel: Int,
             localOnly: Boolean,
+            owner: CarWifiLink.SuggestionOwner?,
         ): Boolean {
             suggestCount.incrementAndGet()
             return suggestEnabled

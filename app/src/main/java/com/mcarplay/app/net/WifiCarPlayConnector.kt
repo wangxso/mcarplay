@@ -18,6 +18,8 @@ import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import androidx.annotation.WorkerThread
 import com.mcarplay.app.net.CarWifiLink.JoinResult
+import com.mcarplay.app.net.CarWifiLink.SuggestionOwner
+import com.mcarplay.app.net.CarWifiLink.SuggestionWithdrawal
 import com.mcarplay.app.net.CarWifiLink.SystemWifiState
 import com.mcarplay.app.util.Bg
 import java.util.concurrent.ConcurrentHashMap
@@ -201,12 +203,26 @@ internal class WifiCarPlayConnector(
     private val suggestionLocalOnly = ConcurrentHashMap<String, Boolean>()
     private val suggestionMutationGate = WifiSuggestionMutationGate()
 
+    private data class SuggestionObservation(
+        val owner: SuggestionOwner? = null,
+        val network: Network? = null,
+        val frequency: Int = 0,
+        val security: Int = WifiInfo.SECURITY_TYPE_UNKNOWN,
+    ) {
+        fun matches(expected: SuggestionOwner): Boolean {
+            val band = WifiIdentity.bandForChannel(expected.channel)
+            return owner === expected &&
+                expected.securityType in securityTypesOf(security) &&
+                (band == null || WifiIdentity.frequencyMatchesBand(frequency, band))
+        }
+    }
+
     private inner class SuggestionRequest(
         val ssid: String,
         val bssid: MacAddress?,
     ) : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
-        @Volatile
-        var network: Network? = null
+        val observation = AtomicReference<SuggestionObservation?>(SuggestionObservation())
+        val network get() = observation.get()?.network
 
         override fun onCapabilitiesChanged(
             network: Network,
@@ -219,15 +235,32 @@ internal class WifiCarPlayConnector(
                     capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                     WifiIdentity.matches(ssid, info?.ssid) &&
                     (bssid == null || bssid.toString().equals(info?.bssid, ignoreCase = true))
-            if (matches) {
-                this.network = network
-            } else if (this.network == network) {
-                this.network = null
+            if (matches && info != null) {
+                val frequency = info.frequency
+                val security = info.currentSecurityType
+                observation.updateAndGet { it?.copy(network = network, frequency = frequency, security = security) }
+            } else {
+                onLost(network)
             }
         }
 
         override fun onLost(network: Network) {
-            if (this.network == network) this.network = null
+            observation.updateAndGet { if (it?.network == network) SuggestionObservation(it.owner) else it }
+        }
+
+        fun withdrawUnlessMatched(
+            owner: SuggestionOwner,
+            shouldProceed: () -> Boolean,
+        ): SuggestionWithdrawal<Network> {
+            while (true) {
+                val seen = observation.get() ?: return SuggestionWithdrawal.Superseded
+                if (seen.owner !== owner || !shouldProceed() || suggestionRequest.get() !== this) return SuggestionWithdrawal.Superseded
+                if (seen.network != null && seen.matches(owner)) {
+                    if (observation.get() !== seen) continue
+                    return SuggestionWithdrawal.Candidate(seen.network)
+                }
+                if (observation.compareAndSet(seen, null)) return SuggestionWithdrawal.Withdrawn
+            }
         }
     }
 
@@ -631,9 +664,40 @@ internal class WifiCarPlayConnector(
         securityType: Int,
         channel: Int,
         localOnly: Boolean,
+        owner: SuggestionOwner?,
     ): Boolean =
         suggestionMutationGate.run {
-            suggestCarPlayNetworkLocked(ssid, passphrase, securityType, channel, localOnly)
+            val accepted = suggestCarPlayNetworkLocked(ssid, passphrase, securityType, channel, localOnly)
+            if (accepted && localOnly) {
+                suggestionRequest.get()?.observation?.updateAndGet { it?.copy(owner = owner) }
+            }
+            accepted
+        }
+
+    override fun ownsSuggestion(
+        owner: SuggestionOwner,
+        network: Network?,
+    ): Boolean {
+        if (network != null && context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+        val current = suggestionRequest.get() ?: return false
+        val seen = current.observation.get() ?: return false
+        if (suggestionRequest.get() !== current) return false
+        return if (network == null) seen.owner === owner else seen.network == network && seen.matches(owner)
+    }
+
+    override fun withdrawLocalSuggestion(
+        ssid: String,
+        owner: SuggestionOwner,
+        shouldProceed: () -> Boolean,
+    ): SuggestionWithdrawal<Network> =
+        suggestionMutationGate.run {
+            val current = suggestionRequest.get()
+            if (current == null || !WifiIdentity.matches(ssid, current.ssid)) return@run SuggestionWithdrawal.Superseded
+            val result = current.withdrawUnlessMatched(owner, shouldProceed)
+            if (result == SuggestionWithdrawal.Withdrawn) clearCarPlayNetworkSuggestionsLocked(ssid)
+            result
         }
 
     private fun suggestCarPlayNetworkLocked(

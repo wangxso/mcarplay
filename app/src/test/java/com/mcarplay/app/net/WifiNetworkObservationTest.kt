@@ -736,6 +736,7 @@ class WifiNetworkObservationTest {
     private fun fallbackJoiner(
         client: WifiCarPlayConnector,
         preference: CarWifiInternetPreference = CarWifiInternetPreference.CAR,
+        verifyLocal: Boolean = false,
         paused: () -> Unit,
     ) = CarWifiJoiner<Network, Any>(
         link = { client },
@@ -761,8 +762,10 @@ class WifiNetworkObservationTest {
                 )
             },
         readPreference = { preference },
-        bindVerifiedAndRegister = { _, _, _, _ -> false },
-        verifiedNetworkFor = { null },
+        bindVerifiedAndRegister = { ssid, network, cancelled, _ ->
+            verifyLocal && network != null && !cancelled() && client.bindVerifiedNetwork(network, ssid)
+        },
+        verifiedNetworkFor = { if (verifyLocal) client.verifiedWifiNetwork(it) else null },
         reannounce = { _, _, _ -> },
         background = { _, work -> work() },
         uptimeMillis = SystemClock::uptimeMillis,
@@ -1085,6 +1088,281 @@ class WifiNetworkObservationTest {
         assertTrue(connectivity.requests.isEmpty())
     }
 
+    private val localWifi = WifiConfiguration(syntheticWifiFixture("target").take(12), syntheticWifiFixture("local"), 149, 2)
+
+    private fun startLocalSuggestion(wifi: WifiConfiguration = localWifi): CarWifiLink.SuggestionOwner {
+        val owner = CarWifiLink.SuggestionOwner(wifi.channel, wifi.securityType)
+        assertTrue(connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, true, owner))
+        return owner
+    }
+
+    private fun joinDuringSecondProbe(
+        wifi: WifiConfiguration = localWifi,
+        activeOther: Boolean = true,
+        cancelled: () -> Boolean = { false },
+        duringProbe: (ConnectivityManager.NetworkCallback) -> Unit,
+    ): CarWifiLink.JoinResult<Network> {
+        val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+        val start = SystemClock.uptimeMillis()
+        lateinit var other: Network
+        var injected = false
+        connectivity.onSpecifier = { _, callback -> callback.onUnavailable() }
+        connectivity.onPassiveRegistration = { request ->
+            if (connectivity.registeredPassiveCallbacks.size == 3) {
+                assertEquals(3_025L, SystemClock.uptimeMillis() - start)
+                assertTrue(request.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
+                if (!activeOther) assertNull(manager.activeNetwork)
+                connectivity.lose(other)
+                SystemClock.sleep(285L)
+                duringProbe(connectivity.activeCallbacks.single())
+                injected = true
+                SystemClock.sleep(723L)
+            }
+        }
+        val result =
+            joiner.joinCarWifi(wifi, shellReady = false, isCancelled = cancelled, sleepFn = { millis ->
+                SystemClock.sleep(millis)
+                if (SystemClock.uptimeMillis() - start == 3_000L) {
+                    other = connectivity.addWifi(101, syntheticWifiFixture("other").take(12), trusted = true)
+                    if (activeOther) connectivity.active = other
+                    SystemClock.sleep(25L)
+                }
+            })
+        assertTrue(injected)
+        assertEquals(4_033L, SystemClock.uptimeMillis() - start)
+        return result
+    }
+
+    @Test
+    fun phoneSuggestionDuringSecondTrustedProbeKeepsTheMatchingLocalRequest() {
+        lateinit var owner: ConnectivityManager.NetworkCallback
+        lateinit var target: Network
+        val result =
+            joinDuringSecondProbe(activeOther = false) { callback ->
+                owner = callback
+                target = connectivity.addWifi(102, localWifi.ssid, trusted = false, frequency = 5745)
+                callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+                assertEquals(target, connector.currentWifiNetwork())
+            }
+
+        assertEquals(1, connectivity.activeRequests.size)
+        assertTrue(owner in connectivity.activeCallbacks)
+        assertEquals(CarWifiLink.JoinResult.Joined(target), result)
+        assertEquals(target, manager.boundNetworkForProcess)
+        assertEquals(4, connectivity.registeredPassiveCallbacks.size)
+    }
+
+    @Test
+    fun phoneSuggestionAcceptsTheSameOwnersTargetDuringTheFinalOtherWifiCheck() {
+        val wifi = localWifi.copy(channel = 0)
+        val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+        val start = SystemClock.uptimeMillis()
+        lateinit var target: Network
+        connectivity.onSpecifier = { _, callback -> callback.onUnavailable() }
+        connectivity.onPassiveRegistration = { request ->
+            if (request.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)) {
+                val owner = connectivity.activeCallbacks.single()
+                target = connectivity.addWifi(102, wifi.ssid, trusted = false, frequency = 2412)
+                owner.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+            }
+        }
+        val result =
+            joiner.joinCarWifi(
+                wifi,
+                shellReady = false,
+                sleepFn = { millis ->
+                    SystemClock.sleep(millis)
+                    if (SystemClock.uptimeMillis() - start == 12_000L) {
+                        connectivity.addWifi(101, syntheticWifiFixture("other").take(12), trusted = true)
+                    }
+                },
+            )
+        assertEquals(12_000L, SystemClock.uptimeMillis() - start)
+        assertEquals(1, connectivity.activeRequests.size)
+        assertEquals(CarWifiLink.JoinResult.Joined(target), result)
+        assertEquals(target, manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun phoneSuggestionRechecksTheSlotIfCallbackWinsBetweenReadAndWithdrawal() {
+        val wifi = localWifi.copy(channel = 0)
+        val owner = startLocalSuggestion(wifi)
+        val callback = connectivity.activeCallbacks.single()
+        val target = connectivity.addWifi(102, wifi.ssid, trusted = false, frequency = 2412)
+        var delivered = false
+        val decision =
+            connector.withdrawLocalSuggestion(wifi.ssid, owner) {
+                if (!delivered) {
+                    callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+                    delivered = true
+                }
+                true
+            }
+        assertTrue(delivered)
+        assertEquals(CarWifiLink.SuggestionWithdrawal.Candidate(target), decision)
+        assertTrue(connector.ownsSuggestion(owner, target))
+        assertTrue(callback in connectivity.activeCallbacks)
+        assertTrue(connectivity.registeredPassiveCallbacks.isEmpty())
+        callback.onLost(target)
+        assertFalse(connector.ownsSuggestion(owner, target))
+        assertEquals(CarWifiLink.SuggestionWithdrawal.Withdrawn, connector.withdrawLocalSuggestion(wifi.ssid, owner) { true })
+        callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+        assertFalse(connector.ownsSuggestion(owner))
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        assertNull(connector.currentWifiNetwork())
+    }
+
+    @Test
+    fun phoneSuggestionDoesNotAcceptAnIncorrectBandOrBypassPrivateDenial() {
+        val result =
+            joinDuringSecondProbe(localWifi.copy(observation = ReceiverObservation("ORA", 1, 1))) { callback ->
+                val wrong = connectivity.addWifi(102, localWifi.ssid, trusted = false, frequency = 2412)
+                callback.onCapabilitiesChanged(wrong, checkNotNull(manager.getNetworkCapabilities(wrong)))
+            }
+        assertEquals(CarWifiLink.JoinResult.Blocked.NOT_ALLOWED, result)
+        assertEquals(2, connectivity.activeRequests.size)
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun phoneSuggestionCannotRescueWrongIdentitySecurityOrTrustedNetwork() {
+        val other = syntheticWifiFixture("other").take(12)
+        val mismatches =
+            listOf(
+                { connectivity.addWifi(101, other, trusted = false) },
+                { connectivity.addWifi(102, localWifi.ssid, trusted = false, security = WifiInfo.SECURITY_TYPE_OPEN) },
+                { connectivity.addWifi(103, localWifi.ssid, trusted = true) },
+                { connectivity.addWifi(104, localWifi.ssid, trusted = false, frequency = 0) },
+            )
+        for (addNetwork in mismatches) {
+            val owner = startLocalSuggestion()
+            val callback = connectivity.activeCallbacks.single()
+            val network = addNetwork()
+            callback.onCapabilitiesChanged(network, checkNotNull(manager.getNetworkCapabilities(network)))
+            assertEquals(CarWifiLink.SuggestionWithdrawal.Withdrawn, connector.withdrawLocalSuggestion(localWifi.ssid, owner) { true })
+            assertTrue(connectivity.activeCallbacks.isEmpty())
+            assertNull(manager.boundNetworkForProcess)
+            connectivity.lose(network)
+        }
+    }
+
+    @Test
+    fun phoneSuggestionLateCandidateStillNeedsPermissionToVerifyIdentity() {
+        val result =
+            joinDuringSecondProbe { callback ->
+                val target = connectivity.addWifi(102, localWifi.ssid, trusted = false, frequency = 5745)
+                callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+                shadowOf(application).denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertNull(manager.boundNetworkForProcess)
+        assertEquals(1, connectivity.activeRequests.size)
+    }
+
+    @Test
+    fun phoneSuggestionLateCandidateMustStillMatchLiveNetworkBeforeBinding() {
+        val result =
+            joinDuringSecondProbe { callback ->
+                val target = connectivity.addWifi(102, localWifi.ssid, trusted = false, frequency = 5745)
+                callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+                connectivity.addWifi(102, localWifi.ssid, trusted = false, frequency = 2412)
+            }
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertNull(manager.boundNetworkForProcess)
+        assertEquals(1, connectivity.activeRequests.size)
+    }
+
+    @Test
+    fun phoneSuggestionCancellationDuringSecondProbeDoesNotBindOrSwitch() {
+        var cancelled = false
+        val result =
+            joinDuringSecondProbe(cancelled = { cancelled }) { callback ->
+                val target = connectivity.addWifi(102, localWifi.ssid, trusted = false, frequency = 5745)
+                callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+                cancelled = true
+            }
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertNull(manager.boundNetworkForProcess)
+        assertEquals(1, connectivity.activeRequests.size)
+        assertEquals(1, connectivity.activeCallbacks.size)
+        connector.release()
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+    }
+
+    @Test
+    fun phoneSuggestionCannotWithdrawOrBindANewerSameNameSubmissionOnTheReusedCallback() {
+        val wifi = localWifi.copy(observation = ReceiverObservation("BMW", 1, 1))
+        lateinit var replacement: CarWifiLink.SuggestionOwner
+        lateinit var target: Network
+        val result =
+            joinDuringSecondProbe(wifi) { callback ->
+                replacement = startLocalSuggestion(wifi.copy(passphrase = syntheticWifiFixture("updated")))
+                assertTrue(callback in connectivity.activeCallbacks)
+                target = connectivity.addWifi(102, wifi.ssid, trusted = false, frequency = 5745)
+                callback.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+            }
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertTrue(connector.ownsSuggestion(replacement, target))
+        assertEquals(1, connectivity.activeRequests.size)
+        assertEquals(1, connectivity.activeCallbacks.size)
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun phoneSuggestionOldOwnerCannotClearANewSameNameRequestOrPublishItsLateMatch() {
+        val previous = startLocalSuggestion()
+        val stale = connectivity.activeCallbacks.single()
+        connector.release()
+        val replacement = startLocalSuggestion()
+        val target = connectivity.addWifi(102, localWifi.ssid, trusted = false, frequency = 5745)
+        stale.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
+        assertNull(connector.currentWifiNetwork())
+        assertEquals(
+            CarWifiLink.SuggestionWithdrawal.Superseded,
+            connector.withdrawLocalSuggestion(localWifi.ssid, previous) { true },
+        )
+        assertTrue(connector.ownsSuggestion(replacement))
+        assertEquals(1, connectivity.activeCallbacks.size)
+        assertFalse(stale in connectivity.activeCallbacks)
+    }
+
+    @Test
+    fun phoneSuggestionCannotRetireAReplacementPublishedDuringTheWithdrawalCheck() {
+        val previous = startLocalSuggestion()
+        lateinit var replacement: CarWifiLink.SuggestionOwner
+        val result =
+            connector.withdrawLocalSuggestion(localWifi.ssid, previous) {
+                connector.release()
+                replacement = startLocalSuggestion()
+                true
+            }
+        assertEquals(CarWifiLink.SuggestionWithdrawal.Superseded, result)
+        assertTrue(connector.ownsSuggestion(replacement))
+        assertEquals(1, connectivity.activeCallbacks.size)
+    }
+
+    @Test
+    fun phoneSuggestionCancellationAfterSubmissionPreservesTheReplacement() {
+        val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+        var replacement: CarWifiLink.SuggestionOwner? = null
+        val result =
+            joiner.joinCarWifi(
+                localWifi,
+                shellReady = false,
+                isCancelled = {
+                    if (replacement == null && connectivity.activeCallbacks.isNotEmpty()) {
+                        replacement = startLocalSuggestion()
+                    }
+                    replacement != null
+                },
+            )
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertTrue(connector.ownsSuggestion(checkNotNull(replacement)))
+        assertEquals(1, connectivity.activeCallbacks.size)
+        assertNull(manager.boundNetworkForProcess)
+    }
+
     @Implements(ConnectivityManager::class)
     class Connectivity : ShadowConnectivityManager() {
         var active: Network? = null
@@ -1094,6 +1372,7 @@ class WifiNetworkObservationTest {
         val registeredPassiveCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
         var failRequestNetwork: Boolean = false
         var onSpecifier: ((WifiNetworkSpecifier, ConnectivityManager.NetworkCallback) -> Unit)? = null
+        var onPassiveRegistration: ((NetworkRequest) -> Unit)? = null
         private val networks = linkedMapOf<Network, NetworkCapabilities>()
         private val listeners = mutableMapOf<ConnectivityManager.NetworkCallback, NetworkRequest>()
 
@@ -1114,6 +1393,7 @@ class WifiNetworkObservationTest {
             networks.forEach { (network, capabilities) ->
                 if (canSatisfy(request, capabilities)) callback.onCapabilitiesChanged(network, capabilities)
             }
+            onPassiveRegistration?.invoke(request)
         }
 
         @Implementation

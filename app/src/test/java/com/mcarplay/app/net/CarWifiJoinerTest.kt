@@ -262,6 +262,7 @@ class CarWifiJoinerTest {
             securityType: Int,
             channel: Int,
             localOnly: Boolean,
+            owner: CarWifiLink.SuggestionOwner?,
         ): Boolean {
             suggestedSsids += ssid
             suggestedLocalOnly += localOnly

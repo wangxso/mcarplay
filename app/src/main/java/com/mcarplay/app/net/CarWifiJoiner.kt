@@ -2217,16 +2217,36 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         fun systemWifiState(): CarWifiLink.SystemWifiState? =
             if (localOnly && allowSpecifier && !forceRejoin && !halted()) connector.systemActiveWifiState(wifi.ssid) else null
 
-        fun withdrawForPrivateJoin(): CarWifiLink.JoinResult<N>? {
-            connector.clearCarPlayNetworkSuggestions(wifi.ssid) { !halted() && connector === wifiConnector }
+        fun proceedToPrivateJoin(timedOut: Boolean = false): CarWifiLink.JoinResult<N>? {
             if (halted() || connector !== wifiConnector) return CarWifiLink.JoinResult.Unavailable
+            if (timedOut) appendLog("WIFI: 持久 MAC 网络建议 ${SUGGESTION_JOIN_WAIT_MS / 1000}s 内未关联，撤回本应用的目标建议")
             appendLog("WIFI: 手机流量优先且已连接其他系统 Wi-Fi，改用应用专属网络")
             return null
         }
 
+        fun withdrawForPrivateJoin(timedOut: Boolean = false): CarWifiLink.JoinResult<N>? {
+            connector.clearCarPlayNetworkSuggestions(wifi.ssid) { !halted() && connector === wifiConnector }
+            return proceedToPrivateJoin(timedOut)
+        }
+
         val initialState = systemWifiState()
-        val watchForOtherWifi =
-            recheckOnRescan && (initialState == CarWifiLink.SystemWifiState.NONE || initialState == CarWifiLink.SystemWifiState.UNKNOWN)
+        val owner =
+            if (recheckOnRescan &&
+                (initialState == CarWifiLink.SystemWifiState.NONE || initialState == CarWifiLink.SystemWifiState.UNKNOWN)
+            ) {
+                CarWifiLink.SuggestionOwner(wifi.channel, effectiveSavedSecurityTypeOf(wifi))
+            } else {
+                null
+            }
+
+        fun ownsSuggestion(candidate: N? = null) =
+            owner == null || (connector === wifiConnector && connector.ownsSuggestion(owner, candidate))
+
+        fun stopped(candidate: N? = null): Boolean {
+            if (!ownsSuggestion(candidate)) round.cancel()
+            return halted()
+        }
+
         val requireReceiverBand = localOnly && WifiIdentity.bandForChannel(wifi.channel) != null
         var beforeBound: N? = null
         var beforeVerified: N? = null
@@ -2247,7 +2267,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             beforeBound = if (forceRejoin) connector.currentNetwork else null
             beforeVerified = if (forceRejoin) verifiedNetworkFor(wifi.ssid) else null
             val suggestionAccepted =
-                connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)
+                connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly, owner)
             if (!suggestionAccepted) {
                 return null
             }
@@ -2271,7 +2291,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         triggerFullChannelScanForSuggestion(shellReady, connector)
         if (isCancelled() && !round.isCancelled) {
             synchronized(wifiBindLock) {
-                if (isCancelled() && !round.isCancelled) connector.release()
+                if (isCancelled() && !round.isCancelled && ownsSuggestion()) connector.release()
             }
             return CarWifiLink.JoinResult.Unavailable
         }
@@ -2301,54 +2321,67 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             return candidate
         }
 
-        var lastScanAt = uptimeMillis()
-        val deadline = lastScanAt + SUGGESTION_JOIN_WAIT_MS
-        while (!halted() && uptimeMillis() < deadline) {
-            var verified = verifiedSuggestion()
-            val now = uptimeMillis()
-            val rescanDue = now - lastScanAt >= SUGGESTION_RESCAN_INTERVAL_MS
-            if (verified == null && rescanDue && watchForOtherWifi && now < deadline) {
-                val systemState = systemWifiState()
-                if (halted() || connector !== wifiConnector) return CarWifiLink.JoinResult.Unavailable
-                appendLog("WIFI: 持久 MAC 建议等待复核 初始=$initialState 当前=$systemState")
-                if (systemState == CarWifiLink.SystemWifiState.OTHER) {
-                    verified = verifiedSuggestion() ?: return synchronized(wifiBindLock) { withdrawForPrivateJoin() }
-                }
-                if (verified == null && uptimeMillis() >= deadline) break
-            }
-            if (verified != null) {
-                synchronized(wifiBindLock) {
-                    if (halted()) return CarWifiLink.JoinResult.Unavailable
-                    if (forceRejoin) {
-                        val liveProof = liveIdentityMatches(wifi, { halted() })
-                        val changed = networkHandleChanged(beforeBound, beforeVerified, verified)
-                        if (liveProof != true || !changed) {
-                            appendLog(
-                                "WIFI: [身份] 持久 MAC 建议未能证明本轮切到目标网络" +
-                                    "（liveIdentityKnown=${liveProof == true} networkChanged=$changed）——不绑定旧句柄",
-                            )
-                            connector.release()
-                            return CarWifiLink.JoinResult.Unavailable
-                        }
-                    }
-                    val registered =
-                        if (localOnly) {
-                            bindLocalCandidate(connector, wifi, verified, targetBinding, endpointFingerprint, ::halted)
-                        } else {
-                            bindVerifiedAndRegister(wifi.ssid, verified, { halted() }, null)
-                        }
-                    if (registered) {
-                        if (halted()) return CarWifiLink.JoinResult.Unavailable
-                        appendLog("WIFI: 已通过持久 MAC 网络建议加入 \"${wifi.ssid}\"（无需 Shizuku，重连保持固定 MAC）")
-                        val bound = connector.currentNetwork ?: verified
-                        boundCarSsid = wifi.ssid
-                        rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
-                        reannounce(wifi.ssid, true, bound)
-                        return CarWifiLink.JoinResult.Joined(bound)
-                    }
+        fun bindSuggestion(
+            verified: N,
+            fromCallback: Boolean = false,
+        ): CarWifiLink.JoinResult<N> {
+            fun cancelled() = stopped(verified.takeIf { fromCallback })
+            if (cancelled()) return CarWifiLink.JoinResult.Unavailable
+            if (forceRejoin) {
+                val liveProof = liveIdentityMatches(wifi, { halted() })
+                val changed = networkHandleChanged(beforeBound, beforeVerified, verified)
+                if (liveProof != true || !changed) {
+                    appendLog(
+                        "WIFI: [身份] 持久 MAC 建议未能证明本轮切到目标网络" +
+                            "（liveIdentityKnown=${liveProof == true} networkChanged=$changed）——不绑定旧句柄",
+                    )
+                    connector.release()
                     return CarWifiLink.JoinResult.Unavailable
                 }
             }
+            val registered =
+                if (localOnly) {
+                    bindLocalCandidate(connector, wifi, verified, targetBinding, endpointFingerprint, ::cancelled)
+                } else {
+                    bindVerifiedAndRegister(wifi.ssid, verified, { halted() }, null)
+                }
+            if (!registered || cancelled()) return CarWifiLink.JoinResult.Unavailable
+            appendLog("WIFI: 已通过持久 MAC 网络建议加入 \"${wifi.ssid}\"（无需 Shizuku，重连保持固定 MAC）")
+            val bound = connector.currentNetwork ?: verified
+            boundCarSsid = wifi.ssid
+            rememberBoundIdentity(wifi, targetBinding, endpointFingerprint)
+            reannounce(wifi.ssid, true, bound)
+            return CarWifiLink.JoinResult.Joined(bound)
+        }
+
+        fun withdrawOrBind(timedOut: Boolean = false): CarWifiLink.JoinResult<N>? {
+            if (owner == null) return withdrawForPrivateJoin(timedOut)
+            return when (val result = connector.withdrawLocalSuggestion(wifi.ssid, owner) { !halted() && connector === wifiConnector }) {
+                is CarWifiLink.SuggestionWithdrawal.Candidate -> bindSuggestion(result.network, fromCallback = true)
+                CarWifiLink.SuggestionWithdrawal.Withdrawn -> proceedToPrivateJoin(timedOut)
+                CarWifiLink.SuggestionWithdrawal.Superseded -> {
+                    round.cancel()
+                    CarWifiLink.JoinResult.Unavailable
+                }
+            }
+        }
+
+        var lastScanAt = uptimeMillis()
+        val deadline = lastScanAt + SUGGESTION_JOIN_WAIT_MS
+        while (!stopped() && uptimeMillis() < deadline) {
+            var verified = verifiedSuggestion()
+            val now = uptimeMillis()
+            val rescanDue = now - lastScanAt >= SUGGESTION_RESCAN_INTERVAL_MS
+            if (verified == null && rescanDue && owner != null && now < deadline) {
+                val systemState = systemWifiState()
+                if (stopped()) return CarWifiLink.JoinResult.Unavailable
+                appendLog("WIFI: 持久 MAC 建议等待复核 初始=$initialState 当前=$systemState")
+                if (systemState == CarWifiLink.SystemWifiState.OTHER) {
+                    verified = verifiedSuggestion() ?: return synchronized(wifiBindLock) { withdrawOrBind() }
+                }
+                if (verified == null && uptimeMillis() >= deadline) break
+            }
+            if (verified != null) return synchronized(wifiBindLock) { bindSuggestion(verified) }
             if (rescanDue) {
                 lastScanAt = now
                 triggerFullChannelScanForSuggestion(shellReady, connector)
@@ -2360,11 +2393,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         }
         val switchToPrivate = systemWifiState() == CarWifiLink.SystemWifiState.OTHER
         synchronized(wifiBindLock) {
-            if (halted()) return CarWifiLink.JoinResult.Unavailable
-            if (switchToPrivate) {
-                appendLog("WIFI: 持久 MAC 网络建议 ${SUGGESTION_JOIN_WAIT_MS / 1000}s 内未关联，撤回本应用的目标建议")
-                return withdrawForPrivateJoin()
-            }
+            if (stopped()) return CarWifiLink.JoinResult.Unavailable
+            if (switchToPrivate) return withdrawOrBind(timedOut = true)
             connector.release()
         }
         appendLog("WIFI: 持久 MAC 网络建议 ${SUGGESTION_JOIN_WAIT_MS / 1000}s 内未关联，本轮入网失败")

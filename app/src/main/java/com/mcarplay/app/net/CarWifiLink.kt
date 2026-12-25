@@ -49,6 +49,21 @@ internal interface CarWifiLink<N : Any> {
         UNKNOWN,
     }
 
+    class SuggestionOwner(
+        val channel: Int,
+        val securityType: Int,
+    )
+
+    sealed interface SuggestionWithdrawal<out N> {
+        data class Candidate<N>(
+            val network: N,
+        ) : SuggestionWithdrawal<N>
+
+        data object Withdrawn : SuggestionWithdrawal<Nothing>
+
+        data object Superseded : SuggestionWithdrawal<Nothing>
+    }
+
     val currentNetwork: N?
 
     /** 车机给出信道时，核验现有网络是否在该频段。 */
@@ -105,7 +120,22 @@ internal interface CarWifiLink<N : Any> {
         securityType: Int,
         channel: Int = 0,
         localOnly: Boolean = false,
+        owner: SuggestionOwner? = null,
     ): Boolean = false
+
+    fun ownsSuggestion(
+        owner: SuggestionOwner,
+        network: N? = null,
+    ): Boolean = true
+
+    fun withdrawLocalSuggestion(
+        ssid: String,
+        owner: SuggestionOwner,
+        shouldProceed: () -> Boolean,
+    ): SuggestionWithdrawal<N> {
+        clearCarPlayNetworkSuggestions(ssid, shouldProceed)
+        return if (shouldProceed()) SuggestionWithdrawal.Withdrawn else SuggestionWithdrawal.Superseded
+    }
 
     /**
      * 清除本应用为目标 SSID 提交过的 `WifiNetworkSuggestion`，并释放目标 SSID 的本地建议请求。
