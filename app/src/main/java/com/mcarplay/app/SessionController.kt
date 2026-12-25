@@ -3644,7 +3644,7 @@ object SessionController {
                 temporaryWifiJoinEnabledForSession() &&
                 preferredEffectiveInternetNetwork() == InternetNetwork.PHONE &&
                 sessionPolicyShizukuReady()
-        var cleanup = AutoCloseable { wifiConnector?.release() }
+        var cleanup = AutoCloseable { if (keepAliveRequested) wifiConnector?.release() }
         val bound =
             wifiHandoffGuard.bind(
                 isCancelled = isCancelled,
@@ -3691,7 +3691,9 @@ object SessionController {
                 release = { cleanup.close() },
                 onBound = {
                     ui.phase(t(R.string.sc_joined))
-                    ctrlAdvertiser?.ensureForNetwork(ssid, force = true, network = wifiConnector?.currentNetwork)
+                    val network = wifiConnector?.currentNetwork ?: return@bind
+                    if (isCancelled()) return@bind
+                    ctrlAdvertiser?.ensureForNetwork(ssid, force = true, network = network)
                     appendLog(">>> WiFi 已绑定车机热点，ctrl 广播已重新注册，等待车机 ctrl 邀请（随后才回 0x4301）")
                 },
             )

@@ -18,6 +18,15 @@ internal class WifiJoinRound(
     private val cancelled = AtomicBoolean(false)
 
     var endpointRetryBlocked = false
+    var rejectedSuggestionNetwork: Any? = null
+    var deferSuggestionCommit = false
+    var pendingSuggestion: ((Boolean) -> Boolean)? = null
+
+    fun finishSuggestion(success: Boolean): Boolean {
+        val finish = pendingSuggestion ?: return success
+        pendingSuggestion = null
+        return finish(success)
+    }
 
     val isCancelled: Boolean
         get() = cancelled.get()

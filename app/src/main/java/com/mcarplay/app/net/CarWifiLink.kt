@@ -54,6 +54,14 @@ internal interface CarWifiLink<N : Any> {
         val securityType: Int,
     )
 
+    class SuggestionCandidate<N : Any>(
+        val network: N,
+        val check: (commit: Boolean) -> Boolean = { true },
+        val rollback: (whenUnbound: () -> Unit) -> Unit = {},
+        val register: (() -> Boolean) -> Boolean = { it() },
+        val replaced: () -> Boolean = { false },
+    )
+
     enum class SuggestionState {
         CURRENT,
         LOST,
@@ -139,6 +147,24 @@ internal interface CarWifiLink<N : Any> {
         owner: SuggestionOwner,
         network: N? = null,
     ): Boolean = suggestionState(owner, network) == SuggestionState.CURRENT
+
+    fun matchedSuggestion(owner: SuggestionOwner): N? = null
+
+    fun sampleSuggestion(
+        owner: SuggestionOwner,
+        network: N,
+        fromCallback: Boolean,
+    ): SuggestionCandidate<N> {
+        val observed = network.takeIf { fromCallback || ownsSuggestion(owner, network) }
+        return SuggestionCandidate(
+            network,
+            check = { ownsSuggestion(owner, observed) },
+            rollback = { whenUnbound ->
+                releaseLocalSuggestion(owner)
+                if (currentNetwork == null) whenUnbound()
+            },
+        )
+    }
 
     fun releaseLocalSuggestion(owner: SuggestionOwner) {}
 

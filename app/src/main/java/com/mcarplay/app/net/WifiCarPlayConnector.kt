@@ -18,6 +18,7 @@ import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import androidx.annotation.WorkerThread
 import com.mcarplay.app.net.CarWifiLink.JoinResult
+import com.mcarplay.app.net.CarWifiLink.SuggestionCandidate
 import com.mcarplay.app.net.CarWifiLink.SuggestionOwner
 import com.mcarplay.app.net.CarWifiLink.SuggestionState
 import com.mcarplay.app.net.CarWifiLink.SuggestionWithdrawal
@@ -203,18 +204,55 @@ internal class WifiCarPlayConnector(
     private val suggestionBssids = SuggestionBssidCache<MacAddress>()
     private val suggestionLocalOnly = ConcurrentHashMap<String, Boolean>()
     private val suggestionMutationGate = WifiSuggestionMutationGate()
+    private val registeringSuggestion = ThreadLocal<PendingSuggestion>()
 
     private data class SuggestionObservation(
         val owner: SuggestionOwner? = null,
         val network: Network? = null,
         val frequency: Int = 0,
         val security: Int = WifiInfo.SECURITY_TYPE_UNKNOWN,
+        val lost: Network? = null,
+        val pending: PendingSuggestion? = null,
     ) {
         fun matches(expected: SuggestionOwner): Boolean {
             val band = WifiIdentity.bandForChannel(expected.channel)
             return owner === expected &&
                 expected.securityType in securityTypesOf(security) &&
                 (band == null || WifiIdentity.frequencyMatchesBand(frequency, band))
+        }
+    }
+
+    private inner class PendingSuggestion(
+        val owner: SuggestionOwner,
+        val network: Network,
+    ) : AutoCloseable {
+        val listener = AtomicReference<ConnectivityManager.NetworkCallback?>()
+
+        fun register(bind: () -> Boolean): Boolean {
+            registeringSuggestion.set(this)
+            return try {
+                bind()
+            } finally {
+                registeringSuggestion.remove()
+            }
+        }
+
+        fun replaced(): Boolean = listener.get()?.let(binding::isReplaced) == true
+
+        fun rollback(whenUnbound: () -> Unit) {
+            close()
+            if (listener.get() != null) binding.whenUnbound(whenUnbound)
+        }
+
+        override fun close() {
+            val callback = listener.get()
+            if (callback != null) {
+                if (!binding.retireIfUnclaimed(callback)) return
+                runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+            } else if (binding.requestFor(network) != null) {
+                return
+            }
+            releaseLocalSuggestion(owner)
         }
     }
 
@@ -240,14 +278,36 @@ internal class WifiCarPlayConnector(
             if (matches && info != null) {
                 val frequency = info.frequency
                 val security = info.currentSecurityType
-                observation.updateAndGet { it?.copy(network = network, frequency = frequency, security = security) }
+                observation.updateAndGet { seen ->
+                    val updated =
+                        seen?.copy(
+                            network = network,
+                            frequency = frequency,
+                            security = security,
+                            lost = seen.lost?.takeUnless { it == network },
+                        ) ?: return@updateAndGet null
+                    val pending = updated.pending
+                    if (pending != null && (pending.network != network || !updated.matches(pending.owner))) {
+                        updated.copy(pending = null)
+                    } else {
+                        updated
+                    }
+                }
             } else {
                 onLost(network)
             }
         }
 
         override fun onLost(network: Network) {
-            observation.updateAndGet { if (it?.network == network) SuggestionObservation(it.owner) else it }
+            observation.updateAndGet { seen ->
+                if (seen?.network == network ||
+                    seen?.pending?.network == network
+                ) {
+                    SuggestionObservation(seen.owner, lost = network)
+                } else {
+                    seen
+                }
+            }
         }
 
         fun withdrawUnlessMatched(
@@ -671,7 +731,7 @@ internal class WifiCarPlayConnector(
         suggestionMutationGate.run {
             val accepted = suggestCarPlayNetworkLocked(ssid, passphrase, securityType, channel, localOnly)
             if (accepted && localOnly) {
-                suggestionRequest.get()?.observation?.updateAndGet { it?.copy(owner = owner) }
+                suggestionRequest.get()?.observation?.updateAndGet { it?.copy(owner = owner, pending = null) }
             }
             accepted
         }
@@ -689,6 +749,44 @@ internal class WifiCarPlayConnector(
         if (active !== current || seen.owner !== owner) return SuggestionState.SUPERSEDED
         if (network != null && (seen.network != network || !seen.matches(owner))) return SuggestionState.LOST
         return SuggestionState.CURRENT
+    }
+
+    override fun matchedSuggestion(owner: SuggestionOwner): Network? =
+        suggestionRequest
+            .get()
+            ?.observation
+            ?.get()
+            ?.takeIf { it.matches(owner) }
+            ?.network
+
+    override fun sampleSuggestion(
+        owner: SuggestionOwner,
+        network: Network,
+        fromCallback: Boolean,
+    ): SuggestionCandidate<Network> {
+        val request = suggestionRequest.get()
+        val pending = PendingSuggestion(owner, network)
+        val sampled =
+            request?.observation?.updateAndGet { seen ->
+                if (seen?.owner !== owner || seen.lost == network || seen.pending != null) seen else seen.copy(pending = pending)
+            }
+        val observed = fromCallback || sampled?.network == network
+
+        fun check(commit: Boolean): Boolean {
+            if (request == null || !ownsSuggestion(owner)) return false
+            while (true) {
+                val seen = request.observation.get() ?: return false
+                if (seen.pending !== pending || suggestionRequest.get() !== request) return false
+                if ((observed || seen.network != null) && (seen.network != network || !seen.matches(owner))) return false
+                val listener = pending.listener.get()
+                if (listener != null && binding.requestFor(network) !== listener) return false
+                if (!commit) return true
+                if (request.observation.compareAndSet(seen, seen.copy(pending = null))) {
+                    return suggestionRequest.get() === request && (listener == null || binding.requestFor(network) === listener)
+                }
+            }
+        }
+        return SuggestionCandidate(network, ::check, pending::rollback, pending::register, pending::replaced)
     }
 
     override fun withdrawLocalSuggestion(
@@ -1552,7 +1650,12 @@ internal class WifiCarPlayConnector(
         keepAlive: Boolean,
         onSuggestionBinding: ((AutoCloseable) -> Unit)? = null,
     ): Boolean {
-        val owner = suggestionRequest.get()?.owner
+        val pending = registeringSuggestion.get()
+        val suggestion = suggestionRequest.get()
+        if (pending != null) {
+            registeringSuggestion.remove()
+            if (pending.network != network || suggestion?.observation?.get()?.pending !== pending) return false
+        }
         val capabilities = wifiCapabilities(network)
         if (capabilities == null) {
             log("WiFi: 已核验的网络 $network 不再是 Wi-Fi——丢弃")
@@ -1566,6 +1669,11 @@ internal class WifiCarPlayConnector(
         val callback =
             object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onLost(lost: Network) {
+                    if (lost == network && pending?.listener?.get() === this) {
+                        suggestion?.observation?.updateAndGet { seen ->
+                            if (seen?.pending === pending) SuggestionObservation(seen.owner, lost = lost) else seen
+                        }
+                    }
                     binding.lost(this, lost) { attemptId ->
                         lostBeforeKeepAlive.set(true)
                         verifiedKeepAlive.release(keepAliveToken.get())
@@ -1574,11 +1682,13 @@ internal class WifiCarPlayConnector(
                     }
                 }
             }
-        if (owner != null && !keepAlive) {
+        if (pending != null) {
+            if (!pending.listener.compareAndSet(null, callback)) return false
+            onSuggestionBinding?.invoke(pending)
+        } else if (!keepAlive) {
             onSuggestionBinding?.invoke(
                 AutoCloseable {
-                    retireRequest(callback)
-                    releaseLocalSuggestion(owner)
+                    if (binding.retireIfUnclaimed(callback)) runCatching { connectivityManager.unregisterNetworkCallback(callback) }
                 },
             )
         }

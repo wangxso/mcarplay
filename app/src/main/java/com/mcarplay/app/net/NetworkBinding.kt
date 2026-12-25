@@ -39,6 +39,9 @@ internal class NetworkBinding<N : Any, R : Any>(
     fun isCurrent(owner: R): Boolean = request === owner
 
     @Synchronized
+    fun isReplaced(owner: R): Boolean = request != null && request !== owner
+
+    @Synchronized
     fun requestFor(candidate: N): R? = request?.takeIf { network == candidate }
 
     @Synchronized
@@ -46,6 +49,18 @@ internal class NetworkBinding<N : Any, R : Any>(
         if (request !== owner) return false
         replaceRequest(null, preserveClaim = true)
         return true
+    }
+
+    @Synchronized
+    fun retireIfUnclaimed(owner: R): Boolean {
+        if (request !== owner || consumer != null) return false
+        replaceRequest(null)
+        return true
+    }
+
+    @Synchronized
+    fun whenUnbound(action: () -> Unit) {
+        if (request == null && network == null) action()
     }
 
     @Synchronized

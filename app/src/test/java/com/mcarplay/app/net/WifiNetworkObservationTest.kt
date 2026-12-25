@@ -1375,6 +1375,7 @@ class WifiNetworkObservationTest {
         var onPassiveRegistration: ((NetworkRequest) -> Unit)? = null
         private val networks = linkedMapOf<Network, NetworkCapabilities>()
         private val listeners = mutableMapOf<ConnectivityManager.NetworkCallback, NetworkRequest>()
+        val listenerCount: Int get() = listeners.size
 
         @Implementation
         override fun getActiveNetwork(): Network? = active
