@@ -1,0 +1,29 @@
+name: Notify dependency coordinator
+on:
+  issues:
+    types: [closed]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: notify-dependency-coordinator
+  cancel-in-progress: false
+jobs:
+  notify:
+    if: github.ref == 'refs/heads/main' && vars.DEPENDENCY_NOTIFY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Request a full dependency recheck
+        env:
+          DEST: ${{ secrets.COORDINATOR_REPO }}
+          TOKEN: ${{ secrets.COORDINATOR_DISPATCH_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DEST" =~ ^wangxso/[a-zA-Z0-9_.-]+$ && -n "$TOKEN" ]] || exit 1
+          # Only wake the coordinator. Never forward user content or trust event state.
+          curl --silent --show-error --fail --max-time 30 --retry 2 -o /dev/null \
+            -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.github+json' \
+            -H 'Content-Type: application/json' \
+            --data '{"ref":"main"}' \
+            "https://api.github.com/repos/$DEST/actions/workflows/linear-dispatch.yml/dispatches"
