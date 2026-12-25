@@ -5,6 +5,36 @@ import com.mcarplay.app.iap2.WifiNetworkIdentity
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+internal class WifiConfirmation<N : Any>(
+    val network: N,
+    val connector: CarWifiLink<N>,
+    val reserve: () -> Unit = {},
+    private val register: (() -> Boolean) -> Boolean = { it() },
+    private val publish: () -> Boolean = { true },
+    val rollback: (() -> Unit) -> Unit = {},
+    private val valid: () -> Boolean,
+) {
+    fun isValid(current: CarWifiLink<N>?): Boolean = current === connector && valid()
+
+    fun bind(
+        invalid: () -> Boolean,
+        whenUnbound: () -> Unit,
+        beforePublish: () -> Unit = {},
+        action: () -> Boolean,
+    ): Boolean {
+        var published = false
+        try {
+            reserve()
+            if (invalid() || !register(action) || invalid()) return false
+            beforePublish()
+            published = !invalid() && connector.currentNetwork == network && publish()
+            return published
+        } finally {
+            if (!published) rollback(whenUnbound)
+        }
+    }
+}
+
 internal class WifiJoinTarget(
     private val observation: ReceiverObservation?,
     private val identity: WifiNetworkIdentity,
@@ -85,6 +115,11 @@ internal interface CarWifiLink<N : Any> {
 
     fun canBindVerifiedNetwork(network: N?): Boolean = pendingNetwork?.let { network != null && it != network } ?: true
 
+    fun confirmNetwork(select: () -> N? = ::currentWifiNetwork): WifiConfirmation<N>? {
+        val network = select() ?: return null
+        return WifiConfirmation(network, this) { canBindVerifiedNetwork(network) }
+    }
+
     /** 车机给出信道时，核验现有网络是否在该频段。 */
     fun matchesReceiverBand(
         network: N,
@@ -153,6 +188,8 @@ internal interface CarWifiLink<N : Any> {
     ): Boolean = suggestionState(owner, network) == SuggestionState.CURRENT
 
     fun matchedSuggestion(owner: SuggestionOwner): N? = null
+
+    fun reserveUnboundSuggestion(owner: SuggestionOwner): AutoCloseable? = null
 
     fun sampleSuggestion(
         owner: SuggestionOwner,

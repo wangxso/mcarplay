@@ -122,6 +122,7 @@ import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.net.SocketLeaseFactory
 import com.mcarplay.app.net.WifiCarPlayConnector
 import com.mcarplay.app.net.WifiChoiceVisibility
+import com.mcarplay.app.net.WifiConfirmation
 import com.mcarplay.app.net.WifiConnectionPermissions
 import com.mcarplay.app.net.WifiPromptAnswer
 import com.mcarplay.app.service.CarPlayService
@@ -4614,8 +4615,11 @@ object SessionController {
                         shownNetwork = shown,
                     )
                 if (choice == WifiPromptAnswer.POSITIVE && !connectCancelled && !sessionStarting.get() && stillPending()) {
-                    val confirmedNetwork = wifiConnector?.currentWifiNetwork()
-                    if (confirmedNetwork == null || !shown.matches(confirmedNetwork, liveWifiSsid())) {
+                    val confirmation = wifiConnector?.confirmNetwork()
+                    if (confirmation == null ||
+                        !shown.matches(confirmation.network, liveWifiSsid()) ||
+                        !confirmation.isValid(wifiConnector)
+                    ) {
                         promptedSsid = null
                         appendLog(">>> [$source] 用户确认期间当前网络已变化——重新等待确认")
                         continue
@@ -4627,7 +4631,7 @@ object SessionController {
                             wifiCredentialSource = WifiCredentialSource.CURRENT_NETWORK,
                         ),
                         "$source/手动入网",
-                        verifiedCurrentNetwork = confirmedNetwork,
+                        verifiedCurrentNetwork = confirmation,
                         claimLease = pending.claimLease,
                         round = pending.round,
                         credentialsRefreshed = pending.credentialsRefreshed,
@@ -4695,18 +4699,19 @@ object SessionController {
                     ">>> [$source] 车机已在 WiFi 上发 ctrl 邀请（无 0x5703/0x4301）——按手机当前 " +
                         wifiForLog(liveSsid) + " 绑定后继续",
                 )
-                val inviteNetwork = verifiedInviteNetwork(endpoint.observation)
-                if (inviteNetwork == null ||
-                    !bindCarWifiAndRegister(
-                        label,
-                        inviteNetwork,
-                        isCancelled = {
-                            connectCancelled ||
-                                !ReceiverDetectionRuntime.isCurrent(endpoint.observation) ||
-                                !handoffOwnership.owns(endpoint.observation)
-                        },
-                    )
-                ) {
+                val invitation = wifiConnector?.confirmNetwork { verifiedInviteNetwork(endpoint.observation) }
+                val invalid = {
+                    connectCancelled ||
+                        invitation?.isValid(wifiConnector) != true ||
+                        !ReceiverDetectionRuntime.isCurrent(endpoint.observation) ||
+                        !handoffOwnership.owns(endpoint.observation)
+                }
+                val bound =
+                    invitation?.bind(
+                        invalid,
+                        whenUnbound = { if (invitation.connector === wifiConnector && boundCarSsid == label) boundCarSsid = null },
+                    ) { bindCarWifiAndRegister(label, invitation.network, isCancelled = invalid) }
+                if (bound != true) {
                     val late = completePendingOrRelease(endpoint) { releaseHandoffOwnership(endpoint.observation) }
                     if (late != null) {
                         appendLog(">>> [$source] 当前网络绑定失败，但已收到完整 0x4301——改用其凭据继续")
@@ -4737,7 +4742,7 @@ object SessionController {
                     handoffEndpoint,
                     "$source/ctrl邀请",
                     ownershipPreAcquired = true,
-                    verifiedCurrentNetwork = if (late == null) inviteNetwork else null,
+                    verifiedCurrentNetwork = if (late == null) invitation else null,
                     requireCurrentBinding = late == null,
                     claimLease = if (late != null) late.claimLease else claimLease,
                     // 无 late 时用 pending 的出生 round，不在异步执行点读当前轮。
@@ -5045,6 +5050,7 @@ object SessionController {
         if (isDisconnecting() || connectionSession.roundToken() != inviteRound) return
         val endpoint = client.currentEndpoint
         val network = invite.network ?: return
+        val confirmation = wifiConnector?.confirmNetwork { network } ?: return
         val reconnectEndpoint =
             synchronized(this) {
                 val ssid = boundCarSsid ?: return
@@ -5073,7 +5079,7 @@ object SessionController {
             reconnectEndpoint,
             "断流后 ctrl 邀请",
             ownershipPreAcquired = true,
-            verifiedCurrentNetwork = network,
+            verifiedCurrentNetwork = confirmation,
             requireCurrentBinding = true,
             round = inviteRound,
         )
@@ -5329,7 +5335,7 @@ object SessionController {
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         source: String,
         ownershipPreAcquired: Boolean = false,
-        verifiedCurrentNetwork: Network? = null,
+        verifiedCurrentNetwork: WifiConfirmation<Network>? = null,
         requireCurrentBinding: Boolean = false,
         claimLease: ExplicitStartScreenClaim.Lease? = claimLeaseForEndpoint(endpoint.observation),
         usb: UsbMediaEndpoint? = null,
@@ -5556,7 +5562,7 @@ object SessionController {
                 if (verifiedCurrentNetwork != null) {
                     SocketLeaseFactory.create(
                         experimentEnabled = true,
-                        verifiedNetwork = verifiedCurrentNetwork,
+                        verifiedNetwork = verifiedCurrentNetwork.network,
                         log = log,
                         vpnActive = vpnActive,
                     )
@@ -6911,7 +6917,8 @@ object SessionController {
                 targetSecurityType = targetSecurityType,
                 targetChannel = targetChannel,
                 onBound = recordBoundEndpoint,
-                verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork,
+                verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork?.network,
+                currentConfirmation = attempt.input.verifiedCurrentNetwork,
                 requireCurrentBinding = attempt.input.requireCurrentBinding,
                 pendingEndpoint = pendingEndpointPort(endpoint, source),
                 targetCurrent = { scope.isCurrent },

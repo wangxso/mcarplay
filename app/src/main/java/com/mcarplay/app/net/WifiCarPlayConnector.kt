@@ -146,6 +146,123 @@ internal class WifiCarPlayConnector(
         return network == null || seen?.owner == null || seen.lost != network || binding.requestFor(network) != null
     }
 
+    private val releaseGeneration = AtomicLong()
+    private val registeringConfirmation = ThreadLocal<ConfirmationBinding>()
+
+    private inner class ConfirmationBinding(
+        val network: Network,
+        listener: ConnectivityManager.NetworkCallback?,
+        val request: SuggestionRequest?,
+        val suggested: SuggestionObservation?,
+    ) {
+        val expected = AtomicReference(listener)
+        private val reservation = Any()
+        private var reserved = false
+        private var committed = listener != null
+
+        val provisional get() = !committed
+
+        fun current(): Boolean = binding.requestFor(network) === expected.get()
+
+        fun reserve() {
+            val owner = suggested?.owner ?: return
+            if (committed || reserved) return
+            reserved = request?.reserve(owner, reservation) != null
+        }
+
+        fun matchesSuggestion(publish: Boolean = false): Boolean {
+            if (committed || suggested == null) return true
+            val original = request ?: return false
+            while (true) {
+                val seen = original.observation.get() ?: return false
+                if (suggestionRequest.get() !== original ||
+                    seen.presence !== suggested.presence ||
+                    seen.network != network ||
+                    seen.owner !== suggested.owner ||
+                    (reserved && reservation !in seen.reservations)
+                ) {
+                    return false
+                }
+                if (seen.owner != null && (!suggested.matches(seen.owner) || !seen.matches(seen.owner))) return false
+                if (!publish) return true
+                val accepted = seen.copy(pending = null, delivered = network, reservations = seen.reservations - reservation)
+                if (original.observation.compareAndSet(seen, accepted)) return suggestionRequest.get() === original
+            }
+        }
+
+        fun register(bind: () -> Boolean): Boolean {
+            registeringConfirmation.set(this)
+            return try {
+                bind()
+            } finally {
+                registeringConfirmation.remove()
+            }
+        }
+
+        fun publish(): Boolean {
+            val listener = expected.get() ?: return false
+            if (committed) return current()
+            if (!binding.publish(listener, network) { matchesSuggestion(publish = true) }) return false
+            committed = true
+            return true
+        }
+
+        fun rollback(whenUnbound: () -> Unit) {
+            if (committed) return
+            if (reserved) request?.removeReservation(reservation)
+            val listener = expected.get()
+            if (listener != null) {
+                if (binding.retireIfUnclaimed(listener)) {
+                    runCatching { connectivityManager.unregisterNetworkCallback(listener) }
+                } else if (binding.isReplaced(listener)) {
+                    return
+                }
+                binding.whenUnbound(whenUnbound)
+            }
+            val owner = suggested?.owner ?: return
+            if (reserved) {
+                reserved = false
+                releaseUnboundSuggestion(request, owner, network)
+            }
+        }
+    }
+
+    override fun confirmNetwork(select: () -> Network?): WifiConfirmation<Network>? {
+        val generation = releaseGeneration.get()
+        val bound = binding.current()
+        val listener = bound?.let(binding::requestFor)
+        val pending = pendingNetwork
+        val request = suggestionRequest.get()
+        val seen = request?.observation?.get()
+        val network = select() ?: return null
+        val suggested = seen?.takeIf { network != bound && it.network == network }
+        val registration = ConfirmationBinding(network, listener.takeIf { network == bound }, request, suggested)
+        val active = network != bound && suggested == null && connectivityManager.activeNetwork == network
+        return WifiConfirmation(
+            network,
+            this,
+            { registration.reserve() },
+            registration::register,
+            registration::publish,
+            registration::rollback,
+        ) {
+            generation == releaseGeneration.get() &&
+                network != pending &&
+                registration.current() &&
+                (registration.expected.get() != null || canBindVerifiedNetwork(network)) &&
+                when {
+                    !registration.provisional -> true
+                    network == bound -> listener != null
+                    suggested != null ->
+                        registration.matchesSuggestion() &&
+                            (suggested.owner == null || ownsSuggestion(suggested.owner, network))
+                    seen?.lost == network -> false
+                    active -> connectivityManager.activeNetwork == network
+                    else -> runCatching { network in connectivityManager.allNetworks }.getOrDefault(false)
+                }
+        }
+    }
+
     fun claimNetwork(attemptId: String): Network? {
         val pending = currentSuggestionObservation()?.pending?.takeIf { ownsSuggestion(it.owner) }
         return binding.claim(attemptId) { listener ->
@@ -224,11 +341,17 @@ internal class WifiCarPlayConnector(
     private data class SuggestionObservation(
         val owner: SuggestionOwner? = null,
         val network: Network? = null,
+        val presence: Any = Any(),
+        val reservations: Set<Any> = emptySet(),
+        val delivered: Network? = null,
         val frequency: Int = 0,
         val security: Int = WifiInfo.SECURITY_TYPE_UNKNOWN,
         val lost: Network? = null,
         val pending: PendingSuggestion? = null,
     ) {
+        fun withoutMatch(network: Network) =
+            SuggestionObservation(owner, lost = network, reservations = reservations, delivered = delivered)
+
         fun matches(expected: SuggestionOwner): Boolean {
             val band = WifiIdentity.bandForChannel(expected.channel)
             return owner === expected &&
@@ -238,6 +361,7 @@ internal class WifiCarPlayConnector(
     }
 
     private inner class PendingSuggestion(
+        val request: SuggestionRequest?,
         val owner: SuggestionOwner,
         val network: Network,
     ) : AutoCloseable {
@@ -264,10 +388,8 @@ internal class WifiCarPlayConnector(
             if (callback != null) {
                 if (!binding.retireIfUnclaimed(callback)) return
                 runCatching { connectivityManager.unregisterNetworkCallback(callback) }
-            } else if (binding.requestFor(network) != null) {
-                return
             }
-            releaseLocalSuggestion(owner)
+            releaseUnboundSuggestion(request, owner, network)
         }
     }
 
@@ -278,6 +400,27 @@ internal class WifiCarPlayConnector(
         val observation = AtomicReference<SuggestionObservation?>(SuggestionObservation())
         val network get() = observation.get()?.network
         val owner get() = observation.get()?.owner
+
+        fun reserve(
+            expected: SuggestionOwner,
+            ticket: Any,
+            unsampledOnly: Boolean = false,
+        ): SuggestionObservation? =
+            observation
+                .updateAndGet { seen ->
+                    when {
+                        seen?.owner !== expected -> seen
+                        unsampledOnly && (seen.pending != null || seen.delivered != null) -> seen
+                        else -> seen.copy(reservations = seen.reservations + ticket)
+                    }
+                }?.takeIf { ticket in it.reservations }
+
+        fun removeReservation(ticket: Any): Boolean =
+            observation
+                .getAndUpdate { seen ->
+                    if (seen != null && ticket in seen.reservations) seen.copy(reservations = seen.reservations - ticket) else seen
+                }?.reservations
+                ?.contains(ticket) == true
 
         override fun onCapabilitiesChanged(
             network: Network,
@@ -297,12 +440,14 @@ internal class WifiCarPlayConnector(
                     val updated =
                         seen?.copy(
                             network = network,
+                            presence = if (seen.network == network) seen.presence else Any(),
                             frequency = frequency,
                             security = security,
                             lost = seen.lost?.takeUnless { it == network },
                         ) ?: return@updateAndGet null
-                    val pending = updated.pending
-                    if (pending != null && (pending.network != network || !updated.matches(pending.owner))) {
+                    if (updated.owner != null && !updated.matches(updated.owner)) {
+                        updated.copy(presence = Any(), pending = null)
+                    } else if (updated.pending != null && updated.pending.network != network) {
                         updated.copy(pending = null)
                     } else {
                         updated
@@ -318,7 +463,7 @@ internal class WifiCarPlayConnector(
                 if (seen?.network == network ||
                     seen?.pending?.network == network
                 ) {
-                    SuggestionObservation(seen.owner, lost = network)
+                    seen.withoutMatch(network)
                 } else {
                     seen
                 }
@@ -746,7 +891,9 @@ internal class WifiCarPlayConnector(
         suggestionMutationGate.run {
             val accepted = suggestCarPlayNetworkLocked(ssid, passphrase, securityType, channel, localOnly)
             if (accepted && localOnly) {
-                suggestionRequest.get()?.observation?.updateAndGet { it?.copy(owner = owner, pending = null) }
+                suggestionRequest.get()?.observation?.updateAndGet {
+                    it?.copy(owner = owner, pending = null, delivered = null, reservations = emptySet())
+                }
             }
             accepted
         }
@@ -774,13 +921,22 @@ internal class WifiCarPlayConnector(
             ?.takeIf { it.matches(owner) }
             ?.network
 
+    override fun reserveUnboundSuggestion(owner: SuggestionOwner): AutoCloseable? {
+        val request = suggestionRequest.get() ?: return null
+        val ticket = Any()
+        val seen = request.reserve(owner, ticket, unsampledOnly = true) ?: return null
+        return AutoCloseable {
+            if (request.removeReservation(ticket)) releaseUnboundSuggestion(request, owner, seen.network ?: seen.lost)
+        }
+    }
+
     override fun sampleSuggestion(
         owner: SuggestionOwner,
         network: Network,
         fromCallback: Boolean,
     ): SuggestionCandidate<Network> {
         val request = suggestionRequest.get()
-        val pending = PendingSuggestion(owner, network)
+        val pending = PendingSuggestion(request, owner, network)
         val sampled =
             request?.observation?.updateAndGet { seen ->
                 if (seen?.owner !== owner || seen.lost == network || seen.pending != null) seen else seen.copy(pending = pending)
@@ -796,7 +952,7 @@ internal class WifiCarPlayConnector(
                     if (seen.pending !== pending || suggestionRequest.get() !== request) return false
                     if ((observed || seen.network != null) && (seen.network != network || !seen.matches(owner))) return false
                     if (!commit) return true
-                    if (request.observation.compareAndSet(seen, seen.copy(pending = null))) {
+                    if (request.observation.compareAndSet(seen, seen.copy(pending = null, delivered = network))) {
                         return suggestionRequest.get() === request
                     }
                 }
@@ -1669,6 +1825,7 @@ internal class WifiCarPlayConnector(
         onSuggestionBinding: ((AutoCloseable) -> Unit)? = null,
     ): Boolean {
         val pending = registeringSuggestion.get()
+        val confirmation = registeringConfirmation.get()?.also { registeringConfirmation.remove() }
         val suggestion = suggestionRequest.get()
         if (pending != null) {
             registeringSuggestion.remove()
@@ -1689,7 +1846,7 @@ internal class WifiCarPlayConnector(
                 override fun onLost(lost: Network) {
                     if (lost == network && pending?.listener?.get() === this) {
                         suggestion?.observation?.updateAndGet { seen ->
-                            if (seen?.pending === pending) SuggestionObservation(seen.owner, lost = lost) else seen
+                            if (seen?.pending === pending) seen.withoutMatch(lost) else seen
                         }
                     }
                     binding.lost(this, lost) { attemptId ->
@@ -1710,7 +1867,18 @@ internal class WifiCarPlayConnector(
                 },
             )
         }
-        binding.replaceRequest(callback, verifiedNetwork = network, deferPublication = pending != null)?.let {
+        synchronized(binding) {
+            if (confirmation != null) {
+                if (network != confirmation.network || !confirmation.current()) return false
+                confirmation.expected.set(callback)
+            }
+            binding.replaceRequest(
+                callback,
+                verifiedNetwork = network,
+                deferPublication =
+                    pending != null || confirmation?.provisional == true,
+            )
+        }?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
         if (!binding.bind(callback, network)) {
@@ -1786,11 +1954,37 @@ internal class WifiCarPlayConnector(
         }
     }
 
+    private fun releaseUnboundSuggestion(
+        request: SuggestionRequest?,
+        owner: SuggestionOwner,
+        network: Network?,
+    ) {
+        if (request == null || suggestionRequest.get() !== request) return
+        while (true) {
+            val seen = request.observation.get() ?: return
+            if (seen.owner !== owner || seen.reservations.isNotEmpty()) return
+            val candidate = network ?: seen.network ?: seen.lost
+            if (candidate != null && binding.requestFor(candidate) != null) return
+            if (seen.delivered != null && binding.requestFor(seen.delivered) != null) return
+            val finished =
+                suggestionMutationGate.run {
+                    if (suggestionRequest.get() !== request) return@run true
+                    if (!request.observation.compareAndSet(seen, null)) return@run false
+                    if (suggestionRequest.compareAndSet(request, null)) {
+                        runCatching { connectivityManager.unregisterNetworkCallback(request) }
+                    }
+                    true
+                }
+            if (finished) return
+        }
+    }
+
     override fun releaseLocalSuggestion(owner: SuggestionOwner) {
         suggestionMutationGate.runIf({ suggestionRequest.get()?.owner === owner }, ::releaseSuggestion)
     }
 
     override fun release() {
+        releaseGeneration.incrementAndGet()
         releaseBinding()
         releaseSuggestion()
     }
