@@ -3644,6 +3644,7 @@ object SessionController {
                 temporaryWifiJoinEnabledForSession() &&
                 preferredEffectiveInternetNetwork() == InternetNetwork.PHONE &&
                 sessionPolicyShizukuReady()
+        var cleanup = AutoCloseable { wifiConnector?.release() }
         val bound =
             wifiHandoffGuard.bind(
                 isCancelled = isCancelled,
@@ -3671,7 +3672,10 @@ object SessionController {
                         }
 
                         is WifiBindPlan.Decision.BindVerified -> {
-                            val ok = wifiConnector?.bindVerifiedNetwork(plan.network, ssid, keepAlive = keepAliveRequested) == true
+                            val ok =
+                                wifiConnector?.bindVerifiedNetwork(plan.network, ssid, keepAlive = keepAliveRequested) {
+                                    cleanup = it
+                                } == true
                             if (ok) boundCarSsid = ssid
                             ok
                         }
@@ -3684,7 +3688,7 @@ object SessionController {
                         WifiBindPlan.Decision.Rejected -> false
                     }
                 },
-                release = { wifiConnector?.release() },
+                release = { cleanup.close() },
                 onBound = {
                     ui.phase(t(R.string.sc_joined))
                     ctrlAdvertiser?.ensureForNetwork(ssid, force = true, network = wifiConnector?.currentNetwork)

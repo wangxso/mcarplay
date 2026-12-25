@@ -54,6 +54,13 @@ internal interface CarWifiLink<N : Any> {
         val securityType: Int,
     )
 
+    enum class SuggestionState {
+        CURRENT,
+        LOST,
+        SUPERSEDED,
+        ACCESS_REVOKED,
+    }
+
     sealed interface SuggestionWithdrawal<out N> {
         data class Candidate<N>(
             val network: N,
@@ -123,10 +130,17 @@ internal interface CarWifiLink<N : Any> {
         owner: SuggestionOwner? = null,
     ): Boolean = false
 
+    fun suggestionState(
+        owner: SuggestionOwner,
+        network: N? = null,
+    ): SuggestionState = SuggestionState.CURRENT
+
     fun ownsSuggestion(
         owner: SuggestionOwner,
         network: N? = null,
-    ): Boolean = true
+    ): Boolean = suggestionState(owner, network) == SuggestionState.CURRENT
+
+    fun releaseLocalSuggestion(owner: SuggestionOwner) {}
 
     fun withdrawLocalSuggestion(
         ssid: String,

@@ -19,6 +19,7 @@ import androidx.annotation.RequiresApi
 import androidx.annotation.WorkerThread
 import com.mcarplay.app.net.CarWifiLink.JoinResult
 import com.mcarplay.app.net.CarWifiLink.SuggestionOwner
+import com.mcarplay.app.net.CarWifiLink.SuggestionState
 import com.mcarplay.app.net.CarWifiLink.SuggestionWithdrawal
 import com.mcarplay.app.net.CarWifiLink.SystemWifiState
 import com.mcarplay.app.util.Bg
@@ -223,6 +224,7 @@ internal class WifiCarPlayConnector(
     ) : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
         val observation = AtomicReference<SuggestionObservation?>(SuggestionObservation())
         val network get() = observation.get()?.network
+        val owner get() = observation.get()?.owner
 
         override fun onCapabilitiesChanged(
             network: Network,
@@ -674,17 +676,19 @@ internal class WifiCarPlayConnector(
             accepted
         }
 
-    override fun ownsSuggestion(
+    override fun suggestionState(
         owner: SuggestionOwner,
         network: Network?,
-    ): Boolean {
-        if (network != null && context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            return false
+    ): SuggestionState {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return SuggestionState.ACCESS_REVOKED
         }
-        val current = suggestionRequest.get() ?: return false
-        val seen = current.observation.get() ?: return false
-        if (suggestionRequest.get() !== current) return false
-        return if (network == null) seen.owner === owner else seen.network == network && seen.matches(owner)
+        val current = suggestionRequest.get() ?: return SuggestionState.LOST
+        val seen = current.observation.get() ?: return SuggestionState.LOST
+        val active = suggestionRequest.get() ?: return SuggestionState.LOST
+        if (active !== current || seen.owner !== owner) return SuggestionState.SUPERSEDED
+        if (network != null && (seen.network != network || !seen.matches(owner))) return SuggestionState.LOST
+        return SuggestionState.CURRENT
     }
 
     override fun withdrawLocalSuggestion(
@@ -1546,7 +1550,9 @@ internal class WifiCarPlayConnector(
         network: Network,
         ssidHint: String?,
         keepAlive: Boolean,
+        onSuggestionBinding: ((AutoCloseable) -> Unit)? = null,
     ): Boolean {
+        val owner = suggestionRequest.get()?.owner
         val capabilities = wifiCapabilities(network)
         if (capabilities == null) {
             log("WiFi: 已核验的网络 $network 不再是 Wi-Fi——丢弃")
@@ -1568,6 +1574,14 @@ internal class WifiCarPlayConnector(
                     }
                 }
             }
+        if (owner != null && !keepAlive) {
+            onSuggestionBinding?.invoke(
+                AutoCloseable {
+                    retireRequest(callback)
+                    releaseLocalSuggestion(owner)
+                },
+            )
+        }
         binding.replaceRequest(callback, verifiedNetwork = network)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
@@ -1642,6 +1656,10 @@ internal class WifiCarPlayConnector(
         suggestionRequest.getAndSet(null)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
+    }
+
+    override fun releaseLocalSuggestion(owner: SuggestionOwner) {
+        suggestionMutationGate.runIf({ suggestionRequest.get()?.owner === owner }, ::releaseSuggestion)
     }
 
     override fun release() {

@@ -2242,9 +2242,13 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         fun ownsSuggestion(candidate: N? = null) =
             owner == null || (connector === wifiConnector && connector.ownsSuggestion(owner, candidate))
 
-        fun stopped(candidate: N? = null): Boolean {
-            if (!ownsSuggestion(candidate)) round.cancel()
-            return halted()
+        fun unavailable(): CarWifiLink.JoinResult<N> {
+            if (owner != null && !halted()) {
+                val state = if (connector === wifiConnector) connector.suggestionState(owner) else CarWifiLink.SuggestionState.SUPERSEDED
+                if (state == CarWifiLink.SuggestionState.ACCESS_REVOKED) connector.releaseLocalSuggestion(owner)
+                if (state == CarWifiLink.SuggestionState.SUPERSEDED || state == CarWifiLink.SuggestionState.ACCESS_REVOKED) round.cancel()
+            }
+            return CarWifiLink.JoinResult.Unavailable
         }
 
         val requireReceiverBand = localOnly && WifiIdentity.bandForChannel(wifi.channel) != null
@@ -2325,8 +2329,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             verified: N,
             fromCallback: Boolean = false,
         ): CarWifiLink.JoinResult<N> {
-            fun cancelled() = stopped(verified.takeIf { fromCallback })
-            if (cancelled()) return CarWifiLink.JoinResult.Unavailable
+            val callbackCandidate = verified.takeIf { fromCallback || (owner != null && connector.ownsSuggestion(owner, it)) }
+
+            fun invalid() = halted() || !ownsSuggestion(callbackCandidate)
+            if (invalid()) return unavailable()
             if (forceRejoin) {
                 val liveProof = liveIdentityMatches(wifi, { halted() })
                 val changed = networkHandleChanged(beforeBound, beforeVerified, verified)
@@ -2341,11 +2347,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             }
             val registered =
                 if (localOnly) {
-                    bindLocalCandidate(connector, wifi, verified, targetBinding, endpointFingerprint, ::cancelled)
+                    bindLocalCandidate(connector, wifi, verified, targetBinding, endpointFingerprint, ::invalid)
                 } else {
                     bindVerifiedAndRegister(wifi.ssid, verified, { halted() }, null)
                 }
-            if (!registered || cancelled()) return CarWifiLink.JoinResult.Unavailable
+            if (!registered || invalid()) return unavailable()
             appendLog("WIFI: 已通过持久 MAC 网络建议加入 \"${wifi.ssid}\"（无需 Shizuku，重连保持固定 MAC）")
             val bound = connector.currentNetwork ?: verified
             boundCarSsid = wifi.ssid
@@ -2359,22 +2365,20 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             return when (val result = connector.withdrawLocalSuggestion(wifi.ssid, owner) { !halted() && connector === wifiConnector }) {
                 is CarWifiLink.SuggestionWithdrawal.Candidate -> bindSuggestion(result.network, fromCallback = true)
                 CarWifiLink.SuggestionWithdrawal.Withdrawn -> proceedToPrivateJoin(timedOut)
-                CarWifiLink.SuggestionWithdrawal.Superseded -> {
-                    round.cancel()
-                    CarWifiLink.JoinResult.Unavailable
-                }
+                CarWifiLink.SuggestionWithdrawal.Superseded -> unavailable()
             }
         }
 
         var lastScanAt = uptimeMillis()
         val deadline = lastScanAt + SUGGESTION_JOIN_WAIT_MS
-        while (!stopped() && uptimeMillis() < deadline) {
+        while (!halted() && uptimeMillis() < deadline) {
+            if (!ownsSuggestion()) return unavailable()
             var verified = verifiedSuggestion()
             val now = uptimeMillis()
             val rescanDue = now - lastScanAt >= SUGGESTION_RESCAN_INTERVAL_MS
             if (verified == null && rescanDue && owner != null && now < deadline) {
                 val systemState = systemWifiState()
-                if (stopped()) return CarWifiLink.JoinResult.Unavailable
+                if (halted() || !ownsSuggestion()) return unavailable()
                 appendLog("WIFI: 持久 MAC 建议等待复核 初始=$initialState 当前=$systemState")
                 if (systemState == CarWifiLink.SystemWifiState.OTHER) {
                     verified = verifiedSuggestion() ?: return synchronized(wifiBindLock) { withdrawOrBind() }
@@ -2393,7 +2397,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         }
         val switchToPrivate = systemWifiState() == CarWifiLink.SystemWifiState.OTHER
         synchronized(wifiBindLock) {
-            if (stopped()) return CarWifiLink.JoinResult.Unavailable
+            if (halted() || !ownsSuggestion()) return unavailable()
             if (switchToPrivate) return withdrawOrBind(timedOut = true)
             connector.release()
         }
