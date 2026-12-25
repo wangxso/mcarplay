@@ -907,7 +907,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             // 1b) 实验：手机流量优先 + Shizuku 就绪 + 开关开启时，尝试临时 allowAutojoin=false
             // 的隐藏配置零弹窗入网并绑定活跃保活请求；失败回退原手机流量默认流程。
             // 临时路径不持有 wifiBindLock 执行任何长操作（UserService/cmd/wait/forget）。
-            if (shellReady && useTemporarySilentWifi(internetNetwork, shellReady)) {
+            val tryTemporary = shellReady && useTemporarySilentWifi(internetNetwork, shellReady)
+            if (tryTemporary) {
                 appendLog("NETWORK: 手机流量优先——Shizuku 临时静默入网实验已启用")
                 if (halted()) return false
                 val temporary =
@@ -931,6 +932,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 joinCarWifiBySuggestion(
                     wifi,
                     localOnly = !allowExistingSystemWifi(internetNetwork, shellReady),
+                    recheckOnRescan = rawPreference == CarWifiInternetPreference.PHONE && !tryTemporary,
                     allowSpecifier = allowSpecifier,
                     shellReady = shellReady,
                     round = round,
@@ -1076,7 +1078,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             val internetNetwork = effectivePreference(rawPreference)
             appendLog(preferenceLogLine(rawPreference, internetNetwork))
             if (!useSystemWifi(internetNetwork, shellReady)) {
-                if (shellReady && useTemporarySilentWifi(internetNetwork, shellReady)) {
+                val tryTemporary = shellReady && useTemporarySilentWifi(internetNetwork, shellReady)
+                if (tryTemporary) {
                     appendLog("NETWORK: 手机流量优先——Shizuku 临时静默入网实验已启用")
                     if (roundCancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
                     val temporary =
@@ -1096,6 +1099,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     joinCarWifiBySuggestion(
                         wifi,
                         localOnly = !allowExistingSystemWifi(internetNetwork, shellReady),
+                        recheckOnRescan = rawPreference == CarWifiInternetPreference.PHONE && !tryTemporary,
                         shellReady = shellReady,
                         round = round,
                         targetBinding = targetBinding,
@@ -2196,6 +2200,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
     private fun joinCarWifiBySuggestion(
         wifi: Iap2SenderSession.WifiConfiguration,
         localOnly: Boolean,
+        recheckOnRescan: Boolean,
         shellReady: Boolean,
         round: WifiJoinRound,
         allowSpecifier: Boolean = true,
@@ -2209,21 +2214,19 @@ internal class CarWifiJoiner<N : Any, T : Any>(
 
         fun halted(): Boolean = isCancelled() || round.isCancelled
 
-        fun otherSystemWifi(): Boolean =
-            localOnly &&
-                allowSpecifier &&
-                !forceRejoin &&
-                !halted() &&
-                connector.systemActiveWifiState(wifi.ssid) == CarWifiLink.SystemWifiState.OTHER
+        fun systemWifiState(): CarWifiLink.SystemWifiState? =
+            if (localOnly && allowSpecifier && !forceRejoin && !halted()) connector.systemActiveWifiState(wifi.ssid) else null
 
         fun withdrawForPrivateJoin(): CarWifiLink.JoinResult<N>? {
-            connector.clearCarPlayNetworkSuggestions(wifi.ssid) { !halted() }
-            if (halted()) return CarWifiLink.JoinResult.Unavailable
+            connector.clearCarPlayNetworkSuggestions(wifi.ssid) { !halted() && connector === wifiConnector }
+            if (halted() || connector !== wifiConnector) return CarWifiLink.JoinResult.Unavailable
             appendLog("WIFI: 手机流量优先且已连接其他系统 Wi-Fi，改用应用专属网络")
             return null
         }
 
-        val preferPrivateJoin = otherSystemWifi()
+        val initialState = systemWifiState()
+        val watchForOtherWifi =
+            recheckOnRescan && (initialState == CarWifiLink.SystemWifiState.NONE || initialState == CarWifiLink.SystemWifiState.UNKNOWN)
         val requireReceiverBand = localOnly && WifiIdentity.bandForChannel(wifi.channel) != null
         var beforeBound: N? = null
         var beforeVerified: N? = null
@@ -2240,7 +2243,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 appendLog("WIFI: 已绑定车机热点，跳过重复绑定")
                 return CarWifiLink.JoinResult.Joined(existing)
             }
-            if (preferPrivateJoin) return withdrawForPrivateJoin()
+            if (initialState == CarWifiLink.SystemWifiState.OTHER) return withdrawForPrivateJoin()
             beforeBound = if (forceRejoin) connector.currentNetwork else null
             beforeVerified = if (forceRejoin) verifiedNetworkFor(wifi.ssid) else null
             val suggestionAccepted =
@@ -2275,9 +2278,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (halted()) {
             return CarWifiLink.JoinResult.Unavailable
         }
-        var lastScanAt = uptimeMillis()
-        val deadline = lastScanAt + SUGGESTION_JOIN_WAIT_MS
-        while (!halted() && uptimeMillis() < deadline) {
+
+        fun verifiedSuggestion(): N? {
             val candidate =
                 if (requireReceiverBand) {
                     connector.verifiedWifiNetwork(wifi.ssid)?.takeIf { connector.matchesReceiverBand(it, wifi.channel) }
@@ -2286,19 +2288,34 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 }
             // local-only 建议轮询（含 forceRejoin 与 verifiedNetworkFor 分支）只接受非 trusted 句柄：
             // 系统保存的同名车机热点仍可能是 activeNetwork，拿到同一 trusted 句柄时继续等待新建议/专属网络。
-            val verified =
-                if (localOnly && candidate != null && connector.isTrustedWifiNetwork(candidate)) {
-                    if (!trustedSavedNoticeLogged) {
-                        trustedSavedNoticeLogged = true
-                        appendLog(
-                            "NETWORK: 手机流量优先——系统保存的同名车机热点不采用为互联网网络" +
-                                "（等待本地建议或应用专属网络）",
-                        )
-                    }
-                    null
-                } else {
-                    candidate
+            if (localOnly && candidate != null && connector.isTrustedWifiNetwork(candidate)) {
+                if (!trustedSavedNoticeLogged) {
+                    trustedSavedNoticeLogged = true
+                    appendLog(
+                        "NETWORK: 手机流量优先——系统保存的同名车机热点不采用为互联网网络" +
+                            "（等待本地建议或应用专属网络）",
+                    )
                 }
+                return null
+            }
+            return candidate
+        }
+
+        var lastScanAt = uptimeMillis()
+        val deadline = lastScanAt + SUGGESTION_JOIN_WAIT_MS
+        while (!halted() && uptimeMillis() < deadline) {
+            var verified = verifiedSuggestion()
+            val now = uptimeMillis()
+            val rescanDue = now - lastScanAt >= SUGGESTION_RESCAN_INTERVAL_MS
+            if (verified == null && rescanDue && watchForOtherWifi && now < deadline) {
+                val systemState = systemWifiState()
+                if (halted() || connector !== wifiConnector) return CarWifiLink.JoinResult.Unavailable
+                appendLog("WIFI: 持久 MAC 建议等待复核 初始=$initialState 当前=$systemState")
+                if (systemState == CarWifiLink.SystemWifiState.OTHER) {
+                    verified = verifiedSuggestion() ?: return synchronized(wifiBindLock) { withdrawForPrivateJoin() }
+                }
+                if (verified == null && uptimeMillis() >= deadline) break
+            }
             if (verified != null) {
                 synchronized(wifiBindLock) {
                     if (halted()) return CarWifiLink.JoinResult.Unavailable
@@ -2332,8 +2349,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     return CarWifiLink.JoinResult.Unavailable
                 }
             }
-            val now = uptimeMillis()
-            if (now - lastScanAt >= SUGGESTION_RESCAN_INTERVAL_MS) {
+            if (rescanDue) {
                 lastScanAt = now
                 triggerFullChannelScanForSuggestion(shellReady, connector)
             }
@@ -2342,7 +2358,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (halted()) {
             return CarWifiLink.JoinResult.Unavailable
         }
-        val switchToPrivate = otherSystemWifi()
+        val switchToPrivate = systemWifiState() == CarWifiLink.SystemWifiState.OTHER
         synchronized(wifiBindLock) {
             if (halted()) return CarWifiLink.JoinResult.Unavailable
             if (switchToPrivate) {

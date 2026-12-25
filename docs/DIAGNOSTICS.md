@@ -576,7 +576,12 @@ is off (the default), no lease is created and no new lines are emitted.
 This is JVM-verified only and has no vehicle or bench evidence yet; other sockets remain on the
 existing path until later stages.
 For #313, `已连接其他系统 Wi-Fi，改用应用专属网络` identifies the effective PHONE
-path with a confirmed different system WLAN. `WiFi: 申请应用专属网络` records the
+path with a confirmed different system WLAN. For explicit PHONE, `持久 MAC 建议等待复核`
+reports the initial and current system WLAN classifications at eligible rescan points.
+`当前=OTHER` followed by the private-path marker before suggestion timeout indicates
+an early transition. A verified local suggestion can still win during the probe.
+`NONE` and `UNKNOWN` give no evidence that the receiver is unreachable.
+`WiFi: 申请应用专属网络` records the
 request window and whether a BSSID was pinned or a band must be checked. Only
 `WiFi: 已加入应用专属网络（热点核验通过 bindProcessToNetwork=true 新句柄=true …）`
 records a verified specifier binding to a handle absent from the pre-request snapshot.
