@@ -135,8 +135,23 @@ internal class WifiCarPlayConnector(
         )
 
     override val currentNetwork: Network? get() = binding.current()
+    override val pendingNetwork: Network? get() = binding.pendingNetwork()
+    override val reusableNetwork: Network? get() = binding.current(includePending = false)
 
-    fun claimNetwork(attemptId: String): Network? = binding.claim(attemptId)
+    private fun currentSuggestionObservation() = suggestionRequest.get()?.observation?.get()
+
+    override fun canBindVerifiedNetwork(network: Network?): Boolean {
+        if (!super.canBindVerifiedNetwork(network)) return false
+        val seen = currentSuggestionObservation()
+        return network == null || seen?.owner == null || seen.lost != network || binding.requestFor(network) != null
+    }
+
+    fun claimNetwork(attemptId: String): Network? {
+        val pending = currentSuggestionObservation()?.pending?.takeIf { ownsSuggestion(it.owner) }
+        return binding.claim(attemptId) { listener ->
+            pending?.listener?.get() === listener && currentSuggestionObservation()?.pending === pending
+        }
+    }
 
     fun networkFor(attemptId: String): Network? = binding.currentFor(attemptId)
 
@@ -774,17 +789,20 @@ internal class WifiCarPlayConnector(
 
         fun check(commit: Boolean): Boolean {
             if (request == null || !ownsSuggestion(owner)) return false
-            while (true) {
-                val seen = request.observation.get() ?: return false
-                if (seen.pending !== pending || suggestionRequest.get() !== request) return false
-                if ((observed || seen.network != null) && (seen.network != network || !seen.matches(owner))) return false
-                val listener = pending.listener.get()
-                if (listener != null && binding.requestFor(network) !== listener) return false
-                if (!commit) return true
-                if (request.observation.compareAndSet(seen, seen.copy(pending = null))) {
-                    return suggestionRequest.get() === request && (listener == null || binding.requestFor(network) === listener)
+
+            fun confirm(): Boolean {
+                while (true) {
+                    val seen = request.observation.get() ?: return false
+                    if (seen.pending !== pending || suggestionRequest.get() !== request) return false
+                    if ((observed || seen.network != null) && (seen.network != network || !seen.matches(owner))) return false
+                    if (!commit) return true
+                    if (request.observation.compareAndSet(seen, seen.copy(pending = null))) {
+                        return suggestionRequest.get() === request
+                    }
                 }
             }
+            val listener = pending.listener.get() ?: return confirm()
+            return if (commit) binding.publish(listener, network, ::confirm) else confirm() && binding.requestFor(network) === listener
         }
         return SuggestionCandidate(network, ::check, pending::rollback, pending::register, pending::replaced)
     }
@@ -1692,7 +1710,7 @@ internal class WifiCarPlayConnector(
                 },
             )
         }
-        binding.replaceRequest(callback, verifiedNetwork = network)?.let {
+        binding.replaceRequest(callback, verifiedNetwork = network, deferPublication = pending != null)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
         if (!binding.bind(callback, network)) {

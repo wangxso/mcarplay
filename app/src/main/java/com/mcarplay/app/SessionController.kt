@@ -3645,11 +3645,14 @@ object SessionController {
                 preferredEffectiveInternetNetwork() == InternetNetwork.PHONE &&
                 sessionPolicyShizukuReady()
         var cleanup = AutoCloseable { if (keepAliveRequested) wifiConnector?.release() }
+        val eligible = wifiConnector?.takeIf { it.canBindVerifiedNetwork(verifiedNetwork) }
         val bound =
             wifiHandoffGuard.bind(
                 isCancelled = isCancelled,
                 connect = {
-                    val current = wifiConnector?.currentNetwork
+                    val connector = eligible ?: return@bind false
+                    if (connector !== wifiConnector || !connector.canBindVerifiedNetwork(verifiedNetwork)) return@bind false
+                    val current = connector.reusableNetwork
                     when (
                         val plan =
                             WifiBindPlan.decide(
@@ -3662,7 +3665,7 @@ object SessionController {
                     ) {
                         WifiBindPlan.Decision.AlreadyBound -> {
                             if (keepAliveRequested) {
-                                val ensured = wifiConnector?.ensureVerifiedKeepAlive() == true
+                                val ensured = connector.ensureVerifiedKeepAlive()
                                 appendLog("NETWORK: 已绑定网络再次确认保活请求 keepAlive=$ensured")
                                 if (!ensured) {
                                     appendLog("WIFI: 活跃保活请求未能重新确认（keepAlive=false）")
@@ -3673,9 +3676,9 @@ object SessionController {
 
                         is WifiBindPlan.Decision.BindVerified -> {
                             val ok =
-                                wifiConnector?.bindVerifiedNetwork(plan.network, ssid, keepAlive = keepAliveRequested) {
+                                connector.bindVerifiedNetwork(plan.network, ssid, keepAlive = keepAliveRequested) {
                                     cleanup = it
-                                } == true
+                                }
                             if (ok) boundCarSsid = ssid
                             ok
                         }

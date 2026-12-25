@@ -857,7 +857,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             fun networkBoundThisRound(): Boolean =
                 !halted() &&
                     boundCarSsid == wifi.ssid &&
-                    wifiConnector?.currentNetwork != null &&
+                    wifiConnector?.networkForResult(round) != null &&
                     !boundIdentityConflict(
                         wifi,
                         targetBinding,
@@ -1018,6 +1018,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     localOnly = !allowExistingSystemWifi(internetNetwork, shellReady),
                     targetBinding = targetBinding,
                     endpointFingerprint = endpointFingerprint,
+                    finishing = round,
                 ) != null
         }
 
@@ -1193,24 +1194,28 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         endpointFingerprint: String? = null,
     ): Boolean = boundNetworkFor(wifi, requiresLocalWifi(), targetBinding, endpointFingerprint) != null
 
+    private fun CarWifiLink<N>.networkForResult(finishing: WifiJoinRound?): N? =
+        if (finishing?.pendingSuggestion != null) currentNetwork else reusableNetwork
+
     private fun boundNetworkFor(
         wifi: Iap2SenderSession.WifiConfiguration,
         localOnly: Boolean,
         targetBinding: String? = null,
         endpointFingerprint: String? = null,
+        finishing: WifiJoinRound? = null,
     ): N? {
         if (boundCarSsid != wifi.ssid) return null
         val connector = wifiConnector ?: return null
         if (boundIdentityConflict(wifi, targetBinding, endpointFingerprint = endpointFingerprint, includePendingForce = false)) {
             return null
         }
-        val bound = connector.currentNetwork ?: return null
+        val bound = connector.networkForResult(finishing) ?: return null
         if (threadJoinRound.get()?.rejectedSuggestionNetwork == bound) return null
         if (!localOnly) return bound
         val target = joinTarget(wifi, targetBinding, endpointFingerprint)
         return bound.takeIf {
             connector.matchesReceiverNetwork(it, wifi.ssid, effectiveSavedSecurityTypeOf(wifi), wifi.channel, target) &&
-                connector.currentNetwork == it
+                connector.networkForResult(finishing) == it
         }
     }
 
@@ -1261,7 +1266,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         fun cancelled(): Boolean = isCancelled()
         val connector = wifiConnector ?: return CarWifiLink.JoinResult.Unavailable
         if (cancelled()) return CarWifiLink.JoinResult.Unavailable
-        val existing = connector.currentNetwork
+        val existing = connector.reusableNetwork
         val existingBandOk = existing == null || connector.matchesReceiverBand(existing, wifi.channel)
         val fastPathConflict = boundIdentityConflict(wifi, targetBinding, { cancelled() }, endpointFingerprint)
         if (!forceRejoin &&
@@ -1694,7 +1699,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             val cancelled: () -> Boolean = { isCancelled() || round.isCancelled }
             val connector = wifiConnector ?: return@asJoinRound CarWifiLink.JoinResult.Unavailable
             if (cancelled()) return@asJoinRound CarWifiLink.JoinResult.Unavailable
-            val existing = connector.currentNetwork
+            val existing = connector.reusableNetwork
             if (!forceRejoin &&
                 boundCarSsid == wifi.ssid &&
                 existing != null &&
@@ -2268,6 +2273,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         var trustedSavedNoticeLogged = false
         synchronized(wifiBindLock) {
             if (halted()) return CarWifiLink.JoinResult.Unavailable
+            val pending = connector.pendingNetwork
+            if (pending != null && boundCarSsid == wifi.ssid && !forceRejoin) {
+                round.rejectedSuggestionNetwork = pending
+                return CarWifiLink.JoinResult.Unavailable
+            }
             val existing =
                 if (forceRejoin) {
                     null
@@ -2463,6 +2473,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (connectCancelled) return
         val connector = wifiConnector ?: return
         val targetBinding = wifi.observation?.binding
+        if (connector.pendingNetwork != null && boundCarSsid == wifi.ssid) return
         if (boundNetworkFor(wifi, localOnly = localOnly, targetBinding = targetBinding) != null) return
         val shellReady = shellWifiReady()
         if (connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, localOnly)) {
@@ -2495,9 +2506,10 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         val round = roundForEntry(isCancelled)
         val cancelled = { isCancelled() || round.isCancelled }
         if (cancelled()) return null
+        val pending = connector.pendingNetwork
         val verifiedNetwork = if (verifySsid) verifiedNetworkFor(ssid) else connector.currentWifiNetwork()
         if (verifiedNetwork != null) {
-            if (cancelled()) return null
+            if (cancelled() || verifiedNetwork == pending || !connector.canBindVerifiedNetwork(verifiedNetwork)) return null
             return if (connector.bindVerifiedNetwork(verifiedNetwork, ssid)) verifiedNetwork else null
         }
         // 用户确认的是当前网络；拿不到当前句柄时不能请求并绑定任意 Wi-Fi。
@@ -3498,7 +3510,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             expected: N? = null,
         ) {
             val round = threadJoinRound.get()
-            val verified = if (success && localOnly) boundNetworkFor(wifi, true, targetBinding, endpointFingerprint) else null
+            val verified = if (success && localOnly) boundNetworkFor(wifi, true, targetBinding, endpointFingerprint, round) else null
             val mismatch = success && localOnly && (verified == null || expected != null && expected != verified)
             val pending = round?.pendingSuggestion != null
             val accepted = if (pending) round.finishSuggestion(success && !mismatch && !isCancelled()) else success
@@ -3602,7 +3614,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                                     ) {
                                         null
                                     } else {
-                                        boundNetworkFor(wifi, localOnly, targetBinding, endpointFingerprint)
+                                        boundNetworkFor(wifi, localOnly, targetBinding, endpointFingerprint, round)
                                     }
                                 finish(bound != null, bound)
                                 return@withJoinRound

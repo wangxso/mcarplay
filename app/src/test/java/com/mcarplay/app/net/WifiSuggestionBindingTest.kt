@@ -281,6 +281,33 @@ class WifiSuggestionBindingTest {
         assertRetryable(wifi, first)
     }
 
+    private fun handoffCurrent(
+        wifi: WifiConfiguration,
+        network: Network,
+        results: MutableList<Boolean>,
+    ) {
+        val request =
+            CarWifiHandoffRequest(
+                sourceLabel = "confirmed",
+                source = CarWifiHandoffSource.CURRENT_NETWORK,
+                ssid = wifi.ssid,
+                accessoryWifi = null,
+                cachedWifi = null,
+                verifiedCurrentNetwork = network,
+                requireCurrentBinding = false,
+                pendingEndpoint = null,
+                targetCurrent = { true },
+                scopeActive = { true },
+                retryCancelled = { false },
+                handoffCancelled = { false },
+                freshInvite = { false },
+                continueWithNetwork = { results += it },
+                releaseHandoff = {},
+                clearCachedCredentials = { error("unexpected cache change") },
+            )
+        assertTrue(joiner.dispatchHandoff(request))
+    }
+
     @Test
     fun waitingSuggestionCannotOwnTheCurrentNetworkHandoffListener() {
         val wifi = configuration(149)
@@ -291,26 +318,7 @@ class WifiSuggestionBindingTest {
                 connectivity.onPassiveRegistration = null
                 independent = checkNotNull(connector.currentWifiNetwork())
                 assertEquals(target, independent)
-                val request =
-                    CarWifiHandoffRequest(
-                        sourceLabel = "confirmed",
-                        source = CarWifiHandoffSource.CURRENT_NETWORK,
-                        ssid = wifi.ssid,
-                        accessoryWifi = null,
-                        cachedWifi = null,
-                        verifiedCurrentNetwork = independent,
-                        requireCurrentBinding = false,
-                        pendingEndpoint = null,
-                        targetCurrent = { true },
-                        scopeActive = { true },
-                        retryCancelled = { false },
-                        handoffCancelled = { false },
-                        freshInvite = { false },
-                        continueWithNetwork = { results += it },
-                        releaseHandoff = {},
-                        clearCachedCredentials = { error("unexpected cache change") },
-                    )
-                assertTrue(joiner.dispatchHandoff(request))
+                handoffCurrent(wifi, independent, results)
                 assertEquals(listOf(true), results)
                 assertEquals(independent, manager.boundNetworkForProcess)
                 loseSuggestionOnly(target)
@@ -449,6 +457,325 @@ class WifiSuggestionBindingTest {
         assertEquals(1, connectivity.activeRequests.size)
         assertReleased()
         assertNotSame(first, reserve(wifi.copy(), automatic = true))
+    }
+
+    private fun beforePublication(
+        wifi: WifiConfiguration,
+        late: Boolean = false,
+        action: (Network) -> Unit,
+    ): CompletableFuture<EarlyWifiJoinResult> {
+        val finished = CompletableFuture<Unit>()
+        arrangeDelivery(wifi, late)
+        onAnnounce = {
+            onCheck = {
+                if (!Thread.holdsLock(bindingLock)) {
+                    onCheck = {}
+                    onAnnounce = {}
+                    onSleep = {}
+                    connectivity.onPassiveRegistration = null
+                    val provisional = checkNotNull(manager.boundNetworkForProcess)
+                    assertEquals(2, connectivity.listenerCount)
+                    thread {
+                        runCatching { action(provisional) }.fold(finished::complete, finished::completeExceptionally)
+                    }
+                    finished.get(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+        return start(wifi).also { assertTrue(finished.isDone) }
+    }
+
+    private fun assertCredentialOverlap(
+        channel: Int,
+        late: Boolean = false,
+        lost: Boolean = false,
+    ) {
+        val wifi = configuration(channel, "alternate")
+        val next = wifi.copy(passphrase = syntheticWifiFixture("replacement"))
+        lateinit var second: CompletableFuture<EarlyWifiJoinResult>
+        val first =
+            beforePublication(wifi, late) { target ->
+                if (lost) loseSuggestionOnly(target)
+                second = reserve(next, automatic = true)
+                joiner.autoJoinCarWifi(next, earlyJoin = second, canPrompt = { false })
+                assertTrue(second.isDone)
+                assertSame(second, observations.wifiJoin(next))
+            }
+        assertEquals(EarlyWifiJoinResult.STOPPED, first.getNow(null))
+        assertReleased()
+        assertEquals(EarlyWifiJoinResult.RETRYABLE_FAILURE, second.getNow(null))
+        assertEquals(1, announcements)
+        assertEquals(1, connectivity.activeRequests.size)
+        assertNotSame(second, reserve(next, automatic = true))
+    }
+
+    private fun assertConfirmedOverlap(
+        channel: Int,
+        late: Boolean = false,
+        lost: Boolean = false,
+    ) {
+        val wifi = configuration(channel)
+        val results = mutableListOf<Boolean>()
+        val first =
+            beforePublication(wifi, late) { target ->
+                if (lost) loseSuggestionOnly(target)
+                handoffCurrent(wifi, target, results)
+            }
+        assertEquals(EarlyWifiJoinResult.STOPPED, first.getNow(null))
+        assertReleased()
+        assertEquals(listOf(false), results)
+        assertEquals(1, announcements)
+        assertEquals(1, connectivity.activeRequests.size)
+    }
+
+    @Test
+    fun changedCredentialsCannotReusePendingChannelZero() = assertCredentialOverlap(0)
+
+    @Test
+    fun changedCredentialsCannotReusePendingKnownChannel() = assertCredentialOverlap(149)
+
+    @Test
+    fun changedCredentialsCannotReuseLatePendingChannelZero() = assertCredentialOverlap(0, late = true)
+
+    @Test
+    fun changedCredentialsCannotReuseLatePendingKnownChannel() = assertCredentialOverlap(149, late = true)
+
+    @Test
+    fun independentConfirmationCannotReusePendingChannelZero() = assertConfirmedOverlap(0)
+
+    @Test
+    fun independentConfirmationCannotReusePendingKnownChannel() = assertConfirmedOverlap(149)
+
+    @Test
+    fun independentConfirmationCannotReuseLatePendingChannelZero() = assertConfirmedOverlap(0, late = true)
+
+    @Test
+    fun independentConfirmationCannotReuseLatePendingKnownChannel() = assertConfirmedOverlap(149, late = true)
+
+    @Test
+    fun credentialsCannotReusePendingAfterLossWithCapabilitiesStillReadable() = assertCredentialOverlap(149, lost = true)
+
+    @Test
+    fun independentConfirmationCannotReusePendingAfterLossWithCapabilitiesStillReadable() = assertConfirmedOverlap(0, lost = true)
+
+    @Test
+    fun confirmationWaitingForTheGuardCannotRebindALostCandidateAfterRollback() {
+        val wifi = configuration(149)
+        val waiting = CompletableFuture<Unit>()
+        val release = CountDownLatch(1)
+        val completed = CompletableFuture<List<Boolean>>()
+        val first =
+            try {
+                beforePublication(wifi) { target ->
+                    loseSuggestionOnly(target)
+                    thread {
+                        synchronized(bindingLock) {
+                            val waiter =
+                                thread {
+                                    runCatching {
+                                        mutableListOf<Boolean>().also { handoffCurrent(wifi, target, it) }
+                                    }.fold(completed::complete, completed::completeExceptionally)
+                                }
+                            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                            while (!completed.isDone &&
+                                (waiter.state != Thread.State.BLOCKED || waiter.stackTrace.firstOrNull()?.methodName != "bind") &&
+                                System.nanoTime() < deadline
+                            ) {
+                                Thread.yield()
+                            }
+                            if (completed.isDone || waiter.state == Thread.State.BLOCKED) {
+                                waiting.complete(Unit)
+                            } else {
+                                waiting.completeExceptionally(AssertionError())
+                            }
+                            release.await(5, TimeUnit.SECONDS)
+                        }
+                    }
+                    waiting.get(5, TimeUnit.SECONDS)
+                }
+            } finally {
+                release.countDown()
+            }
+        assertEquals(EarlyWifiJoinResult.STOPPED, first.getNow(null))
+        assertEquals(listOf(false), completed.get(5, TimeUnit.SECONDS))
+        assertReleased()
+        assertEquals(1, announcements)
+    }
+
+    @Test
+    fun sameConfigurationSharesTheFutureAndReusesTheBindingOnlyAfterPublication() {
+        val wifi = configuration(149)
+        lateinit var shared: CompletableFuture<EarlyWifiJoinResult>
+        val first =
+            beforePublication(wifi, late = true) { target ->
+                shared = reserve(wifi.copy(), automatic = true)
+                assertFalse(shared.isDone)
+                assertEquals(target, connector.currentNetwork)
+                assertFalse(joiner.hasLiveBinding(wifi, wifi.observation?.binding))
+                joiner.prewarmPersistentSuggestion(wifi)
+            }
+        assertSame(first, shared)
+        assertEquals(EarlyWifiJoinResult.JOINED, shared.getNow(null))
+        assertTrue(joiner.hasLiveBinding(wifi, wifi.observation?.binding))
+        assertSame(first, reserve(wifi.copy(), automatic = true))
+        val reuse = CompletableFuture<EarlyWifiJoinResult>()
+        joiner.autoJoinCarWifi(wifi, earlyJoin = reuse)
+        assertEquals(EarlyWifiJoinResult.JOINED, reuse.getNow(null))
+        val results = mutableListOf<Boolean>()
+        handoffCurrent(wifi, checkNotNull(connector.currentNetwork), results)
+        assertEquals(listOf(true), results)
+        assertEquals(1, announcements)
+        assertEquals(1, connectivity.activeRequests.size)
+        assertEquals(2, connectivity.listenerCount)
+    }
+
+    @Test
+    fun lostSuggestionCannotBeClaimedBeforePublicationEvenIfCapabilitiesRemainVisible() {
+        val wifi = configuration(149)
+        val first =
+            beforePublication(wifi) { target ->
+                loseSuggestionOnly(target)
+                assertNull(connector.claimNetwork("late"))
+            }
+        assertEquals(EarlyWifiJoinResult.RETRYABLE_FAILURE, first.getNow(null))
+        assertReleased()
+    }
+
+    @Test
+    fun cancellationAfterClaimCannotRollBackTheNewConsumer() {
+        val wifi = configuration(0)
+        val first =
+            beforePublication(wifi) { target ->
+                assertEquals(target, connector.claimNetwork("earlier"))
+                cancelled = true
+            }
+        assertEquals(EarlyWifiJoinResult.STOPPED, first.getNow(null))
+        val claimed = checkNotNull(connector.networkFor("earlier"))
+        assertEquals(claimed, manager.boundNetworkForProcess)
+        assertEquals(2, connectivity.listenerCount)
+        var notified = false
+        connector.onNetworkLost = { _, claim -> notified = claim == "earlier" }
+        connectivity.lose(claimed)
+        assertTrue(notified)
+    }
+
+    private fun assertRetryAfterClaimLoss(lose: (Network, ConnectivityManager.NetworkCallback) -> Unit) {
+        val wifi = configuration(149)
+        val first =
+            beforePublication(wifi, late = true) { target ->
+                assertEquals(target, connector.claimNetwork("consumer"))
+                cancelled = true
+            }
+        assertEquals(EarlyWifiJoinResult.STOPPED, first.getNow(null))
+        val claimed = checkNotNull(connector.networkFor("consumer"))
+        val listener = connectivity.registeredPassiveCallbacks.last()
+        connector.onNetworkLost = { _, claim ->
+            assertEquals("consumer", claim)
+            losses++
+        }
+        cancelled = false
+        lose(claimed, listener)
+        assertNull(connector.networkFor("consumer"))
+        val stillPending = connector.pendingNetwork != null
+        assertFalse(joiner.hasLiveBinding(wifi, wifi.observation?.binding))
+        if (manager.getNetworkCapabilities(claimed) != null) {
+            val results = mutableListOf<Boolean>()
+            handoffCurrent(wifi, claimed, results)
+            assertEquals(listOf(false), results)
+            connectivity.lose(claimed)
+        }
+        lateinit var newer: Network
+        onSleep = { newer = deliver(wifi, 103) }
+        val retry = CompletableFuture<EarlyWifiJoinResult>()
+        joiner.autoJoinCarWifi(wifi, earlyJoin = retry)
+        assertEquals(EarlyWifiJoinResult.JOINED, retry.getNow(null))
+        assertFalse(stillPending)
+        listener.onLost(claimed)
+        assertEquals(newer, connector.currentNetwork)
+        assertEquals(newer, manager.boundNetworkForProcess)
+        assertEquals(2, announcements)
+        assertEquals(2, connectivity.listenerCount)
+        assertEquals(0, prompts)
+    }
+
+    @Test
+    fun suggestionCanJoinAgainAfterTheClaimedNetworkIsLost() {
+        assertRetryAfterClaimLoss { claimed, _ -> connectivity.lose(claimed) }
+        assertEquals(1, losses)
+    }
+
+    @Test
+    fun suggestionCanJoinAgainIfLossNotificationTrailsInvalidation() {
+        assertRetryAfterClaimLoss { claimed, _ -> connectivity.setNetworkCapabilities(claimed, null) }
+        assertEquals(0, losses)
+    }
+
+    @Test
+    fun lossOfTheClaimedListenerDoesNotAuthorizeAStaleConfirmation() {
+        assertRetryAfterClaimLoss { claimed, listener -> listener.onLost(claimed) }
+        assertEquals(1, losses)
+    }
+
+    @Test
+    fun suggestionLossAloneCannotDislodgeTheConsumerWhileListenerLossIsPending() {
+        assertRetryAfterClaimLoss { claimed, listener ->
+            loseSuggestionOnly(claimed)
+            assertEquals(claimed, connector.networkFor("consumer"))
+            assertEquals(claimed, manager.boundNetworkForProcess)
+            assertEquals(0, losses)
+            listener.onLost(claimed)
+        }
+        assertEquals(1, losses)
+    }
+
+    @Test
+    fun cancellationWithoutClaimCannotPublishOrLeaveAReusableBinding() {
+        val wifi = configuration(0)
+        val first = beforePublication(wifi, late = true) { cancelled = true }
+        assertEquals(EarlyWifiJoinResult.STOPPED, first.getNow(null))
+        assertReleased()
+        assertEquals(0, prompts)
+    }
+
+    @Test
+    fun independentHandoffCanReallyRebindAnotherNetworkBeforeOldPublication() {
+        val wifi = configuration(149)
+        val results = mutableListOf<Boolean>()
+        lateinit var newer: Network
+        val first =
+            beforePublication(wifi) { target ->
+                val listener = connectivity.registeredPassiveCallbacks.last()
+                newer = connectivity.addWifi(103, wifi.ssid, trusted = false, frequency = 5745)
+                handoffCurrent(wifi, newer, results)
+                assertEquals(listOf(true), results)
+                assertEquals(newer, manager.boundNetworkForProcess)
+                listener.onLost(target)
+                loseSuggestionOnly(target)
+            }
+        assertEquals(EarlyWifiJoinResult.STOPPED, first.getNow(null))
+        assertEquals(newer, connector.currentNetwork)
+        assertEquals(newer, manager.boundNetworkForProcess)
+        assertTrue(joiner.hasLiveBinding(wifi, wifi.observation?.binding))
+        assertEquals(0, losses)
+        connectivity.lose(newer)
+        assertEquals(1, losses)
+    }
+
+    @Test
+    fun endpointCannotAdoptAnotherConfigurationBeforePublication() {
+        val wifi = configuration(149)
+        val next = wifi.copy(passphrase = syntheticWifiFixture("endpoint-replacement"))
+        val results = mutableListOf<Boolean>()
+        val first =
+            beforePublication(wifi, late = true) {
+                handoffCached(next, results)
+                assertEquals(listOf(false), results)
+                assertEquals(EarlyWifiJoinResult.RETRYABLE_FAILURE, observations.wifiJoin(next)?.getNow(null))
+            }
+        assertEquals(EarlyWifiJoinResult.STOPPED, first.getNow(null))
+        assertReleased()
+        assertEquals(1, announcements)
+        assertEquals(1, connectivity.activeRequests.size)
     }
 
     @Test
@@ -646,6 +973,15 @@ class WifiSuggestionBindingTest {
         afterBind = ::loseSuggestionOnly
         val results = mutableListOf<Boolean>()
         observations.begin(wifi.observation)
+        handoffCached(wifi, results)
+        assertEquals(listOf(false), results)
+        assertRetryable(wifi, checkNotNull(observations.wifiJoin(wifi)))
+    }
+
+    private fun handoffCached(
+        wifi: WifiConfiguration,
+        results: MutableList<Boolean>,
+    ) {
         val request =
             CarWifiHandoffRequest<Network>(
                 sourceLabel = "cached",
@@ -667,8 +1003,6 @@ class WifiSuggestionBindingTest {
                 reserveJoin = { proposed, retry -> observations.startWifiJoin(wifi, proposed, retry) },
             )
         assertTrue(joiner.dispatchHandoff(request))
-        assertEquals(listOf(false), results)
-        assertRetryable(wifi, checkNotNull(observations.wifiJoin(wifi)))
     }
 
     private fun assertRetryAfterLoss(

@@ -80,6 +80,10 @@ internal interface CarWifiLink<N : Any> {
     }
 
     val currentNetwork: N?
+    val pendingNetwork: N? get() = null
+    val reusableNetwork: N? get() = currentNetwork
+
+    fun canBindVerifiedNetwork(network: N?): Boolean = pendingNetwork?.let { network != null && it != network } ?: true
 
     /** 车机给出信道时，核验现有网络是否在该频段。 */
     fun matchesReceiverBand(
