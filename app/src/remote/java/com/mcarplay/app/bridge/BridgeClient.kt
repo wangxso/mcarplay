@@ -306,13 +306,7 @@ object BridgeClient {
                 val args = msg.optJSONObject("args") ?: JSONObject()
                 Bg.run("bridge-cmd") {
                     val result = BridgeCommands.handle(appContext, name, args)
-                    send(
-                        JSONObject()
-                            .put("t", "cmd.result")
-                            .put("id", id)
-                            .put("ok", result.optBoolean("ok"))
-                            .put("detail", result.optString("detail")),
-                    )
+                    send(BridgeCommands.cmdResult(id, result))
                 }
             }
 

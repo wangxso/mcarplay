@@ -473,6 +473,30 @@ update its `rules.py` when adding a `DiagnosticCode`. Its network-timeout rule e
 the two never supersede each other. Showing a permission dialog is not recorded;
 only a denial is.
 
+### Phone observation trace (`phone-trace/v1`, remote/debug bench)
+
+The remote debug bridge exposes a bounded, in-memory live observation stream for cross-device
+investigation (MCA-323 / #338). The versioned contract, field semantics, redacted synthetic
+fixtures and K40S bench flow live in [docs/phone-trace/v1/README.md](phone-trace/v1/README.md)
+with the JSON Schema at `docs/phone-trace/v1/phone-trace.schema.json`. This is separate from the
+existing `SupportReport schema=1` and `ConnectionTimeline schema=1` journals: historical
+multi-process journal records are never mixed into a live run.
+
+Three fixed bridge commands, reusing the existing authorized command channel with no new listening
+port or arbitrary shell, open, poll and close a run: `bench_open {runId}`, `bench_poll {runId,
+cursor?, limit?, process?}` and `bench_close {runId}`. Only the `remote` flavor compiles them;
+`standard` does not expose the control surface. A run is single-active, has a bounded buffer
+(2048 events; oldest entries are evicted and counted in `dropped`), and performs no disk I/O or
+blocking on media threads. When no run is open, the event path checks one flag and does not
+allocate or write anything. Responses return the cursor, earliest readable sequence number,
+`dropped`, and phone monotonic-clock samples (`monoMs`, `wallMs`); a cursor older than the readable
+window returns an explicit `gap`, re-reading the same cursor is idempotent, and a closed or
+previous-process run is rejected with `STALE_RUN` (reopen with a new `runId`, which rebinds the
+process; `attempt` is explicitly `null` when an event is not bound to a connection attempt).
+Attributes are whitelist-only; free-form details, addresses, SSIDs, keys and media never enter
+`attrs`. The phone-side side of MCA-323 is JVM-tested only: K40S + receiver live validation is
+still pending.
+
 ### Remote connection/source diagnostic APK
 
 ```bash
