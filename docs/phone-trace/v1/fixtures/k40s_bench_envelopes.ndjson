@@ -1,0 +1,4 @@
+{"schema":"phone-trace-bench/v1","op":"open","runId":"k40s-20261226-01","process":"proc-k40s0001","opened":true,"alreadyOpen":false,"capacity":2048,"cursor":0,"earliestReadableSeq":1,"latestSeq":0,"recorded":0,"dropped":0,"monoMs":800000,"wallMs":1798300000000}
+{"schema":"phone-trace-bench/v1","op":"poll","runId":"k40s-20261226-01","process":"proc-k40s0001","cursor":0,"earliestReadableSeq":1,"latestSeq":0,"recorded":0,"dropped":0,"hasMore":false,"events":[],"monoMs":800001,"wallMs":1798300000001}
+{"schema":"phone-trace-bench/v1","op":"poll","runId":"k40s-20261226-01","process":"proc-k40s0001","cursor":20,"earliestReadableSeq":1,"latestSeq":20,"recorded":20,"dropped":0,"hasMore":false,"events":[],"monoMs":817100,"wallMs":1798300007071}
+{"schema":"phone-trace-bench/v1","op":"close","runId":"k40s-20261226-01","process":"proc-k40s0001","closed":true,"cursor":20,"earliestReadableSeq":1,"latestSeq":20,"recorded":20,"dropped":0,"monoMs":817200,"wallMs":1798300007072}
