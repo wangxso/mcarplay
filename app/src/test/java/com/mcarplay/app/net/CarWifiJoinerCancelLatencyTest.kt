@@ -52,6 +52,7 @@ class CarWifiJoinerCancelLatencyTest {
             receiverIdentity: WifiJoinTarget?,
             timeoutMillis: Long,
             requireReceiverBand: Boolean,
+            localOnly: Boolean,
             isCancelled: () -> Boolean,
             quickFallback: (() -> WifiId?)?,
             deepFallback: (() -> WifiId?)?,

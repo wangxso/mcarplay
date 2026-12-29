@@ -163,6 +163,7 @@ internal class CarWifiHandoffRequest<N : Any>(
     val onBound: (() -> Unit)? = null,
     val verifiedCurrentNetwork: N?,
     val currentConfirmation: WifiConfirmation<N>? = null,
+    val replacementGeneration: Long? = null,
     val requireCurrentBinding: Boolean,
     val pendingEndpoint: CarWifiPendingEndpointPort?,
     val targetCurrent: () -> Boolean,
@@ -277,6 +278,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
 
     /** 入网轮次代次：新邀请/新轮次抢占旧等待，避免旧轮次占锁或迟到释放新绑定的网络。 */
     private val joinRounds = WifiJoinRoundGate()
+
+    fun currentJoinGeneration(): Long = joinRounds.current()?.generation ?: 0L
+
     private val threadJoinRound = ThreadLocal<WifiJoinRound?>()
 
     private inline fun <R> withJoinRound(
@@ -782,7 +786,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             forceWpa3LongName(),
         )
 
-    private fun effectiveSavedSecurityTypeOf(wifi: Iap2SenderSession.WifiConfiguration): Int =
+    fun effectiveSavedSecurityTypeOf(wifi: Iap2SenderSession.WifiConfiguration): Int =
         WifiConnectCommand.effectiveSavedSecurityType(
             wifi.ssid,
             wifi.passphrase,
@@ -1328,9 +1332,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             // 也避免与临时配置冲突。该操作在 wifiBindLock 外执行。
             connector.clearCarPlayNetworkSuggestions(wifi.ssid, { !cancelled() })
             if (cancelled()) return CarWifiLink.JoinResult.Unavailable
-            when (val outcome = temporaryWifiJoin(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel)) {
+            val serviceSecurity = effectiveSavedSecurityTypeOf(wifi)
+            val serviceCandidates = WifiSavedNetworks.securityCandidates(if (serviceSecurity == 3) 2 else serviceSecurity)
+            when (val outcome = temporaryWifiJoin(wifi.ssid, wifi.passphrase, serviceSecurity, wifi.channel)) {
                 is CarWifiTemporaryJoinResult.Created -> {
-                    registerTemporaryOwnedNetId(wifi, outcome.netId, source = "UserService")
+                    registerTemporaryOwnedNetId(wifi, outcome.netId, source = "UserService", security = serviceCandidates)
                     ownedNetId = outcome.netId
                     appendLog(
                         "WIFI: [临时静默] 已创建临时 Wi-Fi 配置（netId=${outcome.netId}，" +
@@ -1379,11 +1385,20 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                     } else {
                         val unavailable = outcome as CarWifiTemporaryJoinResult.Unavailable
                         reason = unavailable.reason
-                        cleanupNetId = unavailable.cleanupNetId
+                        cleanupNetId =
+                            unavailable.cleanupNetId?.takeIf {
+                                reason != "leftover_cleanup_failed" || ownedNetworks.preferServiceForget(it)
+                            }
                     }
                     if (cleanupNetId != null) {
-                        // 即使随后被取消，服务已创建但回滚失败的 netId 也必须登记为临时所有权。
-                        registerTemporaryOwnedNetId(wifi, cleanupNetId, source = "UserService-rollback")
+                        if (reason != "leftover_cleanup_failed") {
+                            registerTemporaryOwnedNetId(
+                                wifi,
+                                cleanupNetId,
+                                source = "UserService-rollback",
+                                security = serviceCandidates,
+                            )
+                        }
                         ownedNetId = cleanupNetId
                     }
                     val label =
@@ -1585,7 +1600,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             wifi,
             netId,
             source = "cmd",
-            securityOverride =
+            security =
                 matchingSecurityRows.mapTo(LinkedHashSet()) {
                     WifiSavedNetworks.normalizeSecurityToken(it.security)
                 },
@@ -1597,10 +1612,8 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         wifi: Iap2SenderSession.WifiConfiguration,
         netId: Int,
         source: String,
-        securityOverride: Set<String>? = null,
+        security: Set<String>,
     ) {
-        val security =
-            securityOverride ?: WifiSavedNetworks.securityCandidates(effectiveSavedSecurityTypeOf(wifi))
         if (security.isEmpty()) {
             appendLog("WIFI: [临时静默] 无法确定新增配置的 security——不登记自动清理")
             return
@@ -1975,6 +1988,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                                     receiverIdentity = joinTarget(wifi, targetBinding, endpointFingerprint),
                                     timeoutMillis = SPECIFIER_JOIN_TIMEOUT_MS,
                                     requireReceiverBand = requireReceiverBand,
+                                    localOnly = !allowExistingSystemWifi,
                                     isCancelled = roundCancelled,
                                     quickFallback =
                                         if (allowSystemFallback) {
@@ -2223,10 +2237,23 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         fun systemWifiState(): CarWifiLink.SystemWifiState? =
             if (localOnly && allowSpecifier && !forceRejoin && !halted()) connector.systemActiveWifiState(wifi.ssid) else null
 
+        fun needsPrivateJoin(state: CarWifiLink.SystemWifiState?): Boolean {
+            if (state == CarWifiLink.SystemWifiState.OTHER) return true
+            if (state != CarWifiLink.SystemWifiState.TARGET || halted()) return false
+            val saved = connector.trustedWifiNetwork(wifi.ssid) ?: return false
+            return connector.matchesReceiverNetwork(
+                saved,
+                wifi.ssid,
+                effectiveSavedSecurityTypeOf(wifi),
+                wifi.channel,
+                joinTarget(wifi, targetBinding, endpointFingerprint),
+            )
+        }
+
         fun proceedToPrivateJoin(timedOut: Boolean = false): CarWifiLink.JoinResult<N>? {
             if (halted() || connector !== wifiConnector) return CarWifiLink.JoinResult.Unavailable
             if (timedOut) appendLog("WIFI: 持久 MAC 网络建议 ${SUGGESTION_JOIN_WAIT_MS / 1000}s 内未关联，撤回本应用的目标建议")
-            appendLog("WIFI: 手机流量优先且已连接其他系统 Wi-Fi，改用应用专属网络")
+            appendLog("WIFI: 手机流量优先且已有系统 Wi-Fi，改用应用专属网络")
             return null
         }
 
@@ -2236,10 +2263,9 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         }
 
         val initialState = systemWifiState()
+        val privateJoin = needsPrivateJoin(initialState)
         val owner =
-            if (recheckOnRescan &&
-                (initialState == CarWifiLink.SystemWifiState.NONE || initialState == CarWifiLink.SystemWifiState.UNKNOWN)
-            ) {
+            if (initialState != null && !privateJoin) {
                 CarWifiLink.SuggestionOwner(wifi.channel, effectiveSavedSecurityTypeOf(wifi))
             } else {
                 null
@@ -2286,7 +2312,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                 appendLog("WIFI: 已绑定车机热点，跳过重复绑定")
                 return CarWifiLink.JoinResult.Joined(existing)
             }
-            if (initialState == CarWifiLink.SystemWifiState.OTHER) return withdrawForPrivateJoin()
+            if (privateJoin) return withdrawForPrivateJoin()
             beforeBound = if (forceRejoin) connector.currentNetwork else null
             beforeVerified = if (forceRejoin) verifiedNetworkFor(wifi.ssid) else null
             if (handoff != null && !joinRounds.setSuggestionHandoff(round, handoff)) return CarWifiLink.JoinResult.Unavailable
@@ -2433,11 +2459,11 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             var verified = verifiedSuggestion()
             val now = uptimeMillis()
             val rescanDue = now - lastScanAt >= SUGGESTION_RESCAN_INTERVAL_MS
-            if (verified == null && rescanDue && owner != null && now < deadline) {
+            if (verified == null && rescanDue && recheckOnRescan && owner != null && now < deadline) {
                 val systemState = systemWifiState()
                 if (halted() || !ownsSuggestion()) return unavailable()
                 appendLog("WIFI: 持久 MAC 建议等待复核 初始=$initialState 当前=$systemState")
-                if (systemState == CarWifiLink.SystemWifiState.OTHER) {
+                if (needsPrivateJoin(systemState)) {
                     verified = verifiedSuggestion()
                     if (halted()) return unavailable(verified)
                     if (verified == null) verified = matchedSuggestion() ?: return synchronized(wifiBindLock) { withdrawOrBind() }
@@ -2454,7 +2480,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         if (halted()) {
             return CarWifiLink.JoinResult.Unavailable
         }
-        val switchToPrivate = systemWifiState() == CarWifiLink.SystemWifiState.OTHER
+        val switchToPrivate = needsPrivateJoin(systemWifiState())
         if (halted()) return CarWifiLink.JoinResult.Unavailable
         val finalCandidate = if (switchToPrivate) matchedSuggestion() else null
         synchronized(wifiBindLock) {
@@ -3242,6 +3268,12 @@ internal class CarWifiJoiner<N : Any, T : Any>(
 
         val liveMatches = liveTargetMatches()
         val action = decideHandoff(sourceKind, liveMatches, cachedCredentials = cachedWifi != null)
+        if (request.replacementGeneration != null &&
+            (action != WifiHandoffAction.BIND_CURRENT || confirmation == null || liveMatches != true)
+        ) {
+            request.continueWithNetwork(false)
+            return true
+        }
         if (request.staleCachedCredentials) {
             appendLog("WIFI: [身份] 缓存与本轮端点身份不符——忽略旧凭据")
         }
@@ -3311,6 +3343,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
                         requireInvite = sourceKind != CarWifiHandoffSource.CURRENT_NETWORK,
                         pendingEndpoint = request.pendingEndpoint,
                         confirmation = confirmation,
+                        replacementGeneration = request.replacementGeneration,
                         expectsConfirmation = request.verifiedCurrentNetwork != null,
                         requiredCurrentNetwork = request.verifiedCurrentNetwork.takeIf { request.requireCurrentBinding },
                         isCancelled = request.handoffCancelled,
@@ -3659,6 +3692,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         name: String,
         isCancelled: () -> Boolean,
         onResult: (Boolean) -> Unit,
+        replacementGeneration: Long? = null,
         action: (() -> Boolean, (Boolean) -> Unit) -> Unit,
     ) {
         val current = threadJoinRound.get()
@@ -3666,7 +3700,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
             if (isCancelled()) {
                 (current ?: WifiJoinRound(-1L).also { it.cancel() }) to null
             } else {
-                joinRounds.beginHandoff(current)
+                joinRounds.beginHandoff(current, replacementGeneration)
             }
         background(name) {
             withJoinRound(round) {
@@ -3686,6 +3720,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         requireInvite: Boolean,
         pendingEndpoint: CarWifiPendingEndpointPort?,
         confirmation: WifiConfirmation<N>? = null,
+        replacementGeneration: Long? = null,
         expectsConfirmation: Boolean = false,
         requiredCurrentNetwork: N? = null,
         inviteNetwork: () -> N? = { null },
@@ -3695,7 +3730,7 @@ internal class CarWifiJoiner<N : Any, T : Any>(
         onResult: (Boolean) -> Unit,
     ) {
         if (confirmation != null && !isCancelled()) confirmation.reserve()
-        runConfirmationHandoff("wifi-bind-handoff", isCancelled, onResult) { roundCancelled, finish ->
+        runConfirmationHandoff("wifi-bind-handoff", isCancelled, onResult, replacementGeneration) { roundCancelled, finish ->
             if (roundCancelled()) {
                 confirmation?.rollback {}
                 return@runConfirmationHandoff finish(false)

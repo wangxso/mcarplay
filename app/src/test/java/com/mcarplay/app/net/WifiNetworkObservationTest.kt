@@ -737,6 +737,7 @@ class WifiNetworkObservationTest {
         client: WifiCarPlayConnector,
         preference: CarWifiInternetPreference = CarWifiInternetPreference.CAR,
         verifyLocal: Boolean = false,
+        resolvedPreference: CarWifiInternetPreference = preference,
         paused: () -> Unit,
     ) = CarWifiJoiner<Network, Any>(
         link = { client },
@@ -762,6 +763,7 @@ class WifiNetworkObservationTest {
                 )
             },
         readPreference = { preference },
+        effectivePreference = { resolvedPreference },
         bindVerifiedAndRegister = { ssid, network, cancelled, _ ->
             verifyLocal && network != null && !cancelled() && client.bindVerifiedNetwork(network, ssid)
         },
@@ -1134,6 +1136,83 @@ class WifiNetworkObservationTest {
     }
 
     @Test
+    fun discoveryProbeAcceptsOnlyANewActiveHandleForTheSameVerifiedAccessPoint() {
+        shadowOf(application.getSystemService(LocationManager::class.java)).setLocationEnabled(true)
+        val original = connectivity.addWifi(100, localWifi.ssid, trusted = true)
+        connectivity.active = original
+        assertTrue(connector.bindVerifiedNetwork(original, localWifi.ssid))
+        assertEquals(original, connector.claimNetwork("lost"))
+        assertNull(connector.discoveryReplacementProbe("other", localWifi.ssid, 2, 149))
+        assertNull(connector.discoveryReplacementProbe("lost", localWifi.ssid, 2, 0))
+        val replacement = checkNotNull(connector.discoveryReplacementProbe("lost", localWifi.ssid, 2, 149))
+        val probe = { replacement(500L) }
+        assertNull(probe())
+        connectivity.lose(original)
+        assertNull(probe())
+        connectivity.active = connectivity.addWifi(100, localWifi.ssid, trusted = true)
+        assertNull(probe())
+        connectivity.active = connectivity.addWifi(101, localWifi.ssid, trusted = true, bssid = "02:00:00:00:00:22")
+        assertNull(probe())
+        connectivity.active = connectivity.addWifi(102, localWifi.ssid, trusted = true, frequency = 2412)
+        assertNull(probe())
+        connectivity.active = connectivity.addWifi(103, localWifi.ssid, trusted = true, security = WifiInfo.SECURITY_TYPE_OPEN)
+        assertNull(probe())
+        connectivity.active = connectivity.addWifi(104, localWifi.ssid, trusted = false)
+        assertNull(probe())
+        connectivity.active = connectivity.addWifi(105, "Other", trusted = true)
+        assertNull(probe())
+        val verified = connectivity.addWifi(106, localWifi.ssid, trusted = true)
+        connectivity.active = verified
+        val confirmation = checkNotNull(probe())
+        assertEquals(verified, confirmation.network)
+        assertTrue(confirmation.isValid(connector))
+        assertNull(connector.networkFor("lost"))
+        assertNull(manager.boundNetworkForProcess)
+        connectivity.addWifi(106, localWifi.ssid, trusted = true, bssid = "02:00:00:00:00:44")
+        assertFalse(confirmation.bind({ false }, {}) { error("Different access point must not bind") })
+        connectivity.lose(verified)
+        assertFalse(confirmation.isValid(connector))
+    }
+
+    @Test
+    fun preconnectedPhoneJoinBindsTheNewPrivateHandleAndLeavesTheSavedWifiAlone() {
+        val saved = connectivity.addWifi(100, localWifi.ssid, trusted = true)
+        connectivity.active = saved
+        val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+        lateinit var local: Network
+        connectivity.onSpecifier = { _, callback ->
+            local = connectivity.addWifi(101, localWifi.ssid, trusted = false)
+            callback.onAvailable(local)
+            callback.onCapabilitiesChanged(local, checkNotNull(manager.getNetworkCapabilities(local)))
+        }
+        val result = joiner.joinCarWifi(localWifi, shellReady = false, sleepFn = { error("Unexpected suggestion wait") })
+        assertEquals(CarWifiLink.JoinResult.Joined(local), result)
+        assertEquals(saved, manager.activeNetwork)
+        assertEquals(local, connector.currentNetwork)
+        assertEquals(local, manager.boundNetworkForProcess)
+        assertEquals(1, connectivity.activeRequests.size)
+    }
+
+    @Test
+    fun preconnectedPhoneJoinCannotAdoptSavedWifiReturnedByThePicker() {
+        val saved = connectivity.addWifi(100, localWifi.ssid, trusted = true)
+        connectivity.active = saved
+        val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+        connectivity.onSpecifier = { _, callback ->
+            callback.onAvailable(saved)
+            callback.onCapabilitiesChanged(saved, checkNotNull(manager.getNetworkCapabilities(saved)))
+        }
+
+        val result = joiner.joinCarWifi(localWifi, shellReady = false, sleepFn = { SystemClock.sleep(it) })
+
+        assertEquals(CarWifiLink.JoinResult.Blocked.IDENTITY_CONFLICT, result)
+        assertEquals(saved, manager.activeNetwork)
+        assertNull(manager.boundNetworkForProcess)
+        assertNull(connector.currentNetwork)
+        assertTrue(connectivity.activeCallbacks.isEmpty())
+    }
+
+    @Test
     fun phoneSuggestionDuringSecondTrustedProbeKeepsTheMatchingLocalRequest() {
         lateinit var owner: ConnectivityManager.NetworkCallback
         lateinit var target: Network
@@ -1154,8 +1233,17 @@ class WifiNetworkObservationTest {
 
     @Test
     fun phoneSuggestionAcceptsTheSameOwnersTargetDuringTheFinalOtherWifiCheck() {
+        verifyFinalSuggestionCallback(CarWifiInternetPreference.PHONE)
+    }
+
+    @Test
+    fun autoResolvedToPhoneAlsoAcceptsTheSameOwnersTargetAtTimeout() {
+        verifyFinalSuggestionCallback(CarWifiInternetPreference.AUTO)
+    }
+
+    private fun verifyFinalSuggestionCallback(preference: CarWifiInternetPreference) {
         val wifi = localWifi.copy(channel = 0)
-        val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+        val joiner = fallbackJoiner(connector, preference, verifyLocal = true, resolvedPreference = CarWifiInternetPreference.PHONE) {}
         val start = SystemClock.uptimeMillis()
         lateinit var target: Network
         connectivity.onSpecifier = { _, callback -> callback.onUnavailable() }

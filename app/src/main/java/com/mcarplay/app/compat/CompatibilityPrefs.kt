@@ -25,6 +25,7 @@ object CompatibilityPrefs {
     private const val KEY_CREDENTIAL_IDENTITY = "compat_credential_identity"
     private const val KEY_STREAM_GEOMETRY_EXPERIMENT = "compat_stream_geometry_experiment"
     private const val KEY_SOCKET_LEASE = "compat_socket_lease"
+    private const val KEY_DISCOVERY_WIFI_RETRY = "compat_discovery_wifi_retry"
     private const val KEY_CARWITH_ENTRY_RETRY = "compat_carwith_entry_retry"
     private const val KEY_TEMPORARY_WIFI_JOIN = "compat_temporary_wifi_join"
     private const val KEY_EXPERIMENTAL_NO_SESSION_WAKE_LOCK = "compat_no_session_wake_lock"
@@ -136,6 +137,20 @@ object CompatibilityPrefs {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENDPOINT_CANDIDATE_RACE, enabled)
+            .apply()
+    }
+
+    fun discoveryWifiRetry(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_DISCOVERY_WIFI_RETRY, false)
+
+    fun setDiscoveryWifiRetry(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_DISCOVERY_WIFI_RETRY, enabled)
             .apply()
     }
 

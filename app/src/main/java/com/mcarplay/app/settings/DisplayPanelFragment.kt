@@ -395,6 +395,15 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         }
 
         bindSwitchRow(
+            view.findViewById(R.id.rowDiscoveryWifiRetry),
+            view.findViewById(R.id.switchDiscoveryWifiRetry),
+            CompatibilityPrefs.discoveryWifiRetry(ctx),
+        ) { enabled ->
+            CompatibilityPrefs.setDiscoveryWifiRetry(ctx, enabled)
+            refreshSummaryAndBadges()
+        }
+
+        bindSwitchRow(
             view.findViewById(R.id.rowSocketLease),
             view.findViewById(R.id.switchSocketLease),
             CompatibilityPrefs.socketLeaseExperiment(ctx),
@@ -531,6 +540,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             CompatibilityPrefs.experimentalWiredUsb(ctx),
             CompatibilityPrefs.temporaryWifiJoin(ctx),
             CompatibilityPrefs.experimentalNoSessionWakeLock(ctx),
+            CompatibilityPrefs.discoveryWifiRetry(ctx),
             CompatibilityPrefs.socketLeaseExperiment(ctx),
             CompatibilityPrefs.carwithEntryRetryExperiment(ctx),
         ).count { it }

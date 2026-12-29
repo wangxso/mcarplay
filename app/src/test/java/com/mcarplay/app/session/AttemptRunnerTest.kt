@@ -5,6 +5,7 @@ import com.mcarplay.app.SessionController
 import com.mcarplay.app.SessionHandoffOwnership
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.PairVerifyClient
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.diagnostics.ConnectionMilestone
 import com.mcarplay.app.diagnostics.ConnectionStage
@@ -12,6 +13,7 @@ import com.mcarplay.app.diagnostics.ConnectionTimeline
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.iap2.WifiCredentialSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -267,6 +269,79 @@ class AttemptRunnerTest {
         assertNull(runner.prepare(attempt, AttemptRunFacts()))
         assertTrue(released.get())
         assertTrue(output.logs.contains("AIRPLAY: 用户已取消——中止配对"))
+    }
+
+    @Test
+    fun discoveryRetryRequiresOptInAndStartsFreshOnceAcrossReceivers() {
+        assertFalse(CompatibilityPrefs.discoveryWifiRetry(context))
+        CompatibilityPrefs.setDiscoveryWifiRetry(context, true)
+        assertTrue(CompatibilityPrefs.discoveryWifiRetry(context))
+        CompatibilityPrefs.setDiscoveryWifiRetry(context, false)
+        for (manufacturer in listOf(null, "CHERY", "BMW Group")) {
+            val retry = DiscoveryWifiRetry()
+            val timeline = ConnectionTimeline(sink = {})
+            val scope = RealAttemptScope(timeline.begin("test"), observation)
+            timeline.stage(scope.id, ConnectionStage.DISCOVERY)
+            val original =
+                endpoint().copy(
+                    airPlayPort = 7000,
+                    receiverSignals = ReceiverProfile.Signals(manufacturer = manufacturer),
+                    wifiCredentialSource = WifiCredentialSource.ACCESSORY,
+                )
+            val fresh = retry.endpointForRediscovery(original)
+            assertSame(original.observation, fresh.observation)
+            assertSame(original.receiverSignals, fresh.receiverSignals)
+            assertEquals(WifiCredentialSource.CURRENT_NETWORK, fresh.wifiCredentialSource)
+            assertTrue(fresh.ipAddresses.isEmpty())
+            assertEquals(0, fresh.airPlayPort)
+            assertFalse(fresh.hasCompleteWifiCredentials)
+            var elapsed = 0L
+
+            fun recover() =
+                retry.await(1, scope, { true }, { "fresh".takeIf { elapsed >= 1_400L } }, { elapsed }) {
+                    elapsed += it
+                    true
+                }
+            assertNull(recover())
+            scope.stopDiscoveryOnWifiLoss(timeline)
+            assertEquals("fresh", recover())
+            assertEquals(1_400L, elapsed)
+            assertNull(recover())
+            assertFalse(scope.isActive)
+            assertEquals(DiagnosticCode.WIFI_LOST, timeline.snapshot()?.code)
+        }
+    }
+
+    @Test
+    fun discoveryRetryStopsOnCancellationSupersessionAndTimeoutEvenIfTheLastProbeMatches() {
+        for (reason in listOf("cancel", "replace", "late", "lost")) {
+            val retry = DiscoveryWifiRetry()
+            val scope = RealAttemptScope("old", observation)
+            scope.cancel(DiagnosticCode.WIFI_LOST)
+            var current = true
+            var elapsed = 0L
+            val result =
+                retry.await(
+                    round = 1,
+                    scope = scope,
+                    current = { current },
+                    probe = {
+                        when (reason) {
+                            "cancel" -> current = false
+                            "replace" -> scope.supersede()
+                            "late" -> elapsed += 4_001L
+                        }
+                        "candidate".takeUnless { reason == "lost" }
+                    },
+                    now = { elapsed },
+                    sleep = {
+                        elapsed += it
+                        true
+                    },
+                )
+            assertNull(result)
+            if (reason == "lost") assertEquals(4_000L, elapsed)
+        }
     }
 
     @Test

@@ -156,6 +156,7 @@ import com.mcarplay.app.session.ConnectionSession
 import com.mcarplay.app.session.CurrentClientSlot
 import com.mcarplay.app.session.DashboardScreenRecovery
 import com.mcarplay.app.session.DirtySessionRecovery
+import com.mcarplay.app.session.DiscoveryWifiRetry
 import com.mcarplay.app.session.EventCommandRouter
 import com.mcarplay.app.session.GracefulTeardownCoordinator
 import com.mcarplay.app.session.GracefulTeardownTarget
@@ -1424,6 +1425,7 @@ object SessionController {
 
     /** 会话级（跨轮次）取消信号：只由终态 disconnect 置位，新一轮 startConnection 换发新代次。 */
     private val sessionCancelSignal = SessionCancelSignal()
+    private val discoveryWifiRetry = DiscoveryWifiRetry()
 
     /** 仅用户点「连接」时置位；自动连接和内部重试不会新建该意图。 */
     private val explicitStartScreenClaim = ExplicitStartScreenClaim()
@@ -3223,6 +3225,7 @@ object SessionController {
         val pending =
             synchronized(advertiser) {
                 if (connectCancelled || !ReceiverDetectionRuntime.isCurrent(wifi.observation)) return
+                if (accessoryCredential) activeReceiverObservations.observeAccessoryCredentials(wifi)
                 // 会话推流中收到的 0x5703 是冗余凭据（DiPlay 控制器周期重连会重发一轮
                 // Phase 1，2026-10-15 实测「连上后自动断开」循环的推手之一）：此时再走绑定
                 // 流程会 release+重绑进程网络（扰动正在推流的 socket）、force 重注册 ctrl
@@ -5341,6 +5344,7 @@ object SessionController {
         usb: UsbMediaEndpoint? = null,
         round: Long,
         credentialsRefreshed: Boolean = false,
+        replacementGeneration: Long? = null,
     ): Boolean {
         val explicitStartScreenClaimLease = claimLease
         val identityAtEndpoint = sessionIdentity()
@@ -5747,6 +5751,11 @@ object SessionController {
 
         fun reportJoinFailure() {
             if (scope.isActive) {
+                if (preferredEffectiveInternetNetwork() == InternetNetwork.PHONE) {
+                    ui.phase(t(R.string.sc_phone_join_failed_retry))
+                    appendLog(">>> [$source] 手机流量优先——未能建立车机专属网络")
+                    return
+                }
                 ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))
                 appendLog(">>> [$source] 手机当前不在该热点——请到 设置>WLAN 加入 \"${endpoint.ssid}\" 后断开重连")
             } else {
@@ -5829,7 +5838,7 @@ object SessionController {
                                 onResult(true)
                                 true
                             } else {
-                                dispatchJoinHandoff(attempt, onResult)
+                                dispatchJoinHandoff(attempt, onResult, replacementGeneration)
                             }
 
                         override fun reportJoinFailure(attempt: Attempt) = reportJoinFailure()
@@ -6000,7 +6009,28 @@ object SessionController {
             Bg.run("airplay-pairing") {
                 // 本轮自己的 client 身份：收尾时只读它，不能读 currentClient（重连后已指向新轮）。
                 var attemptClient: AirPlayClient? = null
+                var replacementProbe: ((Long) -> WifiConfirmation<Network>?)? = null
+                val discoveryConnector = wifiConnector
+                val joinGeneration = carWifiJoiner.currentJoinGeneration()
                 try {
+                    val discoveryWifi = endpoint.accessoryWifiOrNull()?.copy(observation = endpoint.observation)
+                    if (usb == null &&
+                        manualWifiRound == round &&
+                        discoveryWifi != null &&
+                        endpoint.observation != null &&
+                        preferredInternetNetwork() == InternetNetwork.CAR &&
+                        CompatibilityPrefs.discoveryWifiRetry(context)
+                    ) {
+                        replacementProbe =
+                            discoveryConnector?.discoveryReplacementProbe(
+                                diagnosticAttempt,
+                                endpoint.ssid,
+                                carWifiJoiner.effectiveSavedSecurityTypeOf(discoveryWifi),
+                                endpoint.channel,
+                                await = sessionCancelSignal::await,
+                                credentialsCurrent = { activeReceiverObservations.canRediscover(discoveryWifi) },
+                            )
+                    }
                     val prepared = attemptRunner.prepare(attempt, facts)
                     if (prepared != null) {
                         val client = prepared.client
@@ -6672,6 +6702,7 @@ object SessionController {
                     ConnectionDiagnostics.timeline.note(diagnosticAttempt, "EXCEPTION ${error.stackTraceToString()}")
                 } finally {
                     var recovered = false
+                    var retryDiscovery = false
                     var pending: PendingCarPlayEndpoint? = null
                     var lateRetryLease: ExplicitStartScreenClaim.Lease? = null
                     try {
@@ -6725,7 +6756,14 @@ object SessionController {
                                                 explicitStartScreenClaim.isBluetoothRetryDeferred(explicitStartScreenClaimLease),
                                         )
                                     ) {
-                                        explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
+                                        retryDiscovery =
+                                            !recovered &&
+                                            queuedEndpoint == null &&
+                                            attemptClient == null &&
+                                            scope.canRecoverWifiLoss &&
+                                            replacementProbe != null &&
+                                            discoveryConnector != null
+                                        if (!retryDiscovery) explicitStartScreenClaim.cancel(explicitStartScreenClaimLease)
                                     }
                                 },
                             )
@@ -6791,6 +6829,14 @@ object SessionController {
                                 .forEach(explicitStartScreenClaim::cancel)
                         }
                     }
+                    if (retryDiscovery && replacementProbe != null && discoveryConnector != null) {
+                        var admitted = false
+                        try {
+                            admitted = retryDiscoveryOnReplacement(attempt, round, discoveryConnector, joinGeneration, replacementProbe)
+                        } finally {
+                            if (!admitted) cancelJoinClaim(attempt)
+                        }
+                    }
                 }
             }
         }
@@ -6799,6 +6845,63 @@ object SessionController {
         // 绑定完成后再并行做三件事：ctrl 广播针对新网络重注册、后台发现 _airplay._tcp、
         // 等车机 ctrl 邀请（车机已发现我们的权威信号）。
         return attemptRunner.joinWifi(attempt, ::startPreparedAttempt)
+    }
+
+    private fun retryDiscoveryOnReplacement(
+        attempt: Attempt,
+        round: Long,
+        connector: WifiCarPlayConnector,
+        joinGeneration: Long,
+        probe: (Long) -> WifiConfirmation<Network>?,
+    ): Boolean {
+        val endpoint = attempt.input.endpoint
+        val observation = endpoint.observation ?: return false
+        val wifi = endpoint.accessoryWifiOrNull()?.copy(observation = observation) ?: return false
+        val scope = attempt.scope
+
+        fun current(): Boolean =
+            !connectCancelled &&
+                !isDisconnecting() &&
+                connectionSession.roundToken() == round &&
+                manualWifiRound == round &&
+                attemptRegistry.activeScope() === scope &&
+                isActiveObservation(observation) &&
+                carWifiJoiner.currentJoinGeneration() == joinGeneration &&
+                activeReceiverObservations.canRediscover(wifi) &&
+                matchesActivePeer(attempt.input.peerAddress) &&
+                usbMediaEndpoint == null &&
+                wifiConnector === connector &&
+                connector.currentNetwork == null &&
+                currentClient == null &&
+                videoSender?.isRunning != true &&
+                ConnectionDiagnostics.timeline.snapshot()?.let {
+                    it.id == scope.id && it.stage == ConnectionStage.DISCOVERY && it.code == DiagnosticCode.WIFI_LOST
+                } == true
+
+        val confirmed =
+            discoveryWifiRetry.await(
+                round,
+                scope,
+                current = { !sessionStarting.get() && current() },
+                probe = probe,
+                now = SystemClock::uptimeMillis,
+                sleep = sessionCancelSignal::sleep,
+            ) ?: return false
+        if (!handoffOwnership.begin(observation, ownerContext = attempt.input.claimLease)) return false
+        if (!scope.canRecoverWifiLoss || !current() || !confirmed.isValid(connector)) {
+            releaseHandoffOwnership(observation)
+            return false
+        }
+        appendLog("WIFI: 发现期间已核验同一接入点的新网络——重新发现一次")
+        return onCarPlayEndpoint(
+            discoveryWifiRetry.endpointForRediscovery(endpoint),
+            "车机热点重建",
+            ownershipPreAcquired = true,
+            verifiedCurrentNetwork = confirmed,
+            claimLease = attempt.input.claimLease,
+            round = round,
+            replacementGeneration = joinGeneration,
+        )
     }
 
     /**
@@ -6854,6 +6957,7 @@ object SessionController {
     private fun dispatchJoinHandoff(
         attempt: Attempt,
         onResult: (Boolean) -> Unit,
+        replacementGeneration: Long? = null,
     ): Boolean {
         val endpoint = attempt.input.endpoint
         val source = attempt.input.source
@@ -6919,6 +7023,7 @@ object SessionController {
                 onBound = recordBoundEndpoint,
                 verifiedCurrentNetwork = attempt.input.verifiedCurrentNetwork?.network,
                 currentConfirmation = attempt.input.verifiedCurrentNetwork,
+                replacementGeneration = replacementGeneration,
                 requireCurrentBinding = attempt.input.requireCurrentBinding,
                 pendingEndpoint = pendingEndpointPort(endpoint, source),
                 targetCurrent = { scope.isCurrent },

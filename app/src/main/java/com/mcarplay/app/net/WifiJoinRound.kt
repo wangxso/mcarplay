@@ -92,7 +92,13 @@ internal class WifiJoinRoundGate {
     }
 
     @Synchronized
-    fun beginHandoff(current: WifiJoinRound?): Pair<WifiJoinRound, AutoCloseable?> {
+    fun beginHandoff(
+        current: WifiJoinRound?,
+        expectedGeneration: Long? = null,
+    ): Pair<WifiJoinRound, AutoCloseable?> {
+        if (expectedGeneration != null && (sequence.get() != expectedGeneration || active?.isCancelled == true)) {
+            return WifiJoinRound(-1L).also { it.cancel() } to null
+        }
         val handoff = (current ?: active)?.takeUnless { it.isCancelled }?.suggestionHandoff
         val reservation = handoff?.acquire()
         val round = current ?: begin().also { it.suggestionHandoff = handoff }

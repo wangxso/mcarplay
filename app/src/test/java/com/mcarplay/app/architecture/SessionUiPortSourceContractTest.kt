@@ -340,6 +340,12 @@ class SessionUiPortSourceContractTest {
         requireContains(code, "ui.phase(t(R.string.sc_resolving_hotspot))", "端点携带 AP 信息必须写 phaseHint")
         requireContains(code, "if (endpoint.ssid != INVITED_WIFI_LABEL) ui.ssidChanged { endpoint.ssid }", "端点 SSID 必须排除占位标签后回填")
         requireContains(code, "ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))", "交接网络不匹配必须写 phaseHint")
+        requireOrder(
+            code,
+            "ui.phase(t(R.string.sc_phone_join_failed_retry))",
+            "ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))",
+            "手机优先的专属连接失败提示必须先于通用 WLAN 提示",
+        )
         requireOrder(code, "ui.phase(t(R.string.sc_waiting_4301))", "watchForPendingStartSession(pending, source)", "端点无 AP 信息先写提示再进入等待")
         requireOrder(
             code,

@@ -306,7 +306,9 @@ class MainActivity : AppCompatActivity() {
                             },
                         ),
                     onCancel = {
-                        if (!answered && !isFinishing && !isDestroyed &&
+                        if (!answered &&
+                            !isFinishing &&
+                            !isDestroyed &&
                             lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
                         ) {
                             answered = true

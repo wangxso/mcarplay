@@ -55,6 +55,7 @@ class CarWifiLinkContractTest {
             receiverIdentity: WifiJoinTarget?,
             timeoutMillis: Long,
             requireReceiverBand: Boolean,
+            localOnly: Boolean,
             isCancelled: () -> Boolean,
             quickFallback: (() -> WifiId?)?,
             deepFallback: (() -> WifiId?)?,
@@ -103,6 +104,37 @@ class CarWifiLinkContractTest {
         override fun release() {
             releaseCount++
             currentNetwork = null
+        }
+    }
+
+    @Test
+    fun cancellationDuringIdentityReadPreventsBothRegistrationAndPublication() {
+        for (cancelAt in 1..2) {
+            val link = FakeCarWifiLink()
+            val network = WifiId("replacement")
+            var reads = 0
+            var registered = false
+            var cancelled = false
+            var rolledBack = false
+            val confirmation =
+                WifiConfirmation(
+                    network,
+                    link,
+                    publish = { error("Cancelled join must not publish") },
+                    rollback = { rolledBack = true },
+                    recheckIdentity = {
+                        if (++reads == cancelAt) cancelled = true
+                        true
+                    },
+                ) { true }
+            val bound =
+                confirmation.bind({ cancelled }, {}) {
+                    registered = true
+                    link.bindVerifiedNetwork(network, "ap")
+                }
+            assertFalse(bound)
+            assertEquals(cancelAt == 2, registered)
+            assertTrue(rolledBack)
         }
     }
 

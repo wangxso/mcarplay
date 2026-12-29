@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * 五通道 UI 写入经 SessionUiPort 接线后的完整清单：
- * 生产点合计 49 phase + 14 hint + 2 SSID + 2 ask + 2 dismiss，
+ * 生产点合计 50 phase + 14 hint + 2 SSID + 2 ask + 2 dismiss，
  * 另计 SessionController 装配 CarWifiJoiner 的窄 UI 桥接边（1 phase + 1 hint，惰性直传）。
  */
 private object SourceUiPortInventory {
@@ -67,6 +67,7 @@ private object SourceUiPortInventory {
             UiWriteSite(CONTROLLER, "resolveEndpointHost", "ui.phase(t(R.string.sc_mdns))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_waiting_4301))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_resolving_hotspot))"),
+            UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_phone_join_failed_retry))"),
             UiWriteSite(CONTROLLER, "onCarPlayEndpoint", "ui.phase(t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid))"),
             UiWriteSite(RUNNER, "pair", "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_pairing))"),
             UiWriteSite(RUNNER, "pair", "output.ui.phase(output.text(com.mcarplay.app.R.string.sc_plain_session))"),
@@ -468,12 +469,12 @@ class SessionUiPortInventoryTest {
         val controllerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedController).count()
         val joinerDismissCount = Regex("""\bui\.dismiss\(""").findAll(normalizedJoiner).count()
 
-        assertEquals(18, controllerProductionPhase)
+        assertEquals(19, controllerProductionPhase)
         assertEquals(28, joinerProductionPhase)
         assertEquals(3, runnerProductionPhase)
         assertEquals(1, controllerBridgePhase)
-        assertEquals(49, SourceUiPortInventory.PHASE_WRITES.size)
-        assertEquals(49, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
+        assertEquals(50, SourceUiPortInventory.PHASE_WRITES.size)
+        assertEquals(50, controllerProductionPhase + joinerProductionPhase + runnerProductionPhase)
 
         assertEquals(11, controllerProductionHint)
         assertEquals(3, joinerProductionHint)

@@ -288,6 +288,7 @@ class CarWifiJoinerJoinRoundTest {
             receiverIdentity: WifiJoinTarget?,
             timeoutMillis: Long,
             requireReceiverBand: Boolean,
+            localOnly: Boolean,
             isCancelled: () -> Boolean,
             quickFallback: (() -> WifiId?)?,
             deepFallback: (() -> WifiId?)?,
@@ -882,6 +883,23 @@ class CarWifiJoinerJoinRoundTest {
         rig.shell.onStatus = { cancelled = true }
         assertFalse(rig.joiner.ensureWifiEnabledSilently(isCancelled = { cancelled }))
         assertEquals("取消后不得执行 set-wifi-enabled", 0, rig.shell.setWifiEnabledCount.get())
+    }
+
+    @Test
+    fun discoveryRecoveryCannotPreemptANewerOrCancelledJoin() {
+        val gate = WifiJoinRoundGate()
+        val first = gate.begin()
+        val newer = gate.begin()
+        assertTrue(gate.beginHandoff(null, first.generation).first.isCancelled)
+        assertEquals(newer, gate.current())
+        assertFalse(newer.isCancelled)
+        gate.cancel()
+        assertTrue(gate.beginHandoff(null, newer.generation).first.isCancelled)
+        assertEquals(newer, gate.current())
+        val live = gate.begin()
+        val replacement = gate.beginHandoff(null, live.generation).first
+        assertFalse(replacement.isCancelled)
+        assertEquals(replacement, gate.current())
     }
 
     @Test

@@ -10,7 +10,9 @@ internal class ActiveReceiverObservations {
     private class WifiJoin(
         val configuration: Iap2SenderSession.WifiConfiguration,
         val result: CompletableFuture<EarlyWifiJoinResult>,
-    )
+    ) {
+        var supersededCredentials = false
+    }
 
     private val active = mutableMapOf<ReceiverObservation, WifiJoin?>()
     private var unknown = 0
@@ -88,6 +90,20 @@ internal class ActiveReceiverObservations {
         binding: String?,
         isCurrent: (ReceiverObservation) -> Boolean,
     ): Boolean = active.any { (observation, join) -> join != null && observation.binding == binding && isCurrent(observation) }
+
+    @Synchronized
+    fun observeAccessoryCredentials(wifi: Iap2SenderSession.WifiConfiguration) {
+        val join = active[wifi.observation] ?: return
+        if (join.configuration != wifi) join.supersededCredentials = true
+    }
+
+    @Synchronized
+    fun canRediscover(wifi: Iap2SenderSession.WifiConfiguration): Boolean {
+        val join = active[wifi.observation] ?: return false
+        return !join.supersededCredentials &&
+            join.configuration == wifi &&
+            join.result.getNow(null) == EarlyWifiJoinResult.JOINED
+    }
 
     @Synchronized
     fun wifiJoin(wifi: Iap2SenderSession.WifiConfiguration): CompletableFuture<EarlyWifiJoinResult>? =
