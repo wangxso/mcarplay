@@ -12,6 +12,7 @@ internal class WifiConfirmation<N : Any>(
     private val register: (() -> Boolean) -> Boolean = { it() },
     private val publish: () -> Boolean = { true },
     val rollback: (() -> Unit) -> Unit = {},
+    private val recheckIdentity: (() -> Boolean)? = null,
     private val valid: () -> Boolean,
 ) {
     fun isValid(current: CarWifiLink<N>?): Boolean = current === connector && valid()
@@ -22,12 +23,14 @@ internal class WifiConfirmation<N : Any>(
         beforePublish: () -> Unit = {},
         action: () -> Boolean,
     ): Boolean {
+        fun invalidated() = invalid() || (recheckIdentity != null && (!recheckIdentity.invoke() || invalid()))
+
         var published = false
         try {
             reserve()
-            if (invalid() || !register(action) || invalid()) return false
+            if (invalidated() || !register(action) || invalid()) return false
             beforePublish()
-            published = !invalid() && connector.currentNetwork == network && publish()
+            published = !invalidated() && connector.currentNetwork == network && publish()
             return published
         } finally {
             if (!published) rollback(whenUnbound)
@@ -257,6 +260,7 @@ internal interface CarWifiLink<N : Any> {
         receiverIdentity: WifiJoinTarget? = null,
         timeoutMillis: Long = 120_000L,
         requireReceiverBand: Boolean = false,
+        localOnly: Boolean = false,
         isCancelled: () -> Boolean = { false },
         quickFallback: (() -> N?)? = null,
         deepFallback: (() -> N?)? = null,

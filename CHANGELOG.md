@@ -3,6 +3,24 @@
 Release notes are listed newest first. English is followed by Simplified Chinese.
 Test releases are experimental and do not establish real-vehicle compatibility.
 
+## [v0.1.10] - 2026-12-30
+
+### English
+
+- **Reconnecting to car Wi-Fi.** When Android is already on the verified car hotspot, phone-data mode can request a separate local connection immediately. This also applies when Auto chooses phone data. The app keeps your saved hotspot and gives a clearer hint if it cannot bind the local connection.
+- **Network loss during discovery.** Losing Wi-Fi ends the current attempt. If you start manually with “Always car Wi-Fi”, you can enable **Experimental · Retry discovery when car Wi-Fi returns** in Display settings. Android has up to four seconds to reconnect to the same verified access point. The app can then retry discovery once. This option is off by default.
+- **Connection and playback.** Includes stale pairing recovery, CarWith startup and command handling fixes, cleaner audio after gaps, and more reliable handling of temporary Wi-Fi entries, navigation updates and screen dimming.
+- **Validation.** 3,840 standard JVM tests, 121 filtered remote tests and 140 Python tests passed, along with Spotless, Android lint and the standard debug build. Full bench testing and real-vehicle verification of the two reconnection changes are pending.
+
+### 简体中文
+
+- **预连车机热点后重连。** 手机已连到核验过的车机热点时，手机流量优先可直接申请应用专属连接。自动模式选中手机流量时也适用。保留原有热点记录，专属连接绑定失败时给出更准确的提示。
+- **发现车机时掉线。** 旧连接仍会结束。选择「始终系统 WLAN」并手动连接时，可在显示设置中开启「实验 · 车机热点恢复后重新发现」。若系统在 4 秒内重新连到同一接入点并通过核验，应用可重新发现一次。默认关闭。
+- **连接与播放。** 改进过期配对恢复、CarWith 启动和命令处理，减少音频间断后的杂音，修正临时网络清理、导航刷新和屏幕调暗状态恢复。
+- **验证。** 标准版 JVM 3,840 项、远程版筛选测试 121 项、Python 工具测试 140 项通过。Spotless、Android lint 和标准调试包构建通过。本版全量台架测试及两项重连实车复测待完成。
+
+[v0.1.8...v0.1.10](https://github.com/wangxso/mcarplay/compare/v0.1.8...v0.1.10)
+
 ## [v0.1.10-test.1] - 2026-12-23
 
 > Test prerelease for the post-test.5 integration train: stale AirPlay pairing recovery, Cadillac XT5 and Toyota

@@ -1,5 +1,7 @@
 package com.mcarplay.app.carlife
 
+import com.mcarplay.app.compat.ReceiverCompatibility
+import com.mcarplay.app.iap2.ReceiverProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -110,8 +112,22 @@ class CarLifeCommandRouterTest {
 
     @Test
     fun plaintextModuleStatusAfterSeedBeforeEncryptReadyIsRoutedWithoutDecryptFailure() {
+        verifyInterposedModuleStatus(ReceiverProfile.Signals())
+    }
+
+    @Test
+    fun cheryModuleStatusBeforeReadyPreservesAdmission() {
+        verifyInterposedModuleStatus(ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo", srcvers = "320.17.7"))
+    }
+
+    @Test
+    fun cadillacModuleStatusBeforeReadyPreservesAdmission() {
+        verifyInterposedModuleStatus(ReceiverProfile.Signals(manufacturer = "General Motors", model = "myCadillac", srcvers = "320.17.3"))
+    }
+
+    private fun verifyInterposedModuleStatus(receiver: ReceiverProfile.Signals) {
         val pair = keyPair()
-        val (router, stateMachine) = router(pair)
+        val (router, stateMachine) = router(pair, receiver)
         prepareSeedBeforeEncryptReady(router, stateMachine, pair)
         assertFalse(stateMachine.commandDecryptionActive)
         val moduleStatus = CarLifeProtocol.pbInt(1, 1) + CarLifeProtocol.pbInt(2, 0)
@@ -297,12 +313,18 @@ class CarLifeCommandRouterTest {
         assertEquals(CarLifeStateMachine.State.RSA_PUBLISHED, stateMachine.state)
     }
 
-    private fun router(pair: KeyPair): Pair<CarLifeCommandRouter, CarLifeStateMachine> {
+    private fun router(
+        pair: KeyPair,
+        receiver: ReceiverProfile.Signals = ReceiverProfile.Signals(),
+    ): Pair<CarLifeCommandRouter, CarLifeStateMachine> {
+        val policy = ReceiverCompatibility.resolve(receiver)
         val stateMachine =
             CarLifeStateMachine(
                 CarLifeAuthVerifier(Base64.getEncoder().encodeToString(pair.public.encoded)),
                 CarLifeSeedExchange(),
                 challengeFactory = { CarLifeProtocol.LEGACY_CHALLENGE },
+                preferVehicleResolution = policy.preferVehicleResolution,
+                preferPhoneMic = policy.preferCarWithPhoneMic,
             )
         return CarLifeCommandRouter(stateMachine) to stateMachine
     }

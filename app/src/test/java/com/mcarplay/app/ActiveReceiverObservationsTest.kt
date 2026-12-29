@@ -15,6 +15,30 @@ import java.util.concurrent.CompletableFuture
 
 class ActiveReceiverObservationsTest {
     @Test
+    fun changedAccessoryCredentialsInvalidateOnlyThatReceiversDiscoveryRetry() {
+        val tracker = ActiveReceiverObservations()
+        val first = ReceiverObservation("receiver", 1, 1)
+        val other = ReceiverObservation("other", 2, 2)
+        val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("first"), 149, 2, first)
+        val changed = wifi.copy(passphrase = syntheticWifiFixture("changed"))
+        tracker.begin(first)
+        tracker.begin(other)
+        val joined = tracker.startWifiJoin(wifi)
+        assertFalse(tracker.canRediscover(wifi))
+        joined.complete(EarlyWifiJoinResult.JOINED)
+        tracker.observeAccessoryCredentials(wifi.copy())
+        tracker.observeAccessoryCredentials(changed.copy(observation = other))
+        assertTrue(tracker.canRediscover(wifi))
+        tracker.observeAccessoryCredentials(changed)
+        assertFalse(tracker.canRediscover(wifi))
+        assertSame(joined, tracker.wifiJoin(wifi))
+        tracker.startWifiJoin(changed).complete(EarlyWifiJoinResult.JOINED)
+        assertTrue(tracker.canRediscover(changed))
+        tracker.end(first)
+        assertFalse(tracker.canRediscover(changed))
+    }
+
+    @Test
     fun recheckingLostBindingDoesNotSupersedeNewOwnershipOrReviveCancelledConnection() {
         val observation = ReceiverObservation("receiver", 1, 1)
         val wifi = Iap2SenderSession.WifiConfiguration("ap", syntheticWifiFixture("restore"), 149, 2, observation)

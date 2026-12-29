@@ -82,6 +82,11 @@ still-redacted recent runtime history.
   with `WIFI_LOST` and `BLOCKED_AT DISCOVERY:WIFI_LOST`. `WIFI_JOINED` stays in
   `MILESTONES` as a historical event. The card hides the last milestone on Wi-Fi
   loss so an earlier join cannot be mistaken for the current network state.
+  With the optional car Wi-Fi discovery retry enabled, look for a **new attempt ID**
+  after `WIFI_LOST`. Manual “Always car Wi-Fi” connections can retry once if Android
+  restores the same verified access point on a new network within four seconds.
+  A phone-data attempt can end in `WIFI_JOIN_FAILED` even when Android is already
+  on the hotspot. Check whether the app obtained a separate local connection.
   The main card shows the same layers as a stepper. After 30 s from
   `BT_LINK` without `RECORD` it shows a generic receiver-reset hint. Only an exact
   `CHERY / Tiggo / 320.17.7` fingerprint shows the observed Chery Arrizo 8
