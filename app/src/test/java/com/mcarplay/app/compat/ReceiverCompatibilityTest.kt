@@ -1047,6 +1047,88 @@ class ReceiverCompatibilityTest {
     }
 
     @Test
+    fun teardownScreenOnUserReturnIsOptInClearedByGenericAndDisabledByNoRebuild() {
+        val defaultPolicy = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        assertFalse(defaultPolicy.teardownScreenOnUserReturn)
+        assertFalse("compat.teardown-screen-on-user-return" in defaultPolicy.rules)
+
+        // Unknown receiver, other brand and software receiver all follow the same user switch (no identity predicate).
+        val unknown = ReceiverCompatibility.resolve(ReceiverProfile.Signals(), teardownScreenOnUserReturn = true)
+        assertTrue(unknown.teardownScreenOnUserReturn)
+        assertTrue("compat.teardown-screen-on-user-return" in unknown.rules)
+
+        val mercedes =
+            ReceiverCompatibility.resolve(
+                ReceiverProfile.Signals(manufacturer = "Mercedes-Benz", model = "MB_E-P-4"),
+                preset = VehiclePreset.MERCEDES_MB_E,
+                teardownScreenOnUserReturn = true,
+            )
+        assertTrue(mercedes.teardownScreenOnUserReturn)
+        assertTrue("compat.teardown-screen-on-user-return" in mercedes.rules)
+
+        val chery =
+            ReceiverCompatibility.resolve(
+                ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo", srcvers = "320.17.7"),
+                preset = VehiclePreset.CHERY,
+                teardownScreenOnUserReturn = true,
+            )
+        assertTrue(chery.teardownScreenOnUserReturn)
+        assertTrue("compat.teardown-screen-on-user-return" in chery.rules)
+
+        val winPlay =
+            ReceiverCompatibility.resolve(
+                ReceiverProfile.Signals(
+                    name = "WinPlay",
+                    model = "WinPlay",
+                    manufacturer = "Roylyl",
+                    externalAccessoryProtocols = setOf("io.github.roylyl.winplay"),
+                    firmwareVersion = "1.2.4",
+                ),
+                preset = VehiclePreset.WINPLAY,
+                teardownScreenOnUserReturn = true,
+            )
+        assertTrue(winPlay.teardownScreenOnUserReturn)
+        assertTrue("compat.teardown-screen-on-user-return" in winPlay.rules)
+
+        val generic =
+            ReceiverCompatibility.resolve(
+                ReceiverProfile.Signals(),
+                preset = VehiclePreset.GENERIC,
+                teardownScreenOnUserReturn = true,
+            )
+        assertFalse(generic.teardownScreenOnUserReturn)
+        assertFalse("compat.teardown-screen-on-user-return" in generic.rules)
+        assertTrue("manual.generic" in generic.rules)
+
+        val roeweBase =
+            ReceiverCompatibility.resolve(
+                ReceiverProfile.Signals(manufacturer = "SAIC", model = "ROEWE", srcvers = "490.0"),
+                teardownScreenOnUserReturn = true,
+            )
+        assertTrue(roeweBase.teardownScreenOnUserReturn)
+        assertEquals(ScreenReturnStrategy.NO_REBUILD, roeweBase.screenReturn)
+        val roewe =
+            ReceiverCompatibility.withScreenReturnPreference(roeweBase, VehiclePreset.AUTO) {
+                ScreenReturnStrategy.OFF
+            }
+        assertEquals(ScreenReturnStrategy.NO_REBUILD, roewe.screenReturn)
+        assertFalse("NO_REBUILD must disable user-return teardown", roewe.teardownScreenOnUserReturn)
+        assertFalse(roewe.rebuildScreenOnResourceReturn)
+
+        val vwNoRebuild =
+            ReceiverCompatibility.withScreenReturnPreference(
+                ReceiverCompatibility.resolve(
+                    ReceiverProfile.Signals(),
+                    preset = VehiclePreset.VOLKSWAGEN,
+                    teardownScreenOnUserReturn = true,
+                ),
+                VehiclePreset.VOLKSWAGEN,
+            ) { ScreenReturnStrategy.NO_REBUILD }
+        assertFalse(vwNoRebuild.teardownScreenOnUserReturn)
+        assertFalse(vwNoRebuild.rebuildScreenOnResourceReturn)
+    }
+
+    @Test
     fun automaticAspectTranscodeIsPolicyControlledAndExcludesSoftwareReceivers() {
         val hardware = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
         assertTrue(hardware.transcodeOnAspectMismatch)

@@ -15,6 +15,12 @@ package com.mcarplay.app.airplay
  * - AppStates：追踪 `speechMode`、`phoneCall`、`turnByTurn`，并在 `MAIN_AUDIO` 有效归属变更时自动清零旧状态。
  */
 internal class ModeArbiter {
+    /** 用户主动让屏的触发来源：只有 CarWith `0x10021` 才代表用户「返回车机」实验。 */
+    enum class UserReturnSource {
+        CAR_WITH,
+        DASHBOARD,
+    }
+
     enum class Entity(
         val code: Long,
     ) {
@@ -66,6 +72,7 @@ internal class ModeArbiter {
                 ),
         )
     private var screenRelinquished = false
+    private var userReturnedScreenYielded = false
     private var audioClaimPending = false
     private var initialScreenClaimed = false
     private var mainAudioBorrowReturned = false
@@ -80,6 +87,16 @@ internal class ModeArbiter {
 
     @get:Synchronized
     val screenNeedsRebuild: Boolean get() = screenRelinquished
+
+    /**
+     * 本次主屏让出是否由 CarWith `0x10021`（用户主动「返回车机」）产生。
+     *
+     * 只由 [onUserReturnedToCar] 以 [UserReturnSource.CAR_WITH] 置位；自绘桌面返回
+     * （[UserReturnSource.DASHBOARD]）与车机 `changeModes` TAKE/BORROW 借屏都不置位，
+     * [onScreenStreamRestored] 在手机重新持有主屏后清除。供默认关闭的实验开关区分来源。
+     */
+    @get:Synchronized
+    val screenYieldedByUserReturn: Boolean get() = userReturnedScreenYielded
 
     /** 主音频资源当前是否归手机；车机占用/借用时音频 SETUP 拒绝不是格式不兼容。 */
     @get:Synchronized
@@ -275,11 +292,14 @@ internal class ModeArbiter {
     }
 
     /**
-     * 用户在 CarWith 点了「返回车机」：主屏与主音频都报归车机，与真 iPhone 点车机原生图标回到车机界面一致。
+     * 用户在 CarWith 点了「返回车机」（`0x10021`）或自绘桌面点了「返回车机」：
+     * 主屏与主音频都报归车机，与真 iPhone 点车机原生图标回到车机界面一致。
      * takeConstraint 放宽到 anytime，用户之后再点 CarPlay 图标（requestUI）仍可拿回。
+     *
+     * [source] 决定本次让出是否属于 CarWith 用户返回实验；自绘桌面返回沿用原让屏/重进路径。
      */
     @Synchronized
-    fun onUserReturnedToCar(): String {
+    fun onUserReturnedToCar(source: UserReturnSource = UserReturnSource.CAR_WITH): String {
         for (resource in resources.values) {
             resource.permanent = Entity.ACCESSORY
             resource.takeConstraint = CONSTRAINT_ANYTIME
@@ -287,13 +307,17 @@ internal class ModeArbiter {
             resource.borrowers.clear()
         }
         screenRelinquished = true
+        userReturnedScreenYielded = source == UserReturnSource.CAR_WITH
         syncAppStatesWithMainAudio()
         return describe()
     }
 
     @Synchronized
     fun onScreenStreamRestored() {
-        if (phoneOwnsScreen) screenRelinquished = false
+        if (phoneOwnsScreen) {
+            screenRelinquished = false
+            userReturnedScreenYielded = false
+        }
     }
 
     /** modesChanged 的 resources 段；[releaseScreen] = 本条报主屏归车机（拿回前的让出），不改记录的归属。 */

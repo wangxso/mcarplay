@@ -577,6 +577,7 @@ class AirPlayClient(
                 preset = preset,
                 cheryDisableBluetooth = CompatibilityPrefs.cheryDisableBluetoothRuntime,
                 transcodeOnGeometryMismatch = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+                teardownScreenOnUserReturn = CompatibilityPrefs.returnToCarScreenTeardownRuntime,
             )
         frozenPolicy?.let { current -> if (current.inputs.policySettings() == settings) return current }
         return synchronized(policyFreezeLock) {
@@ -701,6 +702,7 @@ class AirPlayClient(
             preset = preset,
             cheryDisableBluetooth = CompatibilityPrefs.cheryDisableBluetoothRuntime,
             transcodeOnGeometryMismatch = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+            teardownScreenOnUserReturn = CompatibilityPrefs.returnToCarScreenTeardownRuntime,
         )
     }
 

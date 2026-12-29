@@ -14,6 +14,8 @@
     <string name="sf_audio_force_pcm_off">Off: prefer AAC-LC when available (applies on the next connection)</string>
     <string name="sf_audio_rebuild_after_borrow_on">On: rebuild the audio stream after the head unit returns main audio</string>
     <string name="sf_audio_rebuild_after_borrow_off">Off: keep the existing audio stream after the head unit returns main audio</string>
+    <string name="sf_return_to_car_teardown_on">On: tear down the screen stream on return to the car and rebuild on re-entry (applies on the next connection; not vehicle-verified)</string>
+    <string name="sf_return_to_car_teardown_off">Off: keep the existing screen stream when returning to the car</string>
     <string name="sf_chery_disable_bt_on">On: ask Chery head unit to turn off Bluetooth (applies on the next connection)</string>
     <string name="sf_chery_disable_bt_off">Off: keep Chery head unit Bluetooth on (applies on the next connection)</string>
     <string name="sf_transcode_mismatch_on">On: transcode immediately on size mismatch (applies on the next connection)</string>

@@ -251,6 +251,16 @@ object ReceiverCompatibility {
          */
         val rebuildScreenOnResourceReturn: Boolean = false,
         /**
+         * 实验开关（默认关，issue #332）：用户经 CarWith「返回车机」（CarLife `0x10021`）让出主屏后，
+         * 按 iOS 26 MediaExperience 行为挂起并 `TEARDOWN type=110` 主屏流（保留控制/事件/音频与 CarWith）；
+         * 重进 `requestUI` 或车机合法归还主屏时重新 `SETUP/RECORD` 主屏流并等待新 IDR。
+         *
+         * 本开关是 G2 行为驱动、默认关闭的用户实验，不按接收端身份分派；只响应用户主动返回车机产生的
+         * 让出事实，车机 `changeModes` TAKE/BORROW 借屏保持原路径。手动「通用」预设与
+         * [ScreenReturnStrategy.NO_REBUILD] 会关闭本开关。回滚方式是关闭用户开关后重连。
+         */
+        val teardownScreenOnUserReturn: Boolean = false,
+        /**
          * 回屏策略（原帕萨特「回主界面再进」实验）。只由用户在主页「车型适配」**手动**选择大众时经
          * [withScreenReturnPreference] 读取偏好叠加；[VehiclePreset.AUTO] 自动识别到大众也不启用。
          * 默认 [ScreenReturnStrategy.OFF]（2026-11-05：三种做法都没有实车证据，见 docs/CARWITH-ENTRY-FINDINGS.md）。
@@ -337,6 +347,7 @@ object ReceiverCompatibility {
         preset: VehiclePreset = VehiclePresetRuntime.current,
         cheryDisableBluetooth: Boolean = CompatibilityPrefs.cheryDisableBluetoothRuntime,
         transcodeOnGeometryMismatch: Boolean = CompatibilityPrefs.transcodeOnGeometryMismatchRuntime,
+        teardownScreenOnUserReturn: Boolean = CompatibilityPrefs.returnToCarScreenTeardownRuntime,
         /**
          * 本轮接收端是否声明 HEVC 解码能力；null = 未声明/未知，按交集保守处理。
          *
@@ -356,6 +367,7 @@ object ReceiverCompatibility {
                     cheryDisableBluetooth,
                     transcodeOnGeometryMismatch,
                     streamGeometryExperiment,
+                    teardownScreenOnUserReturn,
                 ),
                 preset,
                 signals,
@@ -514,6 +526,7 @@ object ReceiverCompatibility {
                     syncCarWithPlayback = false,
                     preferCarWithPhoneMic = false,
                     rebuildScreenOnResourceReturn = false,
+                    teardownScreenOnUserReturn = false,
                     iap2InitialMaxOutgoing = Iap2LinkEngine.DEFAULT_MAX_OUTGOING,
                     waitForIap2PeerMarker = false,
                     keepNetworkSessionDuringSetupHandoffOnBluetoothLoss = false,
@@ -531,6 +544,7 @@ object ReceiverCompatibility {
                             it == "behavior.explicit-start-screen-claim" ||
                                 it.startsWith("gm.cadillac.") ||
                                 it == "compat.transcode-on-geometry-mismatch" ||
+                                it == "compat.teardown-screen-on-user-return" ||
                                 it == "compat.stream-geometry" ||
                                 it == "saic.roewe.490.0.transcode-from-start" ||
                                 it == "saic.roewe.490.0.no-screen-rebuild" ||
@@ -650,6 +664,7 @@ object ReceiverCompatibility {
         return policy.copy(
             screenReturn = resolved,
             rebuildScreenOnResourceReturn = policy.rebuildScreenOnResourceReturn && resolved != ScreenReturnStrategy.NO_REBUILD,
+            teardownScreenOnUserReturn = policy.teardownScreenOnUserReturn && resolved != ScreenReturnStrategy.NO_REBUILD,
         )
     }
 
@@ -666,6 +681,7 @@ object ReceiverCompatibility {
         cheryDisableBluetooth: Boolean,
         transcodeOnGeometryMismatch: Boolean = false,
         streamGeometryExperiment: Boolean = false,
+        teardownScreenOnUserReturn: Boolean = false,
     ): Policy {
         val profile = ReceiverProfile.classify(signals)
         val generation = ReceiverProfile.linkGenerationOf(signals)
@@ -765,6 +781,7 @@ object ReceiverCompatibility {
                 if (myCadillac) add("gm.cadillac.playback-sync-trial")
                 if (myCadillac) add("gm.cadillac.phone-mic-preference")
                 if (transcodeOnGeometryMismatch) add("compat.transcode-on-geometry-mismatch")
+                if (teardownScreenOnUserReturn) add("compat.teardown-screen-on-user-return")
                 if (streamGeometryExperiment) add("compat.stream-geometry")
             }
         return Policy(
@@ -809,6 +826,7 @@ object ReceiverCompatibility {
             // 软件接收端可自行缩放，自动宽高比转码只对硬件车机默认开启。
             transcodeOnAspectMismatch = !winPlay && !diPlay,
             rebuildScreenOnResourceReturn = false,
+            teardownScreenOnUserReturn = teardownScreenOnUserReturn,
             screenReturn = if (roewe490) ScreenReturnStrategy.NO_REBUILD else ScreenReturnStrategy.OFF,
         )
     }

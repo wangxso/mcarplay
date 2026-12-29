@@ -1,5 +1,55 @@
 # CarWith 公开入口调查（2026-10-25）
 
+## 2026-12-24：返回车机后画面冻结（#332 / MCA-319，默认关闭实验，未实车验证）
+
+- **问题与证据（Lantonda）：** 小米 14 Pro（HyperOS 4.0，CarWith `4.0.23`，小米 CarLife 版本未单独记录），
+  mcarplay `0.1.9`（issue #332 报告）；接收端自报 Lantonda `0.2.83` / AirPlay `480.7`。投屏、视频、
+  音频与触控正常，用户点 CarWith「返回车机」（CarLife `0x10021`）后，mcarplay 让出主屏并停止视频、收到接收端
+  200 空 `modesChanged` 应答（42B `{}`、`NO_APP_STATES`），但车机仍停在 CarPlay 最后一帧；触控仍能回传，
+  第二轮结束 86.7 s 后最后一帧仍在线。两轮均未观察到 `requestUI` 或车机发起的 `changeModes`。
+- **CHERY 对照：** 同一行为序列在 `CHERY / Tiggo 320.17.7` 上（`0a88efaa`，`0.1.8-debug`，2026-12-10
+  实车日志）为：20:13:52.018 `0x10021` → .038 停止视频 → .103 `modesChanged` 200 OK / 42B `{}` /
+  `NO_APP_STATES`，车机随即回到原车桌面；用户 20:13:58.203 再点 CarPlay 图标才触发 `requestUI`，跳过 73 帧、
+  释放 IDR、仅重建主屏流，20:14:00.574 新主屏流关键帧发出。该车 11-27 的 main 2 轮与 dev 3 轮同样通过，
+  `0.1.8` 与 `0a88efaa` 的 `ModeArbiter`/`ScreenOutputGate` 行为一致。即 CHERY 的退出发生在收到空应答时，
+  拆流/重建发生在其后的再次进入（`requestUI`），不是首次退出时；`requestUI` 是重进入口，不是退出确认，
+  空应答、暂停或暂时没收到 `requestUI` 都不能单独判定失败。
+- **根因判断：** 两台接收端对同一 42B 空应答的处理不同——CHERY 仅凭 `modesChanged` 就离开 CarPlay；
+  Lantonda（480.7，与 `MB_E-P-4` 480.7.4 同代）仍保持 CarPlay 画面，需要屏流本身被挂起/拆除。真 iPhone
+  （iOS 26.0 MediaExperience）在主屏让出时除 `modesChanged` 外会关闭视频 TCP 并发送
+  `TEARDOWN streams=[{type=110, uuid}]`，同时保留控制/事件/音频；再次进入重新 `SETUP type=110`，会话级
+  `RECORD` 去重。`MB_E` 手动断开的 `TEARDOWN` 也在 9 ms 后收到接收端 `requestUI`。
+- **方案（G2 默认关闭实验）：** 新增用户开关 `compat_return_to_car_screen_teardown`（界面：「实验：返回车机后
+  拆主屏流，重进时重建」，默认关）。仅当用户主动「返回车机」（`0x10021`）让出主屏时，挂起并发送主屏流
+  `TEARDOWN type=110`，保留 CarWith 链路、控制/事件与音频会话；再次 `requestUI` 或车机合法归还主屏时重新
+  `SETUP/RECORD` 主屏流并等待新 IDR 与触控。车机 `changeModes` TAKE/BORROW 借屏（含倒车影像）不触发；
+  手动「通用」预设与 `NO_REBUILD` 强制关闭。触发来源由 `ModeArbiter.UserReturnSource` 显式区分：只有
+  `StreamPipeline.handleReturnToCar` 的 CarWith `0x10021` 传 `CAR_WITH` 并置位实验标记；
+  `SessionController.returnDashboardToCar`（自绘桌面返回）传 `DASHBOARD`，不置位并覆盖清除该标记，沿用
+  原有让屏/重进路径，不拆主屏流。未采用并放弃的方向：全局启用奔驰 `rebuildScreenOnResourceReturn`
+  （会把身份专用默认路径泄漏给所有接收端）、在空应答/触控/超时后强制 `changeModes` 抢回主屏（会干扰合法借屏
+  与车机 UI）、或直接结束整个会话（过宽，会中断仍工作的控制/音频）。开关默认关闭，CHERY 等现有返回→重进
+  路径逐字节不变。
+- **回归与验证：** `ReturnToCarScreenTeardownProtocolTest` 用真实 TCP 回环验证：主动返回发 `modesChanged`
+  且仅一次 `TEARDOWN type=110`；重复按「返回车机」不重复拆；非 200 应答不拆、不结束会话；`requestUI`
+  重新 `SETUP type=110` 且不重复 `RECORD`；新发送端收到后续 CarWith 源帧（触控仍走原 CarWith 源）。
+  `ModeArbiterTest`/`ScreenOwnershipTest`/`ScreenOwnershipIntegrationTest`/`AttemptMediaStartupTest`/
+  `AttemptScreenPlanFactoryTest`/`StreamPipelineScreenTest` 覆盖主动返回、合法归还、倒车借屏保护与启动/恢复
+  门控，并验证开关开启时自绘桌面返回（`DASHBOARD` 来源）不拆流、不额外恢复，保持原归属/`onEnded`/重进路径；
+  `ScreenOwnershipSourceContractTest` 锁定两处生产入口分别传 `CAR_WITH` 与 `DASHBOARD`。
+  `ReceiverCompatibilityTest`/`CompatibilityResolverPhasePolicyTest`/
+  `CompatibilityPrefsReturnToCarTeardownTest` 覆盖默认关、未知/奔驰/CHERY/其他品牌与普通负例、Generic 与
+  NO_REBUILD 关闭、冻结策略一致。本轮执行
+  `./gradlew spotlessCheck :app:testStandardDebugUnitTest :app:lintStandardDebug :app:assembleStandardDebug :app:testRemoteDebugUnitTest --tests 'com.mcarplay.app.bridge.*' --tests 'com.mcarplay.app.usb.*'`
+  通过：standard 3511 项（0 失败、0 跳过）、remote bridge/USB 121 项（0 失败、0 跳过）。同时修复既有
+  `AttemptMediaStartupTest` 顺序断言中数据口 accept 线程与隧道 `SETUP type=130` 线程的调度竞态（CI push
+  运行 `51554000688` 失败、同一 SHA 的 PR 运行 `51554017892` 通过），改用 `CountDownLatch` 等待数据口
+  accept 事件后再记录隧道 SETUP，不改生产协议顺序。以上为 JVM/回环证据，不是实车兼容结论。
+- **待实车验证（Lantonda）：** 开启开关后重连；点「返回车机」确认车机离开 CarPlay 回到原车桌面且不冻结；
+  确认 CarWith、触控/旋钮与音频正常；再点 CarPlay 图标确认重建后有新画面且触控有效；重复点返回，并测试倒车
+  借屏/倒车影像后主屏归还保持既有路径；导出脱敏报告并登记设备、HyperOS、CarWith/CarLife、接收端与固件版本。
+  若无效或异常，关闭开关并重连回退。未验证前不得声明 Lantonda 或任何车型已适配。
+
 ## 2026-12-20：同一 #312 现象在 Xiaomi 17 Pro Max + CHERY Tiggo 上复现（修复前发布版，自动模式）
 
 - **报告环境（用户自报，报告已脱敏）：** 报告 `8ed60403-0840-4a32-b782-1a93e43417a5`，生成于

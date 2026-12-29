@@ -107,6 +107,63 @@ class ModeArbiterTest {
     }
 
     @Test
+    fun userReturnYieldFlagIsSetOnlyByUserReturnAndClearedWhenScreenRestored() {
+        val arbiter = ModeArbiter()
+        assertFalse(arbiter.screenYieldedByUserReturn)
+
+        // Receiver borrow (e.g. reverse camera) sets rebuild-pending but not the user-return fact.
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(1, 3, 500, 100))))
+        assertFalse(arbiter.phoneOwnsScreen)
+        assertTrue(arbiter.screenNeedsRebuild)
+        assertFalse(arbiter.screenYieldedByUserReturn)
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(1, 4, 500, 100))))
+        assertTrue(arbiter.phoneOwnsScreen)
+        assertFalse(arbiter.screenYieldedByUserReturn)
+        arbiter.onScreenStreamRestored()
+        assertFalse(arbiter.screenNeedsRebuild)
+
+        arbiter.onUserReturnedToCar()
+        assertTrue(arbiter.screenYieldedByUserReturn)
+        assertTrue(arbiter.screenNeedsRebuild)
+        // Still pending while phone does not own screen.
+        arbiter.onScreenStreamRestored()
+        assertTrue(arbiter.screenYieldedByUserReturn)
+        val retake = arbiter.onUserRequestedUi(takeAudio = false)
+        assertTrue(retake.rebuildStream)
+        assertTrue(arbiter.screenYieldedByUserReturn)
+        arbiter.onScreenStreamRestored()
+        assertFalse(arbiter.screenYieldedByUserReturn)
+        assertFalse(arbiter.screenNeedsRebuild)
+
+        // After restore, receiver borrow never resurrects the user-return fact.
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(1, 1, 500, 500))))
+        assertTrue(arbiter.screenNeedsRebuild)
+        assertFalse(arbiter.screenYieldedByUserReturn)
+    }
+
+    @Test
+    fun dashboardReturnDoesNotSetCarWithUserReturnFact() {
+        val arbiter = ModeArbiter()
+        arbiter.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+        assertFalse(arbiter.phoneOwnsScreen)
+        assertTrue(arbiter.screenNeedsRebuild)
+        assertFalse("自绘桌面返回不得标记 CarWith 用户返回实验", arbiter.screenYieldedByUserReturn)
+        val ui = arbiter.onUserRequestedUi(takeAudio = false)
+        assertTrue("自绘桌面返回后重进沿用原重建标记", ui.rebuildStream)
+        assertFalse(arbiter.screenYieldedByUserReturn)
+        arbiter.onScreenStreamRestored()
+        assertFalse(arbiter.screenNeedsRebuild)
+
+        // CarWith 0x10021 才置位；随后自绘桌面返回覆盖本次让出来源并清除标记。
+        arbiter.onUserReturnedToCar(ModeArbiter.UserReturnSource.CAR_WITH)
+        assertTrue(arbiter.screenYieldedByUserReturn)
+        arbiter.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+        assertFalse(arbiter.screenYieldedByUserReturn)
+        assertTrue(arbiter.screenNeedsRebuild)
+        assertFalse(arbiter.phoneOwnsScreen)
+    }
+
+    @Test
     fun initialUiRequestDoesNotRebuildStream() {
         val arbiter = ModeArbiter()
         arbiter.applyInitial(mapOf("resources" to listOf(resource(1, 1, 500, 500))))

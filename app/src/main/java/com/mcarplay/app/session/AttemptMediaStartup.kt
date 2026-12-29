@@ -71,6 +71,7 @@ internal interface AttemptMediaStartupPort {
         sessionKey: ByteArray?,
         displayUuid: String?,
         rebuildOnResourceReturn: Boolean,
+        teardownOnUserReturn: Boolean,
         useDashboard: Boolean,
     )
 
@@ -179,6 +180,9 @@ internal class AttemptMediaStartup {
         val screenPolicy = port.screenReturnPolicy(client)
         val rebuildScreenOnReturn =
             screenPolicy.rebuildScreenOnResourceReturn &&
+                screenPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
+        val teardownScreenOnUserReturn =
+            screenPolicy.teardownScreenOnUserReturn &&
                 screenPolicy.screenReturn != ScreenReturnStrategy.NO_REBUILD
         var initialModesAsserted = false
         val phoneOwnsScreen = client.modes.phoneOwnsScreen
@@ -319,12 +323,16 @@ internal class AttemptMediaStartup {
                 sessionKey = sessionKey,
                 displayUuid = setup.displayUuid,
                 rebuildOnResourceReturn = rebuildScreenOnReturn,
+                teardownOnUserReturn = teardownScreenOnUserReturn,
                 useDashboard = useDashboard,
             )
         }
 
         fun suspendScreenRelinquishedDuringStartup() {
-            if (rebuildScreenOnReturn &&
+            if ((
+                    rebuildScreenOnReturn ||
+                        (teardownScreenOnUserReturn && client.modes.screenYieldedByUserReturn)
+                ) &&
                 client.modes.screenNeedsRebuild &&
                 !client.modes.phoneOwnsScreen &&
                 port.suspendScreen()

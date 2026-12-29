@@ -29,6 +29,7 @@ internal enum class PolicyField {
     REPEAT_SCREEN_MODES_DECLARATION,
     SKIP_SCREEN_HID_ARMING,
     REBUILD_SCREEN_ON_RESOURCE_RETURN,
+    TEARDOWN_SCREEN_ON_USER_RETURN,
     SCREEN_RETURN,
     IAP2_INITIAL_MAX_OUTGOING,
     WAIT_FOR_IAP2_PEER_MARKER,
@@ -121,6 +122,7 @@ internal fun ReceiverCompatibility.Policy.value(field: PolicyField): Any? =
         PolicyField.REPEAT_SCREEN_MODES_DECLARATION -> repeatScreenModesDeclaration
         PolicyField.SKIP_SCREEN_HID_ARMING -> skipScreenHidArming
         PolicyField.REBUILD_SCREEN_ON_RESOURCE_RETURN -> rebuildScreenOnResourceReturn
+        PolicyField.TEARDOWN_SCREEN_ON_USER_RETURN -> teardownScreenOnUserReturn
         PolicyField.SCREEN_RETURN -> screenReturn
         PolicyField.IAP2_INITIAL_MAX_OUTGOING -> iap2InitialMaxOutgoing
         PolicyField.WAIT_FOR_IAP2_PEER_MARKER -> waitForIap2PeerMarker
@@ -179,10 +181,11 @@ internal data class PolicySettings(
     val preset: VehiclePreset,
     val cheryDisableBluetooth: Boolean,
     val transcodeOnGeometryMismatch: Boolean,
+    val teardownScreenOnUserReturn: Boolean = false,
 )
 
 internal fun CompatibilityInputs.policySettings(): PolicySettings =
-    PolicySettings(preset, cheryDisableBluetooth, transcodeOnGeometryMismatch)
+    PolicySettings(preset, cheryDisableBluetooth, transcodeOnGeometryMismatch, teardownScreenOnUserReturn)
 
 /**
  * Immutable policy snapshot resolved once at a protocol boundary.
@@ -217,6 +220,7 @@ internal data class FrozenPolicy(
                 preset = settings.preset,
                 cheryDisableBluetooth = settings.cheryDisableBluetooth,
                 transcodeOnGeometryMismatch = settings.transcodeOnGeometryMismatch,
+                teardownScreenOnUserReturn = settings.teardownScreenOnUserReturn,
             )
         return FrozenPolicy(
             resolved = CompatibilityResolver.resolve(nextInputs),

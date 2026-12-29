@@ -32,9 +32,11 @@ class ScreenOwnershipIntegrationTest {
         var keyFrames = 0
         var recovery: (() -> RecoveryOutcome)? = null
         var recoveryCalls = 0
+        var suspendCalls = 0
         var reprimeCount = 0
         var localFrameCalls = 0
         var screenReturn = ScreenReturnStrategy.OFF
+        var teardownOnUserReturn = false
         var reconnectEnabled = false
         val reconnects = mutableListOf<Any>()
         var disconnectCount = 0
@@ -55,6 +57,10 @@ class ScreenOwnershipIntegrationTest {
                         override fun isCancelled(client: Any) = false
 
                         override fun phoneOwnsScreen(client: Any) = modes.phoneOwnsScreen
+
+                        override fun screenNeedsRebuild(client: Any) = modes.screenNeedsRebuild
+
+                        override fun screenYieldedByUserReturn(client: Any) = modes.screenYieldedByUserReturn
 
                         override fun modesDescription(client: Any) = modes.describe()
 
@@ -85,6 +91,11 @@ class ScreenOwnershipIntegrationTest {
                                 }
                             }
 
+                        override fun suspendScreen(): Boolean {
+                            suspendCalls++
+                            return true
+                        }
+
                         override fun reprime() {
                             reprimeCount++
                         }
@@ -109,7 +120,8 @@ class ScreenOwnershipIntegrationTest {
                         override fun receiverPolicy(client: Any): ReceiverCompatibility.Policy =
                             policy(reconnectOnStreamingInvite = reconnectEnabled)
 
-                        override fun screenReturnPolicy(client: Any): ReceiverCompatibility.Policy = policy(screenReturn = screenReturn)
+                        override fun screenReturnPolicy(client: Any): ReceiverCompatibility.Policy =
+                            policy(screenReturn = screenReturn, teardownOnUserReturn = teardownOnUserReturn)
                     },
                 scheduling =
                     object : ScreenOwnershipScheduling {
@@ -180,6 +192,215 @@ class ScreenOwnershipIntegrationTest {
 
         // 恢复已清 relinquished：再次 requestUI（主屏仍归手机）不再要求重建
         assertFalse(h.modes.onUserRequestedUi(takeAudio = false).rebuildStream)
+    }
+
+    @Test
+    fun userReturnTeardownExperimentSuspendsThenRestoresOnRequestUi() {
+        val h = Harness()
+        h.teardownOnUserReturn = true
+        h.modes.onUserReturnedToCar()
+        assertTrue(h.modes.screenNeedsRebuild)
+        assertTrue(h.modes.screenYieldedByUserReturn)
+
+        h.ownership.enqueueModesAssert(h.token, "CarWith 返回车机", requestKeyFrame = false)
+        h.runNextControl()
+        assertEquals(1, h.suspendCalls)
+        assertEquals(0, h.recoveryCalls)
+        assertFalse(h.modes.phoneOwnsScreen)
+
+        val ui = h.modes.onUserRequestedUi(takeAudio = false)
+        assertTrue(ui.rebuildStream)
+        h.recovery = {
+            h.modes.onScreenStreamRestored()
+            RecoveryOutcome.RESTORED
+        }
+        h.ownership.enqueueModesAssert(
+            h.token,
+            "requestUI",
+            requestKeyFrame = ui.allowed,
+            rebuildStream =
+                com.mcarplay.app.compat.ScreenReturnPolicy
+                    .rebuildStream(h.screenReturn, ui.rebuildStream),
+        )
+        h.runNextControl()
+        assertEquals(1, h.recoveryCalls)
+        assertEquals(1, h.suspendCalls)
+        assertEquals(1, h.reprimeCount)
+        assertEquals(1, h.localFrameCalls)
+        assertTrue(h.modes.phoneOwnsScreen)
+        assertFalse(h.modes.screenNeedsRebuild)
+        assertFalse(h.modes.screenYieldedByUserReturn)
+    }
+
+    @Test
+    fun userReturnTeardownRestoresOnLegalMainScreenReturn() {
+        val h = Harness()
+        h.teardownOnUserReturn = true
+        h.modes.onUserReturnedToCar()
+        h.ownership.enqueueModesAssert(h.token, "CarWith 返回车机", requestKeyFrame = false)
+        h.runNextControl()
+        assertEquals(1, h.suspendCalls)
+
+        // Receiver legally returns main screen (UNTAKE): phone owns again, user-return rebuild pending.
+        h.modes.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 2L,
+                            "transferPriority" to 500L,
+                            "takeConstraint" to 500L,
+                        ),
+                    ),
+            ),
+        )
+        assertTrue(h.modes.phoneOwnsScreen)
+        assertTrue(h.modes.screenNeedsRebuild)
+        assertTrue(h.modes.screenYieldedByUserReturn)
+        h.recovery = {
+            h.modes.onScreenStreamRestored()
+            RecoveryOutcome.RESTORED
+        }
+        h.ownership.enqueueModesAssert(
+            h.token,
+            "changeModes 归还主屏",
+            requestKeyFrame = false,
+            modesAlreadyReported = true,
+        )
+        h.runNextControl()
+        assertEquals(1, h.recoveryCalls)
+        assertEquals(1, h.reprimeCount)
+        assertEquals(1, h.localFrameCalls)
+        assertFalse(h.modes.screenNeedsRebuild)
+        assertFalse(h.modes.screenYieldedByUserReturn)
+    }
+
+    @Test
+    fun reverseCameraBorrowDoesNotSuspendOrRebuildUnderUserReturnExperiment() {
+        val h = Harness()
+        h.teardownOnUserReturn = true
+        h.recovery = { RecoveryOutcome.RESTORED }
+
+        h.modes.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 3L,
+                            "transferPriority" to 500L,
+                            "takeConstraint" to 100L,
+                            "borrowConstraint" to 100L,
+                        ),
+                    ),
+            ),
+        )
+        assertFalse(h.modes.phoneOwnsScreen)
+        assertTrue(h.modes.screenNeedsRebuild)
+        assertFalse(h.modes.screenYieldedByUserReturn)
+        h.ownership.enqueueModesAssert(h.token, "reverse camera borrow", requestKeyFrame = false)
+        h.runNextControl()
+        assertEquals(0, h.suspendCalls)
+        assertEquals(0, h.recoveryCalls)
+
+        h.modes.onChangeModes(
+            mapOf(
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 4L,
+                            "transferPriority" to 500L,
+                            "takeConstraint" to 100L,
+                            "borrowConstraint" to 100L,
+                        ),
+                    ),
+            ),
+        )
+        assertTrue(h.modes.phoneOwnsScreen)
+        h.ownership.enqueueModesAssert(
+            h.token,
+            "reverse camera unborrow",
+            requestKeyFrame = false,
+            modesAlreadyReported = true,
+        )
+        h.runNextControl()
+        assertEquals(0, h.suspendCalls)
+        assertEquals(0, h.recoveryCalls)
+
+        val ui = h.modes.onUserRequestedUi(takeAudio = false)
+        h.ownership.enqueueModesAssert(
+            h.token,
+            "requestUI after borrow",
+            requestKeyFrame = ui.allowed,
+            rebuildStream =
+                com.mcarplay.app.compat.ScreenReturnPolicy
+                    .rebuildStream(h.screenReturn, ui.rebuildStream),
+        )
+        h.runNextControl()
+        assertEquals(0, h.suspendCalls)
+        assertEquals("borrow must not trigger screen-stream teardown/rebuild", 0, h.recoveryCalls)
+    }
+
+    @Test
+    fun dashboardReturnDoesNotTriggerExperimentAndKeepsOriginalReentryPath() {
+        val h = Harness()
+        h.teardownOnUserReturn = true
+        h.recovery = { RecoveryOutcome.RESTORED }
+        h.modes.onUserReturnedToCar(ModeArbiter.UserReturnSource.DASHBOARD)
+        assertTrue(h.modes.screenNeedsRebuild)
+        assertFalse(h.modes.phoneOwnsScreen)
+        assertFalse("自绘桌面返回不属于 CarWith 用户返回实验", h.modes.screenYieldedByUserReturn)
+
+        h.ownership.enqueueModesAssert(h.token, "自绘 UI 返回车机", requestKeyFrame = false)
+        h.runNextControl()
+        assertEquals("自绘桌面返回不得拆主屏流", 0, h.suspendCalls)
+        assertEquals(0, h.recoveryCalls)
+        assertFalse(h.modes.phoneOwnsScreen)
+
+        val ui = h.modes.onUserRequestedUi(takeAudio = false)
+        assertTrue("自绘桌面返回后重进保持原有重建标记", ui.rebuildStream)
+        h.ownership.enqueueModesAssert(
+            h.token,
+            "自绘桌面重进 requestUI",
+            requestKeyFrame = ui.allowed,
+            retakeScreen = ui.retake,
+            rebuildStream =
+                com.mcarplay.app.compat.ScreenReturnPolicy
+                    .rebuildStream(h.screenReturn, ui.rebuildStream),
+        )
+        h.runNextControl()
+        assertEquals("自绘桌面重进保持原路径，不额外拆流或重建", 0, h.recoveryCalls)
+        assertEquals(0, h.suspendCalls)
+        assertTrue(h.modes.phoneOwnsScreen)
+        assertFalse(h.modes.screenYieldedByUserReturn)
+        assertEquals(1, h.reprimeCount)
+        assertEquals(1, h.localFrameCalls)
+    }
+
+    @Test
+    fun userReturnTeardownIsDisabledByNoRebuildPreference() {
+        val h = Harness()
+        h.teardownOnUserReturn = true
+        h.screenReturn = ScreenReturnStrategy.NO_REBUILD
+        h.modes.onUserReturnedToCar()
+        h.recovery = { RecoveryOutcome.RESTORED }
+        h.ownership.enqueueModesAssert(h.token, "CarWith 返回车机", requestKeyFrame = false)
+        h.runNextControl()
+        assertEquals(0, h.suspendCalls)
+
+        val ui = h.modes.onUserRequestedUi(takeAudio = false)
+        h.ownership.enqueueModesAssert(
+            h.token,
+            "requestUI",
+            requestKeyFrame = ui.allowed,
+            rebuildStream =
+                com.mcarplay.app.compat.ScreenReturnPolicy
+                    .rebuildStream(h.screenReturn, ui.rebuildStream),
+        )
+        h.runNextControl()
+        assertEquals(0, h.recoveryCalls)
     }
 
     @Test
@@ -303,7 +524,12 @@ class ScreenOwnershipIntegrationTest {
 private fun policy(
     screenReturn: ScreenReturnStrategy = ScreenReturnStrategy.OFF,
     reconnectOnStreamingInvite: Boolean = false,
+    teardownOnUserReturn: Boolean = false,
 ): ReceiverCompatibility.Policy =
     ReceiverCompatibility
         .resolve(ReceiverProfile.Signals(), preset = VehiclePreset.GENERIC)
-        .copy(screenReturn = screenReturn, reconnectOnStreamingInvite = reconnectOnStreamingInvite)
+        .copy(
+            screenReturn = screenReturn,
+            reconnectOnStreamingInvite = reconnectOnStreamingInvite,
+            teardownScreenOnUserReturn = teardownOnUserReturn,
+        )

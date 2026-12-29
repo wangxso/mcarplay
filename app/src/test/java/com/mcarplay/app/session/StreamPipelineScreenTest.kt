@@ -208,20 +208,86 @@ class StreamPipelineScreenTest {
             assertEquals(listOf("teardown"), port.calls)
             assertTrue(hooks.ended.isEmpty())
 
-            // Idempotent when called again while already suspended
+            // Idempotent when called again while already suspended: no duplicate TEARDOWN
             assertTrue(pipeline.suspendScreenOrNull()!!.invoke())
-            assertEquals(listOf("teardown", "teardown"), port.calls)
+            assertEquals(listOf("teardown"), port.calls)
 
-            // Rebuilds cleanly when screen ownership returns
+            // Changes while suspended but stream slot is already empty: still no duplicate TEARDOWN
+            assertTrue(pipeline.suspendScreenOrNull()!!.invoke())
+            assertEquals(listOf("teardown"), port.calls)
+
+            // Rebuilds cleanly when screen ownership returns without re-sending TEARDOWN
             port.phoneOwns = true
             assertEquals(ScreenRecoveryResult.RESTORED, recover())
             try {
                 assertSame(pipeline.sender, pipeline.currentOutput()!!.sender)
-                assertEquals(listOf("teardown", "teardown", "teardown", "run", "record", "restored"), port.calls)
+                assertEquals(listOf("teardown", "run", "record", "restored"), port.calls)
             } finally {
                 pipeline.sender?.stop()
             }
         }
+    }
+
+    @Test
+    fun suspendIsIdempotentAfterFailedTeardownRetriesWhenCalledAgain() {
+        val port =
+            FakeRecoveryPort().apply {
+                phoneOwns = false
+                teardownResult = false
+            }
+        prepare(port, originalRunning = true, teardownOnUserReturn = true)
+
+        assertFalse(pipeline.suspendScreenOrNull()!!.invoke())
+        assertNull(pipeline.sender)
+        assertNull(pipeline.currentOutput())
+        assertEquals(listOf("teardown"), port.calls)
+
+        port.teardownResult = true
+        assertTrue(pipeline.suspendScreenOrNull()!!.invoke())
+        assertEquals(listOf("teardown", "teardown"), port.calls)
+    }
+
+    @Test
+    fun teardownOnUserReturnAllowsRecoveryWithEmptyPreviousSenderAndNoCarWithEnd() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { dataServer ->
+            val port =
+                FakeRecoveryPort().apply {
+                    phoneOwns = false
+                    screenInfo = AirPlayClient.ScreenStreamInfo(11L, dataServer.localPort, cipher())
+                }
+            val original = prepare(port, originalRunning = true, teardownOnUserReturn = true)
+
+            assertTrue(pipeline.suspendScreenOrNull()!!.invoke())
+            assertNull(pipeline.sender)
+            assertNull(pipeline.currentOutput())
+            assertEquals(listOf("teardown"), port.calls)
+            assertTrue(hooks.ended.isEmpty())
+
+            port.phoneOwns = true
+            assertEquals(ScreenRecoveryResult.RESTORED, recover())
+            try {
+                assertTrue(pipeline.sender != null && pipeline.sender !== original)
+                assertSame(pipeline.sender, pipeline.currentOutput()!!.sender)
+                assertEquals(listOf("teardown", "run", "record", "restored"), port.calls)
+                assertTrue(hooks.ended.isEmpty())
+            } finally {
+                pipeline.sender?.stop()
+            }
+        }
+    }
+
+    @Test
+    fun teardownOnUserReturnInstallsSuspendAndClearsWithRecovery() {
+        val port = FakeRecoveryPort().apply { phoneOwns = false }
+        prepare(port, teardownOnUserReturn = false)
+        assertNull(pipeline.suspendScreenOrNull())
+
+        prepare(port, teardownOnUserReturn = true)
+        assertTrue(pipeline.suspendScreenOrNull() != null)
+        assertTrue(pipeline.recoveryOrNull() != null)
+        pipeline.clearRecovery()
+        assertNull(pipeline.suspendScreenOrNull())
+        assertNull(pipeline.recoveryOrNull())
     }
 
     @Test
@@ -473,13 +539,24 @@ class StreamPipelineScreenTest {
         originalRunning: Boolean = false,
         carLife: () -> CarLifeSession? = { session },
         rebuildOnResourceReturn: Boolean = false,
+        teardownOnUserReturn: Boolean = false,
     ): VideoSender {
         val original = sender()
         if (originalRunning) setSenderRunning(original, true)
         pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session)
         pipeline.sender = original
         pipeline.publishOutput("a", original)
-        pipeline.installRecovery(plan(hooks), client, carLife, null, "display", "a", port, rebuildOnResourceReturn)
+        pipeline.installRecovery(
+            plan(hooks),
+            client,
+            carLife,
+            null,
+            "display",
+            "a",
+            port,
+            rebuildOnResourceReturn,
+            teardownOnUserReturn,
+        )
         return original
     }
 

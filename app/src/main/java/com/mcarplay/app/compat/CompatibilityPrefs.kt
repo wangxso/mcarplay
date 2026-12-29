@@ -14,6 +14,7 @@ object CompatibilityPrefs {
     private const val KEY_AUDIO_BASELINE = "compat_audio_baseline"
     private const val KEY_AUDIO_FORCE_PCM = "compat_audio_force_pcm"
     private const val KEY_AUDIO_REBUILD_AFTER_BORROW = "compat_audio_rebuild_after_borrow"
+    private const val KEY_RETURN_TO_CAR_SCREEN_TEARDOWN = "compat_return_to_car_screen_teardown"
 
     // 历史持久化键：中性化只改 Kotlin API，不改字符串，老安装的选择继续生效。
     private const val KEY_SCREEN_RETURN = "compat_passat_return_strategy"
@@ -35,6 +36,7 @@ object CompatibilityPrefs {
     const val AUDIO_BASELINE_DEFAULT = false
     const val AUDIO_FORCE_PCM_DEFAULT = false
     const val AUDIO_REBUILD_AFTER_BORROW_DEFAULT = false
+    const val RETURN_TO_CAR_SCREEN_TEARDOWN_DEFAULT = false
     const val CHERY_DISABLE_BLUETOOTH_DEFAULT = false
     const val TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT = false
     const val CREDENTIAL_IDENTITY_DEFAULT = false
@@ -52,6 +54,17 @@ object CompatibilityPrefs {
     /** 进程内缓存，供 [ReceiverCompatibility.resolve] 读取「尺寸不符即转码」实验开关。 */
     @Volatile
     var transcodeOnGeometryMismatchRuntime: Boolean = TRANSCODE_ON_GEOMETRY_MISMATCH_DEFAULT
+        private set
+
+    /**
+     * 进程内缓存，供 [ReceiverCompatibility.resolve] 读取「CarWith 返回车机后拆主屏流」实验开关。
+     *
+     * 开启后只在用户主动返回车机（CarLife `0x10021`）让出主屏时，暂停并 `TEARDOWN type=110`
+     * 主屏流、保留控制/事件/音频与 CarWith 会话；重进 `requestUI` 或合法归还主屏时重建主屏流。
+     * 关闭时保持现行「仅暂停帧门控、不拆流」基线。
+     */
+    @Volatile
+    var returnToCarScreenTeardownRuntime: Boolean = RETURN_TO_CAR_SCREEN_TEARDOWN_DEFAULT
         private set
 
     /**
@@ -95,6 +108,7 @@ object CompatibilityPrefs {
     fun loadRuntime(context: Context) {
         cheryDisableBluetoothRuntime = cheryDisableBluetooth(context)
         transcodeOnGeometryMismatchRuntime = transcodeOnGeometryMismatch(context)
+        returnToCarScreenTeardownRuntime = returnToCarScreenTeardown(context)
         credentialIdentityRuntime = credentialIdentity(context)
         streamGeometryExperimentRuntime = streamGeometryExperiment(context)
         temporaryWifiJoinRuntime = temporaryWifiJoin(context)
@@ -349,6 +363,31 @@ object CompatibilityPrefs {
             .putBoolean(KEY_TRANSCODE_ON_GEOMETRY_MISMATCH, enabled)
             .apply()
         transcodeOnGeometryMismatchRuntime = enabled
+    }
+
+    /**
+     * 实验开关（默认关，issue #332）：CarWith 用户主动「返回车机」（CarLife `0x10021`）让出主屏后，
+     * 按 iOS 26 MediaExperience 行为暂停并 `TEARDOWN type=110` 主屏流，保留控制/事件/音频与 CarWith 会话；
+     * 重进 `requestUI` 或车机合法归还主屏时重新 `SETUP/RECORD` 主屏流并等待新 IDR。
+     *
+     * 仅由用户主动返回车机产生的让出事实触发；车机 `changeModes` 的 TAKE/BORROW 借屏保持原路径。
+     * 关闭时保持现行行为：只暂停帧门控、不关闭屏幕流。回滚方式是保持或写回本开关为 `false` 后重连。
+     */
+    fun returnToCarScreenTeardown(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_RETURN_TO_CAR_SCREEN_TEARDOWN, RETURN_TO_CAR_SCREEN_TEARDOWN_DEFAULT)
+
+    fun setReturnToCarScreenTeardown(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_RETURN_TO_CAR_SCREEN_TEARDOWN, enabled)
+            .apply()
+        returnToCarScreenTeardownRuntime = enabled
     }
 
     /**

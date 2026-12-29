@@ -22,6 +22,8 @@
     <string name="lay_audio_force_pcm_desc">默认关。开启后创建音频流时跳过 AAC-LC，只按 PCM（type=100，48k 优先）尝试；若接收端已声明音频格式但没有可用 PCM 档（例如只声明 AAC），则按协议基线 PCM 48k 尝试。用于 A/B 排查接收端 AAC 解码路径是否导致卡顿或爆音；可能出现无声或断开，下次连接起效。</string>
     <string name="lay_audio_rebuild_after_borrow">兼容兜底：车机归还主音频后重建音频流</string>
     <string name="lay_audio_rebuild_after_borrow_desc">默认关。车机借用主音频（例如通话）并归还后，结束旧音频流并重新协商主音频 SETUP（新编码器、重置序号与时间戳）。用于排查通话后车机无声；重建时会有短暂停顿，可能仍无声或断开，下次车机归还主音频时生效。</string>
+    <string name="lay_return_to_car_teardown">实验：返回车机后拆主屏流，重进时重建</string>
+    <string name="lay_return_to_car_teardown_desc">默认关。开启后，用户在 CarWith 点「返回车机」让出主屏时，暂停并发送屏幕流 TEARDOWN（type=110），保留 CarWith、控制、事件与音频会话；再点 CarPlay 图标或车机合法归还主屏时重新 SETUP/RECORD 主屏流并等待新 IDR 与触控。仅响应用户主动返回，车机借屏（倒车等）保持原路径。用于排查返回车机后画面卡住不动；尚未实车验证，下次连接起效。</string>
     <string name="lay_chery_disable_bt">奇瑞：连接后请车机关蓝牙</string>
     <string name="lay_chery_disable_bt_desc">默认关。仅对奇瑞车机生效：会话建立后发送 disableBluetooth，模拟 iPhone 在连接期间关闭车机蓝牙。直接熄火下车时车机可能来不及恢复蓝牙，导致下次上车蓝牙处于关闭状态；平时建议保持关闭，仅排查蓝牙冲突时打开，下次连接起效。</string>
     <string name="lay_transcode_mismatch">实验：源画面尺寸不符时直接转码</string>

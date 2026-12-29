@@ -50,6 +50,7 @@ internal data class CompatibilityInputs(
     val preset: VehiclePreset,
     val cheryDisableBluetooth: Boolean,
     val transcodeOnGeometryMismatch: Boolean,
+    val teardownScreenOnUserReturn: Boolean = false,
     val learnedCandidates: List<CompatibilityOverrideCandidate> = emptyList(),
     val hardConstraints: List<CompatibilityOverrideCandidate> = emptyList(),
 ) {
@@ -80,6 +81,7 @@ internal data class CompatibilityInputs(
             preset: VehiclePreset,
             cheryDisableBluetooth: Boolean,
             transcodeOnGeometryMismatch: Boolean,
+            teardownScreenOnUserReturn: Boolean = false,
             learnedCandidates: List<CompatibilityOverrideCandidate> = emptyList(),
             hardConstraints: List<CompatibilityOverrideCandidate> = emptyList(),
         ): CompatibilityInputs {
@@ -177,6 +179,7 @@ internal data class CompatibilityInputs(
                 preset = preset,
                 cheryDisableBluetooth = cheryDisableBluetooth,
                 transcodeOnGeometryMismatch = transcodeOnGeometryMismatch,
+                teardownScreenOnUserReturn = teardownScreenOnUserReturn,
                 learnedCandidates = learnedCandidates,
                 hardConstraints = hardConstraints,
             )
