@@ -3,6 +3,7 @@ package com.mcarplay.app.net
 import com.mcarplay.app.net.CarWifiLink.JoinResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -10,22 +11,34 @@ import java.util.concurrent.CountDownLatch
 class WifiJoinHoldTest {
     @Test
     fun pickerShownAfterRequestCountsAsPendingChoice() {
-        assertTrue(WifiCarPlayConnector.isUserChoicePending(uiPausedAtMs = 1_015, uiStopped = false, requestedAtMs = 1_000))
+        val visibility = WifiChoiceVisibility()
+        visibility.visibilityChanged(false, 1_015)
+        assertTrue(visibility.pending(1_000))
+        visibility.visibilityChanged(true, 5_800)
+        assertFalse(visibility.pending(1_000))
+        assertEquals(5_800L, visibility.returnedAt(1_000))
+        assertNull(visibility.returnedAt(6_000))
     }
 
     @Test
     fun uiLeftBeforeRequestOrStillInFrontIsNotPendingChoice() {
-        assertFalse(
-            "Already in another app: cannot tell a hung request from a picker",
-            WifiCarPlayConnector.isUserChoicePending(900, false, 1_000),
-        )
-        assertFalse(WifiCarPlayConnector.isUserChoicePending(null, false, 1_000))
+        val visibility = WifiChoiceVisibility()
+        assertFalse(visibility.pending(1_000))
+        visibility.visibilityChanged(false, 900)
+        assertFalse(visibility.pending(1_000))
+        visibility.visibilityChanged(true, 5_800)
+        assertNull(visibility.returnedAt(1_000))
     }
 
     @Test
     fun homeLockOrAppSwitchAfterRequestKeepsFastRecovery() {
         // 浮窗选择框只 onPause；Home/锁屏/切应用会 onStop，挂起无框时须保留 5 秒快速兜底
-        assertFalse(WifiCarPlayConnector.isUserChoicePending(uiPausedAtMs = 1_015, uiStopped = true, requestedAtMs = 1_000))
+        val visibility = WifiChoiceVisibility()
+        visibility.visibilityChanged(false, 1_015)
+        visibility.stopped()
+        assertFalse(visibility.pending(1_000))
+        visibility.visibilityChanged(true, 5_800)
+        assertNull(visibility.returnedAt(1_000))
     }
 
     @Test
@@ -176,9 +189,9 @@ class WifiJoinHoldTest {
                 timeoutMillis = 40_000L,
                 nowMs = { 0L },
                 isCancelled = { false },
-                requestWindow = { label, _, _, unavailable ->
+                requestWindow = { label, _, _, failure ->
                     events += "req:$label"
-                    unavailable.set(true)
+                    failure.set(JoinResult.Blocked.NOT_ALLOWED)
                     null
                 },
                 release = { events += "release" },
@@ -197,7 +210,7 @@ class WifiJoinHoldTest {
                 log = {},
             )
 
-        assertEquals(JoinResult.Unavailable, result)
+        assertEquals(JoinResult.Blocked.NOT_ALLOWED, result)
         assertEquals(listOf("req:首窗", "release"), events)
     }
 

@@ -57,6 +57,9 @@
     <string name="sc_wifi_off_title">WiFi 未开启</string>
     <string name="sc_wifi_off_body">连接车机热点需要打开手机 WLAN。是否打开 WLAN 设置？</string>
     <string name="sc_open_wifi_settings">打开 WLAN 设置</string>
+    <string name="sc_wifi_identity_title">无法核验车机热点</string>
+    <string name="sc_wifi_identity_body">系统没有提供完整的热点信息，已停止本次连接。请在应用权限中允许使用精确位置，并打开手机的位置服务。返回后重新连接。</string>
+    <string name="sc_wifi_identity_settings">检查位置设置</string>
     <string name="sc_cancel">取消</string>
     <string name="sc_join_failed_title">未能加入车机热点</string>
     <string name="sc_join_failed_body">自动加入 \"%1$s\" 没有成功（热点可能不在范围内，或系统拒绝了连接）。\n\n「重试」会再自动加入一次（先走免弹窗的静默路径，仍不行才会弹系统确认框）；也可以到 WLAN 设置手动连接（密码已复制到剪贴板）。</string>

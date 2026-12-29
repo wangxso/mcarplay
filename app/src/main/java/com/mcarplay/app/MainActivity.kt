@@ -285,7 +285,6 @@ class MainActivity : AppCompatActivity() {
                 return@runOnUiThread
             }
             var answered = false
-            // 取消（返回键/点外部/被 cancelConnecting 联动关闭）= null，流程据此中止。
             // 弹窗只返回选择；是否打开 WLAN 设置由调用方决定，避免「继续等待」被误解成跳转。
             val dialog =
                 DarkMessageDialog.show(
@@ -306,10 +305,18 @@ class MainActivity : AppCompatActivity() {
                                 onChoice(true)
                             },
                         ),
-                    onCancel = { if (!answered) onChoice(null) },
+                    onCancel = {
+                        if (!answered && !isFinishing && !isDestroyed &&
+                            lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                        ) {
+                            answered = true
+                            spec.onUserDismiss?.invoke() ?: onChoice(null)
+                        }
+                    },
                     onDismiss = { dismissedDialog ->
                         dialogRequestIds.remove(spec.requestId)
                         if (wifiJoinDialog === dismissedDialog) wifiJoinDialog = null
+                        if (!answered) onChoice(null)
                     },
                 )
             wifiJoinDialog = dialog
@@ -439,7 +446,7 @@ class MainActivity : AppCompatActivity() {
                     DarkMessageDialog.Action(getString(R.string.ma_cancel_connect), DarkMessageDialog.Emphasis.DANGER) {
                         // 关闭仍在等待的「加入热点」确认弹窗（其 onChoice(null) 会与
                         // connectCancelled 一起让 autoJoin 流程立即中止）
-                        wifiJoinDialog?.cancel()
+                        wifiJoinDialog?.dismiss()
                         wifiJoinDialog = null
                         SessionController.cancelConnecting(this)
                     },
@@ -512,10 +519,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Android 12/12L 的 WifiNetworkSpecifier 需要精确位置权限与位置服务。Android 13+ 的 Nearby 权限
-     * 足以使用 specifier；精确位置只增强持久 MAC 网络建议，拒绝后回退到 specifier。
-     */
     private fun ensureWifiLocationReady(onReady: () -> Unit) {
         val requested = WifiConnectionPermissions.requiredRuntimePermissions(Build.VERSION.SDK_INT)
         val missingEssential =
@@ -566,7 +569,6 @@ class MainActivity : AppCompatActivity() {
         onReady()
     }
 
-    /** WLAN 必需权限授权后自动继续启动连接；被拒绝的精确位置只关闭持久 MAC 建议路径。 */
     private val pendingStartAfterLocationPermission =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
@@ -1023,7 +1025,7 @@ class MainActivity : AppCompatActivity() {
                     if (!SessionController.retryReceiverDetection(this)) snack(getString(R.string.ma_retry_not_allowed))
                 },
                 onCancel = {
-                    wifiJoinDialog?.cancel()
+                    wifiJoinDialog?.dismiss()
                     SessionController.cancelConnecting(this)
                 },
                 onPickTarget = { targetPickerController.show() },
@@ -1165,7 +1167,7 @@ class MainActivity : AppCompatActivity() {
         // 流程侧提前退出（蓝牙链路断开等）也会按 requestId 关闭它，免得留下无人消费的确认框。
         // dialogSink 只在 onStart..onStop 前台可见期间注册，避免后台/锁屏自动连接弹窗死等。
         SessionController.dialogDismissSink = { requestId ->
-            runOnUiThread { dialogRequestIds.remove(requestId)?.cancel() }
+            runOnUiThread { dialogRequestIds.remove(requestId)?.dismiss() }
         }
         SessionController.ssidSink = ssidSink
         console.render(SessionController.logText())
@@ -2905,6 +2907,7 @@ class MainActivity : AppCompatActivity() {
         if (SessionController.uiHintSink === uiHintSinkRef) SessionController.uiHintSink = null
         if (SessionController.dialogSink === dialogSinkRef) SessionController.dialogSink = null
         SessionController.dialogDismissSink = null
+        dialogRequestIds.values.forEach { it.dismiss() }
         dialogRequestIds.clear()
         if (SessionController.ssidSink === ssidSink) SessionController.ssidSink = null
     }

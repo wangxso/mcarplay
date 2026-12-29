@@ -5,6 +5,7 @@ import android.net.Network
 import com.mcarplay.app.airplay.ExplicitStartScreenClaim
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.net.SocketLease
+import com.mcarplay.app.net.WifiConfirmation
 
 /** 一次获准端点交接的不可变输入；不复制作用域或 client 身份判断。 */
 internal data class AttemptInput(
@@ -12,7 +13,7 @@ internal data class AttemptInput(
     val endpoint: Iap2SenderSession.CarPlayEndpoint,
     val source: String,
     val peerAddress: String?,
-    val verifiedCurrentNetwork: Network?,
+    val verifiedCurrentNetwork: WifiConfirmation<Network>?,
     val requireCurrentBinding: Boolean,
     val claimLease: ExplicitStartScreenClaim.Lease?,
     /** 本轮插座租约（实验开启且存在已验证网络时非 null）；同一轮重建 client 共享，由 scope 兜底关闭。 */

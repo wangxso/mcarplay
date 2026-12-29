@@ -57,6 +57,9 @@
     <string name="sc_wifi_off_title">Wi-Fi is off</string>
     <string name="sc_wifi_off_body">Joining the car hotspot needs Wi-Fi on. Open Wi-Fi settings?</string>
     <string name="sc_open_wifi_settings">Open Wi-Fi settings</string>
+    <string name="sc_wifi_identity_title">Could not verify the car hotspot</string>
+    <string name="sc_wifi_identity_body">Android did not provide enough hotspot information to connect safely. Allow precise location in app permissions and turn on location services. Then return and reconnect.</string>
+    <string name="sc_wifi_identity_settings">Check location settings</string>
     <string name="sc_cancel">Cancel</string>
     <string name="sc_join_failed_title">Could not join the car hotspot</string>
     <string name="sc_join_failed_body">Joining \"%1$s\" automatically did not succeed (the hotspot may be out of range, or the system refused).\n\nRetry joins again (first silently, then with the system prompt if needed); or connect manually in Wi-Fi settings (the password is on the clipboard).</string>

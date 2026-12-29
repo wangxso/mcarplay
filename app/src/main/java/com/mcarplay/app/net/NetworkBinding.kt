@@ -8,6 +8,7 @@ internal class NetworkBinding<N : Any, R : Any>(
     private var request: R? = null
     private var network: N? = null
     private var consumer: String? = null
+    private var pending: N? = null
 
     /** current() 主动清掉、但同一请求的 onLost 尚未到达的网络；onLost 到达时仍需通知一次。 */
     private var invalidated: N? = null
@@ -21,6 +22,7 @@ internal class NetworkBinding<N : Any, R : Any>(
         next: R?,
         verifiedNetwork: N? = null,
         preserveClaim: Boolean = false,
+        deferPublication: Boolean = false,
     ): R? {
         val previous = request
         request = next
@@ -31,6 +33,7 @@ internal class NetworkBinding<N : Any, R : Any>(
             clearNetwork()
             consumer = null
         }
+        pending = verifiedNetwork.takeIf { deferPublication }
         invalidated = null
         return previous
     }
@@ -39,7 +42,57 @@ internal class NetworkBinding<N : Any, R : Any>(
     fun isCurrent(owner: R): Boolean = request === owner
 
     @Synchronized
-    fun claim(id: String): N? = current()?.also { consumer = id }
+    fun isReplaced(owner: R): Boolean = request != null && request !== owner
+
+    @Synchronized
+    fun requestFor(candidate: N): R? = request?.takeIf { network == candidate }
+
+    @Synchronized
+    fun pendingNetwork(): N? {
+        if (pending != null && consumer != null) current()
+        return pending
+    }
+
+    @Synchronized
+    fun publish(
+        owner: R,
+        candidate: N,
+        confirm: () -> Boolean,
+    ): Boolean {
+        if (request !== owner || network != candidate || pending != candidate || !confirm()) return false
+        pending = null
+        return true
+    }
+
+    @Synchronized
+    fun retireForRebind(owner: R): Boolean {
+        if (request !== owner) return false
+        replaceRequest(null, preserveClaim = true)
+        return true
+    }
+
+    @Synchronized
+    fun retireIfUnclaimed(owner: R): Boolean {
+        if (request !== owner || consumer != null) return false
+        replaceRequest(null)
+        return true
+    }
+
+    @Synchronized
+    fun whenUnbound(action: () -> Unit) {
+        if (request == null && network == null) action()
+    }
+
+    @Synchronized
+    fun claim(
+        id: String,
+        canClaimPending: (R) -> Boolean = { false },
+    ): N? {
+        val active = current() ?: return null
+        if (pending != null && request?.let(canClaimPending) != true) return null
+        consumer = id
+        return active
+    }
 
     @Synchronized
     fun currentFor(id: String): N? = if (consumer == id) current() else null
@@ -77,7 +130,8 @@ internal class NetworkBinding<N : Any, R : Any>(
     }
 
     @Synchronized
-    fun current(): N? {
+    fun current(includePending: Boolean = true): N? {
+        if (!includePending && pending != null) return null
         val current = network ?: return null
         if (!isUsable(current)) {
             clearNetwork()
@@ -89,6 +143,7 @@ internal class NetworkBinding<N : Any, R : Any>(
 
     private fun clearNetwork() {
         if (network == null) return
+        if (consumer != null) pending = null
         network = null
         bindProcess(null)
     }

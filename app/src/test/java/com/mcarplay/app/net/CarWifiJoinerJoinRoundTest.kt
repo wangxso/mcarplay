@@ -148,7 +148,7 @@ class CarWifiJoinerJoinRoundTest {
                 text = { id, args -> if (args.isEmpty()) id.toString() else "$id:${args.joinToString(",")}" },
                 askChoice = { prompt, _, isCancelled, _ ->
                     asks.incrementAndGet()
-                    onAskChoice?.invoke(prompt, isCancelled) ?: dialogAnswers.poll()
+                    WifiPromptAnswer.fromButton(onAskChoice?.invoke(prompt, isCancelled) ?: dialogAnswers.poll())
                 },
                 captureToken = { null },
                 matchesToken = { _, _, _ -> false },
@@ -251,6 +251,7 @@ class CarWifiJoinerJoinRoundTest {
         override fun matchesReceiverBand(
             network: WifiId,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
         ): Boolean = true
 
         override fun currentWifiNetwork(): WifiId? = currentNetwork
@@ -271,6 +272,7 @@ class CarWifiJoinerJoinRoundTest {
             securityType: Int,
             channel: Int,
             localOnly: Boolean,
+            owner: CarWifiLink.SuggestionOwner?,
         ): Boolean {
             suggestCount.incrementAndGet()
             return suggestEnabled
@@ -283,6 +285,7 @@ class CarWifiJoinerJoinRoundTest {
             passphrase: String,
             securityType: Int,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
             timeoutMillis: Long,
             requireReceiverBand: Boolean,
             isCancelled: () -> Boolean,
@@ -297,9 +300,11 @@ class CarWifiJoinerJoinRoundTest {
         override fun bindCurrentWifi(
             ssidHint: String?,
             expectedSsid: String?,
-            onResult: (Boolean) -> Unit,
-        ) {
-            onResult(false)
+            isCancelled: () -> Boolean,
+            onResult: (WifiId?) -> Unit,
+        ): AutoCloseable {
+            onResult(null)
+            return AutoCloseable {}
         }
 
         override fun bindVerifiedNetwork(

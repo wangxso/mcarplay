@@ -575,14 +575,63 @@ The `socket_lease_bind_failed` logbot rule explains the VPN / per-app proxy hint
 is off (the default), no lease is created and no new lines are emitted.
 This is JVM-verified only and has no vehicle or bench evidence yet; other sockets remain on the
 existing path until later stages.
+For #313, `已连接其他系统 Wi-Fi，改用应用专属网络` identifies the effective PHONE
+path with a confirmed different system WLAN. For explicit PHONE, `持久 MAC 建议等待复核`
+reports the initial and current system WLAN classifications at eligible rescan points.
+`当前=OTHER` followed by the private-path marker before suggestion timeout indicates
+an early transition. A verified local suggestion can still win during the probe.
+`NONE` and `UNKNOWN` give no evidence that the receiver is unreachable.
+`WiFi: 申请应用专属网络` records the
+request window and whether a BSSID was pinned or a band must be checked. Only
+`WiFi: 已加入应用专属网络（热点核验通过 bindProcessToNetwork=true 新句柄=true …）`
+records a verified specifier binding to a handle absent from the pre-request snapshot.
+`新句柄=false` indicates a previously visible handle and `unknown` an unavailable
+snapshot. A new handle alone cannot establish radio concurrency. Check for subsequent
+loss or revocation and confirm `WIFI_JOINED`, first video and the default route separately.
+`跳过重复绑定`, `跳过重复加入`, `已通过持久 MAC 网络建议加入` and `用户确认临时切换系统 Wi-Fi`
+identify reuse, suggestion or user-authorized system paths.
+
+`无法读取完整热点身份，未绑定应用专属网络` means that the first identity check
+could not finish. Nearby Wi-Fi access alone on Android 13+ can leave the SSID masked.
+Use **Check location settings** to inspect the app's precise location permission or
+enable location services, then reconnect. Once the same handle has passed the full
+check, a later masked field alone does not indicate network loss. A conflicting
+SSID, pinned BSSID, band or security type still revokes it, as does `onLost`.
+`早期入网已停止，同凭据端点不再自动申请` means the waiting endpoint honored
+the earlier stop. Android's `onUnavailable` alone cannot distinguish a user denial
+from an out-of-range hotspot. The user can still explicitly retry.
+`同一蓝牙链路重复下发相同热点凭据——沿用已有入网结果` means a repeated broadcast
+matched a join on that Bluetooth link. A cached `KNOWN_SSID` endpoint and a full
+endpoint share that result. After a stop, check that there is no second request,
+cache eviction or SSID-only bind. A temporary frequency of zero can reuse verified
+band information only for the original live request, handle, link and target.
+Treat a subsequent identity conflict or revocation as a failed attempt even when
+the process binding was briefly visible during handoff.
+In PHONE mode, a suggestion timeout or a temporary private join failure must preserve
+the cached target constraints. A saved, trusted network with the same SSID is
+ineligible for automatic local binding. A successful restore requires a live binding
+when handed off. If that binding vanished, a manual connection already in progress
+can replace it even with automatic connections disabled. A stopped request cannot.
+
+`首窗即将结束时界面返回前台，短等本次申请的网络回调` means the main activity
+paused after the request and resumed near the first deadline without stopping.
+The original request may wait until one second after that return within the total
+budget. A silent request with no such lifecycle signal keeps its usual five-second
+first window and 400 ms resend delay. The lifecycle signal cannot prove that a
+picker appeared. Record whether the system picker registered its match callback,
+whether it listed the target, and any user action separately from the application's
+`onAvailable`, `onCapabilitiesChanged` and `onUnavailable`. A scan result alone
+cannot establish that the picker received a matching candidate.
+
 On Android 14+, a failed local-only `WifiNetworkSpecifier` request also logs
 `WiFi: 应用专属网络失败阶段=<association|authentication|ip_provisioning|not_found|no_response|unknown>`.
 The value records the platform's failure stage for diagnostics only; retry, fallback
 and prompt behavior are unchanged.
 While mcarplay is outside `onStart`..`onStop`, the visible-dialog sink is unregistered
-so background automatic reconnects cannot leave a prompt waiting indefinitely; an
-interactive prompt in that state is treated as cancelled. Foregrounding during a
-system Wi-Fi picker still needs on-device confirmation.
+so a new prompt has no host. Host loss, programmatic dismissal and prompt expiry
+supply no user decision. Back or an outside tap on a foreground Wi-Fi failure
+prompt stops that join, including waiting endpoints with the same credentials.
+An explicit new attempt remains available.
 Bluetooth may close normally after the network iAP session takes over (WinPlay
 1.2.4 does this). An ACL disconnect must not stop a running Wi-Fi video sender.
 The auto-stop path before video starts records `BT_LINK_CLOSED`; an explicit user

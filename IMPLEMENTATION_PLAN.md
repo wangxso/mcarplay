@@ -40,7 +40,7 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 | 模块 | 状态 | 证据边界 |
 | --- | --- | --- |
 | 蓝牙 iAP2 | 已实现 | 身份、窗口、链路协商、MFi、EA 和媒体键路径存在；仅在已记录接收端上验证 |
-| 无线 Wi-Fi 交接 | 已实现 | `v0.1.9-test.4` 在 WinPlay L2 台架完成冷启动 live 验证（视频首帧、1,944 帧 0 丢帧、音频、RTSP、pair-setup/pair-verify）；Android 13+ 无位置权限时 `WifiNetworkSpecifier` 首次入网需人工点系统确认框；#287（手机流量优先连续 12s 等待）待修 |
+| 无线 Wi-Fi 交接 | 已实现 | `v0.1.9-test.4` 在 WinPlay L2 台架完成冷启动 live 验证（视频首帧、1,944 帧 0 丢帧、音频、RTSP、pair-setup/pair-verify）；#287 锁等待修复已合入；#313 其他 Wi-Fi 起步的专属入网待台架复测，回调核验需可读 SSID |
 | USB 有线实验入口 | `standard` 默认关闭、显式 opt-in；root 台架实验 | UI/USB gadget 代码编入共享 `main`，入口仅在启用设置后出现；关闭设置会停止正在运行的 wired session；remote bridge 仍只在 `remote`。MacPlay/DiPlay 台架记录见 `docs/WIRED-CARPLAY.md`；没有真实车机 USB 角色切换证据，不构成车辆支持声明 |
 | mDNS 与端点发现 | 已实现 | 与蓝牙身份、晚到 `0x4301` 和 ctrl 邀请共同工作；未知接收端仍有差异 |
 | MFi 认证流程 | 已实现，发送端侧 | 挑战长度、auth-setup 和隧道认证；mcarplay 不是 MFi 认证产品 |
@@ -83,6 +83,51 @@ CarPlay 发送端、会话编排、兼容与几何层仍应保持独立。虚线
 阶段状态变化时先更新 #164，再同步本文件与架构文档；不得各自维护一套矛盾的 Phase 状态。
 
 ## 实施记录（倒序）
+
+- **12 月 25 日，当前网络确认与建议交接（#313）。** 从用户确认到后台绑定及最终交付核对同一网络和监听，
+  避免丢失回调后凭暂留的能力重新绑定。抢占未取样的建议时按原请求交接，取样后取消则精确回滚，
+  保留独立交付和已认领连接。复现与反例见[接收端兼容记录](docs/RECEIVER-COMPATIBILITY.md)。
+  专项 1,101/1,101。标准首轮仅视频阻塞写采样一项失败，该类单跑 11/11，原参数完整复跑
+  standard JVM 3,812/3,812、过滤 remote 121/121，`spotlessCheck`、`lintStandardDebug`、
+  `assembleStandardDebug` 通过。现场表现待验证。
+
+- **12 月 25 日，建议绑定的跨轮复用（#313）。** 待交付的建议绑定只供本轮核验，防止另一轮提前报成功后
+  被旧轮回滚。独立确认在等锁前和锁内核对句柄，保护已认领连接，断网后允许同网重新申请。
+  复现与反例见[接收端兼容记录](docs/RECEIVER-COMPATIBILITY.md)。专项 889/889、standard JVM 3,619/3,619、
+  过滤 remote 121/121，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。实际表现待复测。
+
+- **12 月 25 日，建议候选从采样到交付的失效处理（#313）。** 等锁时丢网不再降级为独立核验成功。
+  绑定后丢网按实际注册归属清理，保留新绑定、独立监听和已认领会话，端点不再拾取本轮失效句柄。
+  复现与反例见[接收端兼容记录](docs/RECEIVER-COMPATIBILITY.md)。专项 868/868、standard JVM 3,598/3,598、
+  过滤 remote 121/121，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。实际表现待复测。
+
+- **12 月 25 日，建议绑定期间丢网后的重试（#313）。** 绑定守卫检查句柄失效时不再取消整个入网轮次。
+  未被占用的网络短暂丢失后，保留手动重试与自动重试开关的原语义。旧轮清理按监听与提交归属执行。
+  复现与反例见[接收端兼容记录](docs/RECEIVER-COMPATIBILITY.md)。专项 844/844、standard JVM 3,574/3,574、
+  过滤 remote 121/121，`spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。实际表现待复测。
+
+- **12 月 25 日，撤回建议前保留已核验的本地网络（#313）。** 显式 PHONE 在复扫或超时确认其他
+  Wi-Fi 后，以本次建议请求的回调和提交归属决定是否撤回。二次探测期间到达的目标仍须通过绑定核验，
+  被抢占的旧轮不能撤回同名新建议。保留原等待预算。详见[接收端兼容记录](docs/RECEIVER-COMPATIBILITY.md)。
+  专项 829/829、standard JVM 3,562/3,562、过滤 remote 121/121，`spotlessCheck`、`lintStandardDebug`、
+  `assembleStandardDebug` 通过。时序已在 JVM 复现，真实双网和首帧影响待台架复测。
+
+- **12 月 25 日，其他 Wi-Fi 恢复后的建议等待（#313）。** 显式 PHONE 常规入网时，若初始系统网络暂缺
+  或不可读，在原复扫节点重新确认其他 Wi-Fi 后，优先复核本地候选，无可用目标才撤回本应用的目标建议并
+  转专属请求。保留 12 秒预算和原有超时处理。假时钟覆盖旧缓存被新凭据抢占、0 / 149、迟到候选和取消。
+  详见 [接收端兼容记录](docs/RECEIVER-COMPATIBILITY.md)。standard JVM 3,550/3,550、过滤 remote 121/121，
+  `spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。恢复时点和首帧收益待同条件台架复测。
+
+- **12 月 24 日，其他 Wi-Fi 起步的应用专属入网（#313）。** 有效 PHONE 模式识别到其他系统 Wi-Fi 时，
+  在建议提交前或超时后转专属请求。保留唯一 BSSID，移除请求阶段的硬性频段参数，绑定前核验同一网络的
+  身份、频段和安全类型。复核后补齐首次身份不可读的位置设置入口，已核验同句柄仅脱敏时保持绑定。
+  分离两窗失败状态，按请求归属清理被抢占的兜底。同凭据端点遇到拒绝不自动重复申请，保留主动重试。
+  同链路的已配对恢复、相同完整凭据广播和缓存端点共享入网结果。停止后不清缓存或按同名网络降级，
+  已验证频段暂缺时限原请求和原句柄复用，明确冲突先撤销再记录。PHONE 暂时失败仍保留缓存约束，
+  交接复核绑定归属与存活，手动轮次可恢复失效的成功结果。用户关闭提示时停止，界面缺失单独处理。
+  首窗临近截止才回前台时，在总预算内最多等到恢复后 1 秒。范围和负例见
+  [接收端兼容记录](docs/RECEIVER-COMPATIBILITY.md)。standard JVM 3,543/3,543、过滤 remote 121/121，
+  `spotlessCheck`、`lintStandardDebug`、`assembleStandardDebug` 通过。待台架复测。
 
 - **12 月 23 日 test.1 候选（#308/#307/#310/#309/#317/#303/#246/#318/#304/#320/#306）：** post-test.5 修复、兼容、实验与文档汇总：#246 恢复陈旧 AirPlay 配对并在接收端公钥被替换时提供定向确认清除；#303 移植凯迪拉克 XT5 无线 CarWith 连接、触控、音频、方向盘切歌与 `VOICE_MIC=1` 语音拾音偏好（不构成其他车型或当前构建的实车验收）；#317 新增丰田锋兰达 2024 手动预设与默认关闭的长热点名 WPA3-SAE 策略（首次贡献者 heisenberggit）；#318 修复手机优先会话残留车机热点默认网络并清理持久建议（issue #312）；#309 在锁屏/Doze 后解锁或退出时补发 CarWith 入口请求（issue #251）；#320 修复断流边界残留半帧 PCM 爆音（issue #296）；#306 新增默认关闭的车机归还主音频后重建音频流实验与默认关闭构建开关后的 HUD 每 4 秒刷新（issue #305）；#304 新增默认关闭的「息屏不持 CPU 唤醒锁」实验并启用常亮暗幕（issue #301）；#307 将更新检查、天气与 remote 调试桥选网统一到 `net/InternetRoute`（issue #293）；#310 将 `SocketLease` 接入 timing、音频与 AirPlay UDP 保活（Stage B，默认关闭，issue #292）；#308 扩充可追溯的接收端兼容证据知识库（docs-only，issue #208）。验证：standard JVM 3,435/3,435、过滤 remote 121/121、Python 140/140，`spotlessCheck`/`lintStandardDebug`/`assembleStandardDebug` 通过；L3 仍需按接收端/固件验证。
 

@@ -1,7 +1,33 @@
 package com.mcarplay.app.net
 
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+internal class WifiSuggestionHandoff(
+    private var reserve: (() -> AutoCloseable?)?,
+) {
+    private var waiting: MutableList<CompletableFuture<AutoCloseable?>>? = mutableListOf()
+
+    @Synchronized
+    fun acquire(): AutoCloseable? {
+        val pending = waiting ?: return reserve?.invoke()
+        val ticket = CompletableFuture<AutoCloseable?>()
+        pending += ticket
+        return AutoCloseable { ticket.thenAccept { it?.close() } }
+    }
+
+    fun submitted(accepted: Boolean) {
+        val early =
+            synchronized(this) {
+                val pending = waiting.orEmpty()
+                waiting = null
+                if (!accepted) reserve = null
+                pending.map { it to reserve?.invoke() }
+            }
+        early.forEach { (ticket, reservation) -> ticket.complete(reservation) }
+    }
+}
 
 /**
  * 一次 Wi-Fi 入网轮次的代次与取消令牌。
@@ -16,6 +42,19 @@ internal class WifiJoinRound(
     val generation: Long,
 ) {
     private val cancelled = AtomicBoolean(false)
+
+    var suggestionHandoff: WifiSuggestionHandoff? = null
+
+    var endpointRetryBlocked = false
+    var rejectedSuggestionNetwork: Any? = null
+    var deferSuggestionCommit = false
+    var pendingSuggestion: ((Boolean) -> Boolean)? = null
+
+    fun finishSuggestion(success: Boolean): Boolean {
+        val finish = pendingSuggestion ?: return success
+        pendingSuggestion = null
+        return finish(success)
+    }
 
     val isCancelled: Boolean
         get() = cancelled.get()
@@ -40,6 +79,24 @@ internal class WifiJoinRoundGate {
         active?.cancel()
         active = next
         return next
+    }
+
+    @Synchronized
+    fun setSuggestionHandoff(
+        round: WifiJoinRound,
+        handoff: WifiSuggestionHandoff?,
+    ): Boolean {
+        if (active !== round || round.isCancelled) return false
+        round.suggestionHandoff = handoff
+        return true
+    }
+
+    @Synchronized
+    fun beginHandoff(current: WifiJoinRound?): Pair<WifiJoinRound, AutoCloseable?> {
+        val handoff = (current ?: active)?.takeUnless { it.isCancelled }?.suggestionHandoff
+        val reservation = handoff?.acquire()
+        val round = current ?: begin().also { it.suggestionHandoff = handoff }
+        return round to reservation
     }
 
     @Synchronized

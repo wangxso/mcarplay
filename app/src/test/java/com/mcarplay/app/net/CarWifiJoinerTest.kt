@@ -1,5 +1,6 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.ActiveReceiverObservations
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.WifiNetworkToken
@@ -31,6 +32,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * [CarWifiJoiner] 的确定性 JVM 测试矩阵（Phase 2c-2 设计方案 §6–§7：J02–J16 与 S01/S02 接线契约）。
@@ -194,10 +196,11 @@ class CarWifiJoinerTest {
         var existingWifi: Boolean = false
         var uniqueWifiNetwork: WifiId? = null
         var systemStateBySsid: MutableMap<String, CarWifiLink.SystemWifiState> = mutableMapOf()
+        var onSystemWifiProbe: ((String) -> Unit)? = null
         var verifiedBySsid: MutableMap<String, WifiId?> = mutableMapOf()
         var trustedBySsid: MutableMap<String, WifiId?> = mutableMapOf()
         var bindVerifiedResult: Boolean = true
-        var onBindCurrentWifi: ((String?, String?, (Boolean) -> Unit) -> Unit)? = null
+        var onBindCurrentWifi: ((String?, String?, (WifiId?) -> Unit) -> Unit)? = null
         var liveIdentity: LiveWifiIdentity? = null
 
         override fun currentWifiLinkIdentity(): LiveWifiIdentity? = liveIdentity
@@ -227,6 +230,7 @@ class CarWifiJoinerTest {
         override fun matchesReceiverBand(
             network: WifiId,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
         ): Boolean {
             val band = WifiIdentity.bandForChannel(channel) ?: return true
             val frequency = frequencies[network] ?: return true
@@ -241,8 +245,10 @@ class CarWifiJoinerTest {
 
         override fun singleWifiNetwork(): WifiId? = uniqueWifiNetwork
 
-        override fun systemActiveWifiState(ssid: String): CarWifiLink.SystemWifiState =
-            systemStateBySsid[ssid] ?: CarWifiLink.SystemWifiState.NONE
+        override fun systemActiveWifiState(ssid: String): CarWifiLink.SystemWifiState {
+            onSystemWifiProbe?.invoke(ssid)
+            return systemStateBySsid[ssid] ?: CarWifiLink.SystemWifiState.NONE
+        }
 
         override fun verifiedWifiNetwork(ssid: String): WifiId? = verifiedBySsid[ssid]
 
@@ -256,6 +262,7 @@ class CarWifiJoinerTest {
             securityType: Int,
             channel: Int,
             localOnly: Boolean,
+            owner: CarWifiLink.SuggestionOwner?,
         ): Boolean {
             suggestedSsids += ssid
             suggestedLocalOnly += localOnly
@@ -271,6 +278,7 @@ class CarWifiJoinerTest {
             passphrase: String,
             securityType: Int,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
             timeoutMillis: Long,
             requireReceiverBand: Boolean,
             isCancelled: () -> Boolean,
@@ -314,15 +322,12 @@ class CarWifiJoinerTest {
         override fun bindCurrentWifi(
             ssidHint: String?,
             expectedSsid: String?,
-            onResult: (Boolean) -> Unit,
-        ) {
+            isCancelled: () -> Boolean,
+            onResult: (WifiId?) -> Unit,
+        ): AutoCloseable {
             trace += Trace.BindCurrentWifi(ssidHint, expectedSsid)
-            val handler = onBindCurrentWifi
-            if (handler != null) {
-                handler(ssidHint, expectedSsid, onResult)
-            } else {
-                onResult(false)
-            }
+            onBindCurrentWifi?.invoke(ssidHint, expectedSsid, onResult)
+            return AutoCloseable {}
         }
 
         override fun bindVerifiedNetwork(
@@ -456,10 +461,13 @@ class CarWifiJoinerTest {
         var forceWpa3LongName: Boolean = false
 
         val dialogAnswers = ArrayDeque<Boolean?>()
+        var dismissNextPrompt = false
+        var identitySettingsOpened = 0
         var onAskChoice: ((CarWifiDialogPrompt, WifiNetworkToken<WifiId>?, () -> Boolean) -> Boolean?)? = null
 
         var verifiedNetworkBySsid: MutableMap<String, WifiId?> = mutableMapOf()
         var bindVerifiedAndRegisterResult: Boolean = true
+        var onReannounce: (() -> Unit)? = null
         var onBindVerifiedAndRegister: ((String, WifiId?, () -> Boolean, WifiId?) -> Boolean)? = null
 
         val pendingBackgroundTasks = ArrayDeque<Pair<String, () -> Unit>>()
@@ -535,7 +543,12 @@ class CarWifiJoinerTest {
                                 ?: if (dialogAnswers.isNotEmpty()) dialogAnswers.removeFirst() else null
                         }
                     trace += Trace.Ask(prompt, shownToken, answer, cancelledAtEntry = cancelledNow)
-                    answer
+                    if (dismissNextPrompt) {
+                        dismissNextPrompt = false
+                        WifiPromptAnswer.DISMISSED
+                    } else {
+                        WifiPromptAnswer.fromButton(answer)
+                    }
                 },
                 captureToken = {
                     val currentLink = if (linkAvailable) link else null
@@ -622,6 +635,7 @@ class CarWifiJoinerTest {
                 },
                 reannounce = { ssid, force, network ->
                     trace += Trace.Reannounce(ssid, force, network)
+                    onReannounce?.invoke()
                 },
                 background = { name, block ->
                     trace += Trace.TaskSubmitted(name)
@@ -642,6 +656,7 @@ class CarWifiJoinerTest {
                 openWlanSettings = {
                     trace += Trace.OpenWlanSettings
                 },
+                openWifiIdentitySettings = { identitySettingsOpened++ },
                 copyHotspotPsk = { passphrase ->
                     trace += Trace.CopyPassphrase(passphrase)
                 },
@@ -730,8 +745,10 @@ class CarWifiJoinerTest {
         var targetCurrent: Boolean = true
         var scopeActive: Boolean = true
         var retryCancelled: Boolean = false
+        var manualConnection: Boolean = false
         var handoffCancelled: Boolean = false
         var freshInvite: Boolean = false
+        var observations: ActiveReceiverObservations? = null
         var beginOfStep: (() -> Unit)? = null
 
         fun request(
@@ -749,7 +766,7 @@ class CarWifiJoinerTest {
             requireCurrentBinding: Boolean = false,
             pendingEndpoint: CarWifiPendingEndpointPort? = null,
             inviteNetwork: () -> WifiId? = { null },
-            earlyJoin: CompletableFuture<Boolean>? = null,
+            earlyJoin: CompletableFuture<EarlyWifiJoinResult>? = null,
         ): CarWifiHandoffRequest<WifiId> =
             CarWifiHandoffRequest(
                 sourceLabel = "endpoint",
@@ -769,6 +786,7 @@ class CarWifiJoinerTest {
                 targetCurrent = { targetCurrent },
                 scopeActive = { scopeActive },
                 retryCancelled = { retryCancelled },
+                manualConnection = { manualConnection },
                 handoffCancelled = { handoffCancelled },
                 freshInvite = { freshInvite },
                 continueWithNetwork = { results += it },
@@ -776,6 +794,10 @@ class CarWifiJoinerTest {
                 clearCachedCredentials = { clears += Unit },
                 inviteNetwork = inviteNetwork,
                 earlyJoin = earlyJoin,
+                reserveJoin = { proposed, previous ->
+                    observations?.startWifiJoin(requireNotNull(accessoryWifi ?: cachedWifi), proposed, previous, retryBroadcast = false)
+                        ?: proposed
+                },
             )
 
         fun dispatch(request: CarWifiHandoffRequest<WifiId>) {
@@ -1459,7 +1481,7 @@ class CarWifiJoinerTest {
 
         // 3) bindCurrentWifi 异步在第 3 次 100ms 轮询后完成并设置 currentNetwork
         val hPollHit = Harness()
-        var callback: ((Boolean) -> Unit)? = null
+        var callback: ((WifiId?) -> Unit)? = null
         hPollHit.link.onBindCurrentWifi = { _, _, onResult ->
             callback = onResult
         }
@@ -1467,7 +1489,7 @@ class CarWifiJoinerTest {
             assertEquals(100L, millis)
             if (count == 3) {
                 hPollHit.link.currentNetwork = net1
-                callback?.invoke(true)
+                callback?.invoke(net1)
             }
         }
         assertSame(net1, hPollHit.joiner.bindExistingCarWifi(hPollHit.link, ssid, verifySsid = true))
@@ -3990,6 +4012,360 @@ class CarWifiJoinerTest {
     }
 
     @Test
+    fun otherSystemWifiUsesPrivateJoinForPhoneAndResolvedAutoAcrossReceivers() {
+        val receivers =
+            listOf(
+                wifiConfig(channel = 0),
+                wifiConfig(channel = 153).copy(observation = ReceiverObservation("ORA", 1, 1)),
+                wifiConfig(channel = 36).copy(observation = ReceiverObservation("BMW", 1, 1)),
+            )
+        for (wifi in receivers) {
+            for (preference in listOf(CarWifiInternetPreference.PHONE, CarWifiInternetPreference.AUTO)) {
+                val harness = Harness()
+                harness.preference = preference
+                harness.shellReady = preference == CarWifiInternetPreference.AUTO
+                harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+                harness.link.apiSsid = "Office"
+                harness.link.suggestResult = true
+                val target = WifiId("private")
+                harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(target)
+                var joined = false
+
+                harness.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+                assertTrue(joined)
+                assertEquals(target, harness.link.currentNetwork)
+                assertTrue(harness.link.suggestedSsids.isEmpty())
+                assertEquals(0, harness.sleepCount)
+                val request = harness.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().single()
+                assertEquals(wifi.channel, request.channel)
+                assertEquals(wifi.channel != 0, request.requireReceiverBand)
+                assertFalse(request.hasDeepFallback || request.hasQuickFallback)
+                assertTrue(harness.trace.none { it is Trace.Ask || it is Trace.OpenWlanSettings })
+                assertTrue(harness.trace.filterIsInstance<Trace.ShellExec>().all { it.command == "cmd wifi status" })
+
+                assertEquals(CarWifiLink.JoinResult.Joined(target), harness.joiner.joinCarWifi(wifi, harness.shellReady))
+                assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+                assertTrue(harness.link.suggestedSsids.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun otherWifiDetectedAtPhoneSuggestionTimeoutWithdrawsOnlyTargetBeforePrivateJoin() {
+        val wifi = wifiConfig(channel = 0)
+        val harness = Harness()
+        harness.preference = CarWifiInternetPreference.PHONE
+        harness.link.suggestResult = true
+        harness.onSleep = { _, _ -> harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER }
+        val target = WifiId("private")
+        harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(target)
+
+        assertEquals(CarWifiLink.JoinResult.Joined(target), harness.joiner.joinCarWifi(wifi, shellReady = true))
+
+        assertEquals(listOf(wifi.ssid), harness.link.suggestedSsids)
+        val cleanup = harness.trace.filterIsInstance<Trace.ClearCarPlaySuggestions>().single()
+        assertEquals(Trace.ClearCarPlaySuggestions(wifi.ssid), cleanup)
+        val request = harness.trace.filterIsInstance<Trace.JoinCarPlayNetwork>().single()
+        assertTrue(harness.trace.indexOf(cleanup) < harness.trace.indexOf(request))
+        assertEquals(target, harness.link.currentNetwork)
+        assertTrue(harness.trace.none { it is Trace.Ask })
+    }
+
+    @Test
+    fun phoneRescanAfterReplacingCachedTargetDoesNotWaitForSuggestionTimeout() {
+        for ((channel, held, gap) in listOf(Triple(0, 813L, 123L), Triple(149, 610L, 225L))) {
+            val observation = ReceiverObservation("receiver", 2, 1)
+            val cached = wifiConfig(ssid = "cached").copy(observation = observation)
+            val fresh = wifiConfig(channel = channel, passphrase = syntheticWifiFixture("fresh")).copy(observation = observation)
+            val tracker = ActiveReceiverObservations()
+            tracker.begin(observation)
+            val restored = tracker.startWifiJoin(cached)
+            val updated = CompletableFuture<EarlyWifiJoinResult>()
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.runBackgroundImmediately = false
+            harness.link.systemStateBySsid[cached.ssid] = CarWifiLink.SystemWifiState.OTHER
+            harness.link.systemStateBySsid[fresh.ssid] =
+                if (channel == 0) CarWifiLink.SystemWifiState.NONE else CarWifiLink.SystemWifiState.UNKNOWN
+            val joined = WifiId("fresh")
+            harness.link.frequencies[joined] = 5745
+            val start = harness.clock.read()
+            var submittedAt = 0L
+            var requestedAt = 0L
+            harness.link.onJoinCarPlayNetwork = { ssid, _, _, _, cancelled, _, _, _, _ ->
+                if (ssid == cached.ssid) {
+                    harness.clock.advance(held)
+                    assertSame(updated, tracker.startWifiJoin(fresh, updated))
+                    CompletableFuture
+                        .runAsync { harness.joiner.autoJoinCarWifi(fresh, earlyJoin = updated) }
+                        .get(5, TimeUnit.SECONDS)
+                    assertTrue(cancelled())
+                    harness.clock.advance(gap)
+                    CarWifiLink.JoinResult.Unavailable
+                } else {
+                    requestedAt = harness.clock.read()
+                    CarWifiLink.JoinResult.Joined(joined)
+                }
+            }
+            harness.link.onSuggestCarPlayNetwork = { _, _, _, _ ->
+                submittedAt = harness.clock.read()
+                true
+            }
+            harness.onSleep = { _, count ->
+                if (count == 1) {
+                    assertSame(updated, tracker.startWifiJoin(fresh.copy()))
+                    harness.link.systemStateBySsid[fresh.ssid] = CarWifiLink.SystemWifiState.OTHER
+                }
+            }
+
+            harness.joiner.autoJoinCarWifi(cached, earlyJoin = restored)
+            harness.runPendingBackground()
+
+            assertEquals(EarlyWifiJoinResult.STOPPED, restored.join())
+            assertEquals(EarlyWifiJoinResult.JOINED, updated.join())
+            assertEquals(held + gap, submittedAt - start)
+            assertEquals(listOf(fresh.ssid), harness.link.suggestedSsids)
+            val requests = harness.trace.filterIsInstance<Trace.JoinCarPlayNetwork>()
+            assertEquals(listOf(cached.ssid, fresh.ssid), requests.map { it.ssid })
+            assertEquals(channel != 0, requests.last().requireReceiverBand)
+            val cleanup = harness.trace.filterIsInstance<Trace.ClearCarPlaySuggestions>().single { it.ssid == fresh.ssid }
+            assertTrue(harness.trace.indexOf(cleanup) < harness.trace.indexOf(requests.last()))
+            assertEquals(joined, harness.link.currentNetwork)
+            assertEquals(3_000L, requestedAt - submittedAt)
+        }
+    }
+
+    @Test
+    fun phoneRescanUsesTheFirstConfirmedOtherWifiCheckpointIncludingTheDeadline() {
+        for ((returnsAt, expected) in listOf(500L to 3_000L, 3_500L to 6_000L, 9_000L to 9_000L, 9_500L to 12_000L)) {
+            val harness = Harness()
+            val wifi = wifiConfig(channel = 149)
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.suggestResult = true
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("private"))
+            val start = harness.clock.read()
+            harness.onSleep = { _, _ ->
+                if (harness.clock.read() - start >= returnsAt) harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+            }
+            val probes = mutableListOf<Long>()
+            harness.link.onSystemWifiProbe = {
+                assertFalse(Thread.holdsLock(harness.lock))
+                probes += harness.clock.read() - start
+            }
+
+            assertEquals(harness.link.nextJoinResult, harness.joiner.joinCarWifi(wifi, shellReady = false))
+            assertEquals(expected, harness.clock.read() - start)
+            assertEquals((0L..expected step 3_000L).toList(), probes)
+            assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            assertEquals(1, harness.trace.count { it is Trace.ClearCarPlaySuggestions })
+        }
+    }
+
+    @Test
+    fun phoneRescanKeepsSuggestionForMissingMaskedOrTargetWifi() {
+        for (state in CarWifiLink.SystemWifiState.entries.filter { it != CarWifiLink.SystemWifiState.OTHER }) {
+            val harness = Harness()
+            val wifi = wifiConfig(channel = 0)
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.suggestResult = true
+            harness.link.systemStateBySsid[wifi.ssid] = state
+            var scans = 0
+            harness.link.onWifiScan = { scans++ }
+            val start = harness.clock.read()
+            harness.link.onSystemWifiProbe = {
+                if (state == CarWifiLink.SystemWifiState.UNKNOWN && harness.clock.read() - start in 1L..11_999L) {
+                    harness.clock.advance(1_000L)
+                }
+            }
+
+            assertEquals(CarWifiLink.JoinResult.Unavailable, harness.joiner.joinCarWifi(wifi, shellReady = false))
+            assertEquals(12_000L, harness.clock.read() - start)
+            assertEquals(4, scans)
+            assertEquals(1, harness.link.releaseCount)
+            assertTrue(harness.trace.none { it is Trace.JoinCarPlayNetwork || it is Trace.ClearCarPlaySuggestions })
+        }
+    }
+
+    @Test
+    fun phoneRescanPrivateDenialStopsTheWaitingEndpointAndDuplicateBroadcast() {
+        val wifi = wifiConfig(channel = 0).copy(observation = ReceiverObservation("ORA", 1, 1))
+        val tracker = ActiveReceiverObservations()
+        tracker.begin(wifi.observation)
+        val early = tracker.startWifiJoin(wifi)
+        val harness = Harness()
+        harness.preference = CarWifiInternetPreference.PHONE
+        harness.shellReady = false
+        harness.link.suggestResult = true
+        harness.link.nextJoinResult = CarWifiLink.JoinResult.Blocked.NOT_ALLOWED
+        val handoff = harness.handoff().apply { observations = tracker }
+        val start = harness.clock.read()
+        harness.onSleep = { _, count ->
+            if (count == 1) {
+                handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+                harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+            }
+        }
+
+        harness.joiner.autoJoinCarWifi(wifi, earlyJoin = early, canPrompt = { false })
+
+        assertEquals(3_000L, harness.clock.read() - start)
+        assertEquals(EarlyWifiJoinResult.STOPPED, early.join())
+        assertSame(early, tracker.startWifiJoin(wifi.copy()))
+        assertEquals(listOf(false), handoff.results)
+        assertTrue(handoff.clears.isEmpty())
+        assertNull(harness.link.currentNetwork)
+        assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+        assertEquals(1, harness.trace.count { it is Trace.ClearCarPlaySuggestions })
+    }
+
+    @Test
+    fun phoneRescanLetsVerifiedLocalTargetWinBeforeOrDuringTheOtherWifiProbe() {
+        for (duringProbe in listOf(false, true)) {
+            val harness = Harness()
+            val wifi = wifiConfig(channel = if (duringProbe) 149 else 0).copy(observation = ReceiverObservation("BMW", 1, 1))
+            val local = WifiId("suggestion")
+            harness.link.frequencies[local] = 5745
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.suggestResult = true
+            val start = harness.clock.read()
+            harness.onSleep = { _, count ->
+                harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+                if (count == 6 && !duringProbe) harness.link.verifiedBySsid[wifi.ssid] = local
+            }
+            harness.link.onSystemWifiProbe = {
+                if (duringProbe && harness.clock.read() > start) harness.link.verifiedBySsid[wifi.ssid] = local
+            }
+
+            assertEquals(CarWifiLink.JoinResult.Joined(local), harness.joiner.joinCarWifi(wifi, shellReady = false))
+            assertEquals(3_000L, harness.clock.read() - start)
+            assertEquals(local, harness.link.currentNetwork)
+            assertTrue(harness.trace.none { it is Trace.JoinCarPlayNetwork || it is Trace.ClearCarPlaySuggestions })
+        }
+    }
+
+    @Test
+    fun phoneRescanCancellationAndPreemptionCannotWithdrawOrBind() {
+        for (preempt in listOf(false, true)) {
+            val harness = Harness()
+            val wifi = wifiConfig(channel = 149)
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.suggestResult = true
+            val start = harness.clock.read()
+            harness.link.onSystemWifiProbe = {
+                if (harness.clock.read() > start) {
+                    assertFalse(Thread.holdsLock(harness.lock))
+                    harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+                    if (preempt) {
+                        harness.runBackgroundImmediately = false
+                        CompletableFuture.runAsync { harness.joiner.autoJoinCarWifi(wifi) }.get(5, TimeUnit.SECONDS)
+                    } else {
+                        harness.globalCancelled = true
+                    }
+                }
+            }
+            val early = CompletableFuture<EarlyWifiJoinResult>()
+            harness.joiner.autoJoinCarWifi(wifi, earlyJoin = early)
+
+            assertEquals(EarlyWifiJoinResult.STOPPED, early.join())
+            assertEquals(3_000L, harness.clock.read() - start)
+            assertEquals(0, harness.link.releaseCount)
+            assertTrue(harness.trace.none { it is Trace.JoinCarPlayNetwork || it is Trace.ClearCarPlaySuggestions || it is Trace.Ask })
+            if (preempt) {
+                harness.link.onSystemWifiProbe = null
+                harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("next"))
+                harness.runPendingBackground()
+                assertEquals(WifiId("next"), harness.link.currentNetwork)
+                assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            }
+        }
+    }
+
+    @Test
+    fun phoneRescanDoesNotChangePassiveForcedCarOrAutoPolicy() {
+        fun checkPolicy(
+            preference: CarWifiInternetPreference,
+            shellReady: Boolean = false,
+            allowSpecifier: Boolean = true,
+            forceRejoin: Boolean = false,
+            temporary: Boolean = false,
+        ) {
+            val harness = Harness()
+            val wifi = wifiConfig(channel = 149)
+            harness.preference = preference
+            harness.shellReady = shellReady
+            harness.temporaryExperimentEnabled = temporary
+            harness.shell.connectNetworkExitCode = 1
+            harness.link.suggestResult = true
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("private"))
+            harness.onSleep = { _, _ -> harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER }
+            val start = harness.clock.read()
+            val probes = mutableListOf<Long>()
+            harness.link.onSystemWifiProbe = { probes += harness.clock.read() - start }
+
+            harness.joiner.autoJoinCarWifi(wifi, allowSpecifier = allowSpecifier, forceRejoin = forceRejoin, canPrompt = { false })
+
+            assertTrue(probes.none { it in 1L..11_999L })
+            assertEquals(12_000L, harness.clock.read() - start)
+            assertEquals(listOf(wifi.ssid), harness.link.suggestedSsids)
+            assertEquals(if (harness.shellReady) 1 else 0, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+        }
+        checkPolicy(CarWifiInternetPreference.PHONE, allowSpecifier = false)
+        checkPolicy(CarWifiInternetPreference.PHONE, forceRejoin = true)
+        checkPolicy(CarWifiInternetPreference.CAR)
+        checkPolicy(CarWifiInternetPreference.AUTO)
+        checkPolicy(CarWifiInternetPreference.AUTO, shellReady = true)
+        checkPolicy(CarWifiInternetPreference.PHONE, shellReady = true, temporary = true)
+    }
+
+    @Test
+    fun otherWifiDoesNotOverridePassivePreparationOrAutoWithoutShizuku() {
+        val wifi = wifiConfig()
+        for (preference in listOf(CarWifiInternetPreference.PHONE, CarWifiInternetPreference.AUTO)) {
+            val harness = Harness()
+            harness.preference = preference
+            harness.shellReady = false
+            harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+            harness.link.suggestResult = true
+            val passive = preference == CarWifiInternetPreference.PHONE
+
+            harness.joiner.autoJoinCarWifi(wifi, allowSpecifier = !passive)
+
+            assertEquals(listOf(passive), harness.link.suggestedLocalOnly)
+            assertTrue(harness.trace.none { it is Trace.JoinCarPlayNetwork || it is Trace.ClearCarPlaySuggestions })
+        }
+    }
+
+    @Test
+    fun otherWifiPrivateFailureNeverForcesASwitchWithoutConsent() {
+        val wifi = wifiConfig(channel = 0)
+        for (shellReady in listOf(true, false)) {
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = shellReady
+            harness.link.apiSsid = "Office"
+            harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+            harness.link.suggestResult = true
+            harness.dialogAnswers.addLast(false)
+            var joined = true
+
+            harness.joiner.autoJoinCarWifi(wifi) { joined = it }
+
+            assertFalse(joined)
+            assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            assertTrue(harness.trace.filterIsInstance<Trace.ShellExec>().all { it.command == "cmd wifi status" })
+            assertTrue(harness.trace.none { it is Trace.Reannounce || it is Trace.OpenWlanSettings })
+            assertNull(harness.state.boundCarSsid)
+            assertNull(harness.link.currentNetwork)
+        }
+    }
+
+    @Test
     fun acceptedSuggestionTimeoutOffersManualWifiSwitchWithoutShizuku() {
         val h = Harness()
         h.preference = CarWifiInternetPreference.CAR
@@ -4144,13 +4520,468 @@ class CarWifiJoinerTest {
     }
 
     @Test
+    fun cachedSuggestionTimeoutDoesNotBindTrustedWrongBand() {
+        verifyCachedTimeout(suggestion = true, channel = 149, frequency = 2412, trusted = true, allowed = false)
+    }
+
+    @Test
+    fun cachedPrivateTimeoutDoesNotBindTrustedWrongBand() {
+        verifyCachedTimeout(suggestion = false, channel = 149, frequency = 2412, trusted = true, allowed = false)
+    }
+
+    @Test
+    fun cachedTimeoutRequiresAnEligibleLocalNetworkEvenWhenBandIsUnknownOrMatches() {
+        for (channel in listOf(0, 149)) {
+            verifyCachedTimeout(false, channel, 5745, trusted = false, allowed = true)
+            verifyCachedTimeout(false, channel, 5745, trusted = true, allowed = false)
+        }
+        verifyCachedTimeout(false, 0, 2412, trusted = false, allowed = true)
+        verifyCachedTimeout(false, 149, 2412, trusted = false, allowed = false)
+    }
+
+    private fun verifyCachedTimeout(
+        suggestion: Boolean,
+        channel: Int,
+        frequency: Int,
+        trusted: Boolean,
+        allowed: Boolean,
+    ) {
+        val wifi = wifiConfig(channel = channel)
+        val candidate = WifiId("active$frequency")
+        val harness = Harness()
+        harness.preference = CarWifiInternetPreference.PHONE
+        harness.shellReady = false
+        harness.link.apiSsid = wifi.ssid
+        harness.link.existingWifi = true
+        harness.link.activeWifiNetwork = candidate
+        harness.link.suggestResult = suggestion
+        harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.TARGET
+        harness.link.frequencies[candidate] = frequency
+        harness.link.verifiedBySsid[wifi.ssid] = candidate
+        if (trusted) harness.link.trustedBySsid[wifi.ssid] = candidate
+        val handoff = harness.handoff()
+        handoff.dispatch(handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi))
+        assertEquals(listOf(allowed), handoff.results)
+        assertEquals(candidate.takeIf { allowed }, harness.link.currentNetwork)
+        assertEquals(if (suggestion) 0 else 1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+        assertEquals(if (allowed) 1 else 0, harness.trace.count { it is Trace.BindVerifiedAndRegister })
+        assertTrue(handoff.clears.isEmpty())
+        if (!allowed) assertTrue(harness.trace.none { it is Trace.Reannounce })
+    }
+
+    @Test
+    fun cachedJoinMustStillOwnTheVerifiedHandleAfterReannouncing() {
+        for (replaced in listOf(false, true)) {
+            val wifi = wifiConfig(channel = 149)
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            val joined = WifiId("private")
+            val replacement = WifiId("replacement")
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(joined)
+            harness.link.frequencies[joined] = 5745
+            harness.onReannounce = {
+                if (replaced) {
+                    harness.link.currentNetwork = replacement
+                } else {
+                    harness.link.frequencies[joined] = 2412
+                }
+            }
+            val handoff = harness.handoff()
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi))
+            assertEquals(listOf(false), handoff.results)
+            assertTrue(handoff.clears.isEmpty())
+            assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            if (replaced) assertEquals(replacement, harness.link.currentNetwork)
+        }
+    }
+
+    @Test
+    fun lostRestoreCanBeReplacedDuringAManualConnectionBeforeEndpointClaim() {
+        val observation = ReceiverObservation("receiver", 2, 1)
+        val wifi = wifiConfig().copy(observation = observation)
+        val tracker = ActiveReceiverObservations()
+        tracker.begin(observation)
+        val harness = Harness()
+        harness.preference = CarWifiInternetPreference.PHONE
+        harness.shellReady = false
+        val restored = tracker.startWifiJoin(wifi)
+        harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("restored"))
+        harness.joiner.autoJoinCarWifi(wifi, earlyJoin = restored)
+        assertEquals(EarlyWifiJoinResult.JOINED, restored.join())
+        harness.link.currentNetwork = null
+        harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("replacement"))
+        val handoff =
+            harness.handoff().apply {
+                observations = tracker
+                retryCancelled = true
+                manualConnection = true
+            }
+
+        fun reserve() =
+            tracker.startCredentialJoin(
+                wifi.copy(),
+                CompletableFuture(),
+                automaticRetry = false,
+                manualConnection = true,
+                isCancelled = { false },
+            ) {
+                harness.joiner.hasLiveBinding(wifi, observation.binding)
+            }
+        val broadcast = reserve()
+        assertFalse(broadcast.isDone)
+        assertSame(broadcast, reserve())
+        handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = restored))
+        assertTrue(handoff.results.isEmpty())
+        harness.joiner.autoJoinCarWifi(wifi, earlyJoin = broadcast)
+        assertEquals(listOf(true), handoff.results)
+        assertSame(broadcast, reserve())
+        assertEquals(WifiId("replacement"), harness.link.currentNetwork)
+        assertEquals(2, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+        assertTrue(handoff.clears.isEmpty())
+    }
+
+    @Test
+    fun manualEndpointCanRecoverALostSuccessOnlyWhileActiveAndWithoutRevivingFailedAttempts() {
+        val wifi = wifiConfig(channel = 0)
+        for (outcome in EarlyWifiJoinResult.entries) {
+            for (active in listOf(true, false)) {
+                val harness = Harness()
+                harness.preference = CarWifiInternetPreference.PHONE
+                harness.shellReady = false
+                harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("replacement"))
+                val handoff =
+                    harness.handoff().apply {
+                        manualConnection = true
+                        retryCancelled = true
+                        scopeActive = active
+                    }
+                val early = CompletableFuture.completedFuture(outcome)
+                handoff.dispatch(handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi, earlyJoin = early))
+                val permitted = active && outcome == EarlyWifiJoinResult.JOINED
+                assertEquals(listOf(permitted), handoff.results)
+                assertEquals(if (permitted) 1 else 0, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+                assertTrue(handoff.clears.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun outsideDismissalOfFailurePromptStopsWaitingEndpointEvenAfterOrdinaryTimeout() {
+        for (shell in listOf(false, true)) {
+            for (visible in listOf(true, false)) {
+                val wifi = wifiConfig(channel = 0)
+                val harness = Harness()
+                harness.preference = CarWifiInternetPreference.PHONE
+                harness.shellReady = shell
+                harness.link.apiSsid = if (visible) "Office" else null
+                harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+                harness.dismissNextPrompt = true
+                val handoff = harness.handoff()
+                val early = CompletableFuture<EarlyWifiJoinResult>()
+                handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+                harness.joiner.autoJoinCarWifi(wifi, earlyJoin = early)
+                assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+                assertEquals(EarlyWifiJoinResult.STOPPED, early.join())
+                assertEquals(listOf(false), handoff.results)
+                assertEquals(1, harness.trace.count { it is Trace.Ask })
+                assertTrue(harness.trace.none { it is Trace.OpenWlanSettings })
+                assertTrue(handoff.clears.isEmpty())
+                val retry = CompletableFuture<EarlyWifiJoinResult>()
+                harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("retry"))
+                harness.joiner.autoJoinCarWifi(wifi, earlyJoin = retry)
+                assertEquals(EarlyWifiJoinResult.JOINED, retry.join())
+                assertEquals(2, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            }
+        }
+    }
+
+    @Test
+    fun cachedConflictNeverFallsThroughToBindingTheSameSsidOnTheWrongBand() {
+        for (receiver in listOf(null, "ORA", "BMW")) {
+            val wifi = wifiConfig(channel = 36)
+            val wrong = WifiId("wrong-band")
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.apiSsid = wifi.ssid
+            harness.link.existingWifi = true
+            harness.link.frequencies[wrong] = 2412
+            harness.verifiedNetworkBySsid[wifi.ssid] = wrong
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Blocked.IDENTITY_CONFLICT
+            val handoff = harness.handoff()
+
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi, targetBinding = receiver))
+
+            assertEquals(listOf(false), handoff.results)
+            assertTrue(handoff.clears.isEmpty())
+            assertNull(harness.link.currentNetwork)
+            assertTrue(harness.trace.none { it is Trace.BindVerifiedAndRegister || it is Trace.Reannounce })
+            assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+        }
+    }
+
+    @Test
+    fun cachedPermissionCancellationDoesNotAskToUseAnUnreadableNetwork() {
+        val wifi = wifiConfig()
+        val harness = Harness()
+        harness.preference = CarWifiInternetPreference.PHONE
+        harness.shellReady = false
+        harness.link.existingWifi = true
+        harness.link.nextJoinResult = CarWifiLink.JoinResult.Blocked.IDENTITY_UNAVAILABLE
+        harness.dialogAnswers.addLast(false)
+        val handoff = harness.handoff()
+
+        handoff.dispatch(handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi))
+
+        assertEquals(listOf(false), handoff.results)
+        assertEquals(1, harness.trace.count { it is Trace.Ask })
+        assertTrue(handoff.clears.isEmpty())
+        assertEquals(0, harness.identitySettingsOpened)
+        assertEquals(listOf("wifi-join-on-endpoint"), harness.backgroundNames())
+    }
+
+    @Test
+    fun directEndpointStopPreservesCacheAndExplicitRetryCanStillSucceed() {
+        for (source in listOf(CarWifiHandoffSource.ACCESSORY, CarWifiHandoffSource.KNOWN_SSID)) {
+            for (retry in listOf(false, true)) {
+                val wifi = wifiConfig()
+                val harness = Harness()
+                harness.preference = CarWifiInternetPreference.PHONE
+                harness.shellReady = false
+                harness.dialogAnswers.addLast(retry)
+                var attempts = 0
+                harness.link.onJoinCarPlayNetwork = { _, _, _, _, _, _, _, _, _ ->
+                    if (++attempts == 1) CarWifiLink.JoinResult.Blocked.NOT_ALLOWED else CarWifiLink.JoinResult.Joined(WifiId("verified"))
+                }
+                val handoff = harness.handoff()
+                handoff.dispatch(
+                    handoff.request(
+                        source,
+                        wifi.ssid,
+                        accessoryWifi = wifi.takeIf { source == CarWifiHandoffSource.ACCESSORY },
+                        cachedWifi = wifi.takeIf { source == CarWifiHandoffSource.KNOWN_SSID },
+                    ),
+                )
+                assertEquals(listOf(retry), handoff.results)
+                assertEquals(if (retry) 2 else 1, attempts)
+                assertTrue(handoff.clears.isEmpty())
+                assertEquals(1, harness.trace.count { it is Trace.Ask })
+            }
+        }
+    }
+
+    @Test
+    fun endpointFirstOrTransientRetrySharesOneRequestAndPublishesStopToAllFollowers() {
+        for (restoreFirst in listOf(false, true)) {
+            val observation = ReceiverObservation("ORA", 1, 1)
+            val wifi = wifiConfig().copy(observation = observation)
+            val tracker = ActiveReceiverObservations()
+            tracker.begin(observation)
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.runBackgroundImmediately = false
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Blocked.NOT_ALLOWED
+            val handoff = harness.handoff().apply { observations = tracker }
+            val early = if (restoreFirst) tracker.startWifiJoin(wifi) else null
+            val cached = handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi, earlyJoin = early)
+            val full = handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early)
+            handoff.dispatch(cached)
+            handoff.dispatch(full)
+            early?.complete(EarlyWifiJoinResult.RETRYABLE_FAILURE)
+            val owner = checkNotNull(tracker.wifiJoin(wifi))
+            assertFalse(owner.isDone)
+            assertSame(owner, tracker.startWifiJoin(wifi.copy()))
+            assertEquals(1, harness.pendingBackgroundTasks.size)
+            assertTrue(handoff.results.isEmpty())
+            harness.runPendingBackground()
+            assertEquals(EarlyWifiJoinResult.STOPPED, owner.join())
+            assertSame(owner, tracker.startWifiJoin(wifi.copy()))
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi))
+            assertEquals(listOf(false, false, false), handoff.results)
+            assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            assertTrue(handoff.clears.isEmpty())
+            assertTrue(harness.pendingBackgroundTasks.isEmpty())
+        }
+    }
+
+    @Test
+    fun stoppedRestoreCannotFallThroughToIdentityExperimentConfirmation() {
+        CompatibilityPrefs.credentialIdentityRuntime = true
+        val harness = Harness()
+        val wifi = wifiConfig()
+        harness.link.apiSsid = wifi.ssid
+        harness.link.existingWifi = true
+        val handoff = harness.handoff()
+        val restore = CompletableFuture<EarlyWifiJoinResult>()
+        handoff.dispatch(
+            handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi, targetBinding = "receiver", earlyJoin = restore),
+        )
+        assertTrue(handoff.results.isEmpty())
+        restore.complete(EarlyWifiJoinResult.STOPPED)
+        assertEquals(listOf(false), handoff.results)
+        assertTrue(harness.backgroundNames().isEmpty())
+        assertTrue(handoff.clears.isEmpty())
+    }
+
+    @Test
+    fun cachedEndpointWaitsForMatchingRestoreAndOnlyRecoversTransientFailure() {
+        for (result in EarlyWifiJoinResult.entries) {
+            val wifi = wifiConfig()
+            val network = WifiId("verified")
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(network)
+            val handoff = harness.handoff()
+            val restore = CompletableFuture<EarlyWifiJoinResult>()
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.KNOWN_SSID, wifi.ssid, cachedWifi = wifi, earlyJoin = restore))
+            assertTrue(handoff.results.isEmpty())
+            assertTrue(harness.backgroundNames().isEmpty())
+            if (result == EarlyWifiJoinResult.JOINED) {
+                harness.state.boundCarSsid = wifi.ssid
+                harness.link.currentNetwork = network
+            }
+            restore.complete(result)
+            assertEquals(listOf(result != EarlyWifiJoinResult.STOPPED), handoff.results)
+            assertEquals(
+                if (result ==
+                    EarlyWifiJoinResult.RETRYABLE_FAILURE
+                ) {
+                    1
+                } else {
+                    0
+                },
+                harness.trace.count { it is Trace.JoinCarPlayNetwork },
+            )
+            assertTrue(handoff.clears.isEmpty())
+        }
+    }
+
+    @Test
+    fun waitingEndpointDoesNotReopenPrivateJoinAfterDecliningRetry() {
+        val wifi = wifiConfig(channel = 0)
+        val harness = Harness()
+        harness.preference = CarWifiInternetPreference.PHONE
+        harness.shellReady = false
+        harness.link.apiSsid = "Office"
+        harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+        harness.dialogAnswers.addLast(false)
+        harness.dialogAnswers.addLast(false)
+        val handoff = harness.handoff()
+        val early = CompletableFuture<EarlyWifiJoinResult>()
+        handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+        assertTrue(handoff.results.isEmpty())
+        harness.joiner.autoJoinCarWifi(wifi, earlyJoin = early)
+
+        assertEquals(EarlyWifiJoinResult.STOPPED, early.join())
+        assertEquals(listOf(false), handoff.results)
+        assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+        assertEquals(1, harness.trace.count { it is Trace.Ask })
+        assertEquals(0, harness.trace.count { it is Trace.OpenWlanSettings })
+        assertTrue(handoff.clears.isEmpty())
+    }
+
+    @Test
+    fun deniedPrivateJoinWithoutDialogHostStopsOnlyTheMatchingEndpoint() {
+        for (receiver in listOf(null, "ORA", "BMW")) {
+            val wifi = wifiConfig().copy(observation = receiver?.let { ReceiverObservation(it, 1, 1) })
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.apiSsid = "Other"
+            harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Blocked.NOT_ALLOWED
+            val handoff = harness.handoff()
+            val early = CompletableFuture<EarlyWifiJoinResult>()
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+
+            harness.joiner.autoJoinCarWifi(wifi, canPrompt = { false }, earlyJoin = early)
+
+            assertEquals(EarlyWifiJoinResult.STOPPED, early.join())
+            assertEquals(listOf(false), handoff.results)
+            assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            assertTrue(handoff.clears.isEmpty())
+            assertTrue(harness.trace.none { it is Trace.Ask || it is Trace.OpenWlanSettings })
+
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(WifiId("next"))
+            harness.joiner.autoJoinCarWifi(wifi)
+            assertEquals(2, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            assertEquals(WifiId("next"), harness.link.currentNetwork)
+        }
+    }
+
+    @Test
+    fun explicitRetryAfterDenialReusesItsVerifiedResultAndTransientFailureCanStillRecover() {
+        for (explicit in listOf(true, false)) {
+            val wifi = wifiConfig(channel = 0)
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.systemStateBySsid[wifi.ssid] = CarWifiLink.SystemWifiState.OTHER
+            val handoff = harness.handoff()
+            val early = CompletableFuture<EarlyWifiJoinResult>()
+            val replacement = WifiId("verified")
+            if (explicit) harness.dialogAnswers.addLast(true)
+            var requests = 0
+            harness.link.onJoinCarPlayNetwork = { _, _, _, _, _, _, _, _, _ ->
+                when {
+                    ++requests == 2 -> CarWifiLink.JoinResult.Joined(replacement)
+                    explicit -> CarWifiLink.JoinResult.Blocked.NOT_ALLOWED
+                    else -> CarWifiLink.JoinResult.Unavailable
+                }
+            }
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+
+            harness.joiner.autoJoinCarWifi(wifi, earlyJoin = early)
+
+            assertEquals(if (explicit) EarlyWifiJoinResult.JOINED else EarlyWifiJoinResult.RETRYABLE_FAILURE, early.join())
+            assertEquals(2, requests)
+            assertEquals(listOf(true), handoff.results)
+            assertEquals(replacement, harness.link.currentNetwork)
+            assertEquals(if (explicit) 0 else 1, harness.backgroundNames().count { it == "wifi-join-on-endpoint" })
+        }
+    }
+
+    @Test
+    fun unreadableIdentityOffersOnlyLocationRecoveryAndRequiresConsent() {
+        for (answer in listOf(true, false, null)) {
+            val wifi = wifiConfig()
+            val harness = Harness()
+            harness.preference = CarWifiInternetPreference.PHONE
+            harness.shellReady = false
+            harness.link.nextJoinResult = CarWifiLink.JoinResult.Blocked.IDENTITY_UNAVAILABLE
+            val handoff = harness.handoff()
+            val early = CompletableFuture<EarlyWifiJoinResult>()
+            harness.dialogAnswers.addLast(answer)
+            handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
+
+            harness.joiner.autoJoinCarWifi(wifi, earlyJoin = early)
+
+            assertEquals(EarlyWifiJoinResult.STOPPED, early.join())
+            assertEquals(listOf(false), handoff.results)
+            assertEquals(1, harness.trace.count { it is Trace.JoinCarPlayNetwork })
+            val prompt =
+                harness.trace
+                    .filterIsInstance<Trace.Ask>()
+                    .single()
+                    .prompt
+            assertEquals(harness.formatRes(R.string.sc_wifi_identity_settings, emptyArray()), prompt.positive)
+            assertEquals(if (answer == true) 1 else 0, harness.identitySettingsOpened)
+            assertTrue(harness.trace.none { it is Trace.OpenWlanSettings || it is Trace.Reannounce })
+            assertTrue(handoff.clears.isEmpty())
+        }
+    }
+
+    @Test
     fun endpointDoesNotRepeatFailedWifiJoinWhenRetriesAreOff() {
         val h = Harness()
         val handoff = h.handoff().apply { retryCancelled = true }
         val wifi = wifiConfig(channel = 157)
-        val early = CompletableFuture<Boolean>()
+        val early = CompletableFuture<EarlyWifiJoinResult>()
         handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
-        early.complete(false)
+        early.complete(EarlyWifiJoinResult.RETRYABLE_FAILURE)
 
         assertEquals(listOf(false), handoff.results)
         assertTrue(h.backgroundNames().isEmpty())
@@ -4170,7 +5001,7 @@ class CarWifiJoinerTest {
             if (network != null) harness.link.frequencies[network] = if (network == first) 5785 else 2462
             harness.link.nextJoinResult = CarWifiLink.JoinResult.Joined(replacement)
             val handoff = harness.handoff()
-            val early = CompletableFuture.completedFuture(true)
+            val early = CompletableFuture.completedFuture(EarlyWifiJoinResult.JOINED)
 
             handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
 
@@ -4187,11 +5018,11 @@ class CarWifiJoinerTest {
         for (cancelled in listOf(false, true)) {
             val harness = Harness()
             val handoff = harness.handoff()
-            val early = CompletableFuture<Boolean>()
+            val early = CompletableFuture<EarlyWifiJoinResult>()
             handoff.dispatch(handoff.request(CarWifiHandoffSource.ACCESSORY, wifi.ssid, accessoryWifi = wifi, earlyJoin = early))
             handoff.handoffCancelled = cancelled
             handoff.retryCancelled = !cancelled
-            early.complete(true)
+            early.complete(EarlyWifiJoinResult.JOINED)
 
             assertEquals(listOf(false), handoff.results)
             assertTrue(handoff.clears.isEmpty())

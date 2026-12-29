@@ -29,6 +29,7 @@ class CarWifiJoinerCancelLatencyTest {
         override fun matchesReceiverBand(
             network: WifiId,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
         ): Boolean = true
 
         override fun currentWifiNetwork(): WifiId? = currentNetwork
@@ -48,6 +49,7 @@ class CarWifiJoinerCancelLatencyTest {
             passphrase: String,
             securityType: Int,
             channel: Int,
+            receiverIdentity: WifiJoinTarget?,
             timeoutMillis: Long,
             requireReceiverBand: Boolean,
             isCancelled: () -> Boolean,
@@ -60,8 +62,9 @@ class CarWifiJoinerCancelLatencyTest {
         override fun bindCurrentWifi(
             ssidHint: String?,
             expectedSsid: String?,
-            onResult: (Boolean) -> Unit,
-        ) = Unit
+            isCancelled: () -> Boolean,
+            onResult: (WifiId?) -> Unit,
+        ): AutoCloseable = AutoCloseable {}
 
         override fun bindVerifiedNetwork(
             network: WifiId,

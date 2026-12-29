@@ -1,7 +1,50 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.compat.ReceiverObservation
+import com.mcarplay.app.iap2.WifiNetworkIdentity
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+
+internal class WifiConfirmation<N : Any>(
+    val network: N,
+    val connector: CarWifiLink<N>,
+    val reserve: () -> Unit = {},
+    private val register: (() -> Boolean) -> Boolean = { it() },
+    private val publish: () -> Boolean = { true },
+    val rollback: (() -> Unit) -> Unit = {},
+    private val valid: () -> Boolean,
+) {
+    fun isValid(current: CarWifiLink<N>?): Boolean = current === connector && valid()
+
+    fun bind(
+        invalid: () -> Boolean,
+        whenUnbound: () -> Unit,
+        beforePublish: () -> Unit = {},
+        action: () -> Boolean,
+    ): Boolean {
+        var published = false
+        try {
+            reserve()
+            if (invalid() || !register(action) || invalid()) return false
+            beforePublish()
+            published = !invalid() && connector.currentNetwork == network && publish()
+            return published
+        } finally {
+            if (!published) rollback(whenUnbound)
+        }
+    }
+}
+
+internal class WifiJoinTarget(
+    private val observation: ReceiverObservation?,
+    private val identity: WifiNetworkIdentity,
+) {
+    fun matches(other: WifiJoinTarget?): Boolean =
+        other != null &&
+            observation == other.observation &&
+            identity.targetBinding == other.identity.targetBinding &&
+            identity.sameNetworkAs(other.identity)
+}
 
 /**
  * 车机 Wi-Fi 入网与进程网络绑定机制抽象（Phase 2c-1）。
@@ -17,8 +60,13 @@ internal interface CarWifiLink<N : Any> {
             val network: N,
         ) : JoinResult<N>
 
-        /** 系统未允许（用户拒绝/热点不在范围/超时）。可重试。 */
         data object Unavailable : JoinResult<Nothing>
+
+        enum class Blocked : JoinResult<Nothing> {
+            NOT_ALLOWED,
+            IDENTITY_UNAVAILABLE,
+            IDENTITY_CONFLICT,
+        }
 
         /** 该安全类型无法用 WifiNetworkSpecifier 表达（WEP）——调用方走旧路径。 */
         data object Unsupported : JoinResult<Nothing>
@@ -31,13 +79,61 @@ internal interface CarWifiLink<N : Any> {
         UNKNOWN,
     }
 
+    class SuggestionOwner(
+        val channel: Int,
+        val securityType: Int,
+    )
+
+    class SuggestionCandidate<N : Any>(
+        val network: N,
+        val check: (commit: Boolean) -> Boolean = { true },
+        val rollback: (whenUnbound: () -> Unit) -> Unit = {},
+        val register: (() -> Boolean) -> Boolean = { it() },
+        val replaced: () -> Boolean = { false },
+    )
+
+    enum class SuggestionState {
+        CURRENT,
+        LOST,
+        SUPERSEDED,
+        ACCESS_REVOKED,
+    }
+
+    sealed interface SuggestionWithdrawal<out N> {
+        data class Candidate<N>(
+            val network: N,
+        ) : SuggestionWithdrawal<N>
+
+        data object Withdrawn : SuggestionWithdrawal<Nothing>
+
+        data object Superseded : SuggestionWithdrawal<Nothing>
+    }
+
     val currentNetwork: N?
+    val pendingNetwork: N? get() = null
+    val reusableNetwork: N? get() = currentNetwork
+
+    fun canBindVerifiedNetwork(network: N?): Boolean = pendingNetwork?.let { network != null && it != network } ?: true
+
+    fun confirmNetwork(select: () -> N? = ::currentWifiNetwork): WifiConfirmation<N>? {
+        val network = select() ?: return null
+        return WifiConfirmation(network, this) { canBindVerifiedNetwork(network) }
+    }
 
     /** 车机给出信道时，核验现有网络是否在该频段。 */
     fun matchesReceiverBand(
         network: N,
         channel: Int,
+        receiverIdentity: WifiJoinTarget? = null,
     ): Boolean
+
+    fun matchesReceiverNetwork(
+        network: N,
+        ssid: String,
+        securityType: Int,
+        channel: Int,
+        receiverIdentity: WifiJoinTarget?,
+    ): Boolean = matchesReceiverBand(network, channel, receiverIdentity)
 
     /** 已核验 SSID 对应的网络句柄；只接受绑定网络或系统 active Wi-Fi。 */
     fun currentWifiNetwork(): N?
@@ -78,7 +174,49 @@ internal interface CarWifiLink<N : Any> {
         securityType: Int,
         channel: Int = 0,
         localOnly: Boolean = false,
+        owner: SuggestionOwner? = null,
     ): Boolean = false
+
+    fun suggestionState(
+        owner: SuggestionOwner,
+        network: N? = null,
+    ): SuggestionState = SuggestionState.CURRENT
+
+    fun ownsSuggestion(
+        owner: SuggestionOwner,
+        network: N? = null,
+    ): Boolean = suggestionState(owner, network) == SuggestionState.CURRENT
+
+    fun matchedSuggestion(owner: SuggestionOwner): N? = null
+
+    fun reserveUnboundSuggestion(owner: SuggestionOwner): AutoCloseable? = null
+
+    fun sampleSuggestion(
+        owner: SuggestionOwner,
+        network: N,
+        fromCallback: Boolean,
+    ): SuggestionCandidate<N> {
+        val observed = network.takeIf { fromCallback || ownsSuggestion(owner, network) }
+        return SuggestionCandidate(
+            network,
+            check = { ownsSuggestion(owner, observed) },
+            rollback = { whenUnbound ->
+                releaseLocalSuggestion(owner)
+                if (currentNetwork == null) whenUnbound()
+            },
+        )
+    }
+
+    fun releaseLocalSuggestion(owner: SuggestionOwner) {}
+
+    fun withdrawLocalSuggestion(
+        ssid: String,
+        owner: SuggestionOwner,
+        shouldProceed: () -> Boolean,
+    ): SuggestionWithdrawal<N> {
+        clearCarPlayNetworkSuggestions(ssid, shouldProceed)
+        return if (shouldProceed()) SuggestionWithdrawal.Withdrawn else SuggestionWithdrawal.Superseded
+    }
 
     /**
      * 清除本应用为目标 SSID 提交过的 `WifiNetworkSuggestion`，并释放目标 SSID 的本地建议请求。
@@ -116,6 +254,7 @@ internal interface CarWifiLink<N : Any> {
         passphrase: String,
         securityType: Int,
         channel: Int = 0,
+        receiverIdentity: WifiJoinTarget? = null,
         timeoutMillis: Long = 120_000L,
         requireReceiverBand: Boolean = false,
         isCancelled: () -> Boolean = { false },
@@ -129,8 +268,9 @@ internal interface CarWifiLink<N : Any> {
     fun bindCurrentWifi(
         ssidHint: String? = null,
         expectedSsid: String? = null,
-        onResult: (Boolean) -> Unit = {},
-    )
+        isCancelled: () -> Boolean = { false },
+        onResult: (N?) -> Unit = {},
+    ): AutoCloseable
 
     /** 直接绑定已由调用方核验过的 [network]，不再发通配 requestNetwork。 */
     fun bindVerifiedNetwork(

@@ -73,7 +73,12 @@ class Phase4a2a2SourceContractTest {
             "awaitLatch = { latch, millis -> scope.await(latch, millis) }",
             "continueWithNetwork = onResult",
             "releaseHandoff = { releaseHandoffOwnership(endpoint.observation) }",
-            "earlyJoin = accessoryWifiConfig?.let { activeReceiverObservations.wifiJoin(it) }",
+            "val cachedWifiConfig = cachedLookup.configuration?.copy(observation = endpoint.observation)",
+            "val joinWifi = accessoryWifiConfig ?: cachedWifiConfig?.takeUnless { cachedLookup.stale || endpointChanged }",
+            "cachedWifi = cachedWifiConfig",
+            "earlyJoin = joinWifi?.let { activeReceiverObservations.wifiJoin(it) }",
+            "manualConnection = { manualWifiRound == connectionSession.roundToken() }",
+            "activeReceiverObservations.startWifiJoin(joinWifi, proposed, retryOf, retryBroadcast = false)",
         ).forEach { line ->
             assertTrue("join 请求缺少原接线：$line", dispatch.contains(line))
         }
@@ -141,6 +146,15 @@ class Phase4a2a2SourceContractTest {
             "wifiConnector?.networkFor(it.id)",
             "if (streaming || activeClaimed) {",
             "return",
+            "activeReceiverObservations.startCredentialJoin(",
+            "automaticRetry = appContext?.let(AutoConnectPrefs::enabled) == true",
+            "manualConnection = manualWifiRound == sessionRound",
+            "isCancelled = ::cancelled",
+            "hasLiveBinding = { carWifiJoiner.hasLiveBinding(wifi, wifiCacheBinding(observation)) }",
+            "if (shared !== join)",
+            "return@synchronized pendingStartSessionEndpoint.get()",
+            "autoJoinCarWifi(",
+            "earlyJoin = join",
         )
     }
 
