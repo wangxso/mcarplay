@@ -457,6 +457,9 @@ The summary reports host-side HCI commands and SDP traffic. Correlate them with 
 recognition result and RFCOMM callback. `0xFC94` in a Classic EIR command describes that command's
 UUID list. Addresses, device names, service names, custom capture names, link keys and raw packets are omitted.
 
+For a single-attempt comparison with the receiver and app logs, follow the
+[EX-00 capture and review procedure](EX00.md). Share only manually reviewed metadata.
+
 ## Maintainer workflow
 
 ```bash
@@ -704,6 +707,7 @@ standard 和所有 release 保持脱敏；服务器只读日志 API 仍按原规
 结果以 `BTSNOOP:` 写入诊断日志，包含时间、计数、CoD、EIR 命令中的 CarPlay/WiAP UUID、SDP 查询与续传，以及 PnP 记录里的
 `VendorIDSource` / `VendorID`。定向查 PnP 时，即使回复只含所请求的厂商字段，也会显示这些字段。续传报错时仍保留已解出的记录。
 摘要使用固定的抓包名称。手机侧日志记录发出的命令和 SDP 回复，车机入口和 RFCOMM 回连需结合车机侧结果。请分享分析摘要，保留错误报告原件。
+同轮核对 HCI、应用诊断和接收端观察见 [EX-00 操作手册](EX00.md)，仅分享人工复核后的脱敏元数据。
 
 
 ### CarWith system-log export (remote flavor only, 2026-11-04)

@@ -1,0 +1,35 @@
+{
+  "level": "SYNTHETIC_L1",
+  "reviewed": true,
+  "run_id": "run-0001",
+  "attempt_id": "try-001",
+  "peer_alias": "peer-01",
+  "role": "candidate",
+  "reference": {
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "variant": "standardRelease",
+    "apk_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "candidate": {
+    "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "variant": "standardDebug",
+    "apk_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "window_utc_ms": [1793600000000, 1793600010000],
+  "clocks": {
+    "phone_utc": {"start": [1793599999000, 1793599999000], "end": [1793600011000, 1793600011000], "error_ms": 2},
+    "attempt_elapsed": {"start": [0, 1793600000100], "end": [9800, 1793600009903], "error_ms": 5},
+    "receiver_mono": {"start": [52000, 1793600000000], "end": [62000, 1793600010001], "error_ms": 12}
+  },
+  "capture": {
+    "records": 128,
+    "first_ms": 1793599999500,
+    "last_ms": 1793600010500,
+    "complete": true,
+    "filtered": false,
+    "truncated": 0,
+    "sdp_truncated": 0,
+    "drops": 0
+  },
+  "incomplete_sources": []
+}

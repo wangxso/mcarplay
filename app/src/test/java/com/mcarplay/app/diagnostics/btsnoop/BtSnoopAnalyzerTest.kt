@@ -308,6 +308,36 @@ class BtSnoopAnalyzerTest {
     }
 
     @Test
+    fun reusedAclHandleKeepsCombinedSearchAndOtherPeersRfcommPsmSeparate() {
+        val capture = BtSnoopFixtures()
+        carQueriesPhone(capture)
+        val search = des(uuid16(0x1101), uuid128(BtUuids.IAP2_PHONE)) + be16(10) + byteArrayOf(0)
+        capture.sdp(handle, incoming = true, cid = 0x0041, pduId = 0x02, params = search)
+        capture.sdp(handle, incoming = false, cid = 0x0040, pduId = 0x03, params = be16(0) + be16(0) + byteArrayOf(0))
+        capture.disconnectionComplete(handle)
+        val other = CAR.reversedArray()
+        capture.command(0x0405, other + ByteArray(7))
+        capture.connectionComplete(handle, other)
+        capture.connectionRequestL2cap(handle, incoming = false, id = 3, psm = BtSnoopAnalyzer.PSM_RFCOMM, sourceCid = 0x0040)
+        capture.connectionResponseL2cap(handle, incoming = true, id = 3, destinationCid = 0x0041, sourceCid = 0x0040)
+
+        val analysis = analyze(capture)
+        val (target, unrelated) = analysis.result.peers
+        val query = target.queries.single()
+        assertEquals(Initiator.REMOTE, query.initiator)
+        assertEquals(2, query.pattern.size)
+        assertEquals(QueryStatus.COMPLETE, query.status)
+        assertEquals(1, query.responses)
+        assertTrue(query.handles.isEmpty())
+        assertTrue(target.l2cap.keys.none { it.second == BtSnoopAnalyzer.PSM_RFCOMM })
+        assertTrue(unrelated.queries.isEmpty())
+        assertEquals(1, unrelated.l2cap.getValue(Initiator.LOCAL to BtSnoopAnalyzer.PSM_RFCOMM)[1])
+        val report = BtSnoopReport.format(analysis, utc)
+        assertTrue(report.any { it.startsWith("peer=1 对端查本机SDP#1") && it.contains("句柄数=0") })
+        assertTrue(report.any { it.startsWith("peer=2 L2CAP 本机发起:RFCOMM=1/1") })
+    }
+
+    @Test
     fun phoneQueryingCarIsLocalAndListsCarServices() {
         val capture = BtSnoopFixtures()
         capture.command(0x0405, CAR + ByteArray(7))
