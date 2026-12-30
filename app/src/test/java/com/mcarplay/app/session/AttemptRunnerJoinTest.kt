@@ -373,7 +373,10 @@ class AttemptRunnerJoinTest {
 
         override fun close(client: AirPlayClient) = Unit
 
-        override fun runSetup(client: AirPlayClient): AirPlayClient.SetupInfo? = null
+        override fun runSetup(
+            client: AirPlayClient,
+            keys: PairVerifyClient.ControlKeys?,
+        ): AirPlayClient.SetupInfo? = null
 
         override fun retryWithPairing(
             client: AirPlayClient,

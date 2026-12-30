@@ -1,7 +1,9 @@
 package com.mcarplay.app
 
+import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 internal fun interface NamedTasks {
     fun submit(
@@ -20,6 +22,24 @@ internal interface RetiringClient {
     fun close()
 }
 
+internal class PendingTeardown(
+    private val completed: CountDownLatch,
+    private val abort: () -> Unit,
+) {
+    constructor(completed: CountDownLatch, client: AirPlayClient) : this(completed, client.captureTeardownAbort())
+
+    fun awaitOrAbort() {
+        val finished =
+            try {
+                completed.await(3_500, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+        if (!finished && completed.count != 0L) abort()
+    }
+}
+
 internal data class DisconnectSnapshot(
     val reason: DiagnosticCode,
     val client: RetiringClient?,
@@ -27,6 +47,7 @@ internal data class DisconnectSnapshot(
     val releaseCapturedWifi: () -> Unit,
     val completed: CountDownLatch,
     val cleanupUsbMedia: (() -> Unit)? = null,
+    val pendingTeardown: PendingTeardown? = null,
 )
 
 internal interface DisconnectLive {
@@ -71,6 +92,7 @@ internal class DisconnectTail(
         live: DisconnectLive,
     ) {
         try {
+            snapshot.pendingTeardown?.awaitOrAbort()
             if (snapshot.reason == DiagnosticCode.USER_STOP && snapshot.client?.sessionActive == true) {
                 live.log("SESSION: 按 iPhone 顺序断开（0x4E0D 不可用 → TEARDOWN 屏幕流 → TEARDOWN 会话）")
                 if (!runCatching { snapshot.client.stopLikeIphone() }.getOrDefault(false)) {

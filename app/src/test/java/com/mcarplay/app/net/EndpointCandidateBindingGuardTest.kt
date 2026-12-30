@@ -39,6 +39,31 @@ class EndpointCandidateBindingGuardTest {
     }
 
     @Test
+    fun switchingOrLosingBindingDuringFirstQueryProducesAnExpiredObservation() {
+        for (replacement in listOf("wifi-b", null)) {
+            val source =
+                object : EndpointCandidateBindingSource {
+                    var current: String? = "wifi-a"
+
+                    override fun boundNetwork() = current
+
+                    override fun isWifi(network: Any): Boolean {
+                        current = replacement
+                        return network == "wifi-a" || network == "wifi-b"
+                    }
+
+                    override fun interfaceName(network: Any) = error("No scope for an expired binding")
+                }
+            val guard = requireNotNull(EndpointCandidateBindingGuard.open(source))
+            assertTrue(guard.changedOnOpen)
+            source.current = "wifi-a"
+            assertFalse(guard.isCurrent())
+            assertNull(guard.scopeInterface)
+            guard.close()
+        }
+    }
+
+    @Test
     fun wifiTransportLossAfterBindInvalidatesGuard() {
         val source = FakeSource(current = "wifi-a", wifi = setOf("wifi-a"), interfaceName = "wlan0")
         val guard = EndpointCandidateBindingGuard.open(source)!!

@@ -19,6 +19,8 @@ internal interface GracefulTeardownTarget {
     fun clearMarker()
 
     fun closeQuietly()
+
+    fun abort() = closeQuietly()
 }
 
 /**
@@ -111,7 +113,7 @@ internal class GracefulTeardownCoordinator(
         val completed = awaitQuietly(latch, timeoutMs)
         if (!completed) {
             timedOut.set(true)
-            runCatching { target.closeQuietly() }
+            runCatching { target.abort() }
             worker.interrupt()
         }
         return completed && confirmed

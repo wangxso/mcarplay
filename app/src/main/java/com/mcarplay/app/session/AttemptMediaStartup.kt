@@ -35,7 +35,7 @@ internal interface AttemptMediaStartupPort {
 
     fun onRecordUnconfirmed()
 
-    fun onRecordConfirmed(client: AirPlayClient) {}
+    fun onRecordConfirmed(record: AirPlayClient.RecordedSession) {}
 
     fun failMediaStartup(
         client: AirPlayClient,
@@ -163,6 +163,7 @@ internal class AttemptMediaStartup {
         port.wireEvents(attempt, prepared, useDashboard)
 
         // 初始 SETUP 完成后先激活会话，再协商各条媒体流。
+        val control = client.controlIdentity
         if (!client.record()) {
             port.appendLog("AIRPLAY: RECORD 未确认——结束本轮，不启动视频或音频")
             if (scope.isCurrent && port.isCurrentClient(client)) {
@@ -171,7 +172,8 @@ internal class AttemptMediaStartup {
             port.failMediaStartup(client, DiagnosticCode.SETUP_FAILED)
             return false
         }
-        port.onRecordConfirmed(client)
+        val record = client.recordedSession?.takeIf { it.control === control } ?: return false
+        port.onRecordConfirmed(record)
 
         // 像 iPhone 一样请车机关蓝牙（真 iPhone 会话开始约 0.1 s 即发，早于屏幕流）
         if (client.receiverCompatibility().releaseBluetoothAfterSetup) client.releaseReceiverBluetooth()

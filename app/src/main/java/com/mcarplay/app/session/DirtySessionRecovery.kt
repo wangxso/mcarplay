@@ -9,6 +9,7 @@ import com.mcarplay.app.diagnostics.DiagnosticRedactor
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.net.EndpointHosts
 import com.mcarplay.app.util.Bg
+import java.io.IOException
 import java.net.NetworkInterface
 import java.net.Socket
 import java.util.Base64
@@ -62,13 +63,23 @@ internal class DirtySessionRecovery(
     private val activeSocket = AtomicReference<Socket?>(null)
     private val lifecycleLock = Any()
 
-    fun inspectAndRecoverOnce(): Boolean {
-        val record =
+    private fun recoveryRecord(startup: Boolean): ActiveSessionRecord? =
+        try {
             synchronized(lifecycleLock) {
-                if (cancelled.get() || inspected) return false
-                inspected = true
-                markerStore.consumeIfDirty()?.also { pending = it }
-            } ?: return false
+                if (startup && (cancelled.get() || inspected)) return null
+                if (!inspected) {
+                    inspected = true
+                    pending = markerStore.consumeIfDirty()
+                }
+                pending.also { if (!startup) pending = null }
+            }
+        } catch (_: IOException) {
+            ports.log("SESSION: 未能消费上次会话标记，跳过本次恢复")
+            null
+        }
+
+    fun inspectAndRecoverOnce(): Boolean {
+        val record = recoveryRecord(startup = true) ?: return false
         ports.log(ActiveSessionMarkerStore.formatRedactedDirtyExitLog(record, nowMs()))
         val host = record.receiverHost?.takeIf { it.isNotBlank() }
         if (host == null || record.receiverPort <= 0) return true
@@ -148,15 +159,7 @@ internal class DirtySessionRecovery(
         stillBound: () -> Boolean,
     ) {
         if (endpoint.portIsFallback || !scope.isActive || !stillBound()) return
-        val record =
-            synchronized(lifecycleLock) {
-                // 用户可能在启动检查前就发起连接；只在后台交接线程补读一次。
-                if (!inspected) {
-                    inspected = true
-                    pending = markerStore.consumeIfDirty()
-                }
-                pending.also { pending = null }
-            } ?: return
+        val record = recoveryRecord(startup = false) ?: return
         val host = record.receiverHost ?: return
         val peer = endpoint.peerAddress ?: fallbackPeer
         val port = endpoint.airPlayPort

@@ -104,7 +104,10 @@ internal interface AttemptClientPort {
 
     fun close(client: AirPlayClient)
 
-    fun runSetup(client: AirPlayClient): AirPlayClient.SetupInfo?
+    fun runSetup(
+        client: AirPlayClient,
+        keys: PairVerifyClient.ControlKeys? = null,
+    ): AirPlayClient.SetupInfo?
 
     fun retryWithPairing(
         client: AirPlayClient,
@@ -418,6 +421,11 @@ internal class AttemptRunner(
         val scope = attempt.scope
         val client = paired.client
         val pairedKeys = paired.keys
+
+        fun replaced(keys: PairVerifyClient.ControlKeys?): Boolean =
+            keys?.controlIdentity?.let { it !== client.controlIdentity || client.sessionStopping } == true
+
+        if (replaced(pairedKeys)) return null
         output.stage(attempt.diagnosticAttempt, ConnectionStage.SETUP)
         output.ui.phase(
             if (pairedKeys != null) {
@@ -426,6 +434,7 @@ internal class AttemptRunner(
                 output.text(com.mcarplay.app.R.string.sc_plain_session)
             },
         )
+        if (replaced(pairedKeys)) return null
         if (pairedKeys != null) {
             output.log(
                 "AIRPLAY: ✓ 配对完成 writeKey=" +
@@ -433,18 +442,29 @@ internal class AttemptRunner(
                     "readKey=" + pairedKeys.phoneReadKey.joinToString("") { "%02x".format(it) }.take(16) + "…",
             )
         }
+        if (replaced(pairedKeys)) return null
         var sessionKey = pairedKeys?.sharedSecret
         var setup = runInitialSetup(attempt, paired)
+        if (replaced(pairedKeys)) return null
+
+        fun stopped(): Boolean {
+            if (!scope.isActive) {
+                if (!client.teardownOwnsChannels) clients.close(client)
+                return true
+            }
+            return client.teardownOwnsChannels
+        }
+        if (stopped()) return null
         if (setup == null && paired.plainSession && paired.noPairing) {
             val upgraded = clients.retryWithPairing(client, pairingUpgradeWindowMs)
+            if (stopped()) return null
             if (upgraded != null) {
                 sessionKey = upgraded.sharedSecret
-                setup = clients.runSetup(client)
+                if (replaced(upgraded)) return null
+                setup = clients.runSetup(client, upgraded)
+                if (replaced(upgraded)) return null
+                if (stopped()) return null
             }
-        }
-        if (!scope.isActive) {
-            clients.close(client)
-            return null
         }
         if (setup != null && client.controlChannelClosed) {
             output.log(
@@ -468,19 +488,25 @@ internal class AttemptRunner(
     ): AirPlayClient.SetupInfo? {
         val scope = attempt.scope
         val client = paired.client
-        val first = clients.runSetup(client)
+        val first = clients.runSetup(client, paired.keys)
         if (first != null || !paired.plainSession) return first
+
+        fun retryStopped(): Boolean = !scope.isActive || client.teardownOwnsChannels
+
         val deadline = uptimeMillis() + initialSetupWindowMs
         var attemptNumber = 1
         while (uptimeMillis() < deadline && scope.isActive) {
+            if (client.teardownOwnsChannels) return null
             attemptNumber++
             output.log(
                 "AIRPLAY: 明文 SETUP 第 ${attemptNumber - 1} 次未通过——2s 后重连重试（车机 AirPlay 端口可能尚未开放）",
             )
             if (!scope.sleep(2_000L)) return null
-            if (!scope.isActive) return null
+            if (retryStopped()) return null
             clients.close(client)
+            if (retryStopped()) return null
             if (!clients.reconnect(client, 2_000)) continue
+            if (retryStopped()) return null
             val retried = clients.runSetup(client)
             if (retried != null) {
                 output.log("AIRPLAY: ✓ 明文 SETUP 在第 $attemptNumber 次尝试成功")

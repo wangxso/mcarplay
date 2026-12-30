@@ -26,11 +26,29 @@ import java.util.concurrent.atomic.AtomicInteger
 class DirtySessionRecoveryTest {
     private class InMemoryBacking : MarkerBacking {
         var value: String? = null
+        var fail = false
 
         override fun read(): String? = value
 
         override fun writeSync(value: String?) {
+            if (fail) throw java.io.IOException("synthetic write failure")
             this.value = value
+        }
+    }
+
+    @Test
+    fun failedConsumptionDoesNotScheduleRecoveryOrBlockPairing() {
+        for (inspect in listOf(true, false)) {
+            val fixture = Fixture(host = "127.0.0.1")
+            fixture.backing.fail = true
+            if (inspect) assertFalse(fixture.recovery.inspectAndRecoverOnce())
+            fixture.join(endpoint(host = "127.0.0.1"))
+            assertEquals(0, fixture.calls)
+            assertNull(fixture.queued)
+            assertEquals(listOf("SESSION: 未能消费上次会话标记，跳过本次恢复"), fixture.logs)
+            fixture.backing.fail = false
+            assertEquals("127.0.0.1", fixture.store.consumeIfDirty()?.receiverHost)
+            assertNull(fixture.store.consumeIfDirty())
         }
     }
 
@@ -541,7 +559,8 @@ class DirtySessionRecoveryTest {
         timeout: Long = 2500,
         host: String = "192.168.1.1",
     ) : DirtySessionRecoveryPorts {
-        val store = ActiveSessionMarkerStore(InMemoryBacking())
+        val backing = InMemoryBacking()
+        val store = ActiveSessionMarkerStore(backing)
         val recovery = DirtySessionRecovery(store, this, recoveryBudgetMs = timeout)
         val scope = RealAttemptScope("bound", null)
         val logs = mutableListOf<String>()

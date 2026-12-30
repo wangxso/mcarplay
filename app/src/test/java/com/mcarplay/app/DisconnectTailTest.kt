@@ -5,9 +5,67 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class DisconnectTailTest {
+    @Test
+    fun completionAtTheTimeoutBoundaryDoesNotAbortOrRepeatTeardown() {
+        val pending =
+            object : CountDownLatch(1) {
+                override fun await(
+                    timeout: Long,
+                    unit: TimeUnit,
+                ): Boolean {
+                    countDown()
+                    return false
+                }
+            }
+        val harness = Harness()
+        harness.enqueue(client = null, pendingTeardown = pending)
+        harness.runNext()
+        harness.assertSnapshotLeaves(0, 0, 0, 1, 0, 1, 1)
+    }
+
+    @Test
+    fun waitsForRetiredMediaFailureBeforeReleasingWifiWithoutSendingAnotherTeardown() {
+        val harness = Harness()
+        val waiting = CountDownLatch(1)
+        val pending =
+            object : CountDownLatch(1) {
+                override fun await(
+                    timeout: Long,
+                    unit: TimeUnit,
+                ): Boolean {
+                    assertEquals(3_500L, unit.toMillis(timeout))
+                    waiting.countDown()
+                    return super.await(timeout, unit)
+                }
+            }
+        harness.enqueue(client = null, pendingTeardown = pending)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val tail = executor.submit { harness.runNext() }
+            assertTrue(waiting.await(3, TimeUnit.SECONDS))
+            assertTrue(harness.events.isEmpty())
+            pending.countDown()
+            tail.get(3, TimeUnit.SECONDS)
+            harness.assertSnapshotLeaves(
+                activeRead = 0,
+                protocolStops = 0,
+                teardowns = 0,
+                videoStops = 1,
+                clientCloses = 0,
+                wifiReleases = 1,
+                completions = 1,
+            )
+        } finally {
+            pending.countDown()
+            executor.shutdownNow()
+        }
+    }
+
     @Test
     fun enqueueOnlyStoresTaskWithNoLeaves() {
         val harness = Harness()
@@ -279,6 +337,7 @@ class DisconnectTailTest {
         fun enqueue(
             client: RetiringClient?,
             reason: DiagnosticCode = DiagnosticCode.USER_STOP,
+            pendingTeardown: CountDownLatch? = null,
         ) {
             val snapshot =
                 DisconnectSnapshot(
@@ -287,6 +346,7 @@ class DisconnectTailTest {
                     stopCapturedVideo = { recordLeaf(Leaf.VIDEO, "A") },
                     releaseCapturedWifi = { recordWifiRelease() },
                     completed = CountDownLatch(1),
+                    pendingTeardown = pendingTeardown?.let { PendingTeardown(it) { error("completed owner must not be aborted") } },
                 )
             tail.enqueue(snapshot, live)
         }
