@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 可注入的绑定查询：生产实现读取 ConnectivityManager，测试可模拟绑定丢失/切换。 */
 internal interface EndpointCandidateBindingSource {
@@ -23,13 +24,23 @@ internal interface EndpointCandidateBindingSource {
  *  - 结算/发布前 [isCurrent] 重新核对仍是同一个 Wi-Fi 绑定，绑定丢失时胜者不得生效。
  */
 internal class EndpointCandidateBindingGuard private constructor(
-    private val binding: NetworkBinding<Any, Any>,
+    private val source: EndpointCandidateBindingSource,
+    val boundNetwork: Any,
     val scopeInterface: String?,
+    val changedOnOpen: Boolean,
 ) {
-    fun isCurrent(): Boolean = binding.current() != null
+    private val expired = AtomicBoolean(changedOnOpen)
+
+    fun isCurrent(): Boolean {
+        if (expired.get()) return false
+        if (boundNetwork != source.boundNetwork() || !source.isWifi(boundNetwork) || boundNetwork != source.boundNetwork()) {
+            expired.set(true)
+        }
+        return !expired.get()
+    }
 
     fun close() {
-        binding.replaceRequest(null)
+        expired.set(true)
     }
 
     internal companion object {
@@ -43,18 +54,14 @@ internal class EndpointCandidateBindingGuard private constructor(
         internal fun open(source: EndpointCandidateBindingSource): EndpointCandidateBindingGuard? {
             val bound = source.boundNetwork() ?: return null
 
-            fun isCurrentWifiBinding(network: Any): Boolean = network == source.boundNetwork() && source.isWifi(network)
-
-            val binding =
-                NetworkBinding<Any, Any>(
-                    bindProcess = { candidate -> candidate != null && isCurrentWifiBinding(candidate) },
-                    isUsable = ::isCurrentWifiBinding,
-                )
-            val owner = Any()
-            binding.replaceRequest(owner)
-            if (!binding.bind(owner, bound)) return null
+            val matched = bound == source.boundNetwork()
+            val wifi = matched && source.isWifi(bound)
+            if (!matched || bound != source.boundNetwork()) {
+                return EndpointCandidateBindingGuard(source, bound, null, changedOnOpen = true)
+            }
+            if (!wifi) return null
             val interfaceName = source.interfaceName(bound)?.takeIf { it.isNotBlank() }
-            return EndpointCandidateBindingGuard(binding, interfaceName)
+            return EndpointCandidateBindingGuard(source, bound, interfaceName, changedOnOpen = false)
         }
     }
 }

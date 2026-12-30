@@ -1034,6 +1034,16 @@ object SessionController {
             publishSessionSnapshot()
         }
 
+    private class MediaFailureTeardown(
+        val scope: AttemptScope,
+        client: AirPlayClient,
+    ) {
+        val completed = java.util.concurrent.CountDownLatch(1)
+        val pending = PendingTeardown(completed, client)
+    }
+
+    private var mediaFailureTeardown: MediaFailureTeardown? = null
+
     private val disconnectTail = DisconnectTail(NamedTasks { name, task -> Bg.run(name, task) })
 
     private val reconnectAttribution =
@@ -1187,7 +1197,20 @@ object SessionController {
     private val dirtySessionRecoveryRef =
         java.util.concurrent.atomic
             .AtomicReference<DirtySessionRecovery?>(null)
-    private var markerClient: java.lang.ref.WeakReference<AirPlayClient>? = null
+
+    private enum class MarkerState { ACTIVE, CLEARING, CLEARED, FAILED }
+
+    private class MarkerControl(
+        val identity: Any,
+        val store: ActiveSessionMarkerStore,
+    ) {
+        val state = AtomicReference(MarkerState.ACTIVE)
+    }
+
+    private var lastRegistrationOrder = 0L
+
+    @Volatile
+    private var markerControl: MarkerControl? = null
 
     private fun markerStore(context: Context? = appContext): ActiveSessionMarkerStore? {
         activeSessionMarkerRef.get()?.let { return it }
@@ -1228,37 +1251,69 @@ object SessionController {
     private fun markActiveAirPlaySession(
         context: Context,
         peerAddress: String?,
-        client: AirPlayClient,
+        record: AirPlayClient.RecordedSession,
     ) {
-        val info = client.activeSessionInfo()
-        dirtyRecovery(context).discardPending()
+        val info = record.info
         val store = markerStore(context) ?: return
+        val marker = MarkerControl(record.control, store)
+        val written: Boolean
         synchronized(activeSessionMarkerLock) {
-            store.markActive(
-                peerBtAddress = peerAddress ?: activePeerAddress,
-                receiverHost = info.host,
-                receiverPort = info.port,
-                pairingId = info.pairingId,
-                receiverPairingId = info.receiverPairingId,
-                receiverPublicKeyBase64 =
-                    info.receiverPublicKey?.let {
-                        java.util.Base64
-                            .getEncoder()
-                            .encodeToString(it)
-                    },
-                controlEncrypted = info.controlEncrypted,
-                hkpHeader = info.hkpHeader,
-                sessionUri = info.sessionUri,
-            )
-            markerClient = java.lang.ref.WeakReference(client)
+            if (record.order <= lastRegistrationOrder) return
+            lastRegistrationOrder = record.order
+            dirtyRecovery(context).discardPending()
+            if (record.confirmed) return
+            written =
+                writeSessionMarker {
+                    store.markActive(
+                        peerBtAddress = peerAddress,
+                        receiverHost = info.host,
+                        receiverPort = info.port,
+                        pairingId = info.pairingId,
+                        receiverPairingId = info.receiverPairingId,
+                        receiverPublicKeyBase64 =
+                            info.receiverPublicKey?.let {
+                                java.util.Base64
+                                    .getEncoder()
+                                    .encodeToString(it)
+                            },
+                        controlEncrypted = info.controlEncrypted,
+                        hkpHeader = info.hkpHeader,
+                        sessionUri = info.sessionUri,
+                    )
+                }
+            if (!written) marker.state.set(MarkerState.FAILED)
+            markerControl = marker
         }
+        if (!written) appendLog("SESSION: 活跃会话标记写入失败")
+        if (record.confirmed) clearActiveSessionMarker(record.control)
     }
 
-    private fun clearActiveSessionMarker(client: AirPlayClient) {
-        synchronized(activeSessionMarkerLock) {
-            if (markerClient?.get() !== client) return
-            markerStore()?.clear()
-            markerClient = null
+    private fun clearActiveSessionMarker(identity: Any) {
+        val marker = markerControl ?: return
+        if (marker.identity !== identity || !marker.state.compareAndSet(MarkerState.ACTIVE, MarkerState.CLEARING)) return
+        val cleared =
+            synchronized(activeSessionMarkerLock) {
+                if (markerControl !== marker) return
+                writeSessionMarker { marker.store.clear() }
+            }
+        marker.state.set(if (cleared) MarkerState.CLEARED else MarkerState.FAILED)
+        if (!cleared) appendLog("SESSION: 已确认会话退出，清除活跃会话标记失败")
+    }
+
+    private inline fun writeSessionMarker(write: () -> Unit): Boolean {
+        var interrupted = false
+        try {
+            repeat(2) {
+                try {
+                    write()
+                    return true
+                } catch (error: Exception) {
+                    if (error is InterruptedException) interrupted = true
+                }
+            }
+            return false
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
     }
 
@@ -1267,27 +1322,35 @@ object SessionController {
             isDisconnecting = ::isDisconnecting,
             currentTarget = {
                 currentClient?.let { client ->
+                    val epoch = client.connectionGeneration
                     object : GracefulTeardownTarget {
-                        override val identity: Any
-                            get() = client
+                        override val identity = client.controlIdentity
+                        private val revoke = client.captureTeardownAbort(epoch)
 
                         override val isSessionActive: Boolean
-                            get() = client.sessionActive
+                            get() = client.connectionGeneration == epoch && client.sessionActive
 
                         override fun quiesceOutput() {
-                            videoSender?.quiesceForOrderlyStop()
+                            val sender = videoSender
+                            if (connectionSession.isCurrentClient(client) && client.connectionGeneration == epoch) {
+                                sender?.quiesceForOrderlyStop()
+                            }
                         }
 
                         override fun stopOrderly(
                             stepPauseMs: Long,
                             requestTimeoutMs: Int,
-                        ): Boolean = client.stopLikeIphone(stepPauseMs, requestTimeoutMs)
+                        ): Boolean = client.stopLikeIphone(stepPauseMs, requestTimeoutMs, epoch, ::clearMarker)
 
-                        override fun clearMarker() = clearActiveSessionMarker(client)
+                        override fun clearMarker() {
+                            clearActiveSessionMarker(identity)
+                        }
 
                         override fun closeQuietly() {
-                            client.close()
+                            client.closeIfCurrent(epoch)
                         }
+
+                        override fun abort() = revoke()
                     }
                 }
             },
@@ -2669,6 +2732,7 @@ object SessionController {
         handoffOwnership.blockNewHandoffs()
         connectCancelled = true
         sessionCancelSignal.cancel()
+        currentClient?.preserveChannelsForTeardown()
         attemptRegistry.cancelActive(reason)
         synchronized(automaticClaimLeaseLock) { pendingAutomaticClaimLease.getAndSet(null) }
         explicitStartScreenClaim.terminalDisconnect()
@@ -2685,6 +2749,7 @@ object SessionController {
         val completed = java.util.concurrent.CountDownLatch(1)
         disconnectCompletion = completed
         val retiringClient = currentClient
+        val pendingTeardown = mediaFailureTeardown?.takeIf { retiringClient == null && it.scope === identityBeforeDisconnect.scope }
         val retiringWifi = wifiConnector
         val retiringVideo = videoSender
         val hadProjection = CarPlayService.mediaProjection != null
@@ -2728,6 +2793,7 @@ object SessionController {
                     releaseCapturedWifi = { retiringWifi?.release() },
                     completed = completed,
                     cleanupUsbMedia = usbCleanup,
+                    pendingTeardown = pendingTeardown?.pending,
                 ),
                 disconnectLive,
             )
@@ -3888,20 +3954,18 @@ object SessionController {
     private class RetiringAirPlayClient(
         private val client: AirPlayClient,
     ) : RetiringClient {
-        override val sessionActive: Boolean get() = client.sessionActive
+        private val epoch = client.connectionGeneration
+        private val identity = client.controlIdentity
+        override val sessionActive: Boolean get() = client.connectionGeneration == epoch && client.sessionActive
 
-        override fun stopLikeIphone(): Boolean {
-            val confirmed = client.stopLikeIphone()
-            if (confirmed) clearActiveSessionMarker(client)
-            return confirmed
-        }
+        override fun stopLikeIphone(): Boolean = client.stopLikeIphone(epoch) { clearActiveSessionMarker(identity) }
 
         override fun teardownSession() {
-            client.teardownSession { clearActiveSessionMarker(client) }
+            client.teardownSession(epoch) { clearActiveSessionMarker(identity) }
         }
 
         override fun close() {
-            client.close()
+            client.closeIfCurrent(epoch)
         }
     }
 
@@ -5900,10 +5964,13 @@ object SessionController {
                         ): Boolean = client.reconnect(timeoutMillis)
 
                         override fun close(client: AirPlayClient) {
-                            client.close()
+                            client.closeUnlessTeardown()
                         }
 
-                        override fun runSetup(client: AirPlayClient): AirPlayClient.SetupInfo? = client.runSetup()
+                        override fun runSetup(
+                            client: AirPlayClient,
+                            keys: PairVerifyClient.ControlKeys?,
+                        ): AirPlayClient.SetupInfo? = client.runSetup(keys)
 
                         override fun retryWithPairing(
                             client: AirPlayClient,
@@ -5931,6 +5998,7 @@ object SessionController {
                             attempt: Attempt,
                             client: AirPlayClient,
                         ) {
+                            if (!attempt.scope.isActive || client.teardownOwnsChannels) return
                             ui.phase(t(R.string.sc_setup_rejected))
                             ConnectionDiagnostics.timeline.finish(attempt.diagnosticAttempt, DiagnosticCode.SETUP_FAILED, true)
                             val tripped =
@@ -5942,8 +6010,8 @@ object SessionController {
                                     )
                             appendLog("AIRPLAY: 会话建立失败——主动关闭控制通道，本轮结束")
                             ui.hint { t(R.string.sc_setup_rejected_hint) }
-                            runCatching { client.close() }
-                            if (tripped) {
+                            runCatching { client.closeUnlessTeardown() }
+                            if (tripped && attempt.scope.isActive && !client.teardownOwnsChannels) {
                                 appContext?.let { app ->
                                     Bg.run("auto-reconnect-trip") { disconnect(app, DiagnosticCode.SETUP_FAILED) }
                                 }
@@ -6042,9 +6110,14 @@ object SessionController {
                             code: DiagnosticCode,
                             detail: String = "",
                         ) {
+                            var pendingTeardown: MediaFailureTeardown? = null
+                            val epoch: Long
+                            val identity: Any
                             val sender =
                                 synchronized(this) {
                                     if (currentClient !== client) return
+                                    epoch = client.connectionGeneration
+                                    identity = client.controlIdentity
                                     ConnectionDiagnostics.timeline.finish(diagnosticAttempt, code, true, detail)
                                     if (usb == null &&
                                         scope.isActive &&
@@ -6053,17 +6126,30 @@ object SessionController {
                                         disconnect(context, code)
                                         return
                                     }
-                                    videoSender.also { retireSession(closeClient = false, preserveScreenSocket = true) }
+                                    videoSender.also {
+                                        retireSession(closeClient = false, preserveScreenSocket = true)
+                                        pendingTeardown = MediaFailureTeardown(scope, client)
+                                        if (client.teardownOwnsChannels) mediaFailureTeardown = pendingTeardown
+                                    }
                                 }
                             try {
                                 if (!client.controlChannelClosed) {
-                                    client.teardownSession { clearActiveSessionMarker(client) }
+                                    client.teardownSession(epoch) { clearActiveSessionMarker(identity) }
                                 }
                             } finally {
                                 try {
-                                    sender?.stop()
+                                    try {
+                                        sender?.stop()
+                                    } finally {
+                                        client.closeIfCurrent(epoch)
+                                    }
                                 } finally {
-                                    client.close()
+                                    pendingTeardown?.let {
+                                        it.completed.countDown()
+                                        synchronized(this) {
+                                            if (mediaFailureTeardown === it) mediaFailureTeardown = null
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6252,8 +6338,8 @@ object SessionController {
                                         ui.hint { t(R.string.sc_record_unconfirmed) }
                                     }
 
-                                    override fun onRecordConfirmed(client: AirPlayClient) {
-                                        markActiveAirPlaySession(context, activePeerAddress, client)
+                                    override fun onRecordConfirmed(record: AirPlayClient.RecordedSession) {
+                                        markActiveAirPlaySession(context, peerAddress, record)
                                     }
 
                                     override fun failMediaStartup(

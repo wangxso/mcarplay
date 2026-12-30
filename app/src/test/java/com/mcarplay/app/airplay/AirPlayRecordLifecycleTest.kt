@@ -489,7 +489,9 @@ class AirPlayRecordLifecycleTest {
                             if (next < 0) throw EOFException()
                             next.toByte()
                         }
-                    val request = Request(first[0], first[1], headers.getValue("cseq"), connection, headers, body)
+                    val response = first[0].startsWith("RTSP/") || first[0].startsWith("HTTP/")
+                    val cseq = if (response) headers["cseq"].orEmpty() else headers.getValue("cseq")
+                    val request = Request(first[0], first[1], cseq, connection, headers, body)
                     received.put(request)
                     reply(request)
                 }

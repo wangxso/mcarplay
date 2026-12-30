@@ -57,6 +57,50 @@ class SocketLeaseWiringTest {
     }
 
     @Test
+    fun failedMediaRetiresWithOneOwnerBeforeDroppingClientAndCancellingScope() {
+        requireOrder(
+            controller,
+            "override fun beginClient(client: AirPlayClient)",
+            "client.beginOrderlyStop()",
+            "fun failMediaStartup(",
+            "if (currentClient !== client) return",
+            "retireSession(closeClient = false, preserveScreenSocket = true)",
+            "if (client.teardownOwnsChannels) mediaFailureTeardown = pendingTeardown",
+            "client.teardownSession(epoch)",
+            "client.closeIfCurrent(epoch)",
+            "it.completed.countDown()",
+        )
+        requireOrder(airPlayClient, "fun beginOrderlyStop()", "sessionStopping = true", "preserveChannelsForTeardown()")
+        assertTrue(controller.contains("it.scope === identityBeforeDisconnect.scope"))
+        requireOrder(SourceTree.scan("RoundRetirement.kt").code, "slots.client?.let(actions::beginClient)", "slots.client = null")
+        requireOrder(
+            SourceTree.scan("session/AttemptRunner.kt").code,
+            "var setup = runInitialSetup(",
+            "if (!scope.isActive)",
+            "if (!client.teardownOwnsChannels) clients.close(client)",
+        )
+    }
+
+    @Test
+    fun controllerProtectsRetryAndRejectionAndPassesOnlyTheRetiredRoundsAbortHandle() {
+        requireOrder(
+            controller,
+            "val pending = PendingTeardown(completed, client)",
+            "it.scope === identityBeforeDisconnect.scope",
+            "pendingTeardown = pendingTeardown?.pending",
+            "override fun close(client: AirPlayClient)",
+            "client.closeUnlessTeardown()",
+            "override fun setupRejected(",
+            "if (!attempt.scope.isActive || client.teardownOwnsChannels) return",
+            "client.closeUnlessTeardown()",
+            "fun failMediaStartup(",
+            "retireSession(closeClient = false, preserveScreenSocket = true)",
+            "MediaFailureTeardown(scope, client)",
+            "if (client.teardownOwnsChannels) mediaFailureTeardown = pendingTeardown",
+        )
+    }
+
+    @Test
     fun audioStarterAndAllStageBTargetsUseLeaseOrLegacyFallback() {
         assertTrue(audioStarter.contains("socketLease = clients.socketLease(client)"))
         assertTrue(audioStarter.contains("fun socketLease(client: C): SocketLease? = null"))

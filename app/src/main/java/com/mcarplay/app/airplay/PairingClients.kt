@@ -180,7 +180,10 @@ class PairVerifyClient(
         val phoneWriteKey: ByteArray,
         val phoneReadKey: ByteArray,
         val sharedSecret: ByteArray,
-    )
+    ) {
+        @Volatile
+        internal var controlIdentity: Any? = null
+    }
 
     fun run(
         receiverStaticPublicKey: ByteArray? = null,

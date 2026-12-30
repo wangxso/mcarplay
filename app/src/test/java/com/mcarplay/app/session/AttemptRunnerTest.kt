@@ -4,6 +4,8 @@ import android.content.Context
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.SessionHandoffOwnership
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest
+import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.airplay.PairVerifyClient
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverObservation
@@ -14,6 +16,7 @@ import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.iap2.WifiCredentialSource
+import com.mcarplay.app.net.SocketLease
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -24,6 +27,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** A3/A6：runner 只按发现 → 配对 → SETUP 推进，返回后 scope 与 client 绑定仍保留。 */
@@ -50,6 +56,204 @@ class AttemptRunnerTest {
     @Test
     fun missingBindingAfterRecoveryStopsBeforeClientPublication() {
         runPreparation(invited = true, missingBinding = true)
+    }
+
+    @Test
+    fun disconnectAfterAcceptedSetupLeavesTeardownToTheDisconnectOwner() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            peer.reply = { request ->
+                val reply = if (request.method == "SETUP") mapOf("eventPort" to 0L) else mapOf("model" to "test")
+                request.respond(200, BinaryPlist.encode(reply))
+            }
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                executor.submit { runPreparation(invited = true, cancelAfterSetup = peer) }.get(30, TimeUnit.SECONDS)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun plainCancellationAtRetryLogNeverStartsUpgrade() = plainSetup(Interruption.LOG)
+
+    @Test
+    fun plainTakeoverAtResetKeepsAcceptedSetup() = plainSetup(Interruption.BEFORE_RESET)
+
+    @Test
+    fun plainCancellationAfterResetDoesNotRedial() = plainSetup(Interruption.AFTER_RESET)
+
+    @Test
+    fun plainTakeoverAtUpgradeCannotResetAcceptedSetup() = plainSetup(Interruption.UPGRADE)
+
+    @Test
+    fun plainTakeoverAtRejectionKeepsAcceptedSetup() = plainSetup(Interruption.REJECTION)
+
+    @Test
+    fun plainTakeoverAfterSuccessfulRetryLeavesOnlyOneTeardown() = plainSetup(Interruption.RETRIED)
+
+    @Test
+    fun plainRetryStillSucceedsAfterNonDictionaryReply() = plainSetup(Interruption.NONE)
+
+    private enum class Interruption { LOG, BEFORE_RESET, AFTER_RESET, UPGRADE, REJECTION, RETRIED, NONE }
+
+    private fun plainSetup(interruption: Interruption) {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val scope = RealAttemptScope("plain", observation)
+            val lease = scope.own(SocketLease(null, {}))
+            val registry = AttemptRegistry()
+            val session =
+                ConnectionSession(
+                    registry,
+                    SessionHandoffOwnership(AtomicBoolean(false)),
+                    FakeClientSlot(),
+                    FakeBluetoothRequests(),
+                )
+            val target = endpoint().copy(airPlayPort = peer.port, advertisedFeatures = 128L)
+            val attempt = session.activateAttempt(input().copy(endpoint = target, socketLease = lease), scope)
+            val logs = mutableListOf<String>()
+            val client = AirPlayClient(target, logs::add, socketLease = lease)
+            val arrived = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val events = mutableListOf<String>()
+            val first = AtomicBoolean(true)
+            peer.reply = { request ->
+                when {
+                    request.method == "SETUP" && first.getAndSet(false) -> request.respond(200, BinaryPlist.encode(listOf("invalid")))
+                    request.method == "SETUP" -> request.respond(200, BinaryPlist.encode(mapOf("eventPort" to 0L)))
+                    request.path == "/info" -> request.respond(200, BinaryPlist.encode(mapOf("model" to "test")))
+                    else -> request.respond(200)
+                }
+            }
+
+            fun pause(point: Interruption) {
+                if (point != interruption) return
+                arrived.countDown()
+                check(resume.await(8, TimeUnit.SECONDS))
+            }
+            val clients =
+                object : AttemptClientPort by NoopClients {
+                    override fun create(
+                        attempt: Attempt,
+                        endpoint: Iap2SenderSession.CarPlayEndpoint,
+                        onMilestone: (ConnectionMilestone, String) -> Unit,
+                    ): AirPlayClient = client
+
+                    override fun skipPairing(
+                        client: AirPlayClient,
+                        reason: String,
+                    ) = client.skipPairing(reason)
+
+                    override fun reconnect(
+                        client: AirPlayClient,
+                        timeoutMillis: Int,
+                    ): Boolean {
+                        if (timeoutMillis == 2_000) events.add("redial")
+                        return client.reconnect(timeoutMillis)
+                    }
+
+                    override fun runSetup(
+                        client: AirPlayClient,
+                        keys: PairVerifyClient.ControlKeys?,
+                    ): AirPlayClient.SetupInfo? {
+                        val setup = client.runSetup()
+                        if (setup != null) pause(Interruption.RETRIED)
+                        return setup
+                    }
+
+                    override fun close(client: AirPlayClient) {
+                        pause(Interruption.BEFORE_RESET)
+                        client.closeUnlessTeardown()
+                        pause(Interruption.AFTER_RESET)
+                    }
+
+                    override fun retryWithPairing(
+                        client: AirPlayClient,
+                        windowMillis: Long,
+                    ): PairVerifyClient.ControlKeys? {
+                        events.add("upgrade")
+                        pause(Interruption.UPGRADE)
+                        return if (interruption == Interruption.REJECTION) null else client.retryWithPairing(0)
+                    }
+                }
+            val lifecycle =
+                object : AttemptLifecyclePort {
+                    override fun releaseHandoff(attempt: Attempt) = Unit
+
+                    override fun retireRound() = Unit
+
+                    override fun setBtSessionActive(active: Boolean) = Unit
+
+                    override fun scheduleInviteRetry(attempt: Attempt): Boolean = false
+
+                    override fun setupRejected(
+                        attempt: Attempt,
+                        client: AirPlayClient,
+                    ) {
+                        pause(Interruption.REJECTION)
+                        client.closeUnlessTeardown()
+                    }
+                }
+            val runner =
+                AttemptRunner(
+                    session,
+                    NoopNetwork,
+                    NoopJoin,
+                    clients,
+                    lifecycle,
+                    object : PairingPreferences {
+                        override fun allowPlainAfterFailure() = false
+                    },
+                    object : AttemptOutput by RecordingOutput() {
+                        override fun log(line: String) {
+                            if ("2s 后重连重试" in line) pause(Interruption.LOG)
+                        }
+                    },
+                    uptimeMillis = { 0L },
+                    ctrlInviteWaitMs = 1,
+                    pairingUpgradeWindowMs = 0,
+                    initialSetupWindowMs = if (interruption in listOf(Interruption.UPGRADE, Interruption.REJECTION)) 0 else 30_000,
+                )
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                val result = executor.submit<PreparedAttempt?> { runner.prepare(attempt, AttemptRunFacts()) }
+                if (interruption != Interruption.NONE) {
+                    assertTrue("did not reach $interruption", arrived.await(8, TimeUnit.SECONDS))
+                    client.preserveChannelsForTeardown()
+                    assertEquals(interruption != Interruption.AFTER_RESET, client.teardownOwnsChannels)
+                    if (interruption != Interruption.UPGRADE) {
+                        registry.cancelActive(DiagnosticCode.USER_STOP)
+                        client.cancelled = true
+                    }
+                    resume.countDown()
+                    assertNull(result.get(4, TimeUnit.SECONDS))
+                    if (interruption == Interruption.UPGRADE) registry.cancelActive(DiagnosticCode.USER_STOP)
+                } else {
+                    assertNotNull(result.get(8, TimeUnit.SECONDS))
+                }
+                assertTrue(logs.any { "SETUP 应答不是字典" in it })
+                assertTrue("$interruption must not upgrade", logs.none { "尝试加密升级" in it })
+                assertEquals("SETUP", peer.next()!!.method)
+                val retried = interruption == Interruption.RETRIED || interruption == Interruption.NONE
+                assertEquals(if (retried) 1 else 0, events.count { it == "redial" })
+                assertEquals(interruption in listOf(Interruption.UPGRADE, Interruption.REJECTION), "upgrade" in events)
+                if (retried) {
+                    assertEquals("SETUP", peer.next()!!.method)
+                    assertEquals("/info", peer.next()!!.path)
+                }
+                if (interruption != Interruption.AFTER_RESET) {
+                    assertTrue(executor.submit<Boolean> { client.teardownSession() }.get(3, TimeUnit.SECONDS))
+                    assertEquals("TEARDOWN", peer.next()?.method)
+                    assertTrue(client.teardownSession())
+                }
+                assertNull(peer.next(50))
+            } finally {
+                resume.countDown()
+                client.close()
+                scope.supersede()
+                executor.shutdownNow()
+            }
+        }
     }
 
     @Test
@@ -80,6 +284,7 @@ class AttemptRunnerTest {
         invited: Boolean,
         loseDuringPublication: Boolean = false,
         missingBinding: Boolean = false,
+        cancelAfterSetup: AirPlayRecordLifecycleTest.Peer? = null,
     ) {
         val events = mutableListOf<String>()
         val timeline = ConnectionTimeline(sink = {})
@@ -146,6 +351,10 @@ class AttemptRunnerTest {
                         scope.stopDiscoveryOnWifiLoss(timeline)
                         return null
                     }
+                    if (cancelAfterSetup != null) {
+                        val lease = scope.own(SocketLease(null, {}))
+                        return AirPlayClient(endpoint.copy(airPlayPort = cancelAfterSetup.port), log = {}, socketLease = lease)
+                    }
                     return AirPlayClient(endpoint, log = {}).also {
                         if (!loseDuringPublication) onMilestone(ConnectionMilestone.AIRPLAY_CONNECTED, "connected")
                     }
@@ -166,10 +375,25 @@ class AttemptRunnerTest {
                     timeoutMillis: Int,
                 ): Boolean = true
 
-                override fun close(client: AirPlayClient) = Unit
+                override fun close(client: AirPlayClient) {
+                    if (cancelAfterSetup != null) {
+                        events += "runnerClose"
+                        client.close()
+                    }
+                }
 
-                override fun runSetup(client: AirPlayClient): AirPlayClient.SetupInfo? {
+                override fun runSetup(
+                    client: AirPlayClient,
+                    keys: PairVerifyClient.ControlKeys?,
+                ): AirPlayClient.SetupInfo? {
                     events += "runSetup"
+                    if (cancelAfterSetup != null) {
+                        assertTrue(client.reconnect())
+                        val accepted = requireNotNull(client.runSetup())
+                        client.preserveChannelsForTeardown()
+                        registry.cancelActive(DiagnosticCode.USER_STOP)
+                        return accepted
+                    }
                     return setup()
                 }
 
@@ -222,6 +446,22 @@ class AttemptRunnerTest {
 
         val prepared = runner.prepare(attempt, facts)
 
+        if (cancelAfterSetup != null) {
+            val client = requireNotNull(slot.current)
+            try {
+                assertNull(prepared)
+                assertFalse("runnerClose" in events)
+                assertEquals("SETUP", cancelAfterSetup.next()!!.method)
+                assertEquals("/info", cancelAfterSetup.next()!!.path)
+                assertTrue(client.teardownSession())
+                assertEquals("TEARDOWN", cancelAfterSetup.next()!!.method)
+                assertNull(cancelAfterSetup.next(50))
+            } finally {
+                client.close()
+                scope.supersede()
+            }
+            return
+        }
         if (loseDuringPublication || missingBinding) {
             assertNull(prepared)
             assertNull(slot.current)
@@ -645,7 +885,10 @@ class AttemptRunnerTest {
 
         override fun close(client: AirPlayClient) = Unit
 
-        override fun runSetup(client: AirPlayClient): AirPlayClient.SetupInfo? = null
+        override fun runSetup(
+            client: AirPlayClient,
+            keys: PairVerifyClient.ControlKeys?,
+        ): AirPlayClient.SetupInfo? = null
 
         override fun retryWithPairing(
             client: AirPlayClient,

@@ -2,6 +2,7 @@ package com.mcarplay.app.session
 
 import android.content.Context
 import org.json.JSONObject
+import java.io.IOException
 
 internal data class ActiveSessionRecord(
     val active: Boolean,
@@ -34,14 +35,14 @@ internal class SharedPreferencesMarkerBacking(
             ?.getString(KEY_MARKER, null)
 
     override fun writeSync(value: String?) {
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: throw IOException("会话标记存储不可用")
         val editor = prefs.edit()
         if (value == null) {
             editor.remove(KEY_MARKER)
         } else {
             editor.putString(KEY_MARKER, value)
         }
-        editor.commit()
+        if (!editor.commit()) throw IOException("会话标记同步写入失败")
     }
 
     private companion object {

@@ -2,7 +2,6 @@ package com.mcarplay.app.net
 
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** 单个候选的探测结果；只有 [Verified] 才可能被选为胜者。 */
 internal sealed interface EndpointCandidateOutcome {
@@ -190,12 +189,16 @@ internal class EndpointCandidateRaceState(
             ),
         )
 
-    fun withWinnerEndpoint(endpoint: EndpointCandidateVerifiedEndpoint?): EndpointCandidateRaceResult {
+    fun withWinnerEndpoint(
+        endpoint: EndpointCandidateVerifiedEndpoint?,
+        rejections: List<EndpointCandidateOutcome.Rejected> = emptyList(),
+    ): EndpointCandidateRaceResult {
         val result = settled ?: error("候选竞速尚未结算")
-        return if (result is EndpointCandidateRaceResult.Won) {
-            result.copy(endpoint = endpoint)
-        } else {
-            result
+        val outcomes = result.attempts + rejections
+        return when (result) {
+            is EndpointCandidateRaceResult.Won -> result.copy(endpoint = endpoint, attempts = outcomes)
+            is EndpointCandidateRaceResult.NoWinner -> result.copy(attempts = outcomes)
+            is EndpointCandidateRaceResult.Cancelled -> result.copy(attempts = outcomes)
         }
     }
 
@@ -247,7 +250,8 @@ internal class EndpointCandidateRace(
         val inbox = LinkedBlockingQueue<EndpointCandidateOutcome>()
         val handles = LinkedHashMap<EndpointCandidate, EndpointCandidateRaceHandle>()
         val launchQueue = ArrayDeque<EndpointCandidate>()
-        val settled = AtomicBoolean(false)
+        val reported = HashSet<EndpointCandidate>()
+        var accepting = true
         var action = state.begin()
         while (true) {
             when (val next = action) {
@@ -257,11 +261,17 @@ internal class EndpointCandidateRace(
                 }
 
                 is EndpointCandidateRaceAction.Settle -> {
-                    settled.set(true)
+                    val rejections =
+                        synchronized(inbox) {
+                            accepting = false
+                            inbox
+                                .filterIsInstance<EndpointCandidateOutcome.Rejected>()
+                                .filter { it.candidate.identitySource == EndpointCandidateIdentitySource.WIFI }
+                        }
                     val winner = (next.result as? EndpointCandidateRaceResult.Won)?.candidate
                     val endpoint = winner?.let { handles[it]?.takeVerifiedEndpoint() }
                     handles.values.forEach { handle -> handle.cancelAndRelease() }
-                    val result = state.withWinnerEndpoint(endpoint)
+                    val result = state.withWinnerEndpoint(endpoint, rejections)
                     logResult(result, clock() - startedAt)
                     return result
                 }
@@ -273,13 +283,16 @@ internal class EndpointCandidateRace(
                         val handle =
                             runCatching {
                                 starter.start(candidate) { outcome ->
-                                    if (!settled.get()) inbox.offer(outcome)
+                                    synchronized(inbox) {
+                                        if (accepting && outcome.candidate == candidate && reported.add(candidate)) inbox.offer(outcome)
+                                    }
                                 }
                             }.getOrNull()
                         if (handle != null) {
                             handles[candidate] = handle
                             continue
                         }
+                        if (!synchronized(inbox) { reported.add(candidate) }) continue
                         when (val failedAction = state.onOutcome(EndpointCandidateOutcome.Failed(candidate, "worker-start-failed"))) {
                             is EndpointCandidateRaceAction.Launch -> launchQueue.addAll(failedAction.candidates)
                             is EndpointCandidateRaceAction.Settle -> {

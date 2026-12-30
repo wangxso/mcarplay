@@ -137,7 +137,7 @@ class VirtualIap2LinkTest {
         assertTrue(h.eventSent.isEmpty())
     }
 
-    private class Harness(
+    internal class Harness(
         notificationIdempotence: Boolean = Iap2Notifications.IDEMPOTENCE_ENABLED,
         memoryKey: String? = null,
         // 显式默认关闭：避免测试顺序改变时被进程级运行时开关带到实验路径。
@@ -146,6 +146,7 @@ class VirtualIap2LinkTest {
         syncCarWithPlayback: Boolean = false,
     ) {
         var deviceUuid: String? = null
+        var deliverControl: ((ByteArray) -> Unit)? = null
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
         val eventSent = ArrayList<ByteArray>()
@@ -160,6 +161,7 @@ class VirtualIap2LinkTest {
                 sendControlIap = {
                     controlSent.add(it)
                     allControl.add(it)
+                    deliverControl?.invoke(it)
                 },
                 tunnelWriter = { null },
                 // 关闭节拍线程：测试内确定性驱动（无重传干扰）
