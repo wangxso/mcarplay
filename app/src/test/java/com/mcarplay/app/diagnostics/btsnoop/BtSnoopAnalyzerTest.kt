@@ -325,7 +325,7 @@ class BtSnoopAnalyzerTest {
         val (target, unrelated) = analysis.result.peers
         val query = target.queries.single()
         assertEquals(Initiator.REMOTE, query.initiator)
-        assertEquals(2, query.pattern.size)
+        assertEquals(listOf(SdpElements.shortUuid(0x1101), BtUuids.IAP2_PHONE), query.pattern)
         assertEquals(QueryStatus.COMPLETE, query.status)
         assertEquals(1, query.responses)
         assertTrue(query.handles.isEmpty())

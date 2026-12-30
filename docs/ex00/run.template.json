@@ -16,6 +16,7 @@
     "apk_sha256": "653096d2649defc0e80408785df670dec7b431da434915f6765a6d8387fad254"
   },
   "window_utc_ms": [null, null],
+  "bt_diag_timing": {"date_anchored": null, "queue_error_ms": null},
   "clocks": {
     "phone_utc": {"start": [null, null], "end": [null, null], "error_ms": null},
     "attempt_elapsed": {"start": [null, null], "end": [null, null], "error_ms": null},

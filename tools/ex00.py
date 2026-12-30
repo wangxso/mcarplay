@@ -43,6 +43,7 @@ EVENTS = {
     "bt_diag": {
         "SDP_REGISTER": ("OK", "FAILED"),
         "SDP_CACHE": ("PRESENT", "MISSING"),
+        "SDP_QUERY": ("COMPLETE", "TIMEOUT", "NOT_STARTED", "ERROR", "CANCELLED"),
         "CONNECT_START": ("OBSERVED",),
         "CREATE_SOCKET": ("FAILED",),
         "CONNECT_END": ("OK", "FAILED", "READ_FAILED", "CANCELLED"),
@@ -63,7 +64,13 @@ EVENTS = {
         "RECEIVER_RFCOMM": ("OPEN", "CLOSED", "FAILED"),
     },
 }
-FAILURES = {"FAILED", "READ_FAILED", "ERROR", "REJECTED_BUSY", "REJECTED_TARGET"}
+FAILURES = {
+    ("ACL_COMPLETE", "FAILED"), ("LOCAL_SDP_RESPONSE", "ERROR"), ("PEER_SDP_RESPONSE", "ERROR"),
+    ("RFCOMM_OPEN_DM", "LOCAL_DM"), ("RFCOMM_OPEN_DM", "PEER_DM"),
+    ("SDP_REGISTER", "FAILED"), ("SDP_QUERY", "ERROR"), ("SDP_QUERY", "NOT_STARTED"), ("SDP_QUERY", "TIMEOUT"),
+    ("CREATE_SOCKET", "FAILED"), ("CONNECT_END", "FAILED"), ("CONNECT_END", "READ_FAILED"),
+    ("ACCEPT", "REJECTED_BUSY"), ("BT_LINK_CLOSED", "FAILED"), ("RECEIVER_RFCOMM", "FAILED"),
+}
 SUCCESSES = {
     "PHONE_DISCOVERED_PEER", "PEER_DISCOVERED_PHONE", "ENTRY_VISIBLE", "ACL_COMPLETE",
     "RFCOMM_OPEN", "RFCOMM_DATA", "BT_LINK", "IAP2_IDENTIFIED",
@@ -111,7 +118,7 @@ def clock_offset(clock):
 
 def validate(manifest):
     fields(manifest, [*IDENTITY, "reviewed", "level", "role", "reference", "candidate",
-                      "window_utc_ms", "clocks", "capture", "incomplete_sources"])
+                      "window_utc_ms", "bt_diag_timing", "clocks", "capture", "incomplete_sources"])
     require(manifest["reviewed"] is True)
     require(manifest["level"] in ("SYNTHETIC_L1", "L2", "L3", "L4"))
     require(manifest["role"] in ("reference", "candidate"))
@@ -130,6 +137,10 @@ def validate(manifest):
     require(start < end)
     require(isinstance(manifest["incomplete_sources"], list))
     require(all(source in CLOCKS for source in manifest["incomplete_sources"]))
+    timing = manifest["bt_diag_timing"]
+    fields(timing, ("date_anchored", "queue_error_ms"))
+    require(timing["date_anchored"] is None or type(timing["date_anchored"]) is bool)
+    require(timing["queue_error_ms"] is None or number(timing["queue_error_ms"]))
     clocks = manifest["clocks"]
     require(isinstance(clocks, dict) and clocks.keys() <= DOMAINS)
     return {name: clock_offset(clock) for name, clock in clocks.items()}
@@ -167,38 +178,58 @@ def validate_row(row):
         require(row["link"] == "-")
 
 
-def linked(events):
+def before(left, right):
+    return left["t_ms"] + left["error_ms"] < right["t_ms"] - right["error_ms"]
+
+
+def acl_edge(event):
+    return event["event"] == "ACL_CLOSE" or (event["event"] == "ACL_COMPLETE" and event["result"] != "FAILED")
+
+
+def acl_lifetimes(timeline):
+    """Require an unambiguous successful opening, with no intervening reconnect or uncertain prior close."""
+    edges = sorted(filter(acl_edge, timeline), key=lambda event: (event["t_ms"], event["event"]))
+    for index, opening in enumerate(edges):
+        if opening["event"] != "ACL_COMPLETE":
+            continue
+        if index and (edges[index - 1]["event"] != "ACL_CLOSE" or not before(edges[index - 1], opening)):
+            continue
+        closing = edges[index + 1] if index + 1 < len(edges) else None
+        if closing is None or closing["event"] == "ACL_CLOSE":
+            yield opening, closing
+
+
+def linked(events, lifetimes):
     """Check a single reviewed SDP transaction or target data DLC lifetime in HCI order."""
     first, *rest = sorted(events, key=lambda event: event["t_ms"])
+    last = rest[-1] if rest else first
+    if not any(before(opening, first) and (closing is None or before(last, closing)) for opening, closing in lifetimes):
+        return False
     if first["event"] in SDP_REPLY:
         return not rest or (len(rest) == 1 and rest[0]["event"] == SDP_REPLY[first["event"]]
-                            and first["t_ms"] < rest[0]["t_ms"])
+                            and before(first, rest[0]))
     if first["event"] == "RFCOMM_OPEN_DM":
         return not rest
     if first["event"] != "RFCOMM_OPEN":
         return False
     for index, event in enumerate(rest):
-        if event["t_ms"] <= first["t_ms"]:
+        if not before(first, event):
             return False
         if event["event"] == "RFCOMM_CLOSE":
-            return index == len(rest) - 1 and (index == 0 or event["t_ms"] > rest[index - 1]["t_ms"])
+            return index == len(rest) - 1 and (index == 0 or before(rest[index - 1], event))
         if event["event"] != "RFCOMM_DATA":
             return False
     return True
 
 
-def before(left, right):
-    return left["t_ms"] + left["error_ms"] < right["t_ms"] - right["error_ms"]
-
-
 def boundaries(timeline):
-    failures = [event for event in timeline if event["result"] in FAILURES or event["event"] == "RFCOMM_OPEN_DM"]
+    failures = [event for event in timeline if (event["event"], event["result"]) in FAILURES]
     first = failures[0] if failures else None
     if first and any(not before(first, other) for other in failures[1:]):
         return UNKNOWN, UNKNOWN
     successes = []
     for event in timeline:
-        if event["result"] in FAILURES:
+        if (event["event"], event["result"]) in FAILURES:
             continue
         if event["event"] not in SUCCESSES and (event["event"], event["result"]) not in (
             ("LOCAL_SDP_RESPONSE", "TARGET"), ("PEER_SDP_RESPONSE", "TARGET"),
@@ -215,6 +246,29 @@ def boundaries(timeline):
     return successes[-1], first or UNKNOWN
 
 
+def observation(row, line_num, manifest, clocks, gaps):
+    source, clock = row["source"], row["clock"]
+    if any(row[key] == UNKNOWN for key in (*IDENTITY, "apk_sha256")):
+        return None, "unattributed"
+    if row["event"] == "ACCEPT" and row["result"] == "REJECTED_TARGET":
+        return None, "peer_conflict"
+    if source in gaps:
+        return None, "incomplete"
+    if clock not in CLOCKS[source] or not clocks.get(clock) or row["at_ms"] == UNKNOWN:
+        return None, "clock"
+    start, end, offset, error = clocks[clock]
+    queue_error = manifest["bt_diag_timing"]["queue_error_ms"] if source == "bt_diag" else 0
+    error += queue_error
+    stamp = int(row["at_ms"])
+    utc = stamp + offset
+    window = manifest["window_utc_ms"]
+    if not (start <= stamp - queue_error and stamp + queue_error <= end
+            and window[0] <= utc - error and utc + error <= window[1]):
+        return None, "window"
+    return {"row": line_num, "source": source, "t_ms": utc - window[0], "error_ms": error,
+            "link": row["link"], "event": row["event"], "result": row["result"]}, None
+
+
 def correlate(manifest, stream):
     clocks = validate(manifest)
     window = manifest["window_utc_ms"]
@@ -224,38 +278,30 @@ def correlate(manifest, stream):
     gaps = set(manifest["incomplete_sources"])
     if not capture_covers_window(manifest["capture"], clocks.get("phone_utc"), window):
         gaps.add("hci")
+    timing = manifest["bt_diag_timing"]
+    if not timing["date_anchored"] or timing["queue_error_ms"] is None:
+        gaps.add("bt_diag")
     reader = csv.DictReader(stream, strict=True)
     require(reader.fieldnames == COLUMNS)
     timeline, groups, excluded = [], defaultdict(list), Counter()
+    unplaced_acl_edge = False
     for row in reader:
         validate_row(row)
-        source, clock = row["source"], row["clock"]
         if any(row[key] not in (value, UNKNOWN) for key, value in target.items()):
             excluded["other_scope"] += 1
             continue
-        if any(row[key] == UNKNOWN for key in target):
-            excluded["unattributed"] += 1
-            continue
-        if source in gaps:
-            excluded["incomplete"] += 1
-            continue
-        if clock not in CLOCKS[source] or not clocks.get(clock) or row["at_ms"] == UNKNOWN:
-            excluded["clock"] += 1
-            continue
-        start, end, offset, error = clocks[clock]
-        stamp = int(row["at_ms"])
-        utc = stamp + offset
-        if not (start <= stamp <= end and window[0] <= utc - error and utc + error <= window[1]):
-            excluded["window"] += 1
-            continue
-        event = {"row": reader.line_num, "source": source, "t_ms": utc - window[0], "error_ms": error,
-                 "link": row["link"], "event": row["event"], "result": row["result"]}
-        if row["link"] == "-":
+        event, reason = observation(row, reader.line_num, manifest, clocks, gaps)
+        if reason:
+            excluded[reason] += 1
+            if acl_edge(row):
+                unplaced_acl_edge = True
+        elif row["link"] == "-":
             timeline.append(event)
         else:
             groups[row["link"]].append(event)
+    lifetimes = [] if unplaced_acl_edge else list(acl_lifetimes(timeline))
     for group in groups.values():
-        if linked(group):
+        if linked(group, lifetimes):
             timeline.extend(group)
         else:
             excluded["link"] += len(group)

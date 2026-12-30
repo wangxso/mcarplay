@@ -31,6 +31,14 @@ class Ex00Test(unittest.TestCase):
     def row(self, event):
         return next(row for row in self.rows if row["event"] == event)
 
+    def phone_event(self, event, relative_ms, **changes):
+        stamp = self.manifest["window_utc_ms"][0] + relative_ms
+        return {**self.row(event), "at_ms": str(stamp), **changes}
+
+    def reconnect(self, close_ms, open_ms):
+        self.row("ACL_CLOSE").update(self.phone_event("ACL_CLOSE", close_ms))
+        self.rows.append(self.phone_event("ACL_COMPLETE", open_ms))
+
     def test_synthetic_replay_correlates_three_clocks_and_keeps_recovery(self):
         result = self.summarize()
         self.assertEqual("SYNTHETIC_L1", result["level"])
@@ -77,6 +85,47 @@ class Ex00Test(unittest.TestCase):
                 self.assertEqual("UNKNOWN", result["facts"]["BT_LINK"])
                 self.assertEqual(1, result["excluded"]["unattributed"])
                 self.assertEqual("UNKNOWN", result["first_failure"])
+
+    def test_non_target_rejection_conflicts_only_with_the_target_alias(self):
+        rejection = self.phone_event("ACCEPT", 1400, result="REJECTED_TARGET")
+        result = self.summarize(self.rows + [rejection])
+        self.assertEqual({"peer_conflict": 1}, result["excluded"])
+        self.assertEqual([19], result["facts"]["ACCEPT"])
+        self.assertEqual("UNKNOWN", result["first_failure"])
+        self.assertEqual("UNKNOWN", result["last_success"])
+        other = self.summarize(self.rows + [{**rejection, "peer_alias": "peer-02"}])
+        self.assertEqual({"other_scope": 1}, other["excluded"])
+        self.assertEqual(18, other["first_failure"]["row"])
+        self.assertEqual(6, other["last_success"]["row"])
+        busy = self.summarize(self.rows + [{**rejection, "result": "REJECTED_BUSY"}])
+        self.assertEqual(("ACCEPT", "REJECTED_BUSY"), tuple(busy["first_failure"][key] for key in ("event", "result")))
+        self.assertEqual("ACL_COMPLETE", busy["last_success"]["event"])
+
+    def test_app_sdp_probe_outcome_is_independent_of_cache_packets_and_later_dialing(self):
+        for outcome in ("ERROR", "NOT_STARTED", "TIMEOUT", "COMPLETE", "CANCELLED"):
+            with self.subTest(outcome=outcome):
+                rows = [{**row, "event": "SDP_QUERY", "result": outcome} if row["event"] == "SDP_CACHE" else row
+                        for row in self.rows]
+                result = self.summarize(rows)
+                self.assertEqual([16], result["facts"]["SDP_QUERY"])
+                self.assertEqual("UNKNOWN", result["facts"]["SDP_CACHE"])
+                self.assertEqual([17], result["facts"]["CONNECT_START"])
+                self.assertEqual([18], result["facts"]["CONNECT_END"])
+                self.assertEqual("EMPTY", next(item["result"] for item in result["timeline"]
+                                               if item["event"] == "PEER_SDP_RESPONSE"))
+                first = result["first_failure"]
+                self.assertEqual("bt_diag", first["source"])
+                if outcome in ("ERROR", "NOT_STARTED", "TIMEOUT"):
+                    self.assertEqual((16, "SDP_QUERY", outcome), (first["row"], first["event"], first["result"]))
+                else:
+                    self.assertEqual(18, first["row"])
+                self.assertEqual(6, result["last_success"]["row"])
+        self.row("CONNECT_END")["result"] = "OK"
+        self.row("ACL_CLOSE")["result"] = "TIMEOUT"
+        result = self.summarize()
+        self.assertEqual("UNKNOWN", result["first_failure"])
+        self.assertEqual([16], result["facts"]["SDP_CACHE"])
+        self.assertEqual("UNKNOWN", result["facts"]["SDP_QUERY"])
 
     def test_registration_acl_psm_cache_and_sockets_do_not_prove_peer_behavior_or_ready(self):
         rows = [self.row(event) for event in ("EIR_WRITE", "INQUIRY_SCAN", "SDP_REGISTER", "ACL_COMPLETE", "SDP_CACHE",
@@ -157,6 +206,42 @@ class Ex00Test(unittest.TestCase):
             self.row("RECEIVER_RFCOMM").update(result="OPEN", at_ms=stamp)
             self.assertEqual("UNKNOWN", self.summarize()["last_success"])
 
+    def test_async_bt_diag_write_cannot_reverse_an_earlier_failure(self):
+        self.row("RECEIVER_RFCOMM").update(result="FAILED", at_ms="54320")
+        self.assertEqual(18, self.summarize()["first_failure"]["row"])
+        self.row("CONNECT_END")["at_ms"] = "UNKNOWN"
+        unknown = self.summarize()
+        self.assertEqual({"clock": 1}, unknown["excluded"])
+        self.assertEqual("UNKNOWN", unknown["first_failure"])
+        self.assertEqual("UNKNOWN", unknown["last_success"])
+        self.assertEqual([6], unknown["facts"]["LOCAL_SDP_RESPONSE"])
+        write_ms = 2300 + 40
+        self.row("CONNECT_END").update(self.phone_event("CONNECT_END", write_ms - 20))
+        self.manifest["bt_diag_timing"]["queue_error_ms"] = 20
+        bounded = self.summarize()
+        events = {item["event"]: item for item in bounded["timeline"]}
+        self.assertEqual((2320, 22), (events["CONNECT_END"]["t_ms"], events["CONNECT_END"]["error_ms"]))
+        self.assertEqual((2320, 12), (events["RECEIVER_RFCOMM"]["t_ms"], events["RECEIVER_RFCOMM"]["error_ms"]))
+        self.assertEqual(2, events["LOCAL_SDP_RESPONSE"]["error_ms"])
+        self.assertEqual("UNKNOWN", bounded["first_failure"])
+        self.assertEqual("UNKNOWN", bounded["last_success"])
+
+    def test_missing_bt_diag_date_or_queue_bound_does_not_invalidate_hci(self):
+        self.row("RECEIVER_RFCOMM").update(result="FAILED", at_ms="54320")
+        self.row("CONNECT_END").update(self.phone_event("CONNECT_END", 2340))
+        for field, value in (("date_anchored", None), ("date_anchored", False), ("queue_error_ms", None)):
+            timing = {**self.manifest["bt_diag_timing"], field: value}
+            result = self.summarize(manifest={**self.manifest, "bt_diag_timing": timing})
+            self.assertEqual(["bt_diag"], result["incomplete_sources"])
+            self.assertEqual("UNKNOWN", result["facts"]["CONNECT_END"])
+            self.assertEqual([6], result["facts"]["LOCAL_SDP_RESPONSE"])
+            self.assertEqual("UNKNOWN", result["first_failure"])
+            self.assertEqual("UNKNOWN", result["last_success"])
+        self.manifest["bt_diag_timing"]["queue_error_ms"] = 149
+        result = self.summarize()
+        self.assertEqual({"window": 1}, result["excluded"])
+        self.assertEqual("UNKNOWN", result["facts"]["SDP_REGISTER"])
+
     def test_unanswered_or_misattributed_sdp_is_not_a_completed_exchange(self):
         reply = self.row("LOCAL_SDP_RESPONSE")
         self.rows.remove(reply)
@@ -178,6 +263,61 @@ class Ex00Test(unittest.TestCase):
         self.assertEqual("UNKNOWN", result["facts"]["RFCOMM_DATA"])
         self.assertEqual("UNKNOWN", result["first_failure"])
 
+    def test_sdp_transaction_cannot_span_same_peer_acl_reconnect(self):
+        self.reconnect(1520, 1540)
+        result = self.summarize()
+        self.assertEqual({"link": 2}, result["excluded"])
+        self.assertEqual("UNKNOWN", result["facts"]["LOCAL_SDP_RESPONSE"])
+        self.assertEqual("UNKNOWN", result["last_success"])
+        self.assertEqual("UNKNOWN", result["first_failure"])
+        self.assertEqual([8], result["facts"]["PEER_SDP_RESPONSE"])
+        self.assertEqual([11, 12], result["facts"]["RFCOMM_DATA"])
+        self.assertEqual([4, 26], result["facts"]["ACL_COMPLETE"])
+
+    def test_dlc_cannot_authorize_data_or_close_after_same_peer_acl_reconnect(self):
+        self.reconnect(3200, 3210)
+        result = self.summarize()
+        self.assertEqual({"link": 4}, result["excluded"])
+        for name in ("RFCOMM_OPEN", "RFCOMM_DATA", "RFCOMM_CLOSE"):
+            self.assertEqual("UNKNOWN", result["facts"][name])
+        self.assertEqual([6], result["facts"]["LOCAL_SDP_RESPONSE"])
+        self.assertEqual([20], result["facts"]["BT_LINK"])
+        self.assertEqual("UNKNOWN", result["last_success"])
+        self.assertEqual("UNKNOWN", result["first_failure"])
+
+    def test_new_groups_after_reconnect_are_independent_of_file_order(self):
+        self.reconnect(1600, 1640)
+        self.rows.extend([self.phone_event("ACL_CLOSE", 3200), self.phone_event("ACL_COMPLETE", 3210),
+                          self.phone_event("RFCOMM_OPEN", 3220, link="D02")])
+        for row in self.rows:
+            if row["event"] in ("RFCOMM_DATA", "RFCOMM_CLOSE"):
+                row["link"] = "D02"
+        result = self.summarize(reversed(self.rows))
+        self.assertEqual({}, result["excluded"])
+        self.assertEqual(("ACL_COMPLETE", 1640), (result["last_success"]["event"], result["last_success"]["t_ms"]))
+        self.assertEqual(1, len(result["facts"]["LOCAL_SDP_RESPONSE"]))
+        self.assertEqual(1, len(result["facts"]["PEER_SDP_RESPONSE"]))
+        self.assertEqual("READ_FAILED", result["first_failure"]["result"])
+        self.assertEqual(["D01", "D02"], [item["link"] for item in result["timeline"] if item["event"] == "RFCOMM_OPEN"])
+        self.assertEqual(2, len(result["facts"]["RFCOMM_DATA"]))
+        self.assertEqual(1, len(result["facts"]["RFCOMM_CLOSE"]))
+
+    def test_links_require_a_known_live_and_unambiguous_acl(self):
+        opening = self.row("ACL_COMPLETE")
+        no_open = [row for row in self.rows if row != opening]
+        for rows in (no_open, no_open + [{**opening, "result": "FAILED"}],
+                     self.rows + [self.phone_event("ACL_CLOSE", 1450)],
+                     self.rows + [self.phone_event("ACL_COMPLETE", 1450)],
+                     self.rows + [{**self.row("ACL_CLOSE"), "at_ms": "UNKNOWN"}],
+                     self.rows + [self.phone_event("ACL_CLOSE", 1552)]):
+            result = self.summarize(rows)
+            self.assertEqual("UNKNOWN", result["facts"]["LOCAL_SDP_RESPONSE"])
+            self.assertEqual("UNKNOWN", result["first_failure"])
+            self.assertEqual([rows.index(self.row("BT_LINK")) + 2], result["facts"]["BT_LINK"])
+        failed = self.summarize(self.rows + [self.phone_event("ACL_COMPLETE", 1520, result="FAILED")])
+        self.assertEqual([6], failed["facts"]["LOCAL_SDP_RESPONSE"])
+        self.assertEqual("ACL_COMPLETE", failed["first_failure"]["event"])
+
     def test_dm_reply_to_open_cannot_be_reused_as_data_or_close(self):
         dm = {**self.row("RFCOMM_OPEN"), "event": "RFCOMM_OPEN_DM", "result": "PEER_DM", "at_ms": "1793600002150"}
         rows = [row for row in self.rows if row["link"] != dm["link"]]
@@ -191,6 +331,9 @@ class Ex00Test(unittest.TestCase):
         for changes in ({"level": "L3"}, {"reviewed": False}, {"reviewed": 1}, {"role": "dev"},
                         {"notes": "private"}, {"peer_alias": "device-name"}, {"run_id": "run-0001\n"},
                         {"capture": {**self.manifest["capture"], "drops": False}},
+                        {"bt_diag_timing": {"date_anchored": 1, "queue_error_ms": 0}},
+                        {"bt_diag_timing": {"date_anchored": True, "queue_error_ms": False}},
+                        {"bt_diag_timing": {"date_anchored": True, "queue_error_ms": -1}},
                         {"reference": self.manifest["candidate"]},
                         {"candidate": {**self.manifest["candidate"], "variant": "remoteDebug"}}):
             with self.assertRaises(ValueError):
