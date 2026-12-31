@@ -5326,6 +5326,7 @@ object SessionController {
     private fun networkForPairing(attempt: Attempt): Network? {
         val network = wifiConnector?.networkFor(attempt.diagnosticAttempt)
         if (network == null) stopOnWifiLoss(attempt.scope, attempt.input.endpoint.ssid)
+        if (network != null) attempt.input.socketLease?.observeClaimedNetwork(network)
         return network
     }
 
@@ -5639,7 +5640,7 @@ object SessionController {
                         experimentEnabled = true,
                         log = log,
                         vpnActive = vpnActive,
-                        networkResolver = { wifiConnector?.currentNetwork },
+                        networkResolver = { wifiConnector?.networkFor(diagnosticAttempt) },
                     )
                 }
             }
@@ -7171,6 +7172,7 @@ object SessionController {
                 stopOnWifiLoss(attempt.scope, attempt.input.endpoint.ssid)
                 return@runIfActive
             }
+            attempt.input.socketLease?.observeClaimedNetwork(network)
             ctrlAdvertiser?.ensureForNetwork(attempt.input.endpoint.ssid, force = true, network = network)
             endpointBrowser?.restart()
         }

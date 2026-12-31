@@ -21,6 +21,32 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class SocketLeaseTest {
     @Test
+    fun closeFromVpnCallbackSuppressesStaleBindFailure() = checkStaleFailure(close = true)
+
+    @Test
+    fun mismatchFromVpnCallbackSuppressesStaleBindFailure() = checkStaleFailure(close = false)
+
+    private fun checkStaleFailure(close: Boolean) {
+        val provider = FakeProvider(tcpFailure = SocketException("EPERM"))
+        val logs = mutableListOf<String>()
+        lateinit var lease: SocketLease
+        lease =
+            SocketLease(VerifiedSocketProvider("wifi-a", provider), logs::add, vpnActive = {
+                if (close) lease.close() else lease.observeCandidateNetwork("wifi-b")
+                true
+            })
+        try {
+            repeat(2) { lease.tcp().use { assertEquals(close, it.isClosed) } }
+            assertEquals(1, provider.tcpCalls)
+            assertEquals(if (close) emptyList() else listOf("NETWORK: socket lease skipped reason=network_mismatch"), logs)
+        } finally {
+            lease.close()
+            provider.tcpSocket.close()
+            provider.udpSocket.close()
+        }
+    }
+
+    @Test
     fun legacyProviderUsesRawSocketsAndLogsNothing() {
         val logs = mutableListOf<String>()
         val lease = SocketLease(provider = null, log = logs::add)

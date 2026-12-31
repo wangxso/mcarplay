@@ -1,13 +1,14 @@
 # P0-2 车机 Socket 租约与 VPN 诊断设计草案
 
-状态：**Stage A 已合入**（#285，`544becb0`）；**Stage B 已实现**（默认关闭，已接 `TimingServer`、`AudioSender` data/sync 与 `AirPlayClient` keepAlive UDP；控制/事件/侧信道与视频仍走既有路径，未做台架/实车验证）；阶段 C–E 由跟踪 Issue #292 推进。
+状态：**Stage A、B 已合入**（#285、#310）；**控制通道通用修订 R6 已合入**（#349，`27ecaf49`）；**Stage C 仅为隔离本地候选，默认关闭，待复验与独立复审，尚未合入**。
+Stage C 已接候选探测、控制、事件与 `/info` 侧信道 TCP；视频、iAP 隧道及有线路径维持原状。尚未做台架或实车验证，D、E 待推进。
 关联：[`ARCHITECTURE-REFACTOR.md`](ARCHITECTURE-REFACTOR.md)、[`DIAGNOSTICS.md`](DIAGNOSTICS.md)、
 [`RECEIVER-COMPATIBILITY.md`](RECEIVER-COMPATIBILITY.md)。
 
 ## 1. 问题
 
 默认车机会话只做**进程级** `bindProcessToNetwork`（`WifiCarPlayConnector`），主路径没有显式
-`Network.bindSocket`（Stage B 实验开启时仅时序/音频/keepAlive UDP 走租约）。这带来三个盲区：
+`Network.bindSocket`。关闭实验时存在三个盲区：
 
 1. **VPN / 分应用代理**：VPN 或企业代理可能劫持车机私网流量，或在绑定/连接时返回 `EPERM`；
    目前没有可被 `tools/logbot` 识别的失败阶段，用户只能看到笼统的连接失败。
@@ -54,7 +55,7 @@ AirPlayClient ── TimingServer
               ├─ AudioSender（data + sync UDP）
               └─ VideoSender（data TCP）
 
-EndpointCandidateBindingGuard ── 直接暴露 bound Network 给 probe
+EndpointCandidateBindingGuard ── 提供进程绑定的 Wi-Fi 句柄与租约核对
 DirtySessionRecovery ─────────── 已使用 Network.socketFactory，保持
 ```
 
@@ -104,9 +105,9 @@ internal class SocketLease(
   `DatagramSocket(null)` → `bindSocket` → `bind(InetSocketAddress(0))`；这一点列入台架必测。
 - **租约跟踪 Socket**：`tcp()`/`udp()` 创建的 Socket 加入租约，`close()` 逆序关闭；调用方正常路径
   仍自行关闭（幂等），租约只作为取消/异常路径的兜底。
-- **网络来源**：`AttemptInput.verifiedCurrentNetwork`（本轮已验证的车机网络）。为 null 时实验不启用，
-  绝不拿 `ConnectivityManager.activeNetwork`（可能是蜂窝/VPN）猜。
-- **一致性**：若候选竞速 guard 的绑定网络与 `verifiedCurrentNetwork` 不一致，本轮不启用租约，
+- **网络来源**：显式确认走 `AttemptInput.verifiedCurrentNetwork.network`。常规入网后按本轮标识读取
+  `WifiCarPlayConnector.networkFor(diagnosticAttempt)`。取不到时走原路径，不用 `activeNetwork` 猜测。
+- **一致性**：在认领网络及配对、重建时核对本轮网络。若已认领句柄、已验证句柄或候选 guard 的绑定网络不一致，本轮停止显式绑定，
   记录一次 `NETWORK: socket lease skipped reason=network_mismatch`，避免 probe 与数据面使用不同接口。
 - **ServerSocket**：不在租约内；ctrl 监听口继续依赖进程绑定。
 
@@ -117,7 +118,7 @@ internal class SocketLease(
   交给 `attempt.scope.own(lease)` 作为取消兜底。
 - 同一轮内重建的 `AirPlayClient` 共享同一个租约；`AirPlayClient.close()` **不关闭**租约，
   避免 replacement client 使用已关闭的租约。租约只由 attempt 收尾关闭。
-- `EndpointCandidateProbe` 使用 `EndpointCandidateBindingGuard` 暴露的绑定网络创建 probe Socket；
+- `EndpointCandidateProbe` 通过 `socketFactory` 取本轮 TCP，只有与 guard 的 Wi-Fi 句柄一致才显式绑定；
   guard 的 `isCurrent()` 仍是发布胜者的前提。
 - `TimingServer`、`AudioSender`、`VideoSender` 接受可选 `SocketLease?`（默认 null），
   默认 null 保持现有测试与 USB/有线路径不变。
@@ -151,13 +152,13 @@ fun setSocketLeaseExperiment(context: Context, enabled: Boolean)
 | `AudioSender.kt` | UDP | 主音频 RTP | `socketLease.udp()` 后 `connect` |
 | `AudioSender.kt` | UDP | RTP↔NTP 同步包 | 同上 |
 | `AirPlayClient.kt` | UDP | keepAlive | `socketLease.udp()` 后 `send` |
-| `EndpointCandidateProbe.kt` | TCP | 身份探测 | 来自 guard 绑定网络的 `SocketFactory` |
+| `EndpointCandidateProbe.kt` | TCP | 身份探测 | 核对 guard 后通过 `socketLease.tcp()` 获取一次性连接 |
 
 ### 4.2 第二阶段（控制/视频）
 
 | 文件 | Socket | 角色 | 绑定方式 |
 | --- | --- | --- | --- |
-| `AirPlayClient.kt` | TCP | 控制通道 / `/info` 侧信道 / adopt | 绑定后 `connect` |
+| `AirPlayClient.kt` | TCP | 控制通道 / `/info` 侧信道 / 胜者地址新连接 | 绑定后 `connect`，已有连接不重绑 |
 | `AirPlayClient.kt` | TCP | 事件通道 | 绑定后 `connect` |
 | `VideoSender.kt` | TCP | 屏幕数据口 | 绑定后 `connect` |
 
@@ -287,9 +288,9 @@ NETWORK: socket lease bind_failed kind=udp reason=network_unreachable vpn=false
   已被租约关闭时按有序停止处理，不记录发送失败或 liveness 错误，避免影子实验产生伪 teardown 日志。
 - 本阶段仅以 JVM 单测（含回环 UDP 与并发释放）验证开关关闭行为保持、目标 Socket 走租约、绑定失败
   单条诊断+回退、租约关闭幂等与重复释放；**尚未**完成 VPN 实机、热点切换/熄火、长稳 10 分钟或任何
-  台架/实车验证，因此保持默认关闭。控制/事件/侧信道、候选探测与 `VideoSender` 仍留到阶段 C/D。
+  台架/实车验证，因此保持默认关闭。Stage C 后续在隔离候选适配该基线，`VideoSender` 仍留到阶段 D。
 
-## 8.2 控制通道通用修订候选（2026-12-30，待独立审定）
+## 8.2 控制通道通用修订（2026-12-30，已随 #349 合入）
 
 本层不将租约接到 TCP。端点地址或端口变化时，在公布新端点前撤下旧控制连接。建连回调、复用和配对起步核对
 端点与连接代数，旧回调只清理原代。收尾接管后不再更新端点或重拨。进程绑定在 Wi-Fi 能力查询后也要相符。
@@ -321,7 +322,36 @@ RECORD 接受时保存控制身份、会话信息和顺序。退出中但未确�
 本层改变了部分关闭实验时的历史行为。明文 SETUP 解析失败后若取消，停止升级并保留 USER_STOP。只开竞速时，
 封口前已接纳的明确错身份从回退列表排除，结算日志随之变化。事件连接取流失败时静默注销和关闭。
 独立 `/info` 在 connect 前捕获 Socket，连接失败也显式关闭。两层都执行这项资源清理。
-上述安全修订与热更新、并发收尾的行为改变都需要独立审定。原始基准和第 9 节关闭验收条件保持不变。
+上述安全修订与热更新、并发收尾的行为改变已由 owner 审定并随 #349 合入 `dev`（`27ecaf49`）。
+对原始基准的严格日志差异仍保留在关闭契约记录中，Stage C 候选不据此宣称关闭时完全无差异。
+
+## 8.3 Stage C 本地候选（2026-12-31，基于 `27ecaf49`，待独立复审）
+
+- `SessionController` 沿用 Stage B 的轮次开关、USB 和空 SSID 排除条件。显式确认后仍核对本轮实际认领的
+  网络，配对前、恢复后和客户端重建时复核，竞速关闭或 guard 不可用也适用。网络按值比较。延迟解析只接受
+  本轮已认领的网络，首次成功后固定句柄和 provider。开关关闭时不查询租约网络，不产生租约日志。
+- 候选竞速和 Socket 租约是两个独立开关。竞速开启且 guard 可用时，以网络值相等核对进程绑定与本轮
+  已验证句柄。两者不符或竞速过程中丢失绑定时，整轮后续 TCP 和 UDP 都跳过显式绑定，沿用原路径。
+  首次核验已发现改绑或丢失时，在回退前停用旧 provider。从未取得可核验绑定时仍按本轮认领结果处理。
+  能力查询期间改绑则放弃旧胜者并按原规则回退。活性日志、连通日志和成功回调返回后在客户端与租约锁外
+  复核绑定，随后核对原控制对象、代数和取消。提交后发现失配时停用整轮旧 provider，已建通道仍由原客户端持有。
+  无法竞速时也在释放已打开的 guard 前复核。在途工厂迟到返回的旧绑定 Socket 会关闭。
+  `NETWORK: socket lease skipped reason=network_mismatch` 每轮一次。它不触发连接失败，也不代表 VPN 拦截。
+- 探测只发送一次 `/info`，随后关闭。胜者只交出地址，控制连接重新创建，保留 CSeq、身份排除、超时、
+  端点代数、连接代数及发布前 guard 校验。完整应答中明确错误的 Wi-Fi 身份即使在丢绑定时也从回退列表排除，
+  身份无法核验时仍允许旧路径。报告接纳与竞速封口互斥，封口前已入队的明确拒绝一并计入排除集合，
+  不等待迟到报告，也不从未消费的结果中补选胜者。控制通道发布前在锁外复核 guard，随后在客户端锁内
+  复查端点、代数、取消和 Socket 状态，再由租约锁保护提交。普通连接共用该提交路径，已连接的控制通道
+  直接复用，不改变原所有权。
+  绑定失败按既有 `kind=tcp` 和 `reason` 归类，每轮每个原因一次，改用普通 Socket。连接失败仍由原策略处理。
+  成功与失败日志都在锁外读取 VPN 状态，若返回时租约已关闭或网络已不符则不再输出过期结果。
+- 同轮重建客户端共享租约。`client.close()` 只关自身通道。取消或取代轮次时，租约关闭在途与临时连接，
+  迟到的创建结果立即关闭。正常有序断开时，已建立会话的控制和事件连接从租约保留给原客户端，由 R6
+  客户端收尾在 `finally` 关闭；控制确认、登记、清理及超时/中断后的关闭契约沿用 8.2 的 R6 实现。
+  旧轮 `/info` 解码后核对代数、控制通道和租约开启状态，在客户端锁与策略冻结锁内提交，发布后才通知能力观察；
+  HID 发送保留原代数。事件连接复核工厂及连接结果，只调整原控制通道。事件读线程取流失败时静默注销并关闭。
+- `AirPlayTcpSocketLeaseTest` 使用回环 TCP 和可控工厂验证时序、回退、候选过期、重建、取消与有序断开。
+  Android 网络句柄核对另由 Robolectric 覆盖。尚无设备报告对照、真实 VPN、切网、长稳或车型兼容性结论。
 
 ## 9. 验收标准
 

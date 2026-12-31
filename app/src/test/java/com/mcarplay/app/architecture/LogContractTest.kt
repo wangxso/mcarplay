@@ -62,6 +62,13 @@ class LogContractTest {
     }
 
     @Test
+    fun socketLeaseNetworkMismatchUsesTheDocumentedToken() {
+        val phrase = "NETWORK: socket lease skipped reason=network_mismatch"
+        assertTrue(phrase in SourceTree.scan("net/SocketLease.kt").strings)
+        assertTrue(File(SourceTree.repoRoot, "docs/DIAGNOSTICS.md").readText().contains(phrase))
+    }
+
+    @Test
     fun everyLogRuleIsClassified() {
         assertTrue("LOG_PATTERNS 解析为空", logPatterns.isNotEmpty())
         assertEquals(
