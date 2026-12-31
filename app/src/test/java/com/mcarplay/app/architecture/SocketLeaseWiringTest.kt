@@ -57,6 +57,38 @@ class SocketLeaseWiringTest {
     }
 
     @Test
+    fun leaseUsesTheClaimedNetworkAndPreservesEstablishedChannelsBeforeCancellation() {
+        assertTrue(controller.contains("networkResolver = { wifiConnector?.networkFor(diagnosticAttempt) }"))
+        requireOrder(
+            controller,
+            "currentClient?.preserveChannelsForTeardown()",
+            "attemptRegistry.cancelActive(reason)",
+            "disconnectTail.enqueue(",
+        )
+        assertTrue(airPlayClient.contains("lease.preserveForTeardown(socket, eventCommandSocket)"))
+        assertTrue(!airPlayClient.contains("socketLease?.close()"))
+        assertTrue(!airPlayClient.contains("socketLease.close()"))
+    }
+
+    @Test
+    fun explicitAndDeferredLeasesCheckOwnershipBeforeDiscoveryAndEachPairing() {
+        requireOrder(
+            controller,
+            "private fun networkForPairing(",
+            "wifiConnector?.networkFor(attempt.diagnosticAttempt)",
+            "attempt.input.socketLease?.observeClaimedNetwork(network)",
+            "return network",
+            "val network = networkForPairing(attempt) ?: return null",
+            "if (networkForPairing(attempt) == null) return null",
+            "return createAttemptClient(",
+            "private fun prepareAttemptDiscovery(",
+            "wifiConnector?.claimNetwork(attempt.diagnosticAttempt)",
+            "attempt.input.socketLease?.observeClaimedNetwork(network)",
+            "ctrlAdvertiser?.ensureForNetwork(",
+        )
+    }
+
+    @Test
     fun failedMediaRetiresWithOneOwnerBeforeDroppingClientAndCancellingScope() {
         requireOrder(
             controller,

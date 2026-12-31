@@ -17,6 +17,11 @@ internal interface SocketProvider {
     fun bind(socket: DatagramSocket)
 }
 
+internal class VerifiedSocketProvider(
+    val network: Any,
+    delegate: SocketProvider,
+) : SocketProvider by delegate
+
 /** `Network` 工厂/绑定操作的测试缝；生产实现见 [AndroidNetworkSocketOps]。 */
 internal interface NetworkSocketOps {
     fun createTcp(): Socket
@@ -132,7 +137,7 @@ internal object SocketBindDiagnostics {
  * - 本租约创建的 Socket 由 [close] 兜底关闭；调用方正常路径仍自行关闭（幂等）。
  */
 class SocketLease internal constructor(
-    private val provider: SocketProvider?,
+    provider: SocketProvider?,
     private val log: (String) -> Unit,
     private val vpnActive: () -> Boolean = { false },
     /** 延迟解析 provider：用于 attempt 创建时尚未入网、首个 Socket 创建前才拿到已验证 Network 的轮次。 */
@@ -143,38 +148,75 @@ class SocketLease internal constructor(
     private val loggedReasons = HashSet<SocketBindReason>()
     private var closed = false
     private var activeLogged = false
-    private var resolvedProvider: SocketProvider? = null
+    private var resolvedProvider: SocketProvider? = provider
+    private var observedNetwork: Any? = null
+    private var networkMismatch = false
 
-    fun tcp(): Socket {
-        val source = sourceProvider(SocketKind.TCP)
-        val socket =
-            if (source == null) {
-                Socket()
-            } else {
-                try {
-                    source.tcp().also { logActiveOnce() }
-                } catch (error: Exception) {
-                    report(SocketKind.TCP, error)
-                    Socket()
-                }
-            }
-        return track(socket)
+    internal fun observeClaimedNetwork(network: Any) = observeNetwork(network)
+
+    internal fun observeCandidateNetwork(network: Any?) = observeNetwork(network)
+
+    private fun observeNetwork(network: Any?) {
+        updateBinding {
+            if (observedNetwork == null) observedNetwork = network
+            network != null && network == observedNetwork
+        }
     }
 
-    fun udp(): DatagramSocket {
-        val source = sourceProvider(SocketKind.UDP)
+    private inline fun updateBinding(update: () -> Boolean): SocketProvider? {
+        synchronized(lock) {
+            if (closed || networkMismatch) return null
+            if (update()) {
+                val source = resolvedProvider ?: return null
+                if (observedNetwork == null || observedNetwork == (source as? VerifiedSocketProvider)?.network) return source
+            }
+            networkMismatch = true
+        }
+        emit("NETWORK: socket lease skipped reason=network_mismatch")
+        return null
+    }
+
+    internal fun preserveForTeardown(
+        control: Socket?,
+        events: Socket?,
+    ) {
+        synchronized(lock) {
+            sockets.removeAll { it === control || it === events }
+        }
+    }
+
+    fun tcp(): Socket = create(SocketKind.TCP, SocketProvider::tcp, ::Socket)
+
+    fun udp(): DatagramSocket = create(SocketKind.UDP, SocketProvider::udp, ::DatagramSocket)
+
+    private inline fun <T : AutoCloseable> create(
+        kind: SocketKind,
+        bound: (SocketProvider) -> T,
+        legacy: () -> T,
+    ): T {
+        val source = sourceProvider(kind) ?: return track(legacy())
         val socket =
-            if (source == null) {
-                DatagramSocket()
-            } else {
-                try {
-                    source.udp().also { logActiveOnce() }
-                } catch (error: Exception) {
-                    report(SocketKind.UDP, error)
-                    DatagramSocket()
+            try {
+                bound(source)
+            } catch (error: Exception) {
+                report(kind, error)
+                return track(legacy())
+            }
+        logActiveOnce()
+        val accepted =
+            synchronized(lock) {
+                if (closed || networkMismatch) {
+                    false
+                } else {
+                    sockets.add(socket)
+                    true
                 }
             }
-        return track(socket)
+        if (!accepted) {
+            runCatching { socket.close() }
+            return if (isClosed()) socket else track(legacy())
+        }
+        return socket
     }
 
     /** 供自行创建 Socket 的既有调用点使用；必须在 `connect()` 前调用。 */
@@ -206,12 +248,14 @@ class SocketLease internal constructor(
 
     /**
      * 固定 provider 优先；延迟解析得到首个非 null provider 后缓存复用（否则每个 Socket 重复查询
-     * `currentNetwork`，且中途短暂缺失会把同一轮 Socket 拆到不同网络或静默未绑定）。
+     * `networkFor(diagnosticAttempt)`，且中途短暂缺失会把同一轮 Socket 拆到不同网络或静默未绑定）。
      * 解析结果仍为 null 时允许后续重试；实验开启且 VPN 活跃导致无法解析时记一条稳定 `bind_failed`。
      */
     private fun sourceProvider(kind: SocketKind): SocketProvider? {
-        provider?.let { return it }
-        synchronized(lock) { resolvedProvider?.let { return it } }
+        synchronized(lock) {
+            if (closed || networkMismatch) return null
+            resolvedProvider?.let { return it }
+        }
         val resolver = providerResolver ?: return null
         val resolved =
             try {
@@ -222,14 +266,9 @@ class SocketLease internal constructor(
                 return null
             }
         if (resolved != null) {
-            return synchronized(lock) {
-                val existing = resolvedProvider
-                if (existing == null) {
-                    resolvedProvider = resolved
-                    resolved
-                } else {
-                    existing
-                }
+            return updateBinding {
+                if (resolvedProvider == null) resolvedProvider = resolved
+                true
             }
         }
         if (vpnSnapshot()) reportReason(kind, SocketBindReason.NETWORK_UNREACHABLE)
@@ -248,7 +287,9 @@ class SocketLease internal constructor(
         }
     }
 
-    private fun isClosed(): Boolean = synchronized(lock) { closed }
+    internal fun isClosed(): Boolean = synchronized(lock) { closed }
+
+    internal fun <T> ifOpen(publish: () -> T): T? = synchronized(lock) { if (closed) null else publish() }
 
     private fun <T : AutoCloseable> track(socket: T): T {
         val closeNow =
@@ -267,14 +308,14 @@ class SocketLease internal constructor(
     private fun logActiveOnce() {
         val shouldLog =
             synchronized(lock) {
-                if (closed || activeLogged) {
+                if (closed || networkMismatch || activeLogged) {
                     false
                 } else {
                     activeLogged = true
                     true
                 }
             }
-        if (shouldLog) emit("NETWORK: socket lease active vpn=${vpnSnapshot()}")
+        if (shouldLog) emitWithVpn("NETWORK: socket lease active vpn=")
     }
 
     private fun report(
@@ -288,11 +329,14 @@ class SocketLease internal constructor(
     ) {
         val shouldLog =
             synchronized(lock) {
-                !closed && loggedReasons.add(reason)
+                !closed && !networkMismatch && loggedReasons.add(reason)
             }
-        if (shouldLog) {
-            emit("NETWORK: socket lease bind_failed kind=${kind.token} reason=${reason.token} vpn=${vpnSnapshot()}")
-        }
+        if (shouldLog) emitWithVpn("NETWORK: socket lease bind_failed kind=${kind.token} reason=${reason.token} vpn=")
+    }
+
+    private fun emitWithVpn(message: String) {
+        val vpn = vpnSnapshot()
+        if (synchronized(lock) { !closed && !networkMismatch }) emit("$message$vpn")
     }
 
     private fun vpnSnapshot(): Boolean = runCatching { vpnActive() }.getOrDefault(false)

@@ -60,8 +60,11 @@ class AirPlayKeepAliveSocketLeaseTest {
                 val logs = CopyOnWriteArrayList<String>()
                 val lease = SocketLease(provider, logs::add, vpnActive = { true })
                 val client = AirPlayClient(endpoint(rtsp.port), log = { logs += it }, socketLease = lease)
+                val afterControl: Int
                 try {
                     assertTrue(client.reconnect())
+                    assertEquals(1, logs.count { it == "NETWORK: socket lease active vpn=true" })
+                    afterControl = logs.size
                     client.startKeepAlive("127.0.0.1", peer.localPort)
                     val packet = DatagramPacket(ByteArray(16), 16)
                     peer.receive(packet)
@@ -72,7 +75,7 @@ class AirPlayKeepAliveSocketLeaseTest {
                 }
                 assertEquals(1, logs.count { it.contains("NETWORK: socket lease bind_failed") })
                 assertTrue(logs.any { it.contains("kind=udp reason=eperm vpn=true") })
-                assertTrue(logs.none { it.contains("socket lease active") })
+                assertTrue(logs.drop(afterControl).none { it.contains("socket lease active") })
             }
         }
     }

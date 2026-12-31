@@ -25,6 +25,7 @@ internal class EndpointCandidateProbe(
     private val userAgent: String = "AirPlay/566.25.21",
     private val infoRequest: InfoRequest = InfoRequest.GET_EMPTY_PLIST,
     private val extraHeaders: Map<String, String> = emptyMap(),
+    private val isCurrent: (() -> Boolean)? = null,
     private val socketFactory: () -> Socket = { Socket() },
 ) {
     fun start(candidate: EndpointCandidate): EndpointCandidateProbeAttempt =
@@ -36,6 +37,7 @@ internal class EndpointCandidateProbe(
             userAgent = userAgent,
             infoRequest = infoRequest,
             extraHeaders = extraHeaders,
+            isCurrent = isCurrent,
             socketFactory = socketFactory,
         )
 
@@ -54,6 +56,7 @@ internal class EndpointCandidateProbeAttempt(
     private val userAgent: String,
     private val infoRequest: InfoRequest,
     private val extraHeaders: Map<String, String>,
+    private val isCurrent: (() -> Boolean)?,
     private val socketFactory: () -> Socket,
 ) {
     private var socket: Socket? = null
@@ -73,6 +76,7 @@ internal class EndpointCandidateProbeAttempt(
             }
         val probe =
             try {
+                if (isCurrent?.invoke() == false) return EndpointCandidateOutcome.Failed(candidate, "cancelled")
                 socketFactory()
             } catch (error: Exception) {
                 return EndpointCandidateOutcome.Failed(candidate, "socket:${error.javaClass.simpleName}")
@@ -85,9 +89,10 @@ internal class EndpointCandidateProbeAttempt(
             socket = probe
         }
         return try {
+            if (isCurrent?.invoke() == false) return EndpointCandidateOutcome.Failed(candidate, "cancelled")
             probe.tcpNoDelay = true
             probe.connect(InetSocketAddress(resolved, candidate.port), connectTimeoutMillis)
-            if (synchronized(this) { cancelled }) {
+            if (synchronized(this) { cancelled } || isCurrent?.invoke() == false) {
                 return EndpointCandidateOutcome.Failed(candidate, "cancelled")
             }
             probe.soTimeout = readTimeoutMillis
@@ -99,6 +104,7 @@ internal class EndpointCandidateProbeAttempt(
                 )
             when (EndpointCandidateIdentity.verdict(candidate.expectedIdentity, observed, candidate.identitySource)) {
                 EndpointCandidateIdentityVerdict.MATCH -> {
+                    if (isCurrent?.invoke() == false) return EndpointCandidateOutcome.Failed(candidate, "cancelled")
                     val endpoint = EndpointCandidateVerifiedEndpoint(candidate, resolved)
                     synchronized(this) {
                         if (!cancelled && !taken) {

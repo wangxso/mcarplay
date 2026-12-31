@@ -563,9 +563,13 @@ hotspot, and removes `cmd wifi connect-network` configurations it created at a n
 it registered from a pre-command `list-networks` difference — user-saved networks and
 configurations that existed before the command are left alone. Car-mode sessions keep
 their saved hotspot for automatic rejoin.
-With the default-off experimental `compat_socket_lease` switch enabled (Stage B currently
-covers the timing server, audio data/sync UDP and keepAlive UDP), those sockets try to bind
-explicitly to the attempt's verified `Network`. It logs `NETWORK: socket lease active vpn=<true|false>`
+The default-off `compat_socket_lease` experiment covers timing, audio data/sync and keepalive UDP,
+plus TCP for identity probes, fresh control connections, events and the independent `/info` probe.
+It checks the attempt's verified `Network` against the network claimed for discovery and pairing,
+including replacement clients when candidate racing is off. If the claim differs, or the candidate
+guard sees a different network or loses its binding, `NETWORK: socket lease skipped reason=network_mismatch` appears once and subsequent
+sockets in that attempt use the existing process route. This message alone does not indicate a VPN.
+The lease logs `NETWORK: socket lease active vpn=<true|false>`
 once per attempt when a lease socket is used and, on a bind failure, one stable
 `NETWORK: socket lease bind_failed kind=<tcp|udp> reason=<eperm|security|network_unreachable|socket|other> vpn=<true|false>`
 line per reason; raw exception text, SSID, BSSID, IP and interface names are never included.

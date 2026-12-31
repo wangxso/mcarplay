@@ -124,6 +124,58 @@ class SocketLeaseFactoryTest {
     }
 
     @Test
+    fun matchingGuardAcceptsEquivalentAndroidNetworkHandlesOnBothFactoryPaths() {
+        val verified = ShadowNetwork.newInstance(705)
+        val guard = ShadowNetwork.newInstance(705)
+        for (defer in listOf(false, true)) {
+            val provider = RecordingProvider()
+            val logs = mutableListOf<String>()
+            val lease =
+                if (defer) {
+                    SocketLeaseFactory.createResolving(true, logs::add, networkResolver = { verified }, providerFactory = { provider })
+                } else {
+                    SocketLeaseFactory.create(true, verified, logs::add, providerFactory = { provider })
+                }
+            requireNotNull(lease).use {
+                it.observeCandidateNetwork(guard)
+                assertSame(provider.tcpSocket, it.tcp())
+                assertSame(provider.udpSocket, it.udp())
+                assertEquals(listOf("NETWORK: socket lease active vpn=false"), logs)
+            }
+        }
+    }
+
+    @Test
+    fun missingNetworkCannotBorrowGuardAndDeferredMismatchDisablesBothProtocolsOnce() {
+        val guard = ShadowNetwork.newInstance(706)
+        var verified: Network? = null
+        val logs = mutableListOf<String>()
+        val provider = RecordingProvider()
+        val lease =
+            SocketLeaseFactory.createResolving(
+                experimentEnabled = true,
+                log = logs::add,
+                networkResolver = { verified },
+                providerFactory = { provider },
+            )!!
+        try {
+            lease.observeCandidateNetwork(guard)
+            assertFalse(lease.tcp() === provider.tcpSocket)
+            assertTrue(logs.isEmpty())
+            verified = ShadowNetwork.newInstance(707)
+            assertFalse(lease.tcp() === provider.tcpSocket)
+            lease.observeCandidateNetwork(verified)
+            assertFalse(lease.udp() === provider.udpSocket)
+            assertFalse(lease.tcp() === provider.tcpSocket)
+            assertEquals(listOf("NETWORK: socket lease skipped reason=network_mismatch"), logs)
+        } finally {
+            lease.close()
+            provider.tcpSocket.close()
+            provider.udpSocket.close()
+        }
+    }
+
+    @Test
     fun resolvingFactoryWithVpnActiveAndNoNetworkEmitsStableBindFailed() {
         val logs = mutableListOf<String>()
         var providerCalls = 0

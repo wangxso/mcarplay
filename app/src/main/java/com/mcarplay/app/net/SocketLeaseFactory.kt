@@ -10,7 +10,7 @@ import android.net.NetworkCapabilities
  *
  * 实验开关关闭时返回 null：调用点保持原有未绑定 Socket 路径，不创建租约也不记录新日志。
  * [create] 要求调用时已有已核验 [Network]；[createResolving] 供入网绑定完成后才拿到
- * `currentNetwork` 的常规连接轮次延迟解析。VPN 查询只在租约写日志时执行，关闭路径不触碰系统服务。
+ * `networkFor(diagnosticAttempt)` 的常规连接轮次延迟解析。关闭路径不触碰系统服务。
  */
 internal object SocketLeaseFactory {
     fun create(
@@ -21,14 +21,14 @@ internal object SocketLeaseFactory {
         providerFactory: (Network) -> SocketProvider = { NetworkSocketProvider(it) },
     ): SocketLease? {
         if (!experimentEnabled || verifiedNetwork == null) return null
-        return SocketLease(providerFactory(verifiedNetwork), log, vpnActive)
+        return SocketLease(VerifiedSocketProvider(verifiedNetwork, providerFactory(verifiedNetwork)), log, vpnActive)
     }
 
     /**
      * 与 [create] 相同，但允许把已验证 Network 的解析推迟到首个 Socket 创建时：
      * attempt 创建时还没有入网句柄的常规连接轮次，由调用方在入网绑定完成后提供
-     * `wifiConnector.currentNetwork`（不是 `ConnectivityManager.activeNetwork` 猜测）。
-     * 解析结果为 null 时 SocketLease 回退普通未绑定 Socket，不输出新日志。
+     * `wifiConnector.networkFor(diagnosticAttempt)`，不根据 `ConnectivityManager.activeNetwork` 猜测。
+     * 解析为空时回退普通 Socket，VPN 活跃时按轮次去重记录 `bind_failed reason=network_unreachable`。
      */
     fun createResolving(
         experimentEnabled: Boolean,
@@ -43,7 +43,7 @@ internal object SocketLeaseFactory {
             log = log,
             vpnActive = vpnActive,
             providerResolver = {
-                networkResolver()?.let(providerFactory)
+                networkResolver()?.let { VerifiedSocketProvider(it, providerFactory(it)) }
             },
         )
     }
