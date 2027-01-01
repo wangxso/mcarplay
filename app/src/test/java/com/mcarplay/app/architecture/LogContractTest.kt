@@ -28,6 +28,7 @@ class LogContractTest {
             "transcode" to listOf("VIDEO: 转码统计"),
             "socket_lease_bind_failed" to listOf("NETWORK: socket lease bind_failed"),
             "socket_lease_vpn_active" to listOf("NETWORK: socket lease active vpn="),
+            "socket_lease_network_mismatch" to listOf("NETWORK: socket lease skipped reason=network_mismatch"),
             "carwith_entry_deferred" to listOf("CARLIFE: 手机处于锁屏/Doze，暂不请求 CarWith 入口"),
             "carwith_entry_blocked_early_stop" to listOf("CARLIFE-DIAG event=STOP", "entryBlockedSuspected="),
         )

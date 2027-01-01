@@ -29,12 +29,22 @@ class CompatibilityPrefsSocketLeaseTest {
     fun socketLeaseExperimentDefaultsOffAndRoundTrips() {
         assertFalse(CompatibilityPrefs.SOCKET_LEASE_DEFAULT)
         assertFalse(CompatibilityPrefs.socketLeaseExperiment(context))
+        assertFalse(settings().contains("compat_socket_lease"))
 
         CompatibilityPrefs.setSocketLeaseExperiment(context, true)
         assertTrue(CompatibilityPrefs.socketLeaseExperiment(context))
+        assertTrue(settings().getBoolean("compat_socket_lease", false))
 
         CompatibilityPrefs.setSocketLeaseExperiment(context, false)
         assertFalse(CompatibilityPrefs.socketLeaseExperiment(context))
+        assertFalse(settings().getBoolean("compat_socket_lease", true))
+    }
+
+    @Test
+    fun existingSocketLeaseChoiceIsReadFromTheOriginalKey() {
+        assertTrue(settings().edit().putBoolean("compat_socket_lease", true).commit())
+        assertTrue(CompatibilityPrefs.socketLeaseExperiment(context))
+        assertTrue(settings().getBoolean("compat_socket_lease", false))
     }
 
     private fun settings() = context.getSharedPreferences("settings", Context.MODE_PRIVATE)

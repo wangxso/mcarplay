@@ -563,27 +563,43 @@ hotspot, and removes `cmd wifi connect-network` configurations it created at a n
 it registered from a pre-command `list-networks` difference — user-saved networks and
 configurations that existed before the command are left alone. Car-mode sessions keep
 their saved hotspot for automatic rejoin.
-The default-off `compat_socket_lease` experiment covers timing, audio data/sync and keepalive UDP,
-plus TCP for identity probes, fresh control connections, events and the independent `/info` probe.
-It checks the attempt's verified `Network` against the network claimed for discovery and pairing,
-including replacement clients when candidate racing is off. If the claim differs, or the candidate
-guard sees a different network or loses its binding, `NETWORK: socket lease skipped reason=network_mismatch` appears once and subsequent
-sockets in that attempt use the existing process route. This message alone does not indicate a VPN.
-The lease logs `NETWORK: socket lease active vpn=<true|false>`
-once per attempt when a lease socket is used and, on a bind failure, one stable
-`NETWORK: socket lease bind_failed kind=<tcp|udp> reason=<eperm|security|network_unreachable|socket|other> vpn=<true|false>`
-line per reason; raw exception text, SSID, BSSID, IP and interface names are never included.
-If VPN is active and the deferred network handle cannot be resolved, the lease emits one
-`bind_failed` line with `reason=network_unreachable vpn=true` before falling back to an unbound
-socket. `NETWORK: socket lease active vpn=true` is recognized separately by the
-`socket_lease_vpn_active` logbot rule for VPN-only rounds where binding itself succeeded.
-A bind failure falls back to an unbound socket so the shadow experiment does not fail a session
-that could otherwise connect. During lease teardown (cancel/replacement), audio and keepAlive
-treat a locally closed socket as an orderly stop instead of logging send/liveness errors.
-The `socket_lease_bind_failed` logbot rule explains the VPN / per-app proxy hint. When the switch
-is off (the default), no lease is created and no new lines are emitted.
-This is JVM-verified only and has no vehicle or bench evidence yet; other sockets remain on the
-existing path until later stages.
+
+**Wireless socket lease experiment.** The `compat_socket_lease` switch defaults to off. Turn it off
+and reconnect to restore the original socket path. The current attempt keeps its setting. No lease
+or lease messages are created when off, on USB or with an empty endpoint SSID.
+The lease covers timing, audio data/sync and keepalive UDP. Stage C (#350) added TCP identity probes,
+new control connections, events and the separate `/info` probe. Stage D (#351) added the initial
+and replacement screen TCP streams. Both stages have merged. [Stage E](SOCKET-LEASE.md) is a local
+candidate for clearer settings and report interpretation. Device validation and approval to change
+the default or remove the switch are pending.
+
+Read the following observations alongside the corresponding attempt's timeline and terminal code.
+None establishes the session outcome or proves traffic interception.
+
+- `NETWORK: socket lease active vpn=<true|false>` appears at most once per lease, after a successful
+  provider operation. It says nothing about subsequent sockets or whether a connection succeeded.
+  Only `NETWORK: socket lease active vpn=true` triggers `socket_lease_vpn_active`.
+- `NETWORK: socket lease bind_failed kind=<tcp|udp> reason=<eperm|security|network_unreachable|socket|other> vpn=<true|false>`
+  triggers `socket_lease_bind_failed`. The lease logs each reason at most once, across both kinds.
+  A provider lookup or binding failure falls back to the original path for that socket. A missing
+  deferred handle can be retried. It also yields `network_unreachable` if the VPN probe was positive,
+  even without a call to bind. The `vpn` field is sampled when logging.
+- `NETWORK: socket lease skipped reason=network_mismatch` triggers the informational
+  `socket_lease_network_mismatch` rule. The verified and claimed networks disagreed, or the candidate
+  guard observed a different or lost binding. The lease records this once and stops explicit binding
+  for subsequent new TCP and UDP sockets in that attempt. Existing connections stay with their owners.
+  This line alone says nothing about VPN status or a failed bind.
+
+The VPN probe checks `TRANSPORT_VPN` on the active or process-bound network. A failed probe can
+also yield `false`. Lease messages omit raw exception text, network identifiers and addresses.
+During cancellation or replacement, audio and keepalive treat local socket closure as an orderly stop.
+Logbot matches complete lease messages in the runtime section or a recognized raw log. Lines use LF
+or CRLF and may start with `[HH:mm:ss.SSS] `. Each rule counts matches across the report and shows
+the last matching line. Logbot uses the timeline to select the highlighted attempt independently of
+these counts. Observations can come from different sockets or attempts. A mismatch affects only new
+sockets created later by the lease that logged it. Existing connections keep their binding. Missing
+lines alone do not establish the switch state.
+
 For #313, `已连接其他系统 Wi-Fi，改用应用专属网络` identifies the effective PHONE
 path with a confirmed different system WLAN. For explicit PHONE, `持久 MAC 建议等待复核`
 reports the initial and current system WLAN classifications at eligible rescan points.

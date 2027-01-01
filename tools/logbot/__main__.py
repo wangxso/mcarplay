@@ -29,7 +29,7 @@ def main() -> None:
         return
     if args.file.stat().st_size > 16_000_000:
         parser.error("file exceeds the 16MB limit")
-    diagnosis = diagnose(args.file.read_text(encoding="utf-8", errors="replace"))
+    diagnosis = diagnose(args.file.read_bytes().decode("utf-8", errors="replace"))
     if args.excerpt:
         print("\n".join(m["content"] for m in ai.build_messages(diagnosis.excerpt, args.note)[1:]))
         return
