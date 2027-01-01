@@ -24,7 +24,11 @@ class SessionControllerSnapshotTest {
             assertEquals(nextAudioEnabled, published.audioEnabled)
             assertEquals(nextTargetFps, published.targetFps)
         } finally {
-            SessionController.setAudioEnabledForSession(previous.audioEnabled)
+            if (previous.audioSelection == AudioSelection.UNSET) {
+                SessionController.resetAudioSelectionForSession()
+            } else {
+                SessionController.setAudioEnabledForSession(previous.audioEnabled)
+            }
             SessionController.setActiveTargetFps(previous.targetFps)
         }
     }
