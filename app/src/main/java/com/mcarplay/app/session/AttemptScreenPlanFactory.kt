@@ -184,6 +184,7 @@ internal class AttemptScreenPlanFactory(
                 // WinPlay/DiPlay 等软件接收端由 Policy 排除。
                 transcodeOnAspectMismatch =
                     screenPolicy.transcodeOnAspectMismatch && setup.displayFromInfo,
+                socketLease = attempt.input.socketLease,
                 hooks =
                     object : ScreenSenderHooks {
                         override fun onScreenOutputSuspended(suspended: Boolean) = port.onScreenOutputSuspended(suspended)

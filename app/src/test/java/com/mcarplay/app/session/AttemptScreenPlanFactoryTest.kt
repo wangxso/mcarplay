@@ -13,6 +13,7 @@ import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.compat.ScreenReturnStrategy
 import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
+import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,6 +87,52 @@ class AttemptScreenPlanFactoryTest {
             carLifeBuilt.plan.externalVideoSource!!.requestKeyFrame()
             assertEquals(1, carLifePort.currentCarLifeCalls)
         } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun buildPropagatesAttemptSocketLeaseAndDefaultsToNull() {
+        val client = StreamPipelineTestSupport.client()
+        val policy = ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        val factory = AttemptScreenPlanFactory(environmentSampleMs = 5_000L)
+        val lease = SocketLease(provider = null, log = {})
+        try {
+            val leasedAttempt =
+                Attempt(
+                    input("10.0.0.9").copy(socketLease = lease),
+                    RealAttemptScope("plan-leased", observation),
+                )
+            val leased =
+                factory.build(
+                    attempt = leasedAttempt,
+                    client = client,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.9",
+                    screenPolicy = policy,
+                    useDashboard = false,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = FakePort(),
+                )
+            assertSame(lease, leased.plan.socketLease)
+
+            val unleasedAttempt = Attempt(input("10.0.0.10"), RealAttemptScope("plan-unleased", observation))
+            val unleased =
+                factory.build(
+                    attempt = unleasedAttempt,
+                    client = client,
+                    setup = setup(width = 1280, height = 720),
+                    host = "10.0.0.10",
+                    screenPolicy = policy,
+                    useDashboard = false,
+                    scalePercent = 100,
+                    targetFps = 30,
+                    port = FakePort(),
+                )
+            assertNull(unleased.plan.socketLease)
+        } finally {
+            lease.close()
             client.close()
         }
     }

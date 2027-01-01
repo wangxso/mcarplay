@@ -1,7 +1,7 @@
 # P0-2 车机 Socket 租约与 VPN 诊断设计草案
 
-状态：**Stage A、B 已合入**（#285、#310）；**控制通道通用修订 R6 已合入**（#349，`27ecaf49`）；**Stage C 仅为隔离本地候选，默认关闭，待复验与独立复审，尚未合入**。
-Stage C 已接候选探测、控制、事件与 `/info` 侧信道 TCP；视频、iAP 隧道及有线路径维持原状。尚未做台架或实车验证，D、E 待推进。
+状态：**Stage A、B 已合入**（#285、#310）；**控制通道通用修订 R6 已合入**（#349，`27ecaf49`）；**Stage C 已随 PR #350 合入 `dev`**（`22ef1c55`）；**Stage D 仅为隔离本地候选（R4 已针对 R3 复审指出的多 Socket/延迟关闭 TOCTOU 完成本地修订），默认关闭，待独立复审，尚未合入**。
+Stage C 已接候选探测、控制、事件与 `/info` 侧信道 TCP；Stage D 本地候选把同一轮共享租约接到视频屏幕数据口 TCP，覆盖首次发送端与恢复重建的 replacement，将启动发布与租约关闭原子化，并在发布后的每个外部可见步骤前后复核取消；R4 将取消判定改为先读取最终 Socket 状态、最后读取租约关闭状态，避免 `SocketLease.close()` 先发布关闭标志再逆序关闭多个 Socket 时的误判。iAP 隧道及有线路径维持原状；设备、VPN、长稳与默认开启均未验证，整包关闭契约 P2 未豁免，E 未开始。
 关联：[`ARCHITECTURE-REFACTOR.md`](ARCHITECTURE-REFACTOR.md)、[`DIAGNOSTICS.md`](DIAGNOSTICS.md)、
 [`RECEIVER-COMPATIBILITY.md`](RECEIVER-COMPATIBILITY.md)。
 
@@ -248,7 +248,7 @@ NETWORK: socket lease bind_failed kind=udp reason=network_unreachable vpn=false
 | A | `SocketLease`/`SocketProvider`/诊断 + 单元测试；实验开关；不接线 | 不变 |
 | B | 接 `TimingServer` + `AudioSender`（data/sync）+ keepAlive UDP；加入设置页实验开关（默认关） | 实验关，不变 |
 | C | 接 `EndpointCandidateProbe` + `AirPlayClient` 控制/事件/侧信道 | 实验关，不变 |
-| D | 接 `VideoSender`；台架/实车矩阵；决定是否默认开启 | 实验关 → 候选默认开 |
+| D | 接 `VideoSender`；本地候选保持默认关；台架/实车矩阵与默认开启决定仍待验证 | 实验关（候选默认关，未验证） |
 | E | 清理开关、更新 `docs/DIAGNOSTICS.md` 与 logbot 规则 | 默认开 |
 
 每个阶段独立 PR；A/B/C 可以先合入但保持默认关闭。D 的默认开启必须附带设备证据和回滚说明。
@@ -323,10 +323,11 @@ RECORD 接受时保存控制身份、会话信息和顺序。退出中但未确�
 封口前已接纳的明确错身份从回退列表排除，结算日志随之变化。事件连接取流失败时静默注销和关闭。
 独立 `/info` 在 connect 前捕获 Socket，连接失败也显式关闭。两层都执行这项资源清理。
 上述安全修订与热更新、并发收尾的行为改变已由 owner 审定并随 #349 合入 `dev`（`27ecaf49`）。
-对原始基准的严格日志差异仍保留在关闭契约记录中，Stage C 候选不据此宣称关闭时完全无差异。
+对原始基准的严格日志差异仍保留在关闭契约记录中，Stage C 不据此宣称关闭时完全无差异。
 
-## 8.3 Stage C 本地候选（2026-12-31，基于 `27ecaf49`，待独立复审）
+## 8.3 Stage C 实施与验证边界（2026-12-31，已随 PR #350 合入 `dev`）
 
+- 本节保留 Stage C 候选的本地验证边界；最终随 PR #350 合入 `dev`（`22ef1c55`），仍保持默认关闭。
 - `SessionController` 沿用 Stage B 的轮次开关、USB 和空 SSID 排除条件。显式确认后仍核对本轮实际认领的
   网络，配对前、恢复后和客户端重建时复核，竞速关闭或 guard 不可用也适用。网络按值比较。延迟解析只接受
   本轮已认领的网络，首次成功后固定句柄和 provider。开关关闭时不查询租约网络，不产生租约日志。
@@ -352,6 +353,43 @@ RECORD 接受时保存控制身份、会话信息和顺序。退出中但未确�
   HID 发送保留原代数。事件连接复核工厂及连接结果，只调整原控制通道。事件读线程取流失败时静默注销并关闭。
 - `AirPlayTcpSocketLeaseTest` 使用回环 TCP 和可控工厂验证时序、回退、候选过期、重建、取消与有序断开。
   Android 网络句柄核对另由 Robolectric 覆盖。尚无设备报告对照、真实 VPN、切网、长稳或车型兼容性结论。
+
+## 8.4 Stage D 本地候选 R4（2026-12-31，基于 `22ef1c55`，默认关闭，待独立复审）
+
+- `VideoSender` 新增可选 `SocketLease? = null`。租约非空时由 `lease.tcp()` 提供屏幕数据口 TCP，
+  租约为空时仍走 `Socket()`；不在租约非空或已关闭时另建普通 Socket，租约内部影子回退保持原样。
+  连接仍使用 5 秒超时、可选发送缓冲、`tcpNoDelay` 与 `TcpLiveness`。
+- 数据口发布在 `lease.ifOpen` 与 `lifecycleLock` 内复核 stopped/quiescing 与 Socket 状态；连接中、
+  连接后发布前或发布后遇到租约关闭/停止时关闭自有 Socket 并返回 false，不输出成功或连接失败伪日志。
+  已有 Socket 的复用同样在租约锁内复核关闭状态。连接失败会关闭候选 Socket，允许后续重试；
+  `VideoSender` 不关闭共享租约，租约仍归 attempt scope。外部透传与编码两条 drain 路径在租约已关闭时
+  只停止自身，不写推流失败伪日志、不触发 `onEnded`；租约为 null 时保持原结束通知行为。
+- R2 已关闭 R1 复审的 P3：数据口“已连通”成功日志在缓冲区大小求值后置于 `lease.ifOpen` 内，成功日志前
+  或求值中租约关闭时不输出成功伪日志并清理已发布 Socket；启动运行状态发布经
+  `lease.ifOpen { synchronized(lifecycleLock) { ... } }` 原子复核。R3 针对 R2 复审指出的
+  “发布后、`start()` 返回前”取消窗口完成本地修订；但 R3 复审随后指出 `leasedStartCancelled()` 先读
+  `lease.isClosed()`、最后读 `client.isClosed`，而 `SocketLease.close()` 先在租约锁内发布 `closed`、再在锁外
+  逆序关闭跟踪的多个 Socket：当视频 Socket 的关闭被另一 Socket 延迟时，租约已关闭但视频 Socket 仍打开，
+  外部 `start()` 仍可能返回 true、编码路径仍可能调用 `onSurfaceReady`。R4 修正该 Socket/租约读取顺序：
+  先读取最终已发布 Socket 状态（`client == null || client.isClosed`），再检查 `stopped`/`quiescing`，
+  最后读取 `lease.isClosed()`；`abortLeasedStartIfCancelled`、启动日志后的复核与异常伪失败日志门控均使用
+  修正后的判定，步骤前后复核与日志后复核保留，且不把用户回调、`onSurfaceReady` 或日志移入租约锁。
+  回调或日志重入关闭租约时，在锁外停止线程、关闭自有 Socket、编码资源只释放一次并返回 false，
+  不输出取消后的成功/失败或 drain 伪日志。锁序保持 `lease.ifOpen` → `lifecycleLock`，不在持锁状态调用
+  `stop()` 或任何租约方法，`VideoSender` 不关闭共享租约；原 null 路径的立即日志、回调与生命周期保持原样。
+- `AttemptScreenPlanFactory` 将 `attempt.input.socketLease` 放入 `ScreenSenderPlan`（默认 null），
+  `StreamPipeline` 创建首次 `VideoSender` 与 `installRecovery` 重建的 replacement 均透传同一租约；
+  USB、有线及既有直接构造调用保持默认 null。
+- `VideoSenderSocketLeaseTest` 用回环 TCP 与可控 provider/假 Socket 覆盖 null 旧路径、租约绑定建连、
+  关闭/取消/停止与复用竞态、发布前与发布后（外部告警回调、启动日志回调、`onSurfaceReady` 回调及
+  测试接缝）取消、多 Socket 延迟关闭时 `leasedStartCancelled`/外部最终检查/编码 `onSurfaceReady` 前检查的
+  TOCTOU 回归、编码资源释放一次、数据口成功日志求值期间取消、等待写入/空闲 drain 取消、
+  接收端自然 EOF、失败重试、幂等与并发打开及租约所有权；
+  `AttemptScreenPlanFactoryTest`、
+  `StreamPipelineIntegrationTest` 与 `SocketLeaseWiringTest` 覆盖本轮计划、恢复共享与源码接线。
+- 这是默认关闭的本地候选：R4 已针对 R3 复审指出的多 Socket/延迟关闭 TOCTOU 完成本地修订（R1 P3、
+  R2 P3 保持关闭），仍待独立复审与后续证据；尚未推送或合入，未完成设备/VPN/长稳验证，未验证也不决定
+  默认开启，未启动 Stage E；整包关闭契约 P2 未豁免。
 
 ## 9. 验收标准
 

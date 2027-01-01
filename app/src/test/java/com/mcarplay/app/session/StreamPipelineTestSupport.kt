@@ -7,6 +7,7 @@ import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeVideoAccessUnit
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.iap2.Iap2SenderSession
+import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.VideoSender
 import java.util.concurrent.atomic.AtomicBoolean
@@ -175,6 +176,7 @@ internal object StreamPipelineTestSupport {
         hooks: ScreenSenderHooks,
         width: Int = 1280,
         height: Int = 720,
+        socketLease: SocketLease? = null,
     ): ScreenSenderPlan =
         ScreenSenderPlan(
             host = "127.0.0.1",
@@ -189,6 +191,7 @@ internal object StreamPipelineTestSupport {
                 },
             phoneOwnsScreen = { true },
             hooks = hooks,
+            socketLease = socketLease,
         )
 }
 
