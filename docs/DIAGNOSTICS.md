@@ -638,30 +638,45 @@ owner. The fields exclude network handles, names, addresses and exception text.
 | `RETRY_BOUND` | The retry passed the final publication check on the original local handle. |
 
 Both local paths check the current request, cancellation, target and route at
-the first call, after readback and at publication. The candidate must remain
-untrusted, lack Internet capability and stay off the active route. A suggestion
-also needs the same owner through listener registration and handoff. A private
-handle is provisional until publication. An eligible first suggestion can still
-be claimed during handoff. These checks do not change explicit system Wi-Fi mode.
+the first call, after readback and at publication. Both must stay off the active
+route. Explicit system Wi-Fi mode keeps its existing behavior.
+
+- The private specifier request retains Android's default `TRUSTED` requirement.
+  Each window needs a pre-request snapshot and a new handle delivered to its own
+  callback. A pre-existing saved handle, `INTERNET` capability or a visible
+  mismatched specifier blocks delivery. The handle stays provisional until publication.
+- A local suggestion must remain untrusted. It may advertise `INTERNET` from the
+  start if the same owner's matching callback and live query agree, the capability
+  is stable and the network has no `VALIDATED` Internet connection. A matching
+  first suggestion can still be claimed during handoff. Loss before the listener
+  is installed releases the unclaimed demand, subject to ownership and reservations.
 
 Only `PROCESS_FALSE` can lead to one more process bind. That call and its
-publication require a fresh, complete identity match. Passive preparation and
-forced rejoin via suggestions still get one call each. A second system refusal
+publication require a fresh, complete identity match. If Android masks the live
+SSID or a pinned BSSID, the same request must receive a complete matching callback
+for this handle after the refusal. A callback during the rejected call is too early.
+Location access, live security and any required band must still be verifiable.
+Passive preparation and forced rejoin via suggestions still get one call each.
+A second system refusal
 produces another `PROCESS_FALSE`. No retry opens another picker.
 
 | Eligibility `reason` | What blocked binding, retry or publication |
 | --- | --- |
 | `NOT_LOCAL`, `DISABLED` | The request lacks a local-only retry path, or the current policy disables retries. |
 | `REQUEST_CHANGED`, `SUGGESTION_CHANGED` | The callback lost ownership or the original suggestion or sampled candidate changed. |
-| `ACCESS_REVOKED`, `CANCELLED` | Location access was revoked for the suggestion, or this join was cancelled. |
+| `ACCESS_REVOKED`, `CANCELLED` | Precise location access or location services became unavailable, or this join was cancelled. |
 | `CANDIDATE_UNAVAILABLE` | Wi-Fi capabilities could no longer be read or confirmed. |
-| `TRUSTED`, `INTERNET` | Android reports the trusted or Internet capability on the candidate. |
+| `TRUSTED` | The private request lost required trust or a local suggestion became trusted. |
+| `INTERNET` | A private handle advertises Internet, or the suggestion lacks matching, stable evidence for this capability. |
+| `VALIDATED` | An Internet-capable suggestion has validated connectivity. |
 | `ACTIVE`, `ROUTE_UNAVAILABLE` | The candidate is the active network or the active-network query failed. |
-| `IDENTITY_CHANGED` | The SSID, security, required band or pinned access point conflicts or lacks the evidence required for this attempt. |
+| `IDENTITY_CHANGED` | Target identity conflicts or lacks required evidence. `evidence=redacted` marks a masked name or pinned address without sufficient callback evidence. |
 | `CHECK_FAILED` | Another eligibility check threw. Exception details are omitted. |
 
 After a mismatch or a possible side effect from an exception, cleanup checks
 the process binding again. A pending side effect can be checked once on retirement.
+If a previously owned handle cannot be read before a same-handle rebind and the
+call fails, retirement still checks the original route before clearing it.
 When releasing a confirmed binding, a readback exception or a refused unbind
 leaves one check for the next release or request replacement. There is no polling.
 An empty or different route ends ownership of the confirmed binding. Cleanup

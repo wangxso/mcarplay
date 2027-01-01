@@ -21,8 +21,9 @@ v0.1.10 `1059eba2`，已含 #346。复测补充没有单列手机、HyperOS、Ca
    触控和停止时点，确认本轮进程已解绑。分别从预连目标、等待建议时系统才连目标、已连其他 Wi-Fi 三种状态重连。
 2. 按时间核对申请窗口、`WiFi: network-bind`、`WIFI_JOINED`、`FIRST_VIDEO` 和车机实际画面，记录凭据到首帧用时。
    首次绑定失效时记录 `BIND_INVALIDATED` 及可用的 `reason`。`PROCESS_FALSE` 后区分第二次系统调用结果、
-   `RETRY_SKIPPED` 与 `RETRY_INVALIDATED` 的 `reason`，
-   以及发布时的 `RETRY_BOUND`。`PROCESS_MISMATCH` 后还要单独核对退出时的进程路由。
+   `RETRY_SKIPPED` 与 `RETRY_INVALIDATED` 的 `reason`，以及发布时的 `RETRY_BOUND`。`evidence=redacted`
+   表示缺少可用于本次核验的回调证据。排查时只记字段是否可见、拒绝后是否收到同轮完整回调，
+   不记录网络名和接入点地址。`PROCESS_MISMATCH` 后还要单独核对退出时的进程路由。
    首帧单独检查 `NETWORK: default-route`，蜂窝对照应为 `CELLULAR validated=true matches=true`，
    连接其他 Wi-Fi 的对照还要核对原有上网路径是否被改变。默认路由不符合时独立记为失败。
 3. 取消等待、断开后再连，核对旧回调不会结束新会话，失去本轮网络时能退出。停止后检查

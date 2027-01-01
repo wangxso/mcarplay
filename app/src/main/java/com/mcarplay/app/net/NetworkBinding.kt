@@ -163,9 +163,16 @@ internal class NetworkBinding<N : Any, R : Any>(
             if (validateForPublication != null) pending = candidate
             return null
         }
+        if (alreadyBound == false && pendingCleanup == candidate) {
+            pendingCleanup = null
+            if (ownedRoute == candidate) ownedRoute = null
+        }
         if (network == candidate) {
             network = null
             invalidated = candidate
+            if (ownedRoute == candidate) {
+                if (alreadyBound == null) pendingCleanup = candidate else ownedRoute = null
+            }
         }
         val applied =
             try {
@@ -276,6 +283,7 @@ internal class NetworkBinding<N : Any, R : Any>(
             pendingCleanup = candidate
         } else {
             ownedRoute = null
+            if (pendingCleanup == candidate) pendingCleanup = null
         }
     }
 

@@ -384,6 +384,94 @@ class NetworkBindingTest {
     }
 
     @Test
+    fun failedSameHandleRefreshDefersOnlyThePreviouslyOwnedRoute() {
+        for (throws in listOf(false, true)) {
+            for (borrowed in listOf(false, true)) {
+                for (replacement in listOf(101, 102, null)) {
+                    var process = if (borrowed) 101 else null
+                    var failRead = false
+                    var binds = 0
+                    var releases = 0
+                    val binding =
+                        NetworkBinding<Int, Any>(
+                            bindProcess = { target ->
+                                if (target != null && ++binds == 2) {
+                                    if (throws) error("refused")
+                                    false
+                                } else {
+                                    if (target == null) releases++
+                                    process = target
+                                    true
+                                }
+                            },
+                            isUsable = { true },
+                            isProcessBound = {
+                                if (failRead) {
+                                    failRead = false
+                                    error("unreadable")
+                                }
+                                process == it
+                            },
+                        )
+                    val original = Any()
+                    val refresh = Any()
+                    binding.replaceRequest(original)
+                    assertTrue(binding.bind(original, 101))
+                    assertEquals(101, binding.claim("invitation"))
+                    binding.replaceRequest(refresh, verifiedNetwork = 101)
+                    failRead = true
+                    assertFalse(binding.bind(refresh, 101))
+                    assertEquals(2, binds)
+                    assertNull(binding.current())
+                    assertNull(binding.claim("late"))
+                    assertEquals(0, releases)
+                    process = replacement
+                    repeat(3) { binding.replaceRequest(null) }
+                    val release = !borrowed && replacement == 101
+                    assertEquals(if (release) null else replacement, process)
+                    assertEquals(if (release) 1 else 0, releases)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun failedSameHandleRefreshCannotRetireTheNextClaim() {
+        val route = PublishedRoute()
+        val refresh = Any()
+        route.binding.replaceRequest(refresh, verifiedNetwork = route.target)
+        route.readable = false
+        route.rejectReplacement = true
+        assertFalse(route.binding.bind(refresh, route.target))
+        route.readable = true
+        route.rejectReplacement = false
+        assertTrue(route.binding.bind(refresh, route.target))
+        assertEquals(route.target, route.binding.claim("refresh"))
+        assertFalse(route.binding.lost(route.owner, route.target))
+        assertFalse(route.binding.retireIfUnclaimed(refresh))
+        assertEquals(route.target, route.binding.currentFor("refresh"))
+        assertEquals(0, route.unbinds)
+        route.assertRecovered(previousAttempts = 0)
+    }
+
+    @Test
+    fun secondRefusalAfterRouteChangeCannotReclaimAReusedHandle() {
+        val route = PublishedRoute()
+        val refresh = Any()
+        route.binding.replaceRequest(refresh, verifiedNetwork = route.target)
+        route.readable = false
+        route.refuseReplacement = true
+        assertFalse(route.binding.bind(refresh, route.target))
+        route.readable = true
+        route.process = TestNetwork(112)
+        assertFalse(route.binding.bind(refresh, route.target))
+        route.process = route.target
+        route.release()
+        assertEquals(route.target, route.process)
+        assertEquals(0, route.unbinds)
+    }
+
+    @Test
     fun confirmedReleaseDoesNotReclaimAHandleAfterCurrentObservedAnotherRoute() {
         val route = PublishedRoute()
         route.process = TestNetwork(112)
@@ -507,6 +595,7 @@ class NetworkBindingTest {
         var readable = true
         var allowUnbind = true
         var rejectReplacement = false
+        var refuseReplacement = false
         var unbinds = 0
         var onRead: () -> Unit = {}
         val binding =
@@ -514,7 +603,7 @@ class NetworkBindingTest {
                 bindProcess = { network ->
                     if (rejectReplacement && network != null) throw SecurityException()
                     if (network == null) unbinds++
-                    (network != null || allowUnbind).also { if (it) process = network }
+                    (if (network != null) !refuseReplacement else allowUnbind).also { if (it) process = network }
                 },
                 isUsable = { true },
                 isProcessBound = {

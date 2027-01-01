@@ -9,6 +9,7 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.SystemClock
 import com.mcarplay.app.ActiveReceiverObservations
+import com.mcarplay.app.HandoffWifiGuard
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.VerifiedWifiSelection
@@ -35,6 +36,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
@@ -796,6 +798,164 @@ class WifiSuggestionBindingTest {
         assertRetryable(wifi, start(wifi))
         assertEquals(1, attempts)
         assertEquals(listOf("WiFi: network-bind path=verified result=BIND_INVALIDATED reason=INTERNET"), bindLogs)
+    }
+
+    @Test
+    fun onlyStableUntrustedOffDefaultSuggestionsCanAdvertiseInternet() {
+        val wifi = configuration(149, "ORA")
+        val saved = connectivity.addWifi(101, wifi.ssid, trusted = true)
+        connectivity.active = saved
+        for (scenario in listOf("first", "retry", "unobserved", "active", "validated", "trusted", "removed")) {
+            val owner = CarWifiLink.SuggestionOwner(wifi.channel, wifi.securityType)
+            assertTrue(connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, true, owner))
+            val target = connectivity.addWifi(102, wifi.ssid, trusted = false)
+            val full = checkNotNull(manager.getNetworkCapabilities(target))
+            shadowOf(full).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            assertTrue(connectivity.activeRequests.last().canBeSatisfiedBy(full))
+            if (scenario != "unobserved") {
+                connectivity.activeCallbacks.single().onCapabilitiesChanged(target, full)
+                assertEquals(target, connector.matchedSuggestion(owner))
+            }
+            val candidate = connector.sampleSuggestion(owner, target, fromCallback = scenario != "unobserved")
+            when (scenario) {
+                "active" -> connectivity.active = target
+                "validated" -> shadowOf(full).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                "trusted" -> shadowOf(full).addCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            }
+            var attempts = 0
+            connectivity.acceptBind = {
+                attempts++
+                if (scenario == "removed") shadowOf(full).removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                scenario == "first" || attempts == 2
+            }
+            val bound = candidate.register { connector.bindVerifiedNetwork(target, wifi.ssid) }
+            val success = scenario == "first" || scenario == "retry"
+            assertEquals(scenario, success, bound && candidate.check(true))
+            val expected =
+                when (scenario) {
+                    "retry" -> 2
+                    "first", "removed" -> 1
+                    else -> 0
+                }
+            assertEquals(scenario, expected, attempts)
+            if (success) {
+                assertEquals(target, connector.claimNetwork("stream"))
+                assertEquals(saved, manager.activeNetwork)
+            } else {
+                candidate.rollback {}
+                assertReleased()
+            }
+            connector.release()
+            assertReleased()
+            connectivity.lose(target)
+            connectivity.active = saved
+        }
+    }
+
+    @Test
+    fun redactedSuggestionRetryUsesOnlyAFreshCompleteCallbackAfterRejection() {
+        val wifi = configuration(149)
+        for (scenario in listOf("fresh", "stale", "during", "lost", "conflict", "revoked", "different")) {
+            val owner = CarWifiLink.SuggestionOwner(wifi.channel, wifi.securityType)
+            assertTrue(connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, true, owner))
+            val target = deliver(wifi, 102)
+            val request = connectivity.activeCallbacks.single()
+            val full = checkNotNull(manager.getNetworkCapabilities(target))
+            val flags = ReflectionHelpers.getStaticField<Long>(NetworkCapabilities::class.java, "REDACT_FOR_ACCESS_FINE_LOCATION")
+            val masked =
+                WifiInfo::class.java
+                    .getMethod("makeCopy", Long::class.javaPrimitiveType)
+                    .invoke(full.transportInfo, flags) as WifiInfo
+            assertEquals(WifiManager.UNKNOWN_SSID, masked.ssid)
+            connectivity.addWifi(102, wifi.ssid, trusted = false)
+            shadowOf(checkNotNull(manager.getNetworkCapabilities(target))).setTransportInfo(masked)
+            val candidate = connector.sampleSuggestion(owner, target, fromCallback = true)
+            bindLogs.clear()
+            onConnectorLog = {
+                if (bindLogs.lastOrNull()?.contains("result=PROCESS_FALSE") == true) {
+                    onConnectorLog = {}
+                    when (scenario) {
+                        "stale", "during" -> Unit
+                        "lost" -> {
+                            request.onLost(target)
+                            request.onCapabilitiesChanged(target, full)
+                        }
+                        "conflict" -> {
+                            val other = connectivity.addWifi(103, "Other", trusted = false)
+                            request.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(other)))
+                            connectivity.lose(other)
+                        }
+                        "different" -> request.onCapabilitiesChanged(connectivity.addWifi(103, wifi.ssid, trusted = false), full)
+                        else -> {
+                            request.onCapabilitiesChanged(target, full)
+                            if (scenario == "revoked") shadowOf(application).denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+                        }
+                    }
+                }
+            }
+            var attempts = 0
+            connectivity.acceptBind = {
+                if (scenario == "during") request.onCapabilitiesChanged(target, full)
+                ++attempts == 2
+            }
+            val bound = candidate.register { connector.bindVerifiedNetwork(target, wifi.ssid) }
+            val success = scenario == "fresh"
+            assertEquals(scenario, success, bound && candidate.check(true))
+            assertEquals(scenario, if (success) 2 else 1, attempts)
+            assertEquals(success, bindLogs.any { "RETRY_BOUND" in it })
+            assertEquals(scenario == "stale" || scenario == "during", bindLogs.any { "evidence=redacted" in it })
+            if (!success) candidate.rollback {}
+            connector.release()
+            assertReleased()
+            shadowOf(application).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+            connectivity.lose(target)
+            if (scenario == "different") connectivity.lose(ShadowNetwork.newInstance(103))
+        }
+    }
+
+    @Test
+    fun lossBeforeListenerInstallationRetiresOnlyTheOriginalSuggestion() {
+        val wifi = configuration(149)
+        for (replacement in listOf(false, true)) {
+            val owner = CarWifiLink.SuggestionOwner(wifi.channel, wifi.securityType)
+            assertTrue(connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, true, owner))
+            val target = deliver(wifi, 102)
+            val request = connectivity.activeCallbacks.single()
+            val candidate = connector.sampleSuggestion(owner, target, fromCallback = true)
+            var cleanup = AutoCloseable {}
+            val guard = HandoffWifiGuard()
+            val bound =
+                candidate.register {
+                    guard.bind(
+                        isCancelled = { !candidate.check(false) },
+                        connect = {
+                            connector.bindVerifiedNetwork(target, wifi.ssid, false) {
+                                cleanup = it
+                                onAnotherThread { request.onLost(target) }
+                                if (replacement) {
+                                    assertTrue(connector.bindVerifiedNetwork(target, wifi.ssid))
+                                    assertEquals(target, connector.claimNetwork("next"))
+                                }
+                            }
+                        },
+                        release = { cleanup.close() },
+                        onBound = { error("lost before installation") },
+                    )
+                }
+            assertFalse(bound)
+            repeat(2) { candidate.rollback {} }
+            if (replacement) {
+                assertEquals(target, connector.networkFor("next"))
+                assertEquals(target, manager.boundNetworkForProcess)
+                assertEquals(2, connectivity.listenerCount)
+            } else {
+                assertTrue(connectivity.activeCallbacks.isEmpty())
+                assertNull(connector.claimNetwork("late"))
+                assertReleased()
+            }
+            connector.release()
+            connectivity.lose(target)
+        }
     }
 
     @Test
