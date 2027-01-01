@@ -4,6 +4,8 @@ import android.app.Application
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.carlife.spsDimensions
+import com.mcarplay.app.net.SocketLease
+import com.mcarplay.app.net.SocketProvider
 import com.mcarplay.app.session.StreamPipelineTestSupport.accessUnit
 import com.mcarplay.app.session.StreamPipelineTestSupport.annexB
 import com.mcarplay.app.session.StreamPipelineTestSupport.cipher
@@ -22,8 +24,11 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.HexFormat
@@ -61,6 +66,44 @@ class StreamPipelineIntegrationTest {
                 port.calls,
             )
             replacement.stop()
+        }
+    }
+
+    @Test
+    fun initialAndRecoveryReplacementShareTheAttemptSocketLease() {
+        withDataServer { dataServer ->
+            val provider = RecordingLeaseProvider()
+            val lease = SocketLease(provider, {})
+            val senderPlan = plan(hooks, socketLease = lease)
+            val initial = pipeline.newScreenSender(senderPlan, AirPlayClient.ScreenStreamInfo(6L, dataServer.localPort, cipher()))
+            val port = readyPort(dataServer)
+            val accepted = mutableListOf<Socket>()
+            try {
+                pipeline.claim(CarLifeSessionRegistry.Owner.FORMAL, session)
+                pipeline.sender = initial
+                pipeline.publishOutput("a", initial)
+                pipeline.installRecovery(senderPlan, client, { session }, null, "display", "a", port)
+
+                assertSame(lease, senderPlan.socketLease)
+                assertTrue(initial.openDataPort())
+                accepted += dataServer.accept()
+                assertEquals(1, provider.tcpCalls)
+                assertSame(lease, videoSenderLease(initial))
+
+                assertEquals(ScreenRecoveryResult.RESTORED, recover())
+                val replacement = pipeline.sender
+                assertNotSame(initial, replacement)
+                accepted += dataServer.accept()
+                assertEquals(2, provider.tcpCalls)
+                assertSame(lease, videoSenderLease(replacement!!))
+                assertFalse(lease.isClosed())
+                assertTrue(provider.sockets.all { it.isBound })
+            } finally {
+                accepted.forEach { runCatching { it.close() } }
+                pipeline.sender?.stop()
+                initial.stop()
+                lease.close()
+            }
         }
     }
 
@@ -196,10 +239,36 @@ class StreamPipelineIntegrationTest {
 
     private fun recover(): ScreenRecoveryResult = pipeline.recoveryOrNull()!!.invoke()
 
+    private fun videoSenderLease(sender: VideoSender): SocketLease? =
+        VideoSender::class.java
+            .getDeclaredField("socketLease")
+            .apply { isAccessible = true }
+            .get(sender) as SocketLease?
+
     private fun withDataServer(block: (ServerSocket) -> Unit) {
         ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5_000
             block(server)
         }
+    }
+
+    private class RecordingLeaseProvider : SocketProvider {
+        var tcpCalls = 0
+            private set
+        val sockets = mutableListOf<Socket>()
+
+        override fun tcp(): Socket {
+            tcpCalls++
+            return Socket().also {
+                it.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+                sockets += it
+            }
+        }
+
+        override fun udp(): DatagramSocket = error("video sender must not create UDP")
+
+        override fun bind(socket: Socket) = error("video sender must not bind caller sockets")
+
+        override fun bind(socket: DatagramSocket) = error("video sender must not bind caller sockets")
     }
 }

@@ -9,6 +9,7 @@ import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.airplay.StreamFrameCipher
 import com.mcarplay.app.airplay.TimingServer
 import com.mcarplay.app.carlife.spsDimensions
+import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.net.TcpLiveness
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
@@ -82,6 +83,8 @@ class VideoSender(
     private val paceScreenBursts: Boolean = false,
     private val uptimeMs: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val onPhysicalLayoutTranscodeFailed: (() -> Unit)? = null,
+    /** 本轮共享租约；null 保持原有未绑定 Socket 路径，非 null 时仅由租约提供数据口 Socket。 */
+    private val socketLease: SocketLease? = null,
 ) {
     /** 由 [ScreenSenderPlan] 注入；同一轮 recovery 的 replacement sender 共用。 */
     internal var frameTimestampAllocator = MonotonicVideoFrameTimestamp()
@@ -337,6 +340,24 @@ class VideoSender(
     /** 队满补要关键帧的派发线程是否仍在运行；测试用。 */
     internal fun isOverflowRecoveryAlive(): Boolean = overflowKeyFrameRecovery.isWorkerAlive
 
+    /** 测试专用：start() 发布运行状态前的同步点；生产路径保持 null。 */
+    internal var beforeStartPublishForTest: (() -> Unit)? = null
+
+    /** 测试专用：start() 发布运行状态成功后、后继副作用前的同步点；生产路径保持 null。 */
+    internal var afterStartPublishForTest: (() -> Unit)? = null
+
+    /** 测试专用：替换启动编码器创建；生产路径保持 null，始终走真实 MediaCodec。 */
+    internal var startEncoderForTest: ((Int, Int, Int) -> StartEncoderResources)? = null
+
+    /** 测试专用：实际释放非空编码资源后回调；生产路径保持 null。 */
+    internal var onVideoResourcesReleasedForTest: (() -> Unit)? = null
+
+    internal class StartEncoderResources(
+        val codec: MediaCodec?,
+        val surface: Surface?,
+        val release: () -> Unit,
+    )
+
     /**
      * 队列里是否还有带断流标记的帧（测试与诊断用）。
      *
@@ -579,43 +600,200 @@ class VideoSender(
      */
     fun openDataPort(): Boolean {
         if (stopped.get() || quiescing.get()) return false
-        val existing = socket
-        if (existing != null && !existing.isClosed) return true
+        val lease = socketLease
+        if (lease?.isClosed() == true) return false
+        if (reuseDataSocketIfOpen()) return true
+        if (leaseCancelled(lease)) return false
+        var candidate: Socket? = null
         return try {
-            val client = Socket()
+            val client =
+                if (lease == null) {
+                    Socket()
+                } else {
+                    lease.tcp()
+                }
+            candidate = client
+            if (leaseCancelled(lease)) {
+                discardDataSocket(client)
+                return false
+            }
             if (paceScreenBursts) {
                 runCatching { client.sendBufferSize = 96 * 1024 }
-                    .onFailure { log("VIDEO: 无法缩小发送缓冲，保留系统默认值") }
+                    .onFailure {
+                        if (!leaseCancelled(lease)) {
+                            log("VIDEO: 无法缩小发送缓冲，保留系统默认值")
+                        }
+                    }
+            }
+            if (leaseCancelled(lease)) {
+                discardDataSocket(client)
+                return false
             }
             client.connect(InetSocketAddress(host, dataPort), 5_000)
+            if (leaseCancelled(lease)) {
+                discardDataSocket(client)
+                return false
+            }
             client.tcpNoDelay = true
             // 推流是长连接：车机熄火/走出热点时链路常不发 RST，写入会阻塞在满窗口上，
             // 编码器线程随之卡死（表现为「画面停在最后一帧」）。
-            TcpLiveness.configure(client, "视频数据口", log)
-            val published =
-                synchronized(lifecycleLock) {
-                    if (stopped.get() || quiescing.get()) {
-                        false
-                    } else {
-                        socket = client
-                        true
-                    }
-                }
-            if (!published) {
-                client.close()
+            TcpLiveness.configure(
+                client,
+                "视频数据口",
+                if (lease == null) {
+                    log
+                } else {
+                    { line -> if (!leaseCancelled(lease)) log(line) }
+                },
+            )
+            if (leaseCancelled(lease)) {
+                discardDataSocket(client)
                 return false
             }
-            log(
-                "VIDEO: 数据端口已连通 $host:$dataPort（等 RECORD 后启动编码器） " +
-                    "sndBuf=${runCatching { client.sendBufferSize }.getOrNull()} " +
-                    "rcvBuf=${runCatching { client.receiveBufferSize }.getOrNull()}",
-            )
+            when (publishDataSocket(client, lease)) {
+                DataPortPublication.REJECTED -> {
+                    discardDataSocket(client)
+                    return false
+                }
+
+                DataPortPublication.ALREADY_OPEN -> {
+                    runCatching { client.close() }
+                    return !leaseCancelled(lease)
+                }
+
+                DataPortPublication.PUBLISHED -> Unit
+            }
+            if (leaseCancelled(lease)) {
+                discardDataSocket(client)
+                return false
+            }
+            if (!logDataPortReady(client, lease)) {
+                discardDataSocket(client)
+                return false
+            }
             startInboundMonitor(client)
+            if (leaseCancelled(lease)) {
+                discardDataSocket(client)
+                return false
+            }
             true
         } catch (error: Exception) {
-            log("VIDEO: 数据端口连接失败 - ${error.message}")
+            candidate?.let { discardDataSocket(it) }
+            if (!leaseCancelled(lease)) {
+                log("VIDEO: 数据端口连接失败 - ${error.message}")
+            }
             false
         }
+    }
+
+    private fun logDataPortReady(
+        client: Socket,
+        lease: SocketLease?,
+    ): Boolean {
+        val message =
+            "VIDEO: 数据端口已连通 $host:$dataPort（等 RECORD 后启动编码器） " +
+                "sndBuf=${runCatching { client.sendBufferSize }.getOrNull()} " +
+                "rcvBuf=${runCatching { client.receiveBufferSize }.getOrNull()}"
+        if (lease == null) {
+            log(message)
+            return true
+        }
+        return lease.ifOpen {
+            if (stopped.get() || quiescing.get()) {
+                false
+            } else {
+                log(message)
+                true
+            }
+        } == true
+    }
+
+    private enum class DataPortPublication { PUBLISHED, ALREADY_OPEN, REJECTED }
+
+    private fun reuseDataSocketIfOpen(): Boolean {
+        val existing = socket ?: return false
+        if (existing.isClosed) return false
+        val lease = socketLease ?: return true
+        return lease.ifOpen {
+            synchronized(lifecycleLock) {
+                !stopped.get() && !quiescing.get() && socket === existing && !existing.isClosed
+            }
+        } == true
+    }
+
+    private fun leaseCancelled(lease: SocketLease?): Boolean = lease != null && (stopped.get() || quiescing.get() || lease.isClosed())
+
+    private fun publishDataSocket(
+        client: Socket,
+        lease: SocketLease?,
+    ): DataPortPublication {
+        fun publish(): DataPortPublication =
+            synchronized(lifecycleLock) {
+                if (stopped.get() || quiescing.get() || client.isClosed) {
+                    DataPortPublication.REJECTED
+                } else {
+                    val current = socket
+                    if (current != null && !current.isClosed) {
+                        DataPortPublication.ALREADY_OPEN
+                    } else {
+                        socket = client
+                        DataPortPublication.PUBLISHED
+                    }
+                }
+            }
+        return if (lease == null) publish() else lease.ifOpen { publish() } ?: DataPortPublication.REJECTED
+    }
+
+    private fun discardDataSocket(client: Socket) {
+        synchronized(lifecycleLock) {
+            if (socket === client) socket = null
+        }
+        runCatching { client.close() }
+    }
+
+    /**
+     * 原子发布启动运行状态。
+     *
+     * 锁序固定为 `lease.ifOpen` → `synchronized(lifecycleLock)`。禁止在持有 `lifecycleLock` 时
+     * 调用任何租约方法（含 `SocketLease.close()`/`isClosed()`）：`SocketLease.close()` 需要租约锁，
+     * 反向获取会与发布线程互锁。测试/回调不得伪造持锁调用租约，须通过回调、并发线程或锁外同步点
+     * （如 [beforeStartPublishForTest]/[afterStartPublishForTest]）触发取消。
+     */
+    private fun publishStartState(publish: () -> Unit): Boolean {
+        fun commit(): Boolean =
+            synchronized(lifecycleLock) {
+                if (stopped.get() || quiescing.get()) {
+                    false
+                } else {
+                    publish()
+                    true
+                }
+            }
+        val lease = socketLease
+        return if (lease == null) commit() else lease.ifOpen { commit() } ?: false
+    }
+
+    /**
+     * 发布后的统一取消判定（仅非空租约；null 保持原有路径语义）。
+     *
+     * 在锁外先读取最终已发布 Socket 状态，再检查停止/静默，最后读取租约关闭状态。
+     * `SocketLease.close()` 先在租约锁内发布 `closed`，再在锁外逆序关闭跟踪的 Socket；
+     * 若先读 `lease.isClosed()` 再读 `client.isClosed`，多 Socket 关闭被延迟时会误判可启动。
+     * 调用方必须在每个外部可见步骤之前，以及每个可能重入关闭的回调/日志返回之后重新调用，
+     * 不得只依赖 `lease.ifOpen` 的进入检查。
+     */
+    private fun leasedStartCancelled(lease: SocketLease?): Boolean {
+        if (lease == null) return false
+        val client = socket
+        val clientClosed = client == null || client.isClosed
+        return clientClosed || stopped.get() || quiescing.get() || lease.isClosed()
+    }
+
+    /** 租约启动已取消时在锁外收尾；返回 true 表示已停止并清理。null 租约路径永不触发。 */
+    private fun abortLeasedStartIfCancelled(lease: SocketLease?): Boolean {
+        if (!leasedStartCancelled(lease)) return false
+        stop()
+        return true
     }
 
     /**
@@ -623,6 +801,7 @@ class VideoSender(
      */
     private fun startInboundMonitor(client: Socket) {
         Thread({
+            if (socketLease?.isClosed() == true) return@Thread
             val buffer = ByteArray(2048)
             try {
                 val input = client.getInputStream()
@@ -634,7 +813,7 @@ class VideoSender(
                             continue
                         }
                     if (count < 0) {
-                        if (socket === client) {
+                        if (socket === client && socketLease?.isClosed() != true) {
                             log("VIDEO: 车机关闭了屏幕数据口（EOF，此前回传 ${inboundBytes.get()}B，已发 $framesSent 帧）")
                             if (!quiescing.get()) client.close()
                         }
@@ -649,7 +828,9 @@ class VideoSender(
                     }
                 }
             } catch (error: Exception) {
-                if (socket === client) log("VIDEO: 屏幕数据口读取结束 - ${error.message}（已发 $framesSent 帧）")
+                if (socket === client && socketLease?.isClosed() != true) {
+                    log("VIDEO: 屏幕数据口读取结束 - ${error.message}（已发 $framesSent 帧）")
+                }
             }
         }, "video-inbound").apply {
             isDaemon = true
@@ -662,7 +843,9 @@ class VideoSender(
      * （隐形屏模式下由 DualDisplayComposer 的合成画布填充）。
      */
     fun start(onSurfaceReady: (Surface) -> Unit): Boolean {
+        val lease = socketLease
         if (stopped.get() || quiescing.get()) return false
+        if (lease?.isClosed() == true) return false
         if (running.get()) return true
         return try {
             if (!openDataPort()) {
@@ -670,55 +853,143 @@ class VideoSender(
                 return false
             }
             if (externalVideoSource != null) {
-                synchronized(lifecycleLock) {
-                    if (stopped.get() || quiescing.get()) return false
-                    running.set(true)
-                    lastKeepAliveAt = android.os.SystemClock.uptimeMillis()
-                    lastVideoWriteAtMs = healthClockMs()
+                beforeStartPublishForTest?.invoke()
+                val published =
+                    publishStartState {
+                        running.set(true)
+                        lastKeepAliveAt = android.os.SystemClock.uptimeMillis()
+                        lastVideoWriteAtMs = healthClockMs()
+                    }
+                if (!published) {
+                    if (lease != null) stop()
+                    return false
                 }
+                if (abortLeasedStartIfCancelled(lease)) return false
+                afterStartPublishForTest?.invoke()
+                if (abortLeasedStartIfCancelled(lease)) return false
                 // 两条独立的守护线程：#75 的输出停滞看门狗与 #76 的队满补要关键帧。
                 startHealthMonitor()
+                if (abortLeasedStartIfCancelled(lease)) return false
                 overflowKeyFrameRecovery.start()
+                if (abortLeasedStartIfCancelled(lease)) return false
                 Thread({ drainExternalVideo() }, "video-external-drain").apply {
                     isDaemon = true
                     start()
                 }
+                if (abortLeasedStartIfCancelled(lease)) return false
                 reportScreenSuspended(false, force = true)
-                log("VIDEO: 外部 CarWith H.264 输入已启动 ${canvasSize().width}x${canvasSize().height}@$targetFps")
+                if (abortLeasedStartIfCancelled(lease)) return false
+                if (!logExternalStartup(lease)) {
+                    if (lease != null) stop()
+                    return false
+                }
+                if (abortLeasedStartIfCancelled(lease)) return false
                 return true
             }
-            val (codec, surface) = canvasSize().let { createEncoder(it.width, it.height, targetFps) }
+            val size = canvasSize()
+            val resources =
+                startEncoderForTest?.invoke(size.width, size.height, targetFps)
+                    ?: createStartEncoder(size.width, size.height, targetFps, logStartup = lease == null)
+            beforeStartPublishForTest?.invoke()
             val published =
-                synchronized(lifecycleLock) {
-                    if (stopped.get() || quiescing.get()) {
-                        false
-                    } else {
-                        encoder = codec
-                        inputSurface = surface
-                        running.set(true)
-                        lastKeepAliveAt = android.os.SystemClock.uptimeMillis()
-                        lastVideoWriteAtMs = healthClockMs()
-                        true
-                    }
+                publishStartState {
+                    encoder = resources.codec
+                    inputSurface = resources.surface
+                    running.set(true)
+                    lastKeepAliveAt = android.os.SystemClock.uptimeMillis()
+                    lastVideoWriteAtMs = healthClockMs()
                 }
             if (!published) {
-                releaseVideoResources(null, codec, surface)
+                resources.release()
+                if (lease != null) stop()
                 return false
             }
+            if (abortLeasedStartIfCancelled(lease)) return false
+            afterStartPublishForTest?.invoke()
+            if (abortLeasedStartIfCancelled(lease)) return false
+            if (lease != null && !logEncoderStartupAfterPublish(lease, size.width, size.height, targetFps)) {
+                stop()
+                return false
+            }
+            if (abortLeasedStartIfCancelled(lease)) return false
+            val surface = resources.surface ?: error("编码器未返回输入 Surface")
+            if (abortLeasedStartIfCancelled(lease)) return false
             startHealthMonitor()
-
+            if (abortLeasedStartIfCancelled(lease)) return false
             onSurfaceReady(surface)
-
+            if (abortLeasedStartIfCancelled(lease)) return false
             Thread({ drainEncoder() }, "video-drain").apply {
                 isDaemon = true
                 start()
             }
+            if (abortLeasedStartIfCancelled(lease)) return false
             true
         } catch (error: Exception) {
-            log("VIDEO: 启动失败 - ${error.message}")
+            if (lease == null || !leasedStartCancelled(lease)) {
+                log("VIDEO: 启动失败 - ${error.message}")
+            }
             stop()
             false
         }
+    }
+
+    private fun logExternalStartup(lease: SocketLease?): Boolean {
+        val message = "VIDEO: 外部 CarWith H.264 输入已启动 ${canvasSize().width}x${canvasSize().height}@$targetFps"
+        if (lease == null) {
+            log(message)
+            return true
+        }
+        val logged =
+            lease.ifOpen {
+                val client = socket
+                if (stopped.get() || quiescing.get() || client == null || client.isClosed) {
+                    false
+                } else {
+                    log(message)
+                    true
+                }
+            } == true
+        return logged && !leasedStartCancelled(lease)
+    }
+
+    private fun logEncoderStartupAfterPublish(
+        lease: SocketLease,
+        encodeWidth: Int,
+        encodeHeight: Int,
+        fps: Int,
+    ): Boolean {
+        val logged =
+            lease.ifOpen {
+                val client = socket
+                if (stopped.get() || quiescing.get() || client == null || client.isClosed) {
+                    false
+                } else {
+                    logEncoderStartup(encodeWidth, encodeHeight, fps)
+                    true
+                }
+            } == true
+        return logged && !leasedStartCancelled(lease)
+    }
+
+    private fun createStartEncoder(
+        encodeWidth: Int,
+        encodeHeight: Int,
+        fps: Int,
+        logStartup: Boolean,
+    ): StartEncoderResources {
+        val (codec, surface) = createEncoder(encodeWidth, encodeHeight, fps, logStartup = logStartup)
+        return StartEncoderResources(codec, surface) {
+            releaseVideoResources(null, codec, surface)
+        }
+    }
+
+    private fun logEncoderStartup(
+        encodeWidth: Int,
+        encodeHeight: Int,
+        fps: Int,
+        bitrate: Int = EncoderFormatRules.bitrateFor(encodeWidth, encodeHeight, fps),
+    ) {
+        log("VIDEO: 启动编码器 ${encodeWidth}x$encodeHeight@$fps ${bitrate / 1_000_000}Mbps（端口已连通）")
     }
 
     /**
@@ -739,9 +1010,10 @@ class VideoSender(
          * 手机编码器默认出 High(100)+CABAC，切换后车机仍要关键帧、13 s 后关闭屏幕数据口。
          */
         baselineProfile: Boolean = false,
+        logStartup: Boolean = true,
     ): Pair<MediaCodec, Surface> {
         val bitrate = EncoderFormatRules.bitrateFor(encodeWidth, encodeHeight, fps)
-        log("VIDEO: 启动编码器 ${encodeWidth}x$encodeHeight@$fps ${bitrate / 1_000_000}Mbps（端口已连通）")
+        if (logStartup) logEncoderStartup(encodeWidth, encodeHeight, fps, bitrate)
         if (baselineProfile) {
             log("VIDEO: 转码编码器键 ${EncoderFormatPolicy.describe(fps)}")
         }
@@ -939,10 +1211,12 @@ class VideoSender(
         codec: MediaCodec?,
         surface: Surface?,
     ) {
+        if (pipeline == null && codec == null && surface == null) return
         pipeline?.let { runCatching { it.stop() } }
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         runCatching { surface?.release() }
+        onVideoResourcesReleasedForTest?.invoke()
     }
 
     /**
@@ -1470,9 +1744,11 @@ class VideoSender(
                 maybeSendKeepAlive(output)
             }
         } catch (error: Exception) {
-            log("VIDEO: 外部视频推流中止 - ${error.message}")
+            if (socketLease?.isClosed() != true) {
+                log("VIDEO: 外部视频推流中止 - ${error.message}")
+            }
         } finally {
-            endNotification.afterDrain(stop = { stop() }, notify = { onEnded?.invoke() })
+            endNotification.afterDrain(stop = { stop() }, notify = { if (socketLease?.isClosed() != true) onEnded?.invoke() })
         }
     }
 
@@ -1659,10 +1935,12 @@ class VideoSender(
         } catch (error: Exception) {
             // 视频数据口断开（如接收端屏幕关闭收摊会话）：只终止推流，绝不冒泡——
             // 后台线程未捕获异常会杀死整个进程（曾导致锁屏后 app 消失）
-            log("VIDEO: 推流中止 - ${error.message}（等待接收端恢复后重连）")
+            if (socketLease?.isClosed() != true) {
+                log("VIDEO: 推流中止 - ${error.message}（等待接收端恢复后重连）")
+            }
         } finally {
             // 会话真实结束信号（静默降噪解除 / 状态收尾）
-            endNotification.afterDrain(stop = { stop() }, notify = { onEnded?.invoke() })
+            endNotification.afterDrain(stop = { stop() }, notify = { if (socketLease?.isClosed() != true) onEnded?.invoke() })
         }
     }
 

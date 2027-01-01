@@ -828,7 +828,7 @@ class EndAttemptTraceTest {
         requireContains(videoSenderSource, "private val endNotification = VideoEndNotification()", "每个 sender 独立持有通知器")
         requireContains(
             videoSenderSource,
-            "endNotification.afterDrain(stop = { stop() }, notify = { onEnded?.invoke() })",
+            "endNotification.afterDrain(stop = { stop() }, notify = { if (socketLease?.isClosed() != true) onEnded?.invoke() })",
             "两个 finally 都委托同一通知器",
         )
         assertFalse("不得保留旧共享 CAS 字段", videoSenderSource.contains("endedNotified"))
@@ -855,13 +855,13 @@ class EndAttemptTraceTest {
         requireOrder(
             externalFinally,
             "endNotification.afterDrain(stop = { stop() }",
-            "notify = { onEnded?.invoke() }",
+            "notify = { if (socketLease?.isClosed() != true) onEnded?.invoke() }",
             "透传 finally 委托 stop 闭包与延迟 onEnded 块",
         )
         requireOrder(
             encoderFinally,
             "endNotification.afterDrain(stop = { stop() }",
-            "notify = { onEnded?.invoke() }",
+            "notify = { if (socketLease?.isClosed() != true) onEnded?.invoke() }",
             "编码 finally 委托 stop 闭包与延迟 onEnded 块",
         )
         assertFalse("透传 finally 不得直接保留旧 CAS", externalFinally.contains("endedNotified.compareAndSet"))
@@ -1177,7 +1177,7 @@ class EndAttemptTraceTest {
         val externalFinally = lambdaAfter(externalBody, "finally")
         val bypassedNotification =
             externalFinally.replace(
-                "endNotification.afterDrain(stop = { stop() }, notify = { onEnded?.invoke() })",
+                "endNotification.afterDrain(stop = { stop() }, notify = { if (socketLease?.isClosed() != true) onEnded?.invoke() })",
                 "stop() if (endedNotified.compareAndSet(false, true)) runCatching { onEnded?.invoke() }",
             )
         assertContractRejected(

@@ -20,6 +20,7 @@ import com.mcarplay.app.media.CarLifeHudState
 import com.mcarplay.app.media.ProjectionOutput
 import com.mcarplay.app.media.ProjectionSource
 import com.mcarplay.app.media.SourceAudioEvent
+import com.mcarplay.app.net.SocketLease
 import com.mcarplay.app.video.ExternalVideoFrame
 import com.mcarplay.app.video.ExternalVideoSource
 import com.mcarplay.app.video.MonotonicVideoFrameTimestamp
@@ -221,6 +222,7 @@ internal class StreamPipeline(
                 transcodeOnGeometryMismatch = plan.transcodeOnGeometryMismatch,
                 transcodeOnAspectMismatch = plan.transcodeOnAspectMismatch,
                 paceScreenBursts = plan.paceScreenBursts,
+                socketLease = plan.socketLease,
                 onEnded = {
                     if (sender === created) {
                         ports.currentClient()?.recordMediaStreamDisconnected("video_ended")
@@ -770,6 +772,8 @@ internal class ScreenSenderPlan(
     /** 初始 sender 与同一计划的所有恢复 replacement 共用，保证重建后 PTS 不重置。 */
     val frameTimestampAllocator: MonotonicVideoFrameTimestamp = MonotonicVideoFrameTimestamp(),
     val paceScreenBursts: Boolean = false,
+    /** 本轮共享租约；null 保持既有未绑定路径，恢复重建的 replacement 复用同一实例。 */
+    val socketLease: SocketLease? = null,
 )
 
 /**

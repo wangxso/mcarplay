@@ -311,8 +311,11 @@ class VideoEndNotificationTest {
         assertFalse("不得新增 onEnded setter 或可变字段", sender.contains("var onEnded"))
         assertTrue("每个 sender 必须持有通知器实例", sender.contains("private val endNotification = VideoEndNotification()"))
         assertTrue(
-            "notify 必须延迟读取 onEnded",
-            sender.split("endNotification.afterDrain(stop = { stop() }, notify = { onEnded?.invoke() })").size - 1 == 2,
+            "notify 必须延迟读取 onEnded，并在租约关闭时抑制通知",
+            sender
+                .split(
+                    "endNotification.afterDrain(stop = { stop() }, notify = { if (socketLease?.isClosed() != true) onEnded?.invoke() })",
+                ).size - 1 == 2,
         )
         assertFalse("不得保留旧共享 CAS 字段", sender.contains("endedNotified"))
         listOf(externalBody, encoderBody).forEach { body ->
