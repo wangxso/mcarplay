@@ -114,11 +114,12 @@ internal class WifiCarPlayConnector(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val wifiManager = context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
+    private val refusalGeneration = AtomicLong()
     private val binding =
         NetworkBinding<Network, ConnectivityManager.NetworkCallback>(
             bindProcess = { network ->
                 if (network != null) {
-                    connectivityManager.bindProcessToNetwork(network)
+                    connectivityManager.bindProcessToNetwork(network).also { if (!it) refusalGeneration.incrementAndGet() }
                 } else {
                     runCatching { connectivityManager.bindProcessToNetwork(null) }
                         .getOrDefault(false)
@@ -337,11 +338,9 @@ internal class WifiCarPlayConnector(
         private val owner: ConnectivityManager.NetworkCallback,
         private val network: Network,
         private val cancelled: (() -> Boolean)? = null,
-        private val checkTarget: ((NetworkCapabilities, Boolean, Any?) -> BindingBlock?)? = null,
-        private val latestMatch: () -> Any? = { null },
+        private val checkTarget: ((NetworkCapabilities, Boolean) -> BindingBlock?)? = null,
     ) {
         private var retried = false
-        private var matchAtRefusal: Any? = null
 
         private fun blockReason(retry: Boolean = retried): BindingBlock? =
             try {
@@ -360,7 +359,7 @@ internal class WifiCarPlayConnector(
             if (active == network) return BindingBlock.ACTIVE
             if (!binding.isCurrent(owner)) return BindingBlock.REQUEST_CHANGED
             if (cancelled?.invoke() == true) return BindingBlock.CANCELLED
-            return check(live, retry, matchAtRefusal)
+            return check(live, retry)
         }
 
         private fun reject(
@@ -392,7 +391,6 @@ internal class WifiCarPlayConnector(
                 val validateLocal = if (checkTarget != null) ::validate else null
                 return binding.bind(owner, network, validateForPublication = validateLocal) { failure ->
                     rejected = failure == NetworkBinding.Failure.PROCESS_FALSE
-                    if (rejected) matchAtRefusal = latestMatch()
                     val reason =
                         blocked ?: when {
                             !retry -> null
@@ -501,7 +499,7 @@ internal class WifiCarPlayConnector(
         val frequency: Int = 0,
         val security: Int = WifiInfo.SECURITY_TYPE_UNKNOWN,
         val internet: Boolean? = null,
-        val match: Any? = null,
+        val matchGeneration: Long? = null,
         val lost: Network? = null,
         val rejected: Network? = null,
         val pending: PendingSuggestion? = null,
@@ -540,7 +538,7 @@ internal class WifiCarPlayConnector(
             if (next == null || network == null) return updated
             return when (radioIdentity(next)) {
                 IdentityCheck.MATCH -> updated
-                IdentityCheck.INCOMPLETE -> updated.copy(network = null, match = null, presence = Any())
+                IdentityCheck.INCOMPLETE -> updated.copy(network = null, matchGeneration = null, presence = Any())
                 IdentityCheck.CONFLICT -> updated.withoutMatch(network)
             }
         }
@@ -561,7 +559,6 @@ internal class WifiCarPlayConnector(
         fun checkTarget(
             capabilities: NetworkCapabilities,
             retry: Boolean,
-            matchAtRefusal: Any?,
         ): BindingBlock? {
             if (retry && !owner.allowBindRetry) return BindingBlock.DISABLED
             if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)) return BindingBlock.TRUSTED
@@ -595,7 +592,12 @@ internal class WifiCarPlayConnector(
                 return BindingBlock.IDENTITY_CHANGED
             }
             if (identity == IdentityCheck.INCOMPLETE) {
-                val proof = if (retry) matched && seen.match !== matchAtRefusal else matched || seen.independent == network
+                val proof =
+                    if (retry) {
+                        matched && seen.matchGeneration == refusalGeneration.get()
+                    } else {
+                        matched || seen.independent == network
+                    }
                 if (!proof) return BindingBlock.IDENTITY_REDACTED
             }
             return null
@@ -666,6 +668,14 @@ internal class WifiCarPlayConnector(
         ): IdentityCheck =
             checkWifiIdentity(ssid, bssid, expected?.let { WifiIdentity.bandForChannel(it.channel) }, expected?.securityType, capabilities)
 
+        private fun rejectsCapabilities(
+            capabilities: NetworkCapabilities,
+            internet: Boolean,
+        ): Boolean =
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) ||
+                internet &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+
         fun recordIndependentMatch(
             initial: SuggestionObservation,
             network: Network,
@@ -673,12 +683,13 @@ internal class WifiCarPlayConnector(
         ) {
             val expected = initial.owner ?: return
             val identity = identity(expected, capabilities)
-            val trusted = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
             val internet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val conflict = rejectsCapabilities(capabilities, internet) || identity == IdentityCheck.CONFLICT
             observation.updateAndGet { seen ->
                 when {
                     seen?.owner !== expected || seen.presence !== initial.presence || seen.pending != null || !seen.accepts(network) -> seen
-                    trusted || identity == IdentityCheck.CONFLICT || internet || seen.internet == true -> seen.withoutMatch(network)
+                    conflict || seen.internet != null && seen.internet != internet -> seen.withoutMatch(network)
+                    internet -> seen.copy(internet = true)
                     identity != IdentityCheck.MATCH -> seen
                     else -> seen.copy(independent = network, internet = false)
                 }
@@ -693,13 +704,11 @@ internal class WifiCarPlayConnector(
             network: Network,
             capabilities: NetworkCapabilities,
         ) {
+            val generationAtEntry = refusalGeneration.get()
             if (suggestionRequest.get() !== this) return
             val info = capabilities.transportInfo as? WifiInfo
             val internet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            val ineligible =
-                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) ||
-                    internet &&
-                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val ineligible = rejectsCapabilities(capabilities, internet)
             observation.updateAndGet { seen ->
                 if (seen == null || !seen.tracks(network)) return@updateAndGet seen
                 val identity = identity(seen.owner, capabilities)
@@ -708,13 +717,15 @@ internal class WifiCarPlayConnector(
                 if (identity == IdentityCheck.INCOMPLETE || info == null) {
                     return@updateAndGet if (changed) seen.withoutMatch(network) else seen.copy(internet = internet)
                 }
+                val sameMatch = !changed && seen.network == network
+                if (sameMatch && seen.matchGeneration != null && seen.matchGeneration > generationAtEntry) return@updateAndGet seen
                 seen.copy(
                     network = network,
-                    presence = if (!changed && seen.network == network) seen.presence else Any(),
+                    presence = if (sameMatch) seen.presence else Any(),
                     frequency = info.frequency,
                     security = info.currentSecurityType,
                     internet = internet,
-                    match = Any(),
+                    matchGeneration = generationAtEntry,
                     lost = seen.lost?.takeUnless { it == network },
                     rejected = null,
                     pending = seen.pending.takeUnless { changed },
@@ -1713,7 +1724,7 @@ internal class WifiCarPlayConnector(
         val previousNetworks = runCatching { connectivityManager.allNetworks.toSet() }.getOrNull()
         val latch = CountDownLatch(1)
         val result = AtomicReference<Network?>(null)
-        val lastMatch = AtomicReference<Any?>(null)
+        val matchGeneration = AtomicReference<Long?>(null)
         val incomplete = AtomicBoolean(false)
         val requestedAtMs = AtomicLong(SystemClock.uptimeMillis())
         val path = if (firstWindow) "private_first" else "private_resend"
@@ -1780,6 +1791,7 @@ internal class WifiCarPlayConnector(
                     network: Network,
                     networkCapabilities: NetworkCapabilities,
                 ) {
+                    val generationAtEntry = refusalGeneration.get()
                     if (!binding.isCurrent(this) || failure.get() != null || network != available) return
                     if (isSystemWifi(network, networkCapabilities)) {
                         revoke(network, JoinResult.Blocked.IDENTITY_CONFLICT)
@@ -1793,7 +1805,7 @@ internal class WifiCarPlayConnector(
                             log("WiFi: 应用专属网络未通过热点身份、频段或安全类型核验")
                         }
                         IdentityCheck.INCOMPLETE -> {
-                            lastMatch.set(null)
+                            matchGeneration.updateAndGet { previous -> previous?.takeIf { it > generationAtEntry } }
                             if (result.get() == network) return
                             incomplete.set(true)
                             if (!WifiConnectionPermissions.canReadWifiSsid(context)) {
@@ -1802,7 +1814,7 @@ internal class WifiCarPlayConnector(
                         }
                         IdentityCheck.MATCH -> {
                             if (failure.get() != null || !binding.isCurrent(this)) return
-                            lastMatch.set(Any())
+                            matchGeneration.updateAndGet { previous -> maxOf(previous ?: generationAtEntry, generationAtEntry) }
                             result.set(network)
                             latch.countDown()
                         }
@@ -1942,7 +1954,6 @@ internal class WifiCarPlayConnector(
             fun checkTarget(
                 live: NetworkCapabilities,
                 retry: Boolean,
-                matchAtRefusal: Any?,
             ): BindingBlock? {
                 if (failure.get() != null || result.get() != network) return BindingBlock.REQUEST_CHANGED
                 invalidPrivateHandle(network, live)?.let { return it }
@@ -1950,19 +1961,17 @@ internal class WifiCarPlayConnector(
                 return when (target.checkIdentity(ssid, live)) {
                     IdentityCheck.MATCH -> null
                     IdentityCheck.INCOMPLETE -> {
-                        val fresh = lastMatch.get()?.let { it !== matchAtRefusal } == true
                         when {
                             !retry -> null
                             !target.hasSecurityAndBand(live) -> BindingBlock.IDENTITY_CHANGED
-                            !fresh -> BindingBlock.IDENTITY_REDACTED
+                            matchGeneration.get() != refusalGeneration.get() -> BindingBlock.IDENTITY_REDACTED
                             else -> null
                         }
                     }
                     IdentityCheck.CONFLICT -> BindingBlock.IDENTITY_CHANGED
                 }
             }
-            attempt =
-                CandidateBinding(path, newCallback, network, isCancelled, if (localOnly) ::checkTarget else null, lastMatch::get)
+            attempt = CandidateBinding(path, newCallback, network, isCancelled, if (localOnly) ::checkTarget else null)
             if (!attempt.bind()) {
                 failure.compareAndSet(null, JoinResult.Unavailable)
                 return null
@@ -2331,10 +2340,7 @@ internal class WifiCarPlayConnector(
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
         if (binding.isCurrent(callback)) verifiedKeepAlive.releaseAll()
-        val attempt =
-            CandidateBinding("verified", callback, network, pending?.isCancelled, pending?.let { it::checkTarget }) {
-                suggestion?.observation?.get()?.match
-            }
+        val attempt = CandidateBinding("verified", callback, network, pending?.isCancelled, pending?.let { it::checkTarget })
         if (!attempt.bind()) {
             if (pending == null && confirmation == null) binding.retireIfUnclaimed(callback)
             return false

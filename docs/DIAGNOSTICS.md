@@ -647,7 +647,10 @@ route. Explicit system Wi-Fi mode keeps its existing behavior.
   mismatched specifier blocks delivery. The handle stays provisional until publication.
 - A local suggestion must remain untrusted. It may advertise `INTERNET` from the
   start if the same owner's matching callback and live query agree, the capability
-  is stable and the network has no `VALIDATED` Internet connection. A matching
+  is stable and the network has no `VALIDATED` Internet connection. A temporary
+  observation during lookup can corroborate that match. Missing identity fields
+  alone leave the active match intact. Passive evidence alone cannot qualify an
+  `INTERNET` suggestion. A matching
   first suggestion can still be claimed during handoff. Loss before the listener
   is installed releases the unclaimed demand, subject to ownership and reservations.
   When the active request selects another network, its previous pending candidate
@@ -662,7 +665,10 @@ route. Explicit system Wi-Fi mode keeps its existing behavior.
 Only `PROCESS_FALSE` can lead to one more process bind. That call and its
 publication require a fresh, complete identity match. If Android masks the live
 SSID or a pinned BSSID, the same active request must receive a complete matching callback
-for this handle after the refusal. A callback during the rejected call is too early.
+for this handle after the refusal. Both paths record the refusal generation on
+callback entry, before any lock or query. A callback that entered during the
+rejected call is too early, even if it finishes while the failure is logged.
+An older matching callback cannot overwrite a newer complete match.
 Location access, live security and any required band must still be verifiable.
 Passive preparation and forced rejoin via suggestions still get one call each.
 A second system refusal

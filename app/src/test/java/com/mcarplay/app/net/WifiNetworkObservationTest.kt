@@ -9,6 +9,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.NetworkSpecifier
+import android.net.TransportInfo
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
@@ -21,6 +22,7 @@ import com.mcarplay.app.iap2.Iap2SenderSession.WifiConfiguration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,6 +38,7 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import android.net.wifi.WifiConfiguration as FrameworkWifiConfiguration
 
@@ -268,6 +271,7 @@ class WifiNetworkObservationTest {
         callback: ConnectivityManager.NetworkCallback,
         id: Int = 102,
         ssid: String = "Car hotspot",
+        redactSpecifier: Boolean = false,
     ): Network {
         val request = connectivity.activeRequests.last()
         val specifier = request.networkSpecifier as WifiNetworkSpecifier
@@ -288,6 +292,7 @@ class WifiNetworkObservationTest {
         shadowOf(capabilities).removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
         assertFalse(request.canBeSatisfiedBy(capabilities))
         shadowOf(capabilities).addCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+        if (redactSpecifier) shadowOf(capabilities).setNetworkSpecifier(null as NetworkSpecifier?)
         callback.onAvailable(target)
         callback.onCapabilitiesChanged(target, capabilities)
         return target
@@ -748,6 +753,13 @@ class WifiNetworkObservationTest {
     @Implements(NetworkCapabilities::class)
     class PausedCapabilities : ShadowNetworkCapabilities() {
         var onRead: () -> Unit = {}
+        var onIdentityRead: () -> Unit = {}
+
+        @Implementation
+        fun getTransportInfo(): TransportInfo? {
+            onIdentityRead()
+            return ReflectionHelpers.getField(realNetworkCapabilities, "mTransportInfo")
+        }
 
         @Implementation
         fun getSignalStrength(): Int {
@@ -1222,6 +1234,159 @@ class WifiNetworkObservationTest {
             assertTrue(connector.isTrustedWifiNetwork(saved))
             if (scenario != "saved") connectivity.lose(ShadowNetwork.newInstance(102))
         }
+    }
+
+    @Test
+    fun callbackTimingStartedDuringBind() = checkPrivateCallbackOrder(CallbackOrder.DURING_BIND)
+
+    @Test
+    fun callbackTimingDuringQueryWithoutLogDelay() = checkPrivateCallbackOrder(CallbackOrder.FAILURE_QUERY)
+
+    @Test
+    fun callbackTimingNoFreshEvent() = checkPrivateCallbackOrder(CallbackOrder.NO_UPDATE)
+
+    @Test
+    fun callbackTimingStartedAfterBind() = checkPrivateCallbackOrder(CallbackOrder.AFTER_REFUSAL)
+
+    @Test
+    fun callbackTimingFreshMatchAfterBlockedUpdate() = checkPrivateCallbackOrder(CallbackOrder.BOTH)
+
+    @Test
+    fun callbackTimingBlockedUpdateCannotEraseNewerMatch() = checkPrivateCallbackOrder(CallbackOrder.REENTRANT)
+
+    @Test
+    fun callbackTimingFirstWindowCannotConfirmResend() = checkPrivateCallbackOrder(CallbackOrder.PREVIOUS_WINDOW)
+
+    @Test
+    fun callbackTimingCancellationAfterFreshMatch() = checkPrivateCallbackOrder(CallbackOrder.CANCEL)
+
+    @Test
+    fun callbackTimingLossAfterFreshMatch() = checkPrivateCallbackOrder(CallbackOrder.LOSS)
+
+    private enum class CallbackOrder {
+        DURING_BIND,
+        FAILURE_QUERY,
+        NO_UPDATE,
+        AFTER_REFUSAL,
+        BOTH,
+        REENTRANT,
+        PREVIOUS_WINDOW,
+        CANCEL,
+        LOSS,
+    }
+
+    private fun checkPrivateCallbackOrder(order: CallbackOrder) {
+        val target = ShadowNetwork.newInstance(102)
+        val worker = Executors.newSingleThreadExecutor()
+        val entered = CompletableFuture<Thread>()
+        val query = CountDownLatch(1)
+        val logs = mutableListOf<String>()
+        var cancelled = false
+        var attempts = 0
+        lateinit var listener: ConnectivityManager.NetworkCallback
+        lateinit var update: NetworkCapabilities
+        var retired: ConnectivityManager.NetworkCallback? = null
+        var pending: CompletableFuture<Void>? = null
+        val early = order in setOf(CallbackOrder.DURING_BIND, CallbackOrder.FAILURE_QUERY, CallbackOrder.BOTH, CallbackOrder.REENTRANT)
+        val fresh = order in setOf(CallbackOrder.AFTER_REFUSAL, CallbackOrder.BOTH, CallbackOrder.REENTRANT)
+        val client =
+            WifiCarPlayConnector(application) { message ->
+                if ("network-bind" in message) logs += message
+                if ("result=PROCESS_FALSE" in message) {
+                    if (order != CallbackOrder.FAILURE_QUERY) {
+                        query.countDown()
+                        pending?.get(5, TimeUnit.SECONDS)
+                    }
+                    retired?.let {
+                        it.onAvailable(target)
+                        it.onCapabilitiesChanged(target, update)
+                        it.onLost(target)
+                    }
+                    if (order in setOf(CallbackOrder.AFTER_REFUSAL, CallbackOrder.BOTH, CallbackOrder.CANCEL, CallbackOrder.LOSS)) {
+                        worker.submit { listener.onCapabilitiesChanged(target, update) }.get(5, TimeUnit.SECONDS)
+                        if (order == CallbackOrder.CANCEL) cancelled = true
+                        if (order == CallbackOrder.LOSS) listener.onLost(target)
+                    }
+                }
+            }
+        connectivity.onSpecifier = specifier@{ _, callback ->
+            if (order == CallbackOrder.PREVIOUS_WINDOW && retired == null) {
+                retired = callback
+                return@specifier
+            }
+            listener = callback
+            worker.submit { deliverPrivate(callback, redactSpecifier = true) }.get(5, TimeUnit.SECONDS)
+            val full = checkNotNull(manager.getNetworkCapabilities(target))
+            val flags = ReflectionHelpers.getStaticField<Long>(NetworkCapabilities::class.java, "REDACT_FOR_ACCESS_FINE_LOCATION")
+            val original = full.transportInfo as WifiInfo
+            val hidden = WifiInfo::class.java.getMethod("makeCopy", Long::class.javaPrimitiveType).invoke(original, flags) as WifiInfo
+            assertEquals(WifiManager.UNKNOWN_SSID, hidden.ssid)
+            val masked = NetworkCapabilities(full)
+            shadowOf(masked).setTransportInfo(hidden)
+            connectivity.setNetworkCapabilities(target, masked)
+            update = NetworkCapabilities(full)
+            shadowOf(update).setLinkDownstreamBandwidthKbps(full.linkDownstreamBandwidthKbps + 5000)
+            assertFalse(full == update)
+        }
+        connectivity.acceptBind = {
+            attempts++
+            if (attempts == 1 && early) {
+                val caller = Thread.currentThread()
+                connectivity.onActiveQuery = {
+                    if (Thread.currentThread() !== caller) {
+                        assertTrue(query.await(5, TimeUnit.SECONDS))
+                        if (order == CallbackOrder.REENTRANT) {
+                            connectivity.onActiveQuery = null
+                            listener.onCapabilitiesChanged(target, update)
+                        }
+                    }
+                }
+                pending =
+                    CompletableFuture.runAsync({
+                        entered.complete(Thread.currentThread())
+                        listener.onCapabilitiesChanged(target, update)
+                    }, worker)
+                val callbackThread = entered.get(5, TimeUnit.SECONDS)
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (callbackThread.state != Thread.State.BLOCKED || callbackThread.stackTrace.none { it.methodName == "isCurrent" }) {
+                    check(System.nanoTime() < deadline)
+                    Thread.yield()
+                }
+                if (order == CallbackOrder.FAILURE_QUERY) {
+                    connectivity.capabilityRead = {
+                        assertSame(caller, Thread.currentThread())
+                        assertTrue(caller.stackTrace.any { it.methodName == "logBindFailure" })
+                        connectivity.capabilityRead = null
+                        query.countDown()
+                        checkNotNull(pending).get(5, TimeUnit.SECONDS)
+                    }
+                }
+            }
+            attempts == 2
+        }
+        try {
+            val result = privateJoin(36, client, localOnly = true, cancelled = { cancelled })
+            assertEquals(if (fresh) 2 else 1, attempts)
+            assertEquals(if (fresh) CarWifiLink.JoinResult.Joined(target) else CarWifiLink.JoinResult.Unavailable, result)
+            assertEquals(target.takeIf { fresh }, manager.boundNetworkForProcess)
+            assertEquals(target.takeIf { fresh }, client.reusableNetwork)
+            assertEquals(fresh, logs.any { "RETRY_BOUND" in it })
+            if (order == CallbackOrder.PREVIOUS_WINDOW) assertTrue(logs.any { "path=private_resend result=PROCESS_FALSE" in it })
+            if (order == CallbackOrder.FAILURE_QUERY) assertEquals(0L, query.count)
+            if (!fresh && !cancelled && order != CallbackOrder.LOSS) {
+                assertTrue(logs.any { "RETRY_SKIPPED" in it && "evidence=redacted" in it })
+            }
+            if (!fresh) assertEquals(0, connectivity.listenerCount)
+        } finally {
+            query.countDown()
+            client.release()
+            worker.shutdownNow()
+            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS))
+        }
+        listener.onCapabilitiesChanged(target, update)
+        assertNull(manager.boundNetworkForProcess)
+        assertNull(client.reusableNetwork)
+        assertEquals(0, connectivity.listenerCount)
     }
 
     @Test
@@ -2204,6 +2369,7 @@ class WifiNetworkObservationTest {
         var failActiveQuery = false
         var failNextBindingRead = false
         var onActiveQuery: (() -> Unit)? = null
+        var capabilityRead: (() -> Unit)? = null
         var acceptBind: (Network) -> Boolean = { true }
         var refuseUnbind = false
         val requests = mutableListOf<NetworkRequest>()
@@ -2216,6 +2382,12 @@ class WifiNetworkObservationTest {
         private val networks = linkedMapOf<Network, NetworkCapabilities>()
         private val listeners = mutableMapOf<ConnectivityManager.NetworkCallback, NetworkRequest>()
         val listenerCount: Int get() = listeners.size
+
+        @Implementation
+        override fun getNetworkCapabilities(network: Network?): NetworkCapabilities? {
+            capabilityRead?.invoke()
+            return super.getNetworkCapabilities(network)
+        }
 
         @Implementation
         override fun getActiveNetwork(): Network? {
