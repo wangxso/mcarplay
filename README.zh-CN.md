@@ -459,7 +459,7 @@ mcarplay 基于 shaonialife 及贡献者的
 | [JUnit 4](https://github.com/junit-team/junit4) | JVM 测试 | EPL-1.0 |
 | [JSON-java](https://github.com/stleary/JSON-java) | 本地测试 JSON 实现 | 公有领域 |
 | [cryptography](https://github.com/pyca/cryptography) | Python 诊断工具 | Apache-2.0 OR BSD-3-Clause |
-| [Gradle](https://github.com/gradle/gradle)、[Spotless](https://github.com/diffplug/spotless)、[ktlint](https://github.com/pinterest/ktlint) | 构建和格式化 | Apache-2.0 / Apache-2.0 / MIT |
+| [Gradle](https://github.com/gradle/gradle)、[Spotless](https://github.com/diffplug/spotless)、[ktlint](https://github.com/ktlint/ktlint) | 构建和格式化 | Apache-2.0 / Apache-2.0 / MIT |
 
 依赖版本、实际打包的库与研究参考的区别及许可证文本，见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
