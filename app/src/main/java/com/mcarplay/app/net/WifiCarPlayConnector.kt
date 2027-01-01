@@ -492,25 +492,57 @@ internal class WifiCarPlayConnector(
 
     private data class SuggestionObservation(
         val owner: SuggestionOwner? = null,
+        val selected: Network? = null,
         val network: Network? = null,
+        val independent: Network? = null,
         val presence: Any = Any(),
         val reservations: Set<Any> = emptySet(),
         val delivered: Network? = null,
         val frequency: Int = 0,
         val security: Int = WifiInfo.SECURITY_TYPE_UNKNOWN,
-        val internet: Boolean = false,
+        val internet: Boolean? = null,
         val match: Any? = null,
         val lost: Network? = null,
+        val rejected: Network? = null,
         val pending: PendingSuggestion? = null,
     ) {
-        fun withoutMatch(network: Network) =
-            SuggestionObservation(owner, lost = network, reservations = reservations, delivered = delivered)
+        fun accepts(candidate: Network) = (selected == null || selected == candidate) && lost != candidate && rejected != candidate
 
-        fun matches(expected: SuggestionOwner): Boolean {
-            val band = WifiIdentity.bandForChannel(expected.channel)
-            return owner === expected &&
-                expected.securityType in securityTypesOf(security) &&
-                (band == null || WifiIdentity.frequencyMatchesBand(frequency, band))
+        fun tracks(candidate: Network) = if (selected != null) selected == candidate else rejected == null
+
+        fun withoutMatch(
+            network: Network,
+            best: Network? = selected,
+        ): SuggestionObservation {
+            val tracked = this.network == network || pending?.network == network || independent == network
+            return SuggestionObservation(
+                owner = owner,
+                selected = best,
+                lost = if (tracked) network else lost,
+                rejected = network,
+                reservations = reservations,
+                delivered = delivered,
+            )
+        }
+
+        fun select(best: Network): SuggestionObservation {
+            val previous = selected ?: network ?: pending?.network ?: independent
+            return if (previous == null || previous == best) copy(selected = best) else withoutMatch(previous, best)
+        }
+
+        private fun radioIdentity(expected: SuggestionOwner): IdentityCheck =
+            checkRadioIdentity(WifiIdentity.bandForChannel(expected.channel), expected.securityType, frequency, security)
+
+        fun matches(expected: SuggestionOwner) = owner === expected && radioIdentity(expected) == IdentityCheck.MATCH
+
+        fun withOwner(next: SuggestionOwner?): SuggestionObservation {
+            val updated = copy(owner = next, independent = null, pending = null, delivered = null, reservations = emptySet())
+            if (next == null || network == null) return updated
+            return when (radioIdentity(next)) {
+                IdentityCheck.MATCH -> updated
+                IdentityCheck.INCOMPLETE -> updated.copy(network = null, match = null, presence = Any())
+                IdentityCheck.CONFLICT -> updated.withoutMatch(network)
+            }
         }
     }
 
@@ -540,7 +572,11 @@ internal class WifiCarPlayConnector(
                 return BindingBlock.ACCESS_REVOKED
             }
             val seen = original.observation.get()
-            if (suggestionRequest.get() !== original || state != SuggestionState.CURRENT || seen?.pending !== this) {
+            if (suggestionRequest.get() !== original ||
+                state != SuggestionState.CURRENT ||
+                seen?.pending !== this ||
+                !seen.accepts(network)
+            ) {
                 return BindingBlock.SUGGESTION_CHANGED
             }
             val info = capabilities.transportInfo as? WifiInfo ?: return BindingBlock.IDENTITY_CHANGED
@@ -548,21 +584,19 @@ internal class WifiCarPlayConnector(
             val matched = seen.network == network && seen.matches(owner)
             if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != internet ||
                 (internet && !matched) ||
-                (matched && seen.internet != internet)
+                (seen.internet != null && seen.internet != internet)
             ) {
                 return BindingBlock.INTERNET
             }
-            val maskedName = WifiIdentity.normalizeSsid(info.ssid) == null
-            val maskedBssid = info.bssid.isNullOrBlank() || info.bssid == "02:00:00:00:00:00"
-            if ((!maskedName && !WifiIdentity.matches(original.ssid, info.ssid)) ||
-                (!maskedBssid && original.bssid != null && !original.bssid.toString().equals(info.bssid, ignoreCase = true)) ||
-                owner.securityType !in securityTypesOf(info.currentSecurityType) ||
-                (band != null && !WifiIdentity.frequencyMatchesBand(info.frequency, band))
+            val identity = original.identity(owner, capabilities)
+            if (identity == IdentityCheck.CONFLICT ||
+                checkRadioIdentity(band, owner.securityType, info.frequency, info.currentSecurityType) != IdentityCheck.MATCH
             ) {
                 return BindingBlock.IDENTITY_CHANGED
             }
-            if ((maskedName || original.bssid != null && maskedBssid) && (!matched || retry && seen.match === matchAtRefusal)) {
-                return BindingBlock.IDENTITY_REDACTED
+            if (identity == IdentityCheck.INCOMPLETE) {
+                val proof = if (retry) matched && seen.match !== matchAtRefusal else matched || seen.independent == network
+                if (!proof) return BindingBlock.IDENTITY_REDACTED
             }
             return null
         }
@@ -626,6 +660,35 @@ internal class WifiCarPlayConnector(
                 }?.reservations
                 ?.contains(ticket) == true
 
+        fun identity(
+            expected: SuggestionOwner?,
+            capabilities: NetworkCapabilities,
+        ): IdentityCheck =
+            checkWifiIdentity(ssid, bssid, expected?.let { WifiIdentity.bandForChannel(it.channel) }, expected?.securityType, capabilities)
+
+        fun recordIndependentMatch(
+            initial: SuggestionObservation,
+            network: Network,
+            capabilities: NetworkCapabilities,
+        ) {
+            val expected = initial.owner ?: return
+            val identity = identity(expected, capabilities)
+            val trusted = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            val internet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            observation.updateAndGet { seen ->
+                when {
+                    seen?.owner !== expected || seen.presence !== initial.presence || seen.pending != null || !seen.accepts(network) -> seen
+                    trusted || identity == IdentityCheck.CONFLICT || internet || seen.internet == true -> seen.withoutMatch(network)
+                    identity != IdentityCheck.MATCH -> seen
+                    else -> seen.copy(independent = network, internet = false)
+                }
+            }
+        }
+
+        override fun onAvailable(network: Network) {
+            if (suggestionRequest.get() === this) observation.updateAndGet { it?.select(network) }
+        }
+
         override fun onCapabilitiesChanged(
             network: Network,
             capabilities: NetworkCapabilities,
@@ -633,48 +696,41 @@ internal class WifiCarPlayConnector(
             if (suggestionRequest.get() !== this) return
             val info = capabilities.transportInfo as? WifiInfo
             val internet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            val matches =
-                !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) &&
-                    !(internet && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) &&
-                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                    WifiIdentity.matches(ssid, info?.ssid) &&
-                    (bssid == null || bssid.toString().equals(info?.bssid, ignoreCase = true))
-            if (matches && info != null) {
-                val frequency = info.frequency
-                val security = info.currentSecurityType
-                val match = Any()
-                observation.updateAndGet { seen ->
-                    val updated =
-                        seen?.copy(
-                            network = network,
-                            presence = if (seen.network == network) seen.presence else Any(),
-                            frequency = frequency,
-                            security = security,
-                            internet = internet,
-                            match = match,
-                            lost = seen.lost?.takeUnless { it == network },
-                        ) ?: return@updateAndGet null
-                    if (updated.owner != null && !updated.matches(updated.owner)) {
-                        updated.copy(presence = Any(), pending = null)
-                    } else if (updated.pending != null &&
-                        (updated.pending.network != network || seen.network == network && seen.internet != internet)
-                    ) {
-                        updated.copy(pending = null)
-                    } else {
-                        updated
-                    }
+            val ineligible =
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) ||
+                    internet &&
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            observation.updateAndGet { seen ->
+                if (seen == null || !seen.tracks(network)) return@updateAndGet seen
+                val identity = identity(seen.owner, capabilities)
+                if (ineligible || identity == IdentityCheck.CONFLICT) return@updateAndGet seen.withoutMatch(network)
+                val changed = seen.pending?.network?.let { it != network } == true || seen.internet != null && seen.internet != internet
+                if (identity == IdentityCheck.INCOMPLETE || info == null) {
+                    return@updateAndGet if (changed) seen.withoutMatch(network) else seen.copy(internet = internet)
                 }
-            } else {
-                onLost(network)
+                seen.copy(
+                    network = network,
+                    presence = if (!changed && seen.network == network) seen.presence else Any(),
+                    frequency = info.frequency,
+                    security = info.currentSecurityType,
+                    internet = internet,
+                    match = Any(),
+                    lost = seen.lost?.takeUnless { it == network },
+                    rejected = null,
+                    pending = seen.pending.takeUnless { changed },
+                    independent = null,
+                )
             }
         }
 
         override fun onLost(network: Network) {
             observation.updateAndGet { seen ->
-                if (seen?.network == network ||
-                    seen?.pending?.network == network
+                if (seen?.selected == network ||
+                    seen?.network == network ||
+                    seen?.pending?.network == network ||
+                    seen?.independent == network
                 ) {
-                    seen.withoutMatch(network)
+                    seen.withoutMatch(network, best = null)
                 } else {
                     seen
                 }
@@ -805,7 +861,9 @@ internal class WifiCarPlayConnector(
         if (candidates.isEmpty()) return null
         val requireTrusted = candidates.all { isTrustedWifiNetwork(it) }
         val request = wifiRequest(requireTrusted = requireTrusted)
-        val matched = ConcurrentHashMap.newKeySet<Network>()
+        val local = suggested?.takeIf { WifiIdentity.matches(ssid, it.ssid) }
+        val initial = local?.observation?.get()?.takeIf { it.owner != null }
+        val matched = ConcurrentHashMap<Network, NetworkCapabilities>()
         val latch = CountDownLatch(1)
         val observer =
             object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
@@ -813,18 +871,38 @@ internal class WifiCarPlayConnector(
                     network: Network,
                     capabilities: NetworkCapabilities,
                 ) {
-                    if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return
-                    val actual = WifiIdentity.normalizeSsid((capabilities.transportInfo as? WifiInfo)?.ssid) ?: return
-                    if (WifiIdentity.matches(ssid, actual)) {
-                        matched += network
-                        latch.countDown()
+                    if (initial != null &&
+                        matched.containsKey(network) &&
+                        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) &&
+                        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        local.identity(initial.owner, capabilities) == IdentityCheck.INCOMPLETE
+                    ) {
+                        return
                     }
+                    val actual = (capabilities.transportInfo as? WifiInfo)?.ssid
+                    if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && WifiIdentity.matches(ssid, actual)) {
+                        matched[network] = capabilities
+                        latch.countDown()
+                    } else {
+                        matched.remove(network)
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    matched.remove(network)
                 }
             }
         return try {
             connectivityManager.registerNetworkCallback(request, observer)
             latch.await(1_000, TimeUnit.MILLISECONDS)
-            matched.firstOrNull()
+            val result =
+                matched.entries.firstOrNull { it.key == initial?.selected }
+                    ?: matched.entries.firstOrNull { local != null && !it.value.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) }
+                    ?: matched.entries.firstOrNull() ?: return null
+            if (initial != null && suggestionRequest.get() === local && WifiConnectionPermissions.canReadWifiSsid(context)) {
+                local.recordIndependentMatch(initial, result.key, result.value)
+            }
+            result.key
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             null
@@ -1163,9 +1241,7 @@ internal class WifiCarPlayConnector(
         suggestionMutationGate.run {
             val accepted = suggestCarPlayNetworkLocked(ssid, passphrase, securityType, channel, localOnly)
             if (accepted && localOnly) {
-                suggestionRequest.get()?.observation?.updateAndGet {
-                    it?.copy(owner = owner, pending = null, delivered = null, reservations = emptySet())
-                }
+                suggestionRequest.get()?.observation?.updateAndGet { it?.withOwner(owner) }
             }
             accepted
         }
@@ -1212,7 +1288,11 @@ internal class WifiCarPlayConnector(
         val pending = PendingSuggestion(request, owner, network, isCancelled)
         val sampled =
             request?.observation?.updateAndGet { seen ->
-                if (seen?.owner !== owner || seen.lost == network || seen.pending != null) seen else seen.copy(pending = pending)
+                if (seen?.owner !== owner || !seen.accepts(network) || seen.pending != null) {
+                    seen
+                } else {
+                    seen.copy(pending = pending)
+                }
             }
         val observed = fromCallback || sampled?.network == network
 
@@ -1225,7 +1305,7 @@ internal class WifiCarPlayConnector(
                     if (seen.pending !== pending || suggestionRequest.get() !== request) return false
                     if ((observed || seen.network != null) && (seen.network != network || !seen.matches(owner))) return false
                     if (!commit) return true
-                    if (request.observation.compareAndSet(seen, seen.copy(pending = null, delivered = network))) {
+                    if (request.observation.compareAndSet(seen, seen.copy(pending = null, independent = null, delivered = network))) {
                         return suggestionRequest.get() === request
                     }
                 }
@@ -1931,38 +2011,13 @@ internal class WifiCarPlayConnector(
     ) {
         fun hasSecurityAndBand(capabilities: NetworkCapabilities): Boolean {
             val info = capabilities.transportInfo as? WifiInfo ?: return false
-            return securityType in securityTypesOf(info.currentSecurityType) &&
-                (band == null || WifiIdentity.frequencyMatchesBand(info.frequency, band))
+            return checkRadioIdentity(band, securityType, info.frequency, info.currentSecurityType) == IdentityCheck.MATCH
         }
 
         fun checkIdentity(
             ssid: String,
             capabilities: NetworkCapabilities,
-        ): IdentityCheck {
-            if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return IdentityCheck.CONFLICT
-            val info = capabilities.transportInfo as? WifiInfo ?: return IdentityCheck.INCOMPLETE
-            val actualSsid = WifiIdentity.normalizeSsid(info.ssid)
-            val actualBssid = info.bssid?.takeUnless { it.isBlank() || it == "02:00:00:00:00:00" }
-            val frequency = info.frequency.takeIf { it > 0 }
-            val security = info.currentSecurityType.takeUnless { it == WifiInfo.SECURITY_TYPE_UNKNOWN }
-            if (actualSsid != null &&
-                WifiIdentity.normalizeSsid(ssid) != actualSsid ||
-                bssid != null &&
-                actualBssid != null &&
-                !bssid.toString().equals(actualBssid, ignoreCase = true) ||
-                band != null &&
-                frequency != null &&
-                !WifiIdentity.frequencyMatchesBand(frequency, band) ||
-                security != null &&
-                securityType !in securityTypesOf(security)
-            ) {
-                return IdentityCheck.CONFLICT
-            }
-            if (actualSsid == null || bssid != null && actualBssid == null || band != null && frequency == null || security == null) {
-                return IdentityCheck.INCOMPLETE
-            }
-            return IdentityCheck.MATCH
-        }
+        ): IdentityCheck = checkWifiIdentity(ssid, bssid, band, securityType, capabilities)
     }
 
     /** 构造 specifier；WEP 或参数不合法返回 null（走旧路径）。 */
@@ -2414,6 +2469,37 @@ internal class WifiCarPlayConnector(
     )
 
     companion object {
+        private fun checkRadioIdentity(
+            band: Int?,
+            securityType: Int?,
+            frequency: Int,
+            security: Int,
+        ): IdentityCheck {
+            val knownSecurity = security != WifiInfo.SECURITY_TYPE_UNKNOWN
+            if (band != null && frequency > 0 && !WifiIdentity.frequencyMatchesBand(frequency, band)) return IdentityCheck.CONFLICT
+            if (securityType != null && knownSecurity && securityType !in securityTypesOf(security)) return IdentityCheck.CONFLICT
+            if (band != null && frequency <= 0 || securityType != null && !knownSecurity) return IdentityCheck.INCOMPLETE
+            return IdentityCheck.MATCH
+        }
+
+        private fun checkWifiIdentity(
+            ssid: String,
+            bssid: MacAddress?,
+            band: Int?,
+            securityType: Int?,
+            capabilities: NetworkCapabilities,
+        ): IdentityCheck {
+            if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return IdentityCheck.CONFLICT
+            val info = capabilities.transportInfo as? WifiInfo ?: return IdentityCheck.INCOMPLETE
+            val name = WifiIdentity.normalizeSsid(info.ssid)
+            val address = info.bssid?.takeUnless { it.isBlank() || it == "02:00:00:00:00:00" }
+            if (name != null && WifiIdentity.normalizeSsid(ssid) != name) return IdentityCheck.CONFLICT
+            if (bssid != null && address != null && !bssid.toString().equals(address, ignoreCase = true)) return IdentityCheck.CONFLICT
+            val radio = checkRadioIdentity(band, securityType, info.frequency, info.currentSecurityType)
+            if (radio != IdentityCheck.MATCH) return radio
+            return if (name == null || bssid != null && address == null) IdentityCheck.INCOMPLETE else IdentityCheck.MATCH
+        }
+
         private const val MAX_SCAN_AGE_MICROS = 30_000_000L
         private const val NEARBY_SCAN_AGE_MICROS = 120_000_000L
         internal const val SPECIFIER_FIRST_WINDOW_MS = 5_000L

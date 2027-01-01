@@ -384,6 +384,106 @@ class NetworkBindingTest {
     }
 
     @Test
+    fun sameHandleBorrowedRefreshUnknownThenSuccess() = checkSuccessfulRefresh(borrowed = true, unavailable = true)
+
+    @Test
+    fun sameHandleBorrowedRefreshReadableThenSuccess() = checkSuccessfulRefresh(borrowed = true, unavailable = false)
+
+    @Test
+    fun sameHandleOwnedRefreshUnknownThenSuccess() = checkSuccessfulRefresh(borrowed = false, unavailable = true)
+
+    private fun checkSuccessfulRefresh(
+        borrowed: Boolean,
+        unavailable: Boolean,
+    ) {
+        var process = if (borrowed) 101 else null
+        var failRead = false
+        val calls = mutableListOf<Int?>()
+        val binding =
+            NetworkBinding<Int, Any>(
+                bindProcess = { target ->
+                    calls.add(target)
+                    process = target
+                    true
+                },
+                isUsable = { true },
+                isProcessBound = { candidate ->
+                    if (failRead) {
+                        failRead = false
+                        error("one unavailable read")
+                    }
+                    process == candidate
+                },
+            )
+        val first = Any()
+        val second = Any()
+        binding.replaceRequest(first)
+        assertTrue(binding.bind(first, 101))
+        assertEquals(101, binding.claim("invitation"))
+        binding.replaceRequest(second, verifiedNetwork = 101)
+        failRead = unavailable
+        assertTrue(binding.bind(second, 101))
+        assertFalse(failRead)
+        assertEquals(101, binding.currentFor("invitation"))
+        assertFalse(binding.lost(first, 101))
+        binding.replaceRequest(null)
+        assertEquals("calls=$calls", if (borrowed) 101 else null, process)
+        assertEquals(if (borrowed) 0 else 1, calls.count { it == null })
+    }
+
+    @Test
+    fun sameHandleBorrowedRefreshCannotClaimOnCancellationOrASecondUnknownSnapshot() {
+        for (event in listOf("cancel", "retry", "newOwner", "routeChanged")) {
+            var process: Int? = 101
+            var readsFail = false
+            var calls = 0
+            var releases = 0
+            lateinit var binding: NetworkBinding<Int, Any>
+            val next = Any()
+            binding =
+                NetworkBinding(
+                    bindProcess = { target ->
+                        if (target == null) releases++
+                        if (++calls == 2 && event == "retry") {
+                            false
+                        } else {
+                            process = target
+                            if (calls == 2 && event == "cancel") binding.replaceRequest(null)
+                            true
+                        }
+                    },
+                    isUsable = { true },
+                    isProcessBound = {
+                        if (readsFail) {
+                            readsFail = false
+                            error("unavailable")
+                        }
+                        process == it
+                    },
+                )
+            val original = Any()
+            binding.replaceRequest(original)
+            assertTrue(binding.bind(original, 101))
+            if (event == "routeChanged") {
+                process = 102
+                assertNull(binding.current())
+            }
+            binding.replaceRequest(next, verifiedNetwork = if (event == "newOwner") null else 101)
+            if (event == "retry") {
+                readsFail = true
+                assertFalse(binding.bind(next, 101))
+            }
+            readsFail = true
+            assertEquals(event, event != "cancel", binding.bind(next, 101))
+            assertFalse(binding.lost(original, 101))
+            binding.replaceRequest(null)
+            binding.replaceRequest(null)
+            assertEquals(event, if (event == "routeChanged") null else 101, process)
+            assertEquals(event, if (event == "routeChanged") 1 else 0, releases)
+        }
+    }
+
+    @Test
     fun failedSameHandleRefreshDefersOnlyThePreviouslyOwnedRoute() {
         for (throws in listOf(false, true)) {
             for (borrowed in listOf(false, true)) {

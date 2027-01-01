@@ -22,6 +22,7 @@ internal class NetworkBinding<N : Any, R : Any>(
     private var generation = 0L
     private var network: N? = null
     private var ownedRoute: N? = null
+    private var borrowedRoute: N? = null
     private var pendingCleanup: N? = null
     private var consumer: String? = null
     private var pending: N? = null
@@ -163,6 +164,7 @@ internal class NetworkBinding<N : Any, R : Any>(
             if (validateForPublication != null) pending = candidate
             return null
         }
+        if (alreadyBound == false && borrowedRoute == candidate) borrowedRoute = null
         if (alreadyBound == false && pendingCleanup == candidate) {
             pendingCleanup = null
             if (ownedRoute == candidate) ownedRoute = null
@@ -174,6 +176,14 @@ internal class NetworkBinding<N : Any, R : Any>(
                 if (alreadyBound == null) pendingCleanup = candidate else ownedRoute = null
             }
         }
+        val previousOwned = ownedRoute
+        val ownsCandidate =
+            when (alreadyBound) {
+                true -> previousOwned == candidate || pendingCleanup == candidate
+                false -> true
+                null -> borrowedRoute != candidate
+            }
+        if (!ownsCandidate) borrowedRoute = candidate
         val applied =
             try {
                 bindProcess(candidate)
@@ -182,8 +192,6 @@ internal class NetworkBinding<N : Any, R : Any>(
             }
         if (applied == false) return Failure.PROCESS_FALSE
         if (applied == null && alreadyBound != false) return Failure.PROCESS_EXCEPTION
-        val previousOwned = ownedRoute
-        val ownsCandidate = alreadyBound != true || previousOwned == candidate || pendingCleanup == candidate
         if (generation == started && ownsCandidate) ownedRoute = candidate
         val failure =
             when {
@@ -193,7 +201,7 @@ internal class NetworkBinding<N : Any, R : Any>(
                 else -> null
             }
         if (generation != started) {
-            if (request == null && generation == started + 1 && network == null && alreadyBound != true) {
+            if (request == null && generation == started + 1 && network == null && ownsCandidate && alreadyBound != true) {
                 ownedRoute = candidate
                 releaseOwned(candidate)
             }
@@ -205,6 +213,7 @@ internal class NetworkBinding<N : Any, R : Any>(
             return failure
         }
         ownedRoute = candidate.takeIf { ownsCandidate }
+        borrowedRoute = candidate.takeUnless { ownsCandidate }
         pendingCleanup = null
         network = candidate
         if (validateForPublication != null) pending = candidate
@@ -244,6 +253,7 @@ internal class NetworkBinding<N : Any, R : Any>(
         if (generation != started || network != current) return null
         if (matches != true) {
             if (matches == false && ownedRoute == current) ownedRoute = null
+            if (matches == false && borrowedRoute == current) borrowedRoute = null
             clearNetwork()
             if (generation == started) invalidated = current
             return null

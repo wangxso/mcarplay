@@ -191,6 +191,28 @@ class WifiNetworkObservationTest {
     }
 
     @Test
+    fun sameHandleBorrowedOnConnectorAfterReadFailure() = checkBorrowedRefresh(true)
+
+    @Test
+    fun sameHandleBorrowedOnConnectorWithReadableRoute() = checkBorrowedRefresh(false)
+
+    private fun checkBorrowedRefresh(failRead: Boolean) {
+        val target = connectivity.addWifi(101, "Car hotspot", trusted = true)
+        assertTrue(manager.bindProcessToNetwork(target))
+        assertTrue(connector.bindVerifiedNetwork(target, "(Invited Wi-Fi)"))
+        assertEquals(target, connector.claimNetwork("discovery"))
+        val oldCallback = connectivity.registeredPassiveCallbacks.single()
+        connectivity.failNextBindingRead = failRead
+        assertTrue(connector.bindVerifiedNetwork(target, "Car hotspot"))
+        assertFalse(connectivity.failNextBindingRead)
+        oldCallback.onLost(target)
+        assertEquals(target, connector.networkFor("discovery"))
+        connector.release()
+        assertEquals(0, connectivity.listenerCount)
+        assertEquals(target, manager.boundNetworkForProcess)
+    }
+
+    @Test
     fun activeAttemptClaimSurvivesBindCurrentWifiReplacementAndRealLossStillNotifies() {
         val target = connectivity.addWifi(101, "Car hotspot", trusted = true)
         val affected = mutableListOf<String?>()
@@ -2180,6 +2202,7 @@ class WifiNetworkObservationTest {
     class Connectivity : ShadowConnectivityManager() {
         var active: Network? = null
         var failActiveQuery = false
+        var failNextBindingRead = false
         var onActiveQuery: (() -> Unit)? = null
         var acceptBind: (Network) -> Boolean = { true }
         var refuseUnbind = false
@@ -2198,6 +2221,15 @@ class WifiNetworkObservationTest {
         override fun getActiveNetwork(): Network? {
             if (failActiveQuery) throw SecurityException("Car hotspot 102 02:00:00:00:00:11")
             return active.also { onActiveQuery?.invoke() }
+        }
+
+        @Implementation
+        override fun getBoundNetworkForProcess(): Network? {
+            if (failNextBindingRead) {
+                failNextBindingRead = false
+                error("one unavailable read")
+            }
+            return super.getBoundNetworkForProcess()
         }
 
         @Implementation

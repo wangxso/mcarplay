@@ -650,10 +650,18 @@ route. Explicit system Wi-Fi mode keeps its existing behavior.
   is stable and the network has no `VALIDATED` Internet connection. A matching
   first suggestion can still be claimed during handoff. Loss before the listener
   is installed releases the unclaimed demand, subject to ownership and reservations.
+  When the active request selects another network, its previous pending candidate
+  expires immediately. Android may leave the original network connected without
+  sending `onLost`. Selecting it again requires a new sample.
+- For the first bind of an untrusted local suggestion without `INTERNET`, a
+  complete location-enabled observation for this owner and handle can supply a
+  masked SSID or pinned BSSID. An incomplete update cannot supply a new match.
+  A conflicting name, pinned address, security type or required band invalidates
+  that evidence. Neither observation can override loss, cancellation or a new owner.
 
 Only `PROCESS_FALSE` can lead to one more process bind. That call and its
 publication require a fresh, complete identity match. If Android masks the live
-SSID or a pinned BSSID, the same request must receive a complete matching callback
+SSID or a pinned BSSID, the same active request must receive a complete matching callback
 for this handle after the refusal. A callback during the rejected call is too early.
 Location access, live security and any required band must still be verifiable.
 Passive preparation and forced rejoin via suggestions still get one call each.
@@ -677,6 +685,8 @@ After a mismatch or a possible side effect from an exception, cleanup checks
 the process binding again. A pending side effect can be checked once on retirement.
 If a previously owned handle cannot be read before a same-handle rebind and the
 call fails, retirement still checks the original route before clearing it.
+A successful same-handle bind after an unreadable snapshot preserves a known
+borrowed route. Success alone does not establish that the app changed the route.
 When releasing a confirmed binding, a readback exception or a refused unbind
 leaves one check for the next release or request replacement. There is no polling.
 An empty or different route ends ownership of the confirmed binding. Cleanup
