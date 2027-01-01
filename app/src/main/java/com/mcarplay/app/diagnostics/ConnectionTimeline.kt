@@ -80,6 +80,12 @@ class ConnectionTimeline(
     private val sink: (String) -> Unit,
     private val track: String = "carplay",
     private val detailFilter: (String) -> String = DiagnosticRedactor::scrubAtSource,
+    /** Boot-relative clock for the phone-trace contract; captured at emit time, not delivery time. */
+    private val monotonicTime: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    /** Optional live-trace observer; null in unit tests and never invoked when no bench run is open. */
+    private val traceSink: ((JSONObject, Long) -> Unit)? = null,
+    /** Stable check for whether a remote bench run is open; avoids clock reads on the disabled path. */
+    private val traceActive: () -> Boolean = { false },
 ) {
     data class Snapshot(
         val id: String,
@@ -131,6 +137,7 @@ class ConnectionTimeline(
     private class Pending(
         val record: JSONObject,
         val detail: String,
+        val monoMs: Long?,
     )
 
     private val lock = Any()
@@ -471,7 +478,8 @@ class ConnectionTimeline(
                 .put("sourceVideoFrames", state.sourceFrames)
                 .put("audioPacketsSent", state.audioPackets)
         milestone?.let { record.put("milestone", it.name) }
-        outbox.addLast(Pending(record, detail))
+        val monoMs = traceSink?.takeIf { traceActive() }?.let { monotonicTime().coerceAtLeast(0L) }
+        outbox.addLast(Pending(record, detail, monoMs))
     }
 
     /** Drains queued records in order. Threads with nothing queued (most frames) never wait on the sink. */
@@ -480,10 +488,11 @@ class ConnectionTimeline(
         synchronized(deliveryLock) {
             while (true) {
                 val next = synchronized(lock) { outbox.removeFirstOrNull() } ?: return
-                runCatching {
-                    next.record.put("detail", detailFilter(next.detail).take(2_000))
-                    sink(next.record.toString())
-                }
+                runCatching { next.record.put("detail", detailFilter(next.detail).take(2_000)) }
+                val trace = traceSink
+                val monoMs = next.monoMs
+                if (trace != null && monoMs != null) runCatching { trace.invoke(next.record, monoMs) }
+                runCatching { sink(next.record.toString()) }
             }
         }
     }

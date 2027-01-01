@@ -20,10 +20,23 @@ internal object ConnectionDiagnostics {
         Executors.newSingleThreadExecutor { task -> Thread(task, "diagnostics-writer").apply { isDaemon = true } }
 
     /** CarPlay connection attempts. The hero card, receiver callbacks and [finishCurrent] use this one. */
-    val timeline = ConnectionTimeline(sink = ::persist, detailFilter = DiagnosticExportPolicy::storedDetail)
+    val timeline =
+        ConnectionTimeline(
+            sink = ::persist,
+            detailFilter = DiagnosticExportPolicy::storedDetail,
+            traceSink = { record, monoMs -> PhoneTraceRecorder.onTimelineRecord(record, monoMs) },
+            traceActive = { PhoneTraceRecorder.isActive },
+        )
 
     /** CarWith self-test runs, kept apart so a self-test and a CarPlay attempt never supersede each other. */
-    val selfTest = ConnectionTimeline(sink = ::persist, track = "self_test", detailFilter = DiagnosticExportPolicy::storedDetail)
+    val selfTest =
+        ConnectionTimeline(
+            sink = ::persist,
+            track = "self_test",
+            detailFilter = DiagnosticExportPolicy::storedDetail,
+            traceSink = { record, monoMs -> PhoneTraceRecorder.onTimelineRecord(record, monoMs) },
+            traceActive = { PhoneTraceRecorder.isActive },
+        )
 
     @Synchronized
     fun initialize(app: Context) {
@@ -125,7 +138,8 @@ internal object ConnectionDiagnostics {
         attempt: String? = null,
         detail: String = "",
     ) {
-        persist(
+        val monoMs = SystemClock.elapsedRealtime()
+        val record =
             autoConnectTraceRecord(
                 stage = stage,
                 result = result,
@@ -133,9 +147,10 @@ internal object ConnectionDiagnostics {
                 attempt = attempt,
                 detail = DiagnosticExportPolicy.storedDetail(detail),
                 wallTimeMs = System.currentTimeMillis(),
-                elapsedRealtimeMs = SystemClock.elapsedRealtime(),
-            ).toString(),
-        )
+                elapsedRealtimeMs = monoMs,
+            )
+        PhoneTraceRecorder.onAutoConnectRecord(record, monoMs)
+        persist(record.toString())
     }
 
     fun history(): String {

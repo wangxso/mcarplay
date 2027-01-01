@@ -1,0 +1,2600 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mcarplay.local/schemas/phone-trace/v1/phone-trace.schema.json",
+  "title": "mcarplay phone-trace/v1 event envelope",
+  "description": "Phone-side observation contract shared with the receiver trace pipeline. Version changes are new files (phone-trace/v2); this file is frozen once published.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "runId",
+    "process",
+    "attempt",
+    "seq",
+    "monoMs",
+    "source",
+    "event",
+    "attrs"
+  ],
+  "properties": {
+    "schema": {
+      "const": "phone-trace/v1"
+    },
+    "runId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    },
+    "process": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$"
+    },
+    "attempt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9_-]{1,40}$"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "monoMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Android SystemClock.elapsedRealtime sample at emit time"
+    },
+    "source": {
+      "type": "string",
+      "enum": [
+        "command",
+        "observation",
+        "inference"
+      ]
+    },
+    "event": {
+      "type": "string",
+      "enum": [
+        "BEGIN",
+        "STAGE",
+        "MILESTONE",
+        "END",
+        "WARNING",
+        "NOTE",
+        "AUTO_CONNECT",
+        "screen.output",
+        "screen.source.first-frame",
+        "screen.output.first-frame",
+        "screen.sample",
+        "screen.stall.inferred",
+        "screen.return.requested",
+        "audio.native.first-chunk",
+        "audio.output.first-packet",
+        "audio.sample",
+        "source.audio.gap",
+        "source.audio.resumed",
+        "source.audio.padding",
+        "sender.audio.sync.error",
+        "sender.audio.recovered",
+        "command.ui",
+        "resource.request",
+        "resource.response"
+      ]
+    },
+    "attrs": {
+      "type": "object",
+      "maxProperties": 16,
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "BEGIN"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "startSource": {
+                "type": "string",
+                "enum": [
+                  "auto_start",
+                  "user_start",
+                  "bt_retry",
+                  "receiver_endpoint",
+                  "precheck",
+                  "carwith_self_test",
+                  "usb_ncm_media_bench",
+                  "other"
+                ]
+              }
+            },
+            "required": [
+              "track",
+              "startSource"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "STAGE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "stage",
+              "status",
+              "elapsedMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "MILESTONE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "milestone": {
+                "type": "string",
+                "enum": [
+                  "BT_LINK",
+                  "IAP2_IDENTIFIED",
+                  "IAP2_AUTHENTICATED",
+                  "WIFI_CREDENTIALS",
+                  "WIFI_JOINED",
+                  "CTRL_INVITED",
+                  "RECEIVER_RESOLVED",
+                  "AIRPLAY_CONNECTED",
+                  "PAIR_SETUP",
+                  "PAIR_VERIFY",
+                  "AUTH_SETUP",
+                  "SESSION_SETUP",
+                  "RECORD",
+                  "CARWITH_FRAME",
+                  "FIRST_VIDEO",
+                  "FIRST_AUDIO"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "via": {
+                "type": "string",
+                "enum": [
+                  "endpoint",
+                  "0x5703"
+                ]
+              },
+              "port": {
+                "type": "string",
+                "enum": [
+                  "advertised",
+                  "fallback"
+                ]
+              },
+              "savedTrust": {
+                "type": "boolean"
+              },
+              "stepElapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "milestone",
+              "stage",
+              "status",
+              "elapsedMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "END"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "code": {
+                "type": "string",
+                "enum": [
+                  "BT_PERMISSION",
+                  "BT_DISABLED",
+                  "BT_LINK_CLOSED",
+                  "ENDPOINT_PENDING",
+                  "LOCATION_REQUIRED",
+                  "WIFI_LOST",
+                  "WIFI_PERMISSION",
+                  "WIFI_JOIN_FAILED",
+                  "AIRPLAY_CONNECT_FAILED",
+                  "PAIRING_FAILED",
+                  "SETUP_FAILED",
+                  "CARWITH_FAILED",
+                  "CARWITH_ENTRY_BLOCKED",
+                  "CARWITH_ENTRY_DEFERRED",
+                  "CARWITH_ENTRY_NOT_OBSERVED",
+                  "CARWITH_ENTRY_STATUS_UNKNOWN",
+                  "CARWITH_LISTENERS_PENDING",
+                  "CARWITH_PROTOCOL_SILENT",
+                  "CARWITH_BUSY",
+                  "VIDEO_CLOSED",
+                  "AUDIO_UNAVAILABLE",
+                  "CONNECTION_INCOMPLETE",
+                  "DETECTION_TIMEOUT",
+                  "UNCAUGHT_EXCEPTION",
+                  "USER_STOP",
+                  "SUPERSEDED"
+                ]
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "videoFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "videoBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioChunks": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "sourceFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioPackets": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "code",
+              "outcome",
+              "elapsedMs",
+              "videoFrames",
+              "videoBytes",
+              "audioChunks",
+              "audioBytes",
+              "sourceFrames",
+              "audioPackets"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "WARNING"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "code": {
+                "type": "string",
+                "enum": [
+                  "BT_PERMISSION",
+                  "BT_DISABLED",
+                  "BT_LINK_CLOSED",
+                  "ENDPOINT_PENDING",
+                  "LOCATION_REQUIRED",
+                  "WIFI_LOST",
+                  "WIFI_PERMISSION",
+                  "WIFI_JOIN_FAILED",
+                  "AIRPLAY_CONNECT_FAILED",
+                  "PAIRING_FAILED",
+                  "SETUP_FAILED",
+                  "CARWITH_FAILED",
+                  "CARWITH_ENTRY_BLOCKED",
+                  "CARWITH_ENTRY_DEFERRED",
+                  "CARWITH_ENTRY_NOT_OBSERVED",
+                  "CARWITH_ENTRY_STATUS_UNKNOWN",
+                  "CARWITH_LISTENERS_PENDING",
+                  "CARWITH_PROTOCOL_SILENT",
+                  "CARWITH_BUSY",
+                  "VIDEO_CLOSED",
+                  "AUDIO_UNAVAILABLE",
+                  "CONNECTION_INCOMPLETE",
+                  "DETECTION_TIMEOUT",
+                  "UNCAUGHT_EXCEPTION",
+                  "USER_STOP",
+                  "SUPERSEDED"
+                ]
+              }
+            },
+            "required": [
+              "track",
+              "code",
+              "stage",
+              "status",
+              "elapsedMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "NOTE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "stage",
+              "status",
+              "elapsedMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "AUTO_CONNECT"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "autoStage": {
+                "type": "string",
+                "enum": [
+                  "ACL_TRIGGER",
+                  "FOREGROUND_SERVICE",
+                  "SESSION_START",
+                  "CANCEL"
+                ]
+              },
+              "result": {
+                "type": "string",
+                "enum": [
+                  "ACCEPTED",
+                  "DUPLICATE",
+                  "REQUESTED",
+                  "STARTED",
+                  "REJECTED",
+                  "CANCELLED",
+                  "FAILED"
+                ]
+              },
+              "requestId": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "autoStage",
+              "result"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "screen.output"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "suspended": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "track",
+              "suspended",
+              "stage",
+              "status",
+              "elapsedMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "screen.source.first-frame"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "stage",
+              "status",
+              "elapsedMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "screen.output.first-frame"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "videoFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "videoBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioChunks": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "sourceFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioPackets": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "stage",
+              "status",
+              "elapsedMs",
+              "videoFrames",
+              "videoBytes",
+              "sourceFrames",
+              "audioChunks",
+              "audioBytes",
+              "audioPackets"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "screen.sample"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "videoFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "videoBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "sourceFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "screenSuspended": {
+                "type": "boolean"
+              },
+              "lastVideoMsAgo": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "stage",
+              "status",
+              "elapsedMs",
+              "videoFrames",
+              "videoBytes",
+              "sourceFrames",
+              "screenSuspended"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "screen.stall.inferred"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "inference"
+          },
+          "attrs": {
+            "properties": {
+              "idleMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "thresholdMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "idleMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "screen.return.requested"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "command"
+          },
+          "attrs": {
+            "properties": {
+              "origin": {
+                "type": "string",
+                "enum": [
+                  "carwith",
+                  "ui",
+                  "bridge",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "origin"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "audio.native.first-chunk"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioChunks": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioBytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "stage",
+              "status",
+              "elapsedMs",
+              "audioChunks",
+              "audioBytes"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "audio.output.first-packet"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioPackets": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "stage",
+              "status",
+              "elapsedMs",
+              "audioPackets"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "audio.sample"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "track": {
+                "type": "string",
+                "enum": [
+                  "carplay",
+                  "self_test"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "PRECHECK",
+                  "BLUETOOTH",
+                  "WIFI",
+                  "DISCOVERY",
+                  "PAIRING",
+                  "SETUP",
+                  "CARWITH",
+                  "STREAMING",
+                  "SELF_TEST"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "streaming",
+                  "receiving_source",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "elapsedMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioChunks": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "audioPackets": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "track",
+              "stage",
+              "status",
+              "elapsedMs",
+              "audioChunks",
+              "audioBytes",
+              "audioPackets"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "source.audio.gap"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "stream": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+              },
+              "gapMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "relativeMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "stream",
+              "gapMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "source.audio.resumed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "stream": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+              },
+              "gapMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "relativeMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "stream",
+              "gapMs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "source.audio.padding"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "stream": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+              },
+              "frames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "frameUnit": {
+                "type": "string",
+                "enum": [
+                  "pcm_frames",
+                  "ms",
+                  "samples",
+                  "aac_frames"
+                ]
+              },
+              "relativeMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "stream",
+              "frames",
+              "frameUnit"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "sender.audio.sync.error"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "stream": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+              },
+              "consecutiveFailures": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "errorKind": {
+                "type": "string",
+                "enum": [
+                  "CONNECTION_REFUSED",
+                  "NETWORK_UNREACHABLE",
+                  "BROKEN_PIPE",
+                  "TIMEOUT",
+                  "IO_FAILED",
+                  "UNKNOWN"
+                ]
+              },
+              "relativeMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "stream",
+              "consecutiveFailures",
+              "errorKind"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "sender.audio.recovered"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "stream": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+              },
+              "consecutiveFailures": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "relativeMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "stream",
+              "consecutiveFailures"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "command.ui"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "command"
+          },
+          "attrs": {
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "start_connection",
+                  "stop_connection",
+                  "confirm_prompt",
+                  "open_settings",
+                  "return_to_receiver",
+                  "other"
+                ]
+              }
+            },
+            "required": [
+              "action"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "resource.request"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "command"
+          },
+          "attrs": {
+            "properties": {
+              "resource": {
+                "type": "string",
+                "enum": [
+                  "screen",
+                  "audio",
+                  "main_audio",
+                  "other"
+                ]
+              }
+            },
+            "required": [
+              "resource"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "resource.response"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source": {
+            "const": "observation"
+          },
+          "attrs": {
+            "properties": {
+              "resource": {
+                "type": "string",
+                "enum": [
+                  "screen",
+                  "audio",
+                  "main_audio",
+                  "other"
+                ]
+              },
+              "accepted": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "resource",
+              "accepted"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "events": {
+      "BEGIN": {
+        "source": "observation",
+        "required": [
+          "track",
+          "startSource"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "startSource": {
+            "type": "string",
+            "enum": [
+              "auto_start",
+              "user_start",
+              "bt_retry",
+              "receiver_endpoint",
+              "precheck",
+              "carwith_self_test",
+              "usb_ncm_media_bench",
+              "other"
+            ]
+          }
+        }
+      },
+      "STAGE": {
+        "source": "observation",
+        "required": [
+          "track",
+          "stage",
+          "status",
+          "elapsedMs"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "MILESTONE": {
+        "source": "observation",
+        "required": [
+          "track",
+          "milestone",
+          "stage",
+          "status",
+          "elapsedMs"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "milestone": {
+            "type": "string",
+            "enum": [
+              "BT_LINK",
+              "IAP2_IDENTIFIED",
+              "IAP2_AUTHENTICATED",
+              "WIFI_CREDENTIALS",
+              "WIFI_JOINED",
+              "CTRL_INVITED",
+              "RECEIVER_RESOLVED",
+              "AIRPLAY_CONNECTED",
+              "PAIR_SETUP",
+              "PAIR_VERIFY",
+              "AUTH_SETUP",
+              "SESSION_SETUP",
+              "RECORD",
+              "CARWITH_FRAME",
+              "FIRST_VIDEO",
+              "FIRST_AUDIO"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "via": {
+            "type": "string",
+            "enum": [
+              "endpoint",
+              "0x5703"
+            ]
+          },
+          "port": {
+            "type": "string",
+            "enum": [
+              "advertised",
+              "fallback"
+            ]
+          },
+          "savedTrust": {
+            "type": "boolean"
+          },
+          "stepElapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "END": {
+        "source": "observation",
+        "required": [
+          "track",
+          "code",
+          "outcome",
+          "elapsedMs",
+          "videoFrames",
+          "videoBytes",
+          "audioChunks",
+          "audioBytes",
+          "sourceFrames",
+          "audioPackets"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "BT_PERMISSION",
+              "BT_DISABLED",
+              "BT_LINK_CLOSED",
+              "ENDPOINT_PENDING",
+              "LOCATION_REQUIRED",
+              "WIFI_LOST",
+              "WIFI_PERMISSION",
+              "WIFI_JOIN_FAILED",
+              "AIRPLAY_CONNECT_FAILED",
+              "PAIRING_FAILED",
+              "SETUP_FAILED",
+              "CARWITH_FAILED",
+              "CARWITH_ENTRY_BLOCKED",
+              "CARWITH_ENTRY_DEFERRED",
+              "CARWITH_ENTRY_NOT_OBSERVED",
+              "CARWITH_ENTRY_STATUS_UNKNOWN",
+              "CARWITH_LISTENERS_PENDING",
+              "CARWITH_PROTOCOL_SILENT",
+              "CARWITH_BUSY",
+              "VIDEO_CLOSED",
+              "AUDIO_UNAVAILABLE",
+              "CONNECTION_INCOMPLETE",
+              "DETECTION_TIMEOUT",
+              "UNCAUGHT_EXCEPTION",
+              "USER_STOP",
+              "SUPERSEDED"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "failed",
+              "stopped"
+            ]
+          },
+          "videoFrames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "videoBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioChunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sourceFrames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioPackets": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "WARNING": {
+        "source": "observation",
+        "required": [
+          "track",
+          "code",
+          "stage",
+          "status",
+          "elapsedMs"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "BT_PERMISSION",
+              "BT_DISABLED",
+              "BT_LINK_CLOSED",
+              "ENDPOINT_PENDING",
+              "LOCATION_REQUIRED",
+              "WIFI_LOST",
+              "WIFI_PERMISSION",
+              "WIFI_JOIN_FAILED",
+              "AIRPLAY_CONNECT_FAILED",
+              "PAIRING_FAILED",
+              "SETUP_FAILED",
+              "CARWITH_FAILED",
+              "CARWITH_ENTRY_BLOCKED",
+              "CARWITH_ENTRY_DEFERRED",
+              "CARWITH_ENTRY_NOT_OBSERVED",
+              "CARWITH_ENTRY_STATUS_UNKNOWN",
+              "CARWITH_LISTENERS_PENDING",
+              "CARWITH_PROTOCOL_SILENT",
+              "CARWITH_BUSY",
+              "VIDEO_CLOSED",
+              "AUDIO_UNAVAILABLE",
+              "CONNECTION_INCOMPLETE",
+              "DETECTION_TIMEOUT",
+              "UNCAUGHT_EXCEPTION",
+              "USER_STOP",
+              "SUPERSEDED"
+            ]
+          }
+        }
+      },
+      "NOTE": {
+        "source": "observation",
+        "required": [
+          "track",
+          "stage",
+          "status",
+          "elapsedMs"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "AUTO_CONNECT": {
+        "source": "observation",
+        "required": [
+          "autoStage",
+          "result"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "autoStage": {
+            "type": "string",
+            "enum": [
+              "ACL_TRIGGER",
+              "FOREGROUND_SERVICE",
+              "SESSION_START",
+              "CANCEL"
+            ]
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "ACCEPTED",
+              "DUPLICATE",
+              "REQUESTED",
+              "STARTED",
+              "REJECTED",
+              "CANCELLED",
+              "FAILED"
+            ]
+          },
+          "requestId": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "screen.output": {
+        "source": "observation",
+        "required": [
+          "track",
+          "suspended",
+          "stage",
+          "status",
+          "elapsedMs"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "suspended": {
+            "type": "boolean"
+          }
+        }
+      },
+      "screen.source.first-frame": {
+        "source": "observation",
+        "required": [
+          "track",
+          "stage",
+          "status",
+          "elapsedMs"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "screen.output.first-frame": {
+        "source": "observation",
+        "required": [
+          "track",
+          "stage",
+          "status",
+          "elapsedMs",
+          "videoFrames",
+          "videoBytes",
+          "sourceFrames",
+          "audioChunks",
+          "audioBytes",
+          "audioPackets"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "videoFrames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "videoBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioChunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sourceFrames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioPackets": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "screen.sample": {
+        "source": "observation",
+        "required": [
+          "track",
+          "stage",
+          "status",
+          "elapsedMs",
+          "videoFrames",
+          "videoBytes",
+          "sourceFrames",
+          "screenSuspended"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "videoFrames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "videoBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sourceFrames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "screenSuspended": {
+            "type": "boolean"
+          },
+          "lastVideoMsAgo": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "screen.stall.inferred": {
+        "source": "inference",
+        "required": [
+          "idleMs"
+        ],
+        "attrs": {
+          "idleMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "thresholdMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "screen.return.requested": {
+        "source": "command",
+        "required": [
+          "origin"
+        ],
+        "attrs": {
+          "origin": {
+            "type": "string",
+            "enum": [
+              "carwith",
+              "ui",
+              "bridge",
+              "unknown"
+            ]
+          }
+        }
+      },
+      "audio.native.first-chunk": {
+        "source": "observation",
+        "required": [
+          "track",
+          "stage",
+          "status",
+          "elapsedMs",
+          "audioChunks",
+          "audioBytes"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioChunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioBytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "audio.output.first-packet": {
+        "source": "observation",
+        "required": [
+          "track",
+          "stage",
+          "status",
+          "elapsedMs",
+          "audioPackets"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioPackets": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "audio.sample": {
+        "source": "observation",
+        "required": [
+          "track",
+          "stage",
+          "status",
+          "elapsedMs",
+          "audioChunks",
+          "audioBytes",
+          "audioPackets"
+        ],
+        "attrs": {
+          "track": {
+            "type": "string",
+            "enum": [
+              "carplay",
+              "self_test"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "PRECHECK",
+              "BLUETOOTH",
+              "WIFI",
+              "DISCOVERY",
+              "PAIRING",
+              "SETUP",
+              "CARWITH",
+              "STREAMING",
+              "SELF_TEST"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "streaming",
+              "receiving_source",
+              "failed",
+              "stopped"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioChunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audioPackets": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "source.audio.gap": {
+        "source": "observation",
+        "required": [
+          "stream",
+          "gapMs"
+        ],
+        "attrs": {
+          "stream": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+          },
+          "gapMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "relativeMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "source.audio.resumed": {
+        "source": "observation",
+        "required": [
+          "stream",
+          "gapMs"
+        ],
+        "attrs": {
+          "stream": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+          },
+          "gapMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "relativeMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "source.audio.padding": {
+        "source": "observation",
+        "required": [
+          "stream",
+          "frames",
+          "frameUnit"
+        ],
+        "attrs": {
+          "stream": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+          },
+          "frames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "frameUnit": {
+            "type": "string",
+            "enum": [
+              "pcm_frames",
+              "ms",
+              "samples",
+              "aac_frames"
+            ]
+          },
+          "relativeMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "sender.audio.sync.error": {
+        "source": "observation",
+        "required": [
+          "stream",
+          "consecutiveFailures",
+          "errorKind"
+        ],
+        "attrs": {
+          "stream": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+          },
+          "consecutiveFailures": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "errorKind": {
+            "type": "string",
+            "enum": [
+              "CONNECTION_REFUSED",
+              "NETWORK_UNREACHABLE",
+              "BROKEN_PIPE",
+              "TIMEOUT",
+              "IO_FAILED",
+              "UNKNOWN"
+            ]
+          },
+          "relativeMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "sender.audio.recovered": {
+        "source": "observation",
+        "required": [
+          "stream",
+          "consecutiveFailures"
+        ],
+        "attrs": {
+          "stream": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+          },
+          "consecutiveFailures": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "relativeMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "command.ui": {
+        "source": "command",
+        "required": [
+          "action"
+        ],
+        "attrs": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "start_connection",
+              "stop_connection",
+              "confirm_prompt",
+              "open_settings",
+              "return_to_receiver",
+              "other"
+            ]
+          }
+        }
+      },
+      "resource.request": {
+        "source": "command",
+        "required": [
+          "resource"
+        ],
+        "attrs": {
+          "resource": {
+            "type": "string",
+            "enum": [
+              "screen",
+              "audio",
+              "main_audio",
+              "other"
+            ]
+          }
+        }
+      },
+      "resource.response": {
+        "source": "observation",
+        "required": [
+          "resource",
+          "accepted"
+        ],
+        "attrs": {
+          "resource": {
+            "type": "string",
+            "enum": [
+              "screen",
+              "audio",
+              "main_audio",
+              "other"
+            ]
+          },
+          "accepted": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}
