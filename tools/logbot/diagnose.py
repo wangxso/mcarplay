@@ -115,7 +115,7 @@ def _diagnose_report(text: str) -> Diagnosis:
     _check_environment(env, diagnosis)
     _check_exits(sections.get("SYSTEM EXIT HISTORY", ""), diagnosis)
     _check_uncaught(sections.get("CONNECTION TIMELINE", ""), diagnosis)
-    _scan_runtime_log(sections.get("RUNTIME LOG", ""), diagnosis, env)
+    _scan_runtime_log(sections.get("RUNTIME LOG", ""), diagnosis, env, lease_lines=_report_lease_lines(text))
     if summary["truncated"]:
         diagnosis.findings.append(Finding("info", "报告中较早的日志已被截断。", "长按日志导出按钮可导出更大的历史。"))
     if not summary["attempts"]:
@@ -219,10 +219,26 @@ def _check_uncaught(section: str, diagnosis: Diagnosis) -> None:
         )
 
 
-def _scan_runtime_log(log: str, diagnosis: Diagnosis, env: dict[str, str] | None = None) -> None:
+def _report_lease_lines(text: str) -> list[str]:
+    in_runtime = False
+    lines = []
+    for line in text.split("\n"):
+        if header := SECTION_HEADER.match(line):
+            in_runtime = header.group(1).strip() == "RUNTIME LOG"
+        elif in_runtime and "NETWORK: socket lease " in line:
+            lines.append(line)
+    return lines
+
+
+def _scan_runtime_log(
+    log: str, diagnosis: Diagnosis, env: dict[str, str] | None = None, *, lease_lines: list[str] | None = None
+) -> None:
     lines = log.splitlines()
+    if lease_lines is None:
+        lease_lines = log.split("\n")
     for pattern in LOG_PATTERNS:
-        hits = [line for line in lines if pattern.regex.search(line) and not (pattern.exclude and pattern.exclude.search(line))]
+        candidates = lease_lines if pattern.key.startswith("socket_lease_") else lines
+        hits = [line for line in candidates if pattern.regex.search(line) and not (pattern.exclude and pattern.exclude.search(line))]
         if len(hits) < pattern.min_count:
             continue
         advice = pattern.advice

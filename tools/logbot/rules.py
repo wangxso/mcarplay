@@ -105,6 +105,11 @@ class LogPattern:
     exclude: re.Pattern | None = None
 
 
+def _socket_lease_line(message: str) -> re.Pattern:
+    timestamp = r"\[(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{3}\] "
+    return re.compile(rf"^(?:{timestamp})?{message}\Z")
+
+
 LOG_PATTERNS = [
     LogPattern(
         "oom",
@@ -124,21 +129,29 @@ LOG_PATTERNS = [
     LogPattern(
         "socket_lease_bind_failed",
         "warn",
-        re.compile(
+        _socket_lease_line(
             r"NETWORK: socket lease bind_failed kind=(?:tcp|udp) "
             r"reason=(?:eperm|security|network_unreachable|socket|other) vpn=(?:true|false)"
         ),
-        "车机 Socket 显式绑定到本轮网络失败，已回退未绑定 Socket。",
-        "若 vpn=true，VPN 或分应用代理可能拦截了车机私网流量：为 mcarplay 关闭 VPN 或加入直连例外后重连；"
-        "否则重启手机 WLAN 或车机热点后重试。该诊断来自默认关闭的 Socket 租约实验，不代表会话必然失败。",
+        "车机 Socket 显式绑定未完成，已回退未绑定 Socket。",
+        "仅这次创建回退。network_unreachable 也可能表示当时还拿不到车机网络句柄。"
+        "若该行 vpn=true，可对照 VPN 直连设置。会话结果请看对应的连接时间线。",
     ),
     LogPattern(
         "socket_lease_vpn_active",
         "warn",
-        re.compile(r"NETWORK: socket lease active vpn=true"),
-        "车机 Socket 租约在 VPN/分应用代理活跃时启用。",
-        "VPN 或分应用代理可能拦截车机私网流量；若连接或音视频异常，为 mcarplay 关闭 VPN 或加入直连例外后重连。"
-        "该行来自默认关闭的 Socket 租约实验，仅说明绑定已启用，不代表绑定失败。",
+        _socket_lease_line(r"NETWORK: socket lease active vpn=true"),
+        "车机 Socket 租约曾成功绑定，当时检测到 VPN/分应用代理活跃信号。",
+        "vpn=true 只反映当时的 VPN 状态，不代表绑定失败，也不能证明流量被拦截。",
+    ),
+    LogPattern(
+        "socket_lease_network_mismatch",
+        "info",
+        _socket_lease_line(r"NETWORK: socket lease skipped reason=network_mismatch"),
+        "运行日志中曾出现车机网络不匹配。",
+        "这条记录可能来自其他轮次。在该记录所属轮次，租约对后续新建的 TCP/UDP Socket "
+        "跳过显式绑定，沿用原路径。已建立的连接不重绑。"
+        "仅凭此行无法判断 VPN 状态、绑定失败或会话失败。",
     ),
     LogPattern(
         "refused",

@@ -37,6 +37,52 @@ class SocketLeaseWiringTest {
     }
 
     @Test
+    fun settingsKeepTheSwitchAndExplainBothRoutesInEachLanguage() {
+        val resources = SourceTree.repoRoot.resolve("app/src/main/res")
+        val layout = resources.resolve("layout/fragment_panel_display.xml").readText()
+        assertTrue(layout.contains("""android:id="@+id/switchSocketLease""""))
+        assertTrue(layout.contains("""android:text="@string/lay_socket_lease_desc""""))
+        requireOrder(
+            SourceTree.scan("settings/DisplayPanelFragment.kt").code,
+            "R.id.switchSocketLease",
+            "CompatibilityPrefs.socketLeaseExperiment(ctx)",
+            "CompatibilityPrefs.setSocketLeaseExperiment(ctx, enabled)",
+            "R.string.sf_socket_lease_on else R.string.sf_socket_lease_off",
+        )
+
+        fun checkCopy(
+            directory: String,
+            nextConnection: String,
+            terms: List<String>,
+        ) {
+            fun text(
+                file: String,
+                key: String,
+            ): String =
+                Regex("""<string name="$key">([^<]+)</string>""")
+                    .find(resources.resolve("$directory/$file.xml").readText())
+                    ?.groupValues
+                    ?.get(1)
+                    ?: error("$directory/$file.xml missing $key")
+
+            val description = text("strings_lay", "lay_socket_lease_desc")
+            for (term in terms + listOf("TCP", "UDP", nextConnection)) {
+                assertTrue("$directory description missing $term", description.contains(term, ignoreCase = true))
+            }
+            for (key in listOf("sf_socket_lease_on", "sf_socket_lease_off")) {
+                assertTrue("$directory/$key", text("strings_car", key).contains(nextConnection, ignoreCase = true))
+            }
+        }
+
+        checkCopy("values", "下次连接", listOf("默认关闭", "控制", "事件", "屏幕", "恢复", "音频", "时序", "回退", "尚未经过台架或实车验证"))
+        checkCopy(
+            "values-en",
+            "next connection",
+            listOf("off by default", "control", "events", "screen", "resumed", "audio", "timing", "original route", "no bench", "vehicle"),
+        )
+    }
+
+    @Test
     fun controllerGatesExperimentsBeforeLeaseAllocationsAndSharesOneLeasePerAttempt() {
         requireOrder(
             controller,

@@ -99,6 +99,37 @@ class SocketLeaseTest {
     }
 
     @Test
+    fun failureDeduplicatesAcrossKindsAndMismatchOnlyDisablesFutureBinds() {
+        val failure = SocketException("Operation not permitted")
+        val provider = FakeProvider(tcpFailure = failure, bindUdpFailure = failure)
+        val logs = mutableListOf<String>()
+        provider.tcpSocket.use {
+            SocketLease(provider, logs::add, vpnActive = { true }).use { lease ->
+                assertFalse(lease.tcp().isClosed)
+                DatagramSocket(null).use { assertFalse(lease.bind(it)) }
+                assertSame(provider.udpSocket, lease.udp())
+                lease.observeCandidateNetwork(null)
+                lease.observeCandidateNetwork(null)
+                assertFalse(provider.udpSocket.isClosed)
+                assertFalse(lease.tcp().isClosed)
+                assertFalse(lease.udp() === provider.udpSocket)
+                assertEquals(1, provider.tcpCalls)
+                assertEquals(1, provider.udpCalls)
+                assertEquals(1, provider.bindUdpCalls)
+            }
+        }
+        assertTrue(provider.udpSocket.isClosed)
+        assertEquals(
+            listOf(
+                "NETWORK: socket lease bind_failed kind=tcp reason=eperm vpn=true",
+                "NETWORK: socket lease active vpn=true",
+                "NETWORK: socket lease skipped reason=network_mismatch",
+            ),
+            logs,
+        )
+    }
+
+    @Test
     fun udpSecurityFailureMapsToSecurity() {
         val logs = mutableListOf<String>()
         val lease = SocketLease(FakeProvider(udpFailure = SecurityException("denied")), logs::add)
