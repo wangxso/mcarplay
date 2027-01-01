@@ -349,6 +349,8 @@ class CarWifiJoinerTest {
             return true
         }
 
+        override fun captureSuggestionRelease(): AutoCloseable = AutoCloseable { releaseCount++ }
+
         override fun release() {
             releaseCount++
             currentNetwork = null

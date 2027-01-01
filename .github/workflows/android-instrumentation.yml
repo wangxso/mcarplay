@@ -95,7 +95,7 @@ jobs:
           EXPECTED_SERIAL: emulator-5554
         with:
           api-level: 34
-          target: google_apis
+          target: default
           # The system image must match the runner architecture: Intel hosts and Linux use
           # x86_64, a bare-metal Apple Silicon Mac uses arm64-v8a. Both stay on HVF/KVM.
           arch: ${{ runner.arch == 'ARM64' && 'arm64-v8a' || 'x86_64' }}

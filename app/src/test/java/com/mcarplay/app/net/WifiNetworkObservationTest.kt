@@ -8,6 +8,8 @@ import android.net.MacAddress
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.NetworkSpecifier
+import android.net.TransportInfo
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
@@ -20,6 +22,7 @@ import com.mcarplay.app.iap2.Iap2SenderSession.WifiConfiguration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -35,7 +38,9 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import android.net.wifi.WifiConfiguration as FrameworkWifiConfiguration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -189,6 +194,28 @@ class WifiNetworkObservationTest {
     }
 
     @Test
+    fun sameHandleBorrowedOnConnectorAfterReadFailure() = checkBorrowedRefresh(true)
+
+    @Test
+    fun sameHandleBorrowedOnConnectorWithReadableRoute() = checkBorrowedRefresh(false)
+
+    private fun checkBorrowedRefresh(failRead: Boolean) {
+        val target = connectivity.addWifi(101, "Car hotspot", trusted = true)
+        assertTrue(manager.bindProcessToNetwork(target))
+        assertTrue(connector.bindVerifiedNetwork(target, "(Invited Wi-Fi)"))
+        assertEquals(target, connector.claimNetwork("discovery"))
+        val oldCallback = connectivity.registeredPassiveCallbacks.single()
+        connectivity.failNextBindingRead = failRead
+        assertTrue(connector.bindVerifiedNetwork(target, "Car hotspot"))
+        assertFalse(connectivity.failNextBindingRead)
+        oldCallback.onLost(target)
+        assertEquals(target, connector.networkFor("discovery"))
+        connector.release()
+        assertEquals(0, connectivity.listenerCount)
+        assertEquals(target, manager.boundNetworkForProcess)
+    }
+
+    @Test
     fun activeAttemptClaimSurvivesBindCurrentWifiReplacementAndRealLossStillNotifies() {
         val target = connectivity.addWifi(101, "Car hotspot", trusted = true)
         val affected = mutableListOf<String?>()
@@ -240,10 +267,47 @@ class WifiNetworkObservationTest {
         assertNull(connector.networkFor("attempt-B"))
     }
 
+    private fun deliverPrivate(
+        callback: ConnectivityManager.NetworkCallback,
+        id: Int = 102,
+        ssid: String = "Car hotspot",
+        redactSpecifier: Boolean = false,
+    ): Network {
+        val request = connectivity.activeRequests.last()
+        val specifier = request.networkSpecifier as WifiNetworkSpecifier
+        val configuration =
+            FrameworkWifiConfiguration(ReflectionHelpers.getField<FrameworkWifiConfiguration>(specifier, "wifiConfiguration"))
+        configuration.SSID = "\"$ssid\""
+        configuration.BSSID = "02:00:00:00:00:11"
+        val agent =
+            Class
+                .forName("android.net.wifi.WifiNetworkAgentSpecifier")
+                .getConstructor(FrameworkWifiConfiguration::class.java, Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                .newInstance(configuration, ScanResult.WIFI_BAND_5_GHZ, true) as NetworkSpecifier
+        val target = connectivity.addWifi(id, ssid, trusted = true)
+        val capabilities = checkNotNull(manager.getNetworkCapabilities(target))
+        shadowOf(capabilities).setNetworkSpecifier(agent)
+        assertTrue(request.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED))
+        assertTrue(request.canBeSatisfiedBy(capabilities))
+        shadowOf(capabilities).removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+        assertFalse(request.canBeSatisfiedBy(capabilities))
+        shadowOf(capabilities).addCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+        if (redactSpecifier) shadowOf(capabilities).setNetworkSpecifier(null as NetworkSpecifier?)
+        callback.onAvailable(target)
+        callback.onCapabilitiesChanged(target, capabilities)
+        return target
+    }
+
+    private fun arrangePrivate(): Network {
+        connectivity.onSpecifier = { _, callback -> deliverPrivate(callback) }
+        return ShadowNetwork.newInstance(102)
+    }
+
     private fun privateJoin(
         channel: Int,
         client: WifiCarPlayConnector = connector,
         requireBand: Boolean = channel != 0,
+        localOnly: Boolean = false,
         cancelled: () -> Boolean = { false },
         picker: ((Long) -> Boolean)? = null,
         await: (CountDownLatch, Long) -> Boolean = { latch, millis ->
@@ -257,6 +321,7 @@ class WifiNetworkObservationTest {
         channel = channel,
         timeoutMillis = 12_000L,
         requireReceiverBand = requireBand,
+        localOnly = localOnly,
         isCancelled = cancelled,
         userChoicePending = picker,
         awaitLatch = await,
@@ -536,13 +601,13 @@ class WifiNetworkObservationTest {
 
     @Test
     fun lateEndpointKeepsItsVerifiedPrivateRequestButChangedTargetMustRevalidate() {
-        val target = connectivity.addWifi(102, "Car hotspot", trusted = false)
+        val target = arrangePrivate()
         val wifi = WifiConfiguration("Car hotspot", syntheticWifiFixture("private"), 36, 2, ReceiverObservation("ORA", 1, 1))
         val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE) {}
         val first = joiner.joinCarWifiSpecifier(wifi, allowExistingSystemWifi = false)
         assertEquals(CarWifiLink.JoinResult.Joined(target), first)
         val owner = connectivity.activeCallbacks.single()
-        connectivity.addWifi(102, wifi.ssid, trusted = false, frequency = 0)
+        connectivity.addWifi(102, wifi.ssid, trusted = true, frequency = 0)
         owner.onCapabilitiesChanged(target, checkNotNull(manager.getNetworkCapabilities(target)))
         val outcomes = mutableListOf<Boolean>()
 
@@ -586,20 +651,21 @@ class WifiNetworkObservationTest {
     fun liveBindingRechecksTheTargetAndSecurityEvenWithReadableFrequencyOrNoChannel() {
         for (channel in listOf(0, 149)) {
             val wifi = WifiConfiguration("Car hotspot", syntheticWifiFixture("private"), channel, 2, ReceiverObservation("BMW", 1, 1))
-            val target = connectivity.addWifi(102, wifi.ssid, trusted = false, frequency = 5745)
+            val target = arrangePrivate()
             val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE) {}
             val first = joiner.joinCarWifiSpecifier(wifi, allowExistingSystemWifi = false)
             assertEquals(CarWifiLink.JoinResult.Joined(target), first)
             assertTrue(joiner.hasLiveBinding(wifi, "BMW"))
             assertFalse(joiner.hasLiveBinding(wifi, "ORA"))
             assertFalse(joiner.hasLiveBinding(wifi.copy(passphrase = syntheticWifiFixture("changed")), "BMW"))
-            connectivity.addWifi(102, wifi.ssid, trusted = false, frequency = 5745, security = WifiInfo.SECURITY_TYPE_OPEN)
+            connectivity.addWifi(102, wifi.ssid, trusted = true, frequency = 5745, security = WifiInfo.SECURITY_TYPE_OPEN)
             assertFalse(joiner.hasLiveBinding(wifi, "BMW"))
-            connectivity.addWifi(102, "Other", trusted = false, frequency = 5745)
+            connectivity.addWifi(102, "Other", trusted = true, frequency = 5745)
             assertFalse(joiner.hasLiveBinding(wifi, "BMW"))
             connectivity.setNetworkCapabilities(target, null)
             assertFalse(joiner.hasLiveBinding(wifi, "BMW"))
             connector.release()
+            connectivity.lose(target)
         }
     }
 
@@ -687,6 +753,13 @@ class WifiNetworkObservationTest {
     @Implements(NetworkCapabilities::class)
     class PausedCapabilities : ShadowNetworkCapabilities() {
         var onRead: () -> Unit = {}
+        var onIdentityRead: () -> Unit = {}
+
+        @Implementation
+        fun getTransportInfo(): TransportInfo? {
+            onIdentityRead()
+            return ReflectionHelpers.getField(realNetworkCapabilities, "mTransportInfo")
+        }
 
         @Implementation
         fun getSignalStrength(): Int {
@@ -1092,6 +1165,847 @@ class WifiNetworkObservationTest {
 
     private val localWifi = WifiConfiguration(syntheticWifiFixture("target").take(12), syntheticWifiFixture("local"), 149, 2)
 
+    @Test
+    fun phoneAndResolvedAutoRequireANewMatchingSpecifierHandleAcrossWifiStates() {
+        for (preference in listOf(CarWifiInternetPreference.PHONE, CarWifiInternetPreference.AUTO)) {
+            for (state in listOf("target", "later", "other")) {
+                val client = WifiCarPlayConnector(application, log = {})
+                val joiner = fallbackJoiner(client, preference, verifyLocal = true, resolvedPreference = CarWifiInternetPreference.PHONE) {}
+                val wifi =
+                    if (preference == CarWifiInternetPreference.AUTO) {
+                        localWifi.copy(observation = ReceiverObservation("BMW", 1, 1))
+                    } else {
+                        localWifi
+                    }
+
+                fun connectSystem() {
+                    connectivity.active = connectivity.addWifi(101, if (state == "other") "Office" else wifi.ssid, trusted = true)
+                }
+                if (state != "later") connectSystem()
+                lateinit var local: Network
+                connectivity.onSpecifier = { _, callback -> local = deliverPrivate(callback, 102, wifi.ssid) }
+                val started = SystemClock.uptimeMillis()
+                val result =
+                    joiner.joinCarWifi(wifi, shellReady = true, sleepFn = { millis ->
+                        SystemClock.sleep(millis)
+                        if (connectivity.active == null) connectSystem()
+                    })
+                val expectedWait =
+                    when {
+                        state != "later" -> 0L
+                        preference == CarWifiInternetPreference.PHONE -> 3_000L
+                        else -> 12_000L
+                    }
+                assertEquals(expectedWait, SystemClock.uptimeMillis() - started)
+                val saved = ShadowNetwork.newInstance(101)
+                assertEquals(CarWifiLink.JoinResult.Joined(local), result)
+                assertEquals(saved, manager.activeNetwork)
+                assertEquals(local, manager.boundNetworkForProcess)
+                client.release()
+                assertNull(manager.boundNetworkForProcess)
+                assertEquals(saved, manager.activeNetwork)
+                assertTrue(client.isTrustedWifiNetwork(saved))
+                assertEquals(0, connectivity.listenerCount)
+                connectivity.lose(local)
+                connectivity.lose(saved)
+            }
+        }
+    }
+
+    @Test
+    fun privateRequestRejectsANonDefaultSavedHandleAndAnUnmatchedNewHandle() {
+        val saved = connectivity.addWifi(101, "Car hotspot", trusted = true)
+        connectivity.acceptBind = { error("unverified handle") }
+        for (scenario in listOf("saved", "untrusted", "other-request", "internet")) {
+            connectivity.onSpecifier = { _, callback ->
+                val target = if (scenario == "saved") saved else connectivity.addWifi(102, "Car hotspot", trusted = scenario != "untrusted")
+                val capabilities = checkNotNull(manager.getNetworkCapabilities(target))
+                if (scenario == "other-request") {
+                    shadowOf(capabilities).setNetworkSpecifier(WifiNetworkSpecifier.Builder().setSsid("Other").build())
+                    assertFalse(connectivity.activeRequests.last().canBeSatisfiedBy(capabilities))
+                }
+                if (scenario == "internet") shadowOf(capabilities).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                callback.onAvailable(target)
+                callback.onCapabilitiesChanged(target, capabilities)
+            }
+            assertEquals(CarWifiLink.JoinResult.Blocked.IDENTITY_CONFLICT, privateJoin(36, localOnly = true))
+            assertNull(manager.boundNetworkForProcess)
+            assertEquals(0, connectivity.listenerCount)
+            assertTrue(connector.isTrustedWifiNetwork(saved))
+            if (scenario != "saved") connectivity.lose(ShadowNetwork.newInstance(102))
+        }
+    }
+
+    @Test
+    fun callbackTimingStartedDuringBind() = checkPrivateCallbackOrder(CallbackOrder.DURING_BIND)
+
+    @Test
+    fun callbackTimingDuringQueryWithoutLogDelay() = checkPrivateCallbackOrder(CallbackOrder.FAILURE_QUERY)
+
+    @Test
+    fun callbackTimingNoFreshEvent() = checkPrivateCallbackOrder(CallbackOrder.NO_UPDATE)
+
+    @Test
+    fun callbackTimingStartedAfterBind() = checkPrivateCallbackOrder(CallbackOrder.AFTER_REFUSAL)
+
+    @Test
+    fun callbackTimingFreshMatchAfterBlockedUpdate() = checkPrivateCallbackOrder(CallbackOrder.BOTH)
+
+    @Test
+    fun callbackTimingBlockedUpdateCannotEraseNewerMatch() = checkPrivateCallbackOrder(CallbackOrder.REENTRANT)
+
+    @Test
+    fun callbackTimingFirstWindowCannotConfirmResend() = checkPrivateCallbackOrder(CallbackOrder.PREVIOUS_WINDOW)
+
+    @Test
+    fun callbackTimingCancellationAfterFreshMatch() = checkPrivateCallbackOrder(CallbackOrder.CANCEL)
+
+    @Test
+    fun callbackTimingLossAfterFreshMatch() = checkPrivateCallbackOrder(CallbackOrder.LOSS)
+
+    private enum class CallbackOrder {
+        DURING_BIND,
+        FAILURE_QUERY,
+        NO_UPDATE,
+        AFTER_REFUSAL,
+        BOTH,
+        REENTRANT,
+        PREVIOUS_WINDOW,
+        CANCEL,
+        LOSS,
+    }
+
+    private fun checkPrivateCallbackOrder(order: CallbackOrder) {
+        val target = ShadowNetwork.newInstance(102)
+        val worker = Executors.newSingleThreadExecutor()
+        val entered = CompletableFuture<Thread>()
+        val query = CountDownLatch(1)
+        val logs = mutableListOf<String>()
+        var cancelled = false
+        var attempts = 0
+        lateinit var listener: ConnectivityManager.NetworkCallback
+        lateinit var update: NetworkCapabilities
+        var retired: ConnectivityManager.NetworkCallback? = null
+        var pending: CompletableFuture<Void>? = null
+        val early = order in setOf(CallbackOrder.DURING_BIND, CallbackOrder.FAILURE_QUERY, CallbackOrder.BOTH, CallbackOrder.REENTRANT)
+        val fresh = order in setOf(CallbackOrder.AFTER_REFUSAL, CallbackOrder.BOTH, CallbackOrder.REENTRANT)
+        val client =
+            WifiCarPlayConnector(application) { message ->
+                if ("network-bind" in message) logs += message
+                if ("result=PROCESS_FALSE" in message) {
+                    if (order != CallbackOrder.FAILURE_QUERY) {
+                        query.countDown()
+                        pending?.get(5, TimeUnit.SECONDS)
+                    }
+                    retired?.let {
+                        it.onAvailable(target)
+                        it.onCapabilitiesChanged(target, update)
+                        it.onLost(target)
+                    }
+                    if (order in setOf(CallbackOrder.AFTER_REFUSAL, CallbackOrder.BOTH, CallbackOrder.CANCEL, CallbackOrder.LOSS)) {
+                        worker.submit { listener.onCapabilitiesChanged(target, update) }.get(5, TimeUnit.SECONDS)
+                        if (order == CallbackOrder.CANCEL) cancelled = true
+                        if (order == CallbackOrder.LOSS) listener.onLost(target)
+                    }
+                }
+            }
+        connectivity.onSpecifier = specifier@{ _, callback ->
+            if (order == CallbackOrder.PREVIOUS_WINDOW && retired == null) {
+                retired = callback
+                return@specifier
+            }
+            listener = callback
+            worker.submit { deliverPrivate(callback, redactSpecifier = true) }.get(5, TimeUnit.SECONDS)
+            val full = checkNotNull(manager.getNetworkCapabilities(target))
+            val flags = ReflectionHelpers.getStaticField<Long>(NetworkCapabilities::class.java, "REDACT_FOR_ACCESS_FINE_LOCATION")
+            val original = full.transportInfo as WifiInfo
+            val hidden = WifiInfo::class.java.getMethod("makeCopy", Long::class.javaPrimitiveType).invoke(original, flags) as WifiInfo
+            assertEquals(WifiManager.UNKNOWN_SSID, hidden.ssid)
+            val masked = NetworkCapabilities(full)
+            shadowOf(masked).setTransportInfo(hidden)
+            connectivity.setNetworkCapabilities(target, masked)
+            update = NetworkCapabilities(full)
+            shadowOf(update).setLinkDownstreamBandwidthKbps(full.linkDownstreamBandwidthKbps + 5000)
+            assertFalse(full == update)
+        }
+        connectivity.acceptBind = {
+            attempts++
+            if (attempts == 1 && early) {
+                val caller = Thread.currentThread()
+                connectivity.onActiveQuery = {
+                    if (Thread.currentThread() !== caller) {
+                        assertTrue(query.await(5, TimeUnit.SECONDS))
+                        if (order == CallbackOrder.REENTRANT) {
+                            connectivity.onActiveQuery = null
+                            listener.onCapabilitiesChanged(target, update)
+                        }
+                    }
+                }
+                pending =
+                    CompletableFuture.runAsync({
+                        entered.complete(Thread.currentThread())
+                        listener.onCapabilitiesChanged(target, update)
+                    }, worker)
+                val callbackThread = entered.get(5, TimeUnit.SECONDS)
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (callbackThread.state != Thread.State.BLOCKED || callbackThread.stackTrace.none { it.methodName == "isCurrent" }) {
+                    check(System.nanoTime() < deadline)
+                    Thread.yield()
+                }
+                if (order == CallbackOrder.FAILURE_QUERY) {
+                    connectivity.capabilityRead = {
+                        assertSame(caller, Thread.currentThread())
+                        assertTrue(caller.stackTrace.any { it.methodName == "logBindFailure" })
+                        connectivity.capabilityRead = null
+                        query.countDown()
+                        checkNotNull(pending).get(5, TimeUnit.SECONDS)
+                    }
+                }
+            }
+            attempts == 2
+        }
+        try {
+            val result = privateJoin(36, client, localOnly = true, cancelled = { cancelled })
+            assertEquals(if (fresh) 2 else 1, attempts)
+            assertEquals(if (fresh) CarWifiLink.JoinResult.Joined(target) else CarWifiLink.JoinResult.Unavailable, result)
+            assertEquals(target.takeIf { fresh }, manager.boundNetworkForProcess)
+            assertEquals(target.takeIf { fresh }, client.reusableNetwork)
+            assertEquals(fresh, logs.any { "RETRY_BOUND" in it })
+            if (order == CallbackOrder.PREVIOUS_WINDOW) assertTrue(logs.any { "path=private_resend result=PROCESS_FALSE" in it })
+            if (order == CallbackOrder.FAILURE_QUERY) assertEquals(0L, query.count)
+            if (!fresh && !cancelled && order != CallbackOrder.LOSS) {
+                assertTrue(logs.any { "RETRY_SKIPPED" in it && "evidence=redacted" in it })
+            }
+            if (!fresh) assertEquals(0, connectivity.listenerCount)
+        } finally {
+            query.countDown()
+            client.release()
+            worker.shutdownNow()
+            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS))
+        }
+        listener.onCapabilitiesChanged(target, update)
+        assertNull(manager.boundNetworkForProcess)
+        assertNull(client.reusableNetwork)
+        assertEquals(0, connectivity.listenerCount)
+    }
+
+    @Test
+    fun privateRetryWithRedactedQueryRequiresACompleteMatchAfterRefusal() {
+        for (evidence in listOf("fresh", "none", "in-call", "band", "revoked", "mismatch")) {
+            val logs = mutableListOf<String>()
+            lateinit var callback: ConnectivityManager.NetworkCallback
+            lateinit var full: NetworkCapabilities
+            val target = ShadowNetwork.newInstance(102)
+            connectivity.onSpecifier = { _, listener ->
+                callback = listener
+                deliverPrivate(listener)
+                full = checkNotNull(manager.getNetworkCapabilities(target))
+                connectivity.addWifi(102, WifiManager.UNKNOWN_SSID, trusted = true, frequency = if (evidence == "band") 0 else 5180)
+            }
+            val client =
+                WifiCarPlayConnector(application) { message ->
+                    logs += message
+                    if ("result=PROCESS_FALSE" in message && evidence != "none" && evidence != "in-call") {
+                        callback.onCapabilitiesChanged(target, full)
+                        if (evidence == "revoked") shadowOf(application).denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+                        if (evidence == "mismatch") connectivity.addWifi(102, "Other", trusted = true)
+                    }
+                }
+            var attempts = 0
+            connectivity.acceptBind = {
+                if (evidence == "in-call") callback.onCapabilitiesChanged(target, full)
+                ++attempts == 2
+            }
+            val result = privateJoin(36, client, localOnly = true)
+            val success = evidence == "fresh"
+            assertEquals(evidence, if (success) CarWifiLink.JoinResult.Joined(target) else CarWifiLink.JoinResult.Unavailable, result)
+            assertEquals(evidence, if (success) 2 else 1, attempts)
+            assertEquals(success, logs.any { "RETRY_BOUND" in it })
+            assertEquals(evidence == "none" || evidence == "in-call", logs.any { "evidence=redacted" in it })
+            client.release()
+            assertNull(manager.boundNetworkForProcess)
+            assertEquals(0, connectivity.listenerCount)
+            shadowOf(application).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+            connectivity.lose(target)
+        }
+    }
+
+    @Test
+    fun reconnectAfterClaimAndLossRevalidatesThePrivateHandleOnResend() {
+        val logs = mutableListOf<String>()
+        val client = WifiCarPlayConnector(application, log = logs::add)
+        val joiner = fallbackJoiner(client, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+        val other = connectivity.addWifi(100, "Office", trusted = true)
+        connectivity.active = other
+        lateinit var first: Network
+        lateinit var old: ConnectivityManager.NetworkCallback
+        connectivity.onSpecifier = { _, callback ->
+            old = callback
+            first = deliverPrivate(callback, 101, localWifi.ssid)
+        }
+        val initial = joiner.joinCarWifi(localWifi, shellReady = false)
+        assertEquals(CarWifiLink.JoinResult.Joined(first), initial)
+        assertEquals(first, client.claimNetwork("stream"))
+        connectivity.lose(first)
+        client.release()
+        connectivity.lose(other)
+        assertNull(manager.boundNetworkForProcess)
+
+        var windows = 0
+        lateinit var saved: Network
+        lateinit var local: Network
+        lateinit var silent: ConnectivityManager.NetworkCallback
+        connectivity.onSpecifier = { _, callback ->
+            if (++windows == 1) {
+                silent = callback
+            } else {
+                local = deliverPrivate(callback, 103, localWifi.ssid)
+            }
+        }
+        val attempts = mutableListOf<Network>()
+        connectivity.acceptBind = { attempts.add(it) && attempts.size > 1 }
+        val start = SystemClock.uptimeMillis()
+        val joined =
+            joiner.joinCarWifi(
+                localWifi,
+                shellReady = false,
+                sleepFn = { millis ->
+                    SystemClock.sleep(millis)
+                    if (SystemClock.uptimeMillis() - start == 3_000L) {
+                        saved = connectivity.addWifi(102, localWifi.ssid, trusted = true)
+                        connectivity.active = saved
+                    }
+                },
+                awaitLatchFn = { latch, millis ->
+                    if (latch.count != 0L) SystemClock.sleep(millis)
+                    latch.count == 0L
+                },
+            )
+        assertEquals(2, windows)
+        assertEquals(CarWifiLink.JoinResult.Joined(local), joined)
+        assertEquals(listOf(local, local), attempts)
+        assertTrue(logs.any { "path=private_resend result=PROCESS_FALSE owner=current candidate=wifi" in it })
+        assertTrue(logs.any { "path=private_resend result=RETRY_BOUND" in it })
+        assertEquals(local, client.claimNetwork("reconnect"))
+        old.onLost(first)
+        silent.onLost(local)
+        silent.onUnavailable()
+        assertEquals(local, client.networkFor("reconnect"))
+        assertEquals(local, manager.boundNetworkForProcess)
+        assertEquals(saved, manager.activeNetwork)
+        assertEquals(1, connectivity.listenerCount)
+        client.release()
+        assertEquals(0, connectivity.listenerCount)
+        assertNull(manager.boundNetworkForProcess)
+        assertEquals(saved, manager.activeNetwork)
+    }
+
+    @Test
+    fun verifiedSuggestionRechecksTheSameLocalTargetAfterOneRejectedProcessBind() {
+        val logs = mutableListOf<String>()
+        val client = WifiCarPlayConnector(application, log = logs::add)
+        val joiner =
+            fallbackJoiner(
+                client,
+                CarWifiInternetPreference.AUTO,
+                verifyLocal = true,
+                resolvedPreference = CarWifiInternetPreference.PHONE,
+            ) {}
+        val wifi = localWifi.copy(observation = ReceiverObservation("ORA", 1, 1))
+        val attempts = mutableListOf<Network>()
+        connectivity.acceptBind = { attempts.add(it) && attempts.size > 1 }
+        lateinit var candidate: Network
+        lateinit var saved: Network
+        val result =
+            joiner.joinCarWifi(wifi, shellReady = true, sleepFn = { millis ->
+                SystemClock.sleep(millis)
+                if (connectivity.active == null) {
+                    saved = connectivity.addWifi(102, localWifi.ssid, trusted = true)
+                    connectivity.active = saved
+                    candidate = connectivity.addWifi(103, localWifi.ssid, trusted = false)
+                    connectivity.activeCallbacks.single().onCapabilitiesChanged(
+                        candidate,
+                        checkNotNull(manager.getNetworkCapabilities(candidate)),
+                    )
+                }
+            })
+        assertEquals(CarWifiLink.JoinResult.Joined(candidate), result)
+        assertEquals(listOf(candidate, candidate), attempts)
+        assertTrue(logs.any { "path=verified result=PROCESS_FALSE owner=current candidate=wifi" in it })
+        assertTrue(logs.any { "path=verified result=RETRY_BOUND" in it })
+        assertEquals(1, connectivity.activeRequests.size)
+        assertEquals(candidate, manager.boundNetworkForProcess)
+        assertEquals(saved, manager.activeNetwork)
+        client.release()
+        assertNull(manager.boundNetworkForProcess)
+        assertEquals(0, connectivity.listenerCount)
+    }
+
+    @Test
+    fun verifiedLossDuringListenerRegistrationCannotPublishSuccess() {
+        val logs = mutableListOf<String>()
+        val client = WifiCarPlayConnector(application, log = logs::add)
+        val target = connectivity.addWifi(102, localWifi.ssid, trusted = false)
+        connectivity.onPassiveRegistration = { connectivity.lose(target) }
+        assertFalse(client.bindVerifiedNetwork(target, localWifi.ssid))
+        assertTrue(logs.any { "path=verified result=CANDIDATE_LOST" in it })
+        assertNull(client.currentNetwork)
+        assertNull(manager.boundNetworkForProcess)
+        assertEquals(0, connectivity.listenerCount)
+    }
+
+    @Test
+    fun sameVerifiedHandleRequiresAnActualProcessBinding() {
+        val target = connectivity.addWifi(102, localWifi.ssid, trusted = false)
+        assertTrue(connector.bindVerifiedNetwork(target, localWifi.ssid))
+        assertTrue(manager.bindProcessToNetwork(null))
+        assertTrue(connector.bindVerifiedNetwork(target, localWifi.ssid))
+        assertEquals(target, manager.boundNetworkForProcess)
+        val replacement = connectivity.addWifi(103, "Replacement", trusted = true)
+        assertTrue(manager.bindProcessToNetwork(replacement))
+        assertNull(connector.currentNetwork)
+        connector.release()
+        assertEquals(replacement, manager.boundNetworkForProcess)
+        assertTrue(manager.bindProcessToNetwork(null))
+    }
+
+    @Test
+    fun previouslyVerifiedRequestCannotRetireANewerListenerOrKeepAlive() {
+        val logs = mutableListOf<String>()
+        val client = WifiCarPlayConnector(application, log = logs::add)
+        val target = connectivity.addWifi(101, localWifi.ssid, trusted = false)
+        val replacement = connectivity.addWifi(102, "Replacement", trusted = true)
+        lateinit var old: AutoCloseable
+        val bound =
+            client.bindVerifiedNetwork(target, localWifi.ssid, false) { cleanup ->
+                old = cleanup
+                assertTrue(client.bindVerifiedNetwork(replacement, "Replacement", true))
+            }
+        old.close()
+        assertFalse(bound)
+        assertTrue(logs.any { "path=verified result=REQUEST_CHANGED owner=replaced" in it })
+        assertEquals(replacement, client.currentNetwork)
+        assertEquals(replacement, manager.boundNetworkForProcess)
+        assertEquals(2, connectivity.listenerCount)
+        client.release()
+        assertEquals(0, connectivity.listenerCount)
+    }
+
+    @Test
+    fun phoneJoinCannotBindAHandleThatBecameTheTrustedSystemWifiAfterItsCallback() {
+        val saved = connectivity.addWifi(101, localWifi.ssid, trusted = true)
+        connectivity.active = saved
+        val joiner =
+            fallbackJoiner(
+                connector,
+                CarWifiInternetPreference.AUTO,
+                verifyLocal = true,
+                resolvedPreference = CarWifiInternetPreference.PHONE,
+            ) {}
+        connectivity.acceptBind = { error("A system hotspot must not reach the process binder") }
+        connectivity.onSpecifier = { _, callback ->
+            connectivity.active = deliverPrivate(callback, 102, localWifi.ssid)
+        }
+        val result = joiner.joinCarWifi(localWifi, shellReady = true)
+        assertEquals(CarWifiLink.JoinResult.Blocked.IDENTITY_CONFLICT, result)
+        assertNull(manager.boundNetworkForProcess)
+        assertEquals(0, connectivity.listenerCount)
+        assertTrue(saved in manager.allNetworks)
+    }
+
+    @Test
+    fun rejectedPrivateBindIsBoundedAndNeverRetriesAfterLossCancellationOrIdentityChange() {
+        val saved = connectivity.addWifi(101, localWifi.ssid, trusted = true)
+        connectivity.active = saved
+        for (failure in listOf("denied", "exception", "cancelled", "expired", "lost", "ssid", "trusted", "band", "security")) {
+            val logs = mutableListOf<String>()
+            val client = WifiCarPlayConnector(application, log = logs::add)
+            val joiner = fallbackJoiner(client, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+            var cancelled = false
+            var attempts = 0
+            lateinit var target: Network
+            connectivity.onSpecifier = { _, callback ->
+                target = deliverPrivate(callback, 102, localWifi.ssid)
+                if (failure == "expired") connectivity.setNetworkCapabilities(target, null)
+                if (failure == "lost") callback.onLost(target)
+            }
+            connectivity.acceptBind = { candidate ->
+                assertEquals(target, candidate)
+                attempts++
+                when (failure) {
+                    "exception" -> throw SecurityException("private detail ${localWifi.ssid}")
+                    "cancelled" -> cancelled = true
+                    "ssid" -> connectivity.addWifi(102, "Other", trusted = true)
+                    "trusted" -> connectivity.addWifi(102, localWifi.ssid, trusted = false)
+                    "band" -> connectivity.addWifi(102, localWifi.ssid, trusted = true, frequency = 2412)
+                    "security" -> connectivity.addWifi(102, localWifi.ssid, trusted = true, security = WifiInfo.SECURITY_TYPE_OPEN)
+                }
+                false
+            }
+            val issued = connectivity.activeRequests.size
+            val result = joiner.joinCarWifi(localWifi, shellReady = false, isCancelled = { cancelled })
+            assertEquals(failure, CarWifiLink.JoinResult.Unavailable, result)
+            val expected =
+                when (failure) {
+                    "denied" -> 2
+                    "expired", "lost" -> 0
+                    else -> 1
+                }
+            assertEquals(failure, expected, attempts)
+            assertEquals(failure, issued + 1, connectivity.activeRequests.size)
+            val reason =
+                when (failure) {
+                    "expired" -> "CANDIDATE_UNAVAILABLE"
+                    "lost" -> "CANDIDATE_LOST"
+                    "exception" -> "PROCESS_EXCEPTION"
+                    else -> "PROCESS_FALSE"
+                }
+            val diagnostics = logs.filter { "network-bind" in it }
+            assertTrue(failure, diagnostics.any { "path=private_first result=$reason" in it })
+            assertTrue(diagnostics.none { localWifi.ssid in it || "private detail" in it || "102" in it || "02:00" in it })
+            assertNull(client.currentNetwork)
+            assertNull(manager.boundNetworkForProcess)
+            assertEquals(saved, manager.activeNetwork)
+            assertEquals(0, connectivity.listenerCount)
+            connectivity.lose(target)
+        }
+    }
+
+    private enum class RetryWindow { REJECTED, BEFORE_CALL, IN_CALL, BEFORE_PUBLICATION }
+
+    private val retryChanges =
+        listOf("TRUSTED", "INTERNET", "ACTIVE", "CANDIDATE_UNAVAILABLE", "IDENTITY_CHANGED", "ACCESS_REVOKED", "CANCELLED")
+
+    private fun assertPrivateBindingRejected(
+        window: RetryWindow,
+        reason: String,
+        retry: Boolean = true,
+    ) {
+        val logs = mutableListOf<String>()
+        val target = arrangePrivate()
+        var cancelled = false
+        var attempts = 0
+        var changed = false
+        lateinit var client: WifiCarPlayConnector
+
+        fun change(at: RetryWindow) {
+            if (changed || window != at) return
+            changed = true
+            when (reason) {
+                "TRUSTED" -> connectivity.addWifi(102, "Car hotspot", trusted = false)
+                "ACCESS_REVOKED" -> shadowOf(application).denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+                "INTERNET" -> {
+                    val live = checkNotNull(manager.getNetworkCapabilities(target))
+                    shadowOf(live).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                }
+                "ACTIVE" -> connectivity.active = target
+                "ROUTE_UNAVAILABLE" -> connectivity.failActiveQuery = true
+                "CANDIDATE_UNAVAILABLE" -> connectivity.setNetworkCapabilities(target, null)
+                "IDENTITY_CHANGED" -> connectivity.addWifi(102, "Other", trusted = true)
+                "CANCELLED" -> cancelled = true
+                "LOST" -> connectivity.activeCallbacks.single().onLost(target)
+                "REQUEST_CHANGED" -> {
+                    connectivity.acceptBind = { true }
+                    assertTrue(client.bindVerifiedNetwork(target, "Replacement"))
+                    assertEquals(target, client.claimNetwork("new"))
+                }
+                else -> error(reason)
+            }
+        }
+
+        client =
+            WifiCarPlayConnector(application) { message ->
+                logs += message
+                if ("result=PROCESS_FALSE" in message) change(RetryWindow.REJECTED)
+                if ("已加入应用专属网络" in message) change(RetryWindow.BEFORE_PUBLICATION)
+            }
+        connectivity.acceptBind = {
+            attempts++
+            val accept = !retry || attempts == 2
+            if (accept) change(RetryWindow.IN_CALL)
+            accept
+        }
+        connectivity.onActiveQuery = { if (attempts == 1) change(RetryWindow.BEFORE_CALL) }
+        val result = privateJoin(36, client, localOnly = true, cancelled = { cancelled })
+        val context = "$window $reason retry=$retry"
+        assertTrue(context, changed)
+        assertEquals(context, CarWifiLink.JoinResult.Unavailable, result)
+        val skipped = window == RetryWindow.REJECTED || window == RetryWindow.BEFORE_CALL
+        assertEquals(context, if (skipped || !retry) 1 else 2, attempts)
+        val diagnostics = logs.filter { "network-bind" in it }
+        assertFalse(context, diagnostics.any { "RETRY_BOUND" in it })
+        if (retry) {
+            val expected = if (skipped) "RETRY_SKIPPED" else "RETRY_INVALIDATED"
+            val block = if (reason == "LOST") "REQUEST_CHANGED" else reason
+            assertTrue("$context $diagnostics", "WiFi: network-bind path=private_first result=$expected reason=$block" in diagnostics)
+        } else {
+            assertFalse(context, diagnostics.any { "RETRY_" in it })
+            if (window == RetryWindow.IN_CALL) assertFalse(context, logs.any { "已加入应用专属网络" in it })
+        }
+        if (reason == "LOST") assertTrue(diagnostics.any { "result=CANDIDATE_LOST" in it })
+        assertTrue(context, diagnostics.none { "Car hotspot" in it || "Other" in it || "102" in it || "02:00" in it })
+        if (reason == "REQUEST_CHANGED") {
+            assertEquals(target, client.networkFor("new"))
+            assertEquals(target, manager.boundNetworkForProcess)
+        } else {
+            assertNull(context, client.currentNetwork)
+            assertNull(context, manager.boundNetworkForProcess)
+        }
+        client.release()
+        shadowOf(application).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+        connectivity.failActiveQuery = false
+        connectivity.onActiveQuery = null
+        assertEquals(0, connectivity.listenerCount)
+        assertNull(manager.boundNetworkForProcess)
+        connectivity.lose(target)
+    }
+
+    @Test
+    fun privateFirstBindRejectsChangesDuringTheOnlySystemCall() {
+        for (reason in retryChanges + listOf("ROUTE_UNAVAILABLE", "LOST", "REQUEST_CHANGED")) {
+            assertPrivateBindingRejected(RetryWindow.IN_CALL, reason, retry = false)
+        }
+    }
+
+    @Test
+    fun privateFirstBindRechecksEligibilityAtPublication() {
+        for (reason in retryChanges + listOf("ROUTE_UNAVAILABLE", "REQUEST_CHANGED")) {
+            assertPrivateBindingRejected(RetryWindow.BEFORE_PUBLICATION, reason, retry = false)
+        }
+    }
+
+    @Test
+    fun privateFirstBindWorksWithoutRetriesAndDoesNotExposeTheProvisionalHandle() {
+        val target = arrangePrivate()
+        var attempts = 0
+        connectivity.acceptBind = { ++attempts == 1 }
+        lateinit var client: WifiCarPlayConnector
+        var provisional = false
+        client =
+            WifiCarPlayConnector(application, automaticRetries = { false }) { message ->
+                if ("已加入应用专属网络" in message) {
+                    provisional = true
+                    assertEquals(target, manager.boundNetworkForProcess)
+                    assertNull(client.reusableNetwork)
+                    assertNull(client.claimNetwork("early"))
+                }
+            }
+        assertEquals(CarWifiLink.JoinResult.Joined(target), privateJoin(36, client, localOnly = true))
+        assertTrue(provisional)
+        assertEquals(1, attempts)
+        assertEquals(target, client.claimNetwork("accepted"))
+        client.release()
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun privateFirstBindLeavesAnIndependentProcessRouteOnInvalidation() {
+        val target = ShadowNetwork.newInstance(102)
+        connectivity.onSpecifier = { _, callback ->
+            deliverPrivate(callback)
+            assertTrue(manager.bindProcessToNetwork(target))
+            connectivity.acceptBind = {
+                connectivity.active = target
+                true
+            }
+        }
+        assertEquals(CarWifiLink.JoinResult.Unavailable, privateJoin(36, localOnly = true))
+        assertNull(connector.currentNetwork)
+        connector.release()
+        assertEquals(target, manager.boundNetworkForProcess)
+        assertTrue(manager.bindProcessToNetwork(null))
+    }
+
+    @Test
+    fun privateFirstBindRetriesARefusedReleaseOnlyOnTheNextCleanup() {
+        val logs = mutableListOf<String>()
+        val client = WifiCarPlayConnector(application, log = logs::add)
+        val target = arrangePrivate()
+        assertEquals(CarWifiLink.JoinResult.Joined(target), privateJoin(36, client, localOnly = true))
+        val retired = connectivity.activeCallbacks.single()
+        connectivity.refuseUnbind = true
+        client.release()
+        assertEquals(listOf("WiFi: network-unbind result=failed"), logs.filter { "network-unbind" in it })
+        assertEquals(target, manager.boundNetworkForProcess)
+        assertNull(client.currentNetwork)
+        assertNull(client.claimNetwork("late"))
+        assertEquals(0, connectivity.listenerCount)
+        connectivity.refuseUnbind = false
+        client.release()
+        assertNull(manager.boundNetworkForProcess)
+        connectivity.lose(target)
+        assertEquals(CarWifiLink.JoinResult.Joined(target), privateJoin(36, client, localOnly = true))
+        retired.onLost(target)
+        assertEquals(target, client.claimNetwork("next"))
+        assertEquals(target, manager.boundNetworkForProcess)
+        client.release()
+        client.release()
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun privateFirstBindKeepsTheVerifiedCallbackWhenOnlyTheLiveBandIsMasked() {
+        val target = arrangePrivate()
+        connectivity.acceptBind = {
+            connectivity.addWifi(102, "Car hotspot", trusted = true, frequency = 0)
+            true
+        }
+        assertEquals(CarWifiLink.JoinResult.Joined(target), privateJoin(36, localOnly = true))
+        assertTrue(connector.matchesReceiverBand(target, 36))
+        assertEquals(target, connector.claimNetwork("stream"))
+        connector.release()
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun privateFirstBindAllowsExplicitSystemWifiAndTheExistingClaim() {
+        val target = connectivity.addWifi(102, "Car hotspot", trusted = true)
+        connectivity.active = target
+        shadowOf(checkNotNull(manager.getNetworkCapabilities(target))).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        assertEquals(CarWifiLink.JoinResult.Joined(target), privateJoin(36, localOnly = false))
+        assertEquals(target, connector.claimNetwork("system"))
+        connectivity.acceptBind = { error("Reusing the same live binding must not call the process binder") }
+        assertEquals(CarWifiLink.JoinResult.Joined(target), privateJoin(36, localOnly = false))
+        assertEquals(target, connector.networkFor("system"))
+        connector.release()
+        assertNull(manager.boundNetworkForProcess)
+        assertEquals(target, manager.activeNetwork)
+    }
+
+    @Test
+    fun privateRetryRechecksEligibilityAtTheActualProcessCall() {
+        for (reason in retryChanges + "REQUEST_CHANGED") {
+            assertPrivateBindingRejected(RetryWindow.BEFORE_CALL, reason)
+        }
+    }
+
+    @Test
+    fun privateRetryCannotPublishIfTheHandleChangesDuringTheProcessCall() {
+        for (reason in retryChanges + listOf("LOST", "REQUEST_CHANGED")) {
+            assertPrivateBindingRejected(RetryWindow.IN_CALL, reason)
+        }
+    }
+
+    @Test
+    fun privateRetryCannotPublishAfterLosingEligibilityOrOwnershipInTheSuccessLog() {
+        for (reason in retryChanges + "REQUEST_CHANGED") {
+            assertPrivateBindingRejected(RetryWindow.BEFORE_PUBLICATION, reason)
+        }
+    }
+
+    @Test
+    fun privateRetrySkippedReasonsAreFixedAndRedacted() {
+        for (reason in retryChanges + listOf("REQUEST_CHANGED", "ROUTE_UNAVAILABLE")) {
+            assertPrivateBindingRejected(RetryWindow.REJECTED, reason)
+        }
+    }
+
+    @Test
+    fun privateRetryStaysProvisionalUntilTheLastEligibilityCheck() {
+        val target = arrangePrivate()
+        var attempts = 0
+        connectivity.acceptBind = { ++attempts == 2 }
+        lateinit var client: WifiCarPlayConnector
+        val events = mutableListOf<String>()
+        client =
+            WifiCarPlayConnector(application) { message ->
+                if ("已加入应用专属网络" in message) {
+                    events += "provisional"
+                    assertEquals(target, manager.boundNetworkForProcess)
+                    assertNull(client.reusableNetwork)
+                    assertNull(client.claimNetwork("premature"))
+                }
+                if ("RETRY_BOUND" in message) {
+                    events += "published"
+                    assertEquals(target, client.reusableNetwork)
+                }
+            }
+        assertEquals(CarWifiLink.JoinResult.Joined(target), privateJoin(36, client, localOnly = true))
+        assertEquals(listOf("provisional", "published"), events)
+        assertEquals(target, client.claimNetwork("accepted"))
+        client.release()
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun processFalseDoesNotRetryWhenDisabledOrWithoutALocalRequest() {
+        val logs = mutableListOf<String>()
+        val client = WifiCarPlayConnector(application, automaticRetries = { false }, log = logs::add)
+        val target = arrangePrivate()
+        var calls = 0
+        connectivity.acceptBind = {
+            calls++
+            false
+        }
+        assertEquals(CarWifiLink.JoinResult.Unavailable, privateJoin(36, client, localOnly = true))
+        assertFalse(client.bindVerifiedNetwork(target, "Car hotspot"))
+        assertEquals(2, calls)
+        assertEquals(
+            listOf(
+                "WiFi: network-bind path=private_first result=RETRY_SKIPPED reason=DISABLED",
+                "WiFi: network-bind path=verified result=RETRY_SKIPPED reason=NOT_LOCAL",
+            ),
+            logs.filter { "RETRY_SKIPPED" in it },
+        )
+        assertEquals(0, connectivity.listenerCount)
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun releasedJoinDoesNotReopenAPickerDuringSettle() {
+        val client = WifiCarPlayConnector(application, log = {})
+        connectivity.onSpecifier = { _, _ -> }
+        val result =
+            privateJoin(36, client, await = { _, millis ->
+                SystemClock.sleep(millis)
+                if (connectivity.activeCallbacks.isEmpty()) client.release()
+                false
+            })
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertEquals(1, connectivity.activeRequests.size)
+        assertEquals(0, connectivity.listenerCount)
+        assertNull(manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun replacementDuringResendSettleCannotBeRetiredByTheOldWindow() {
+        val client = WifiCarPlayConnector(application, log = {})
+        val replacement = connectivity.addWifi(102, "New hotspot", trusted = false)
+        connectivity.onSpecifier = { _, _ -> }
+        var replaced = false
+        val result =
+            privateJoin(36, client, await = { _, millis ->
+                SystemClock.sleep(millis)
+                if (!replaced && connectivity.activeCallbacks.isEmpty()) {
+                    replaced = true
+                    assertTrue(client.bindVerifiedNetwork(replacement, "New hotspot"))
+                }
+                false
+            })
+        assertTrue(replaced)
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertEquals(1, connectivity.activeRequests.size)
+        assertEquals(replacement, manager.boundNetworkForProcess)
+        assertEquals(replacement, client.currentNetwork)
+        client.release()
+    }
+
+    @Test
+    fun expiredSuggestionDoesNotReleaseAnIndependentBinding() {
+        val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
+        val replacement = connectivity.addWifi(102, "New hotspot", trusted = false)
+        val result =
+            joiner.joinCarWifi(localWifi, shellReady = false, sleepFn = { millis ->
+                SystemClock.sleep(millis)
+                if (connector.currentNetwork == null) assertTrue(connector.bindVerifiedNetwork(replacement, "New hotspot"))
+            })
+        assertEquals(CarWifiLink.JoinResult.Unavailable, result)
+        assertEquals(replacement, connector.currentNetwork)
+        assertEquals(replacement, manager.boundNetworkForProcess)
+        assertEquals(1, connectivity.listenerCount)
+        connector.release()
+    }
+
     private fun startLocalSuggestion(wifi: WifiConfiguration = localWifi): CarWifiLink.SuggestionOwner {
         val owner = CarWifiLink.SuggestionOwner(wifi.channel, wifi.securityType)
         assertTrue(connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, true, owner))
@@ -1181,9 +2095,7 @@ class WifiNetworkObservationTest {
         val joiner = fallbackJoiner(connector, CarWifiInternetPreference.PHONE, verifyLocal = true) {}
         lateinit var local: Network
         connectivity.onSpecifier = { _, callback ->
-            local = connectivity.addWifi(101, localWifi.ssid, trusted = false)
-            callback.onAvailable(local)
-            callback.onCapabilitiesChanged(local, checkNotNull(manager.getNetworkCapabilities(local)))
+            local = deliverPrivate(callback, 101, localWifi.ssid)
         }
         val result = joiner.joinCarWifi(localWifi, shellReady = false, sleepFn = { error("Unexpected suggestion wait") })
         assertEquals(CarWifiLink.JoinResult.Joined(local), result)
@@ -1454,6 +2366,12 @@ class WifiNetworkObservationTest {
     @Implements(ConnectivityManager::class)
     class Connectivity : ShadowConnectivityManager() {
         var active: Network? = null
+        var failActiveQuery = false
+        var failNextBindingRead = false
+        var onActiveQuery: (() -> Unit)? = null
+        var capabilityRead: (() -> Unit)? = null
+        var acceptBind: (Network) -> Boolean = { true }
+        var refuseUnbind = false
         val requests = mutableListOf<NetworkRequest>()
         val activeRequests = mutableListOf<NetworkRequest>()
         val activeCallbacks = mutableSetOf<ConnectivityManager.NetworkCallback>()
@@ -1466,7 +2384,29 @@ class WifiNetworkObservationTest {
         val listenerCount: Int get() = listeners.size
 
         @Implementation
-        override fun getActiveNetwork(): Network? = active
+        override fun getNetworkCapabilities(network: Network?): NetworkCapabilities? {
+            capabilityRead?.invoke()
+            return super.getNetworkCapabilities(network)
+        }
+
+        @Implementation
+        override fun getActiveNetwork(): Network? {
+            if (failActiveQuery) throw SecurityException("Car hotspot 102 02:00:00:00:00:11")
+            return active.also { onActiveQuery?.invoke() }
+        }
+
+        @Implementation
+        override fun getBoundNetworkForProcess(): Network? {
+            if (failNextBindingRead) {
+                failNextBindingRead = false
+                error("one unavailable read")
+            }
+            return super.getBoundNetworkForProcess()
+        }
+
+        @Implementation
+        override fun bindProcessToNetwork(network: Network?): Boolean =
+            (if (network == null) !refuseUnbind else acceptBind(network)) && super.bindProcessToNetwork(network)
 
         @Implementation
         override fun getAllNetworks(): Array<Network> = networks.keys.toTypedArray()
