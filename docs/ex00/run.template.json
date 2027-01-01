@@ -1,0 +1,36 @@
+{
+  "level": null,
+  "reviewed": false,
+  "run_id": null,
+  "attempt_id": null,
+  "peer_alias": null,
+  "role": null,
+  "reference": {
+    "commit": "1059eba2732ed27fe2a1ff33c75e692bc8b7cdb5",
+    "variant": "standardRelease",
+    "apk_sha256": "f7ea5e24ac8f13faca4a11c86db030f92cfc8589b543ea827ce473bf31d98b3c"
+  },
+  "candidate": {
+    "commit": "1059eba2732ed27fe2a1ff33c75e692bc8b7cdb5",
+    "variant": "standardDebug",
+    "apk_sha256": "653096d2649defc0e80408785df670dec7b431da434915f6765a6d8387fad254"
+  },
+  "window_utc_ms": [null, null],
+  "bt_diag_timing": {"date_anchored": null, "queue_error_ms": null},
+  "clocks": {
+    "phone_utc": {"start": [null, null], "end": [null, null], "error_ms": null},
+    "attempt_elapsed": {"start": [null, null], "end": [null, null], "error_ms": null},
+    "receiver_mono": {"start": [null, null], "end": [null, null], "error_ms": null}
+  },
+  "capture": {
+    "records": null,
+    "first_ms": null,
+    "last_ms": null,
+    "complete": null,
+    "filtered": null,
+    "truncated": null,
+    "sdp_truncated": null,
+    "drops": null
+  },
+  "incomplete_sources": []
+}
