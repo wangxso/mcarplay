@@ -85,6 +85,7 @@ internal interface CarWifiLink<N : Any> {
     class SuggestionOwner(
         val channel: Int,
         val securityType: Int,
+        val allowBindRetry: Boolean = true,
     )
 
     class SuggestionCandidate<N : Any>(
@@ -198,6 +199,7 @@ internal interface CarWifiLink<N : Any> {
         owner: SuggestionOwner,
         network: N,
         fromCallback: Boolean,
+        isCancelled: () -> Boolean = { false },
     ): SuggestionCandidate<N> {
         val observed = network.takeIf { fromCallback || ownsSuggestion(owner, network) }
         return SuggestionCandidate(
@@ -211,6 +213,8 @@ internal interface CarWifiLink<N : Any> {
     }
 
     fun releaseLocalSuggestion(owner: SuggestionOwner) {}
+
+    fun captureSuggestionRelease(): AutoCloseable = AutoCloseable {}
 
     fun withdrawLocalSuggestion(
         ssid: String,

@@ -616,6 +616,62 @@ loss or revocation and confirm `WIFI_JOINED`, first video and the default route 
 `跳过重复绑定`, `跳过重复加入`, `已通过持久 MAC 网络建议加入` and `用户确认临时切换系统 Wi-Fi`
 identify reuse, suggestion or user-authorized system paths.
 
+For #345, `WiFi: network-bind` identifies the first private window (`private_first`),
+the resend (`private_resend`), an already verified candidate (`verified`) or the
+current Wi-Fi callback (`current`). Request snapshots include `owner` (`current`,
+`replaced`, `released`, `unassigned`) and `candidate` (`wifi`, `unavailable`,
+`unknown`) sampled when logging. An `onLost` callback may have already retired the
+owner. The fields exclude network handles, names, addresses and exception text.
+
+| `result` | Observation |
+| --- | --- |
+| `CANDIDATE_LOST` | A loss callback arrived during binding. |
+| `CANDIDATE_UNAVAILABLE` | The handle could no longer be verified as live Wi-Fi. This includes an unavailable capability query. |
+| `IDENTITY_CONFLICT`, `SUGGESTION_CHANGED` | The target check failed or the sampled suggestion changed. |
+| `REQUEST_RELEASED`, `REQUEST_REPLACED`, `REQUEST_CHANGED` | The callback no longer owns the request, or another request won the slot. |
+| `PROCESS_FALSE`, `PROCESS_EXCEPTION` | Android returned false or threw while binding the process. |
+| `PROCESS_MISMATCH` | The call returned true but the process binding could not be confirmed. |
+| `BIND_INVALIDATED` | A check blocked binding or delivery. For a local first attempt, `reason` identifies the failed eligibility check when available. |
+| `LISTENER_EXCEPTION` | Loss monitoring could not be registered. |
+| `RETRY_SKIPPED` | A check blocked the second call. Read `reason` on this line. |
+| `RETRY_INVALIDATED` | The retry started and a later check blocked delivery. Read `reason` on this line. |
+| `RETRY_BOUND` | The retry passed the final publication check on the original local handle. |
+
+Both local paths check the current request, cancellation, target and route at
+the first call, after readback and at publication. The candidate must remain
+untrusted, lack Internet capability and stay off the active route. A suggestion
+also needs the same owner through listener registration and handoff. A private
+handle is provisional until publication. An eligible first suggestion can still
+be claimed during handoff. These checks do not change explicit system Wi-Fi mode.
+
+Only `PROCESS_FALSE` can lead to one more process bind. That call and its
+publication require a fresh, complete identity match. Passive preparation and
+forced rejoin via suggestions still get one call each. A second system refusal
+produces another `PROCESS_FALSE`. No retry opens another picker.
+
+| Eligibility `reason` | What blocked binding, retry or publication |
+| --- | --- |
+| `NOT_LOCAL`, `DISABLED` | The request lacks a local-only retry path, or the current policy disables retries. |
+| `REQUEST_CHANGED`, `SUGGESTION_CHANGED` | The callback lost ownership or the original suggestion or sampled candidate changed. |
+| `ACCESS_REVOKED`, `CANCELLED` | Location access was revoked for the suggestion, or this join was cancelled. |
+| `CANDIDATE_UNAVAILABLE` | Wi-Fi capabilities could no longer be read or confirmed. |
+| `TRUSTED`, `INTERNET` | Android reports the trusted or Internet capability on the candidate. |
+| `ACTIVE`, `ROUTE_UNAVAILABLE` | The candidate is the active network or the active-network query failed. |
+| `IDENTITY_CHANGED` | The SSID, security, required band or pinned access point conflicts or lacks the evidence required for this attempt. |
+| `CHECK_FAILED` | Another eligibility check threw. Exception details are omitted. |
+
+After a mismatch or a possible side effect from an exception, cleanup checks
+the process binding again. A pending side effect can be checked once on retirement.
+When releasing a confirmed binding, a readback exception or a refused unbind
+leaves one check for the next release or request replacement. There is no polling.
+An empty or different route ends ownership of the confirmed binding. Cleanup
+leaves independent pre-existing routes and newer owners alone, including a new
+owner of the same handle. `WiFi: network-unbind result=failed` records a rejected
+or failed unbind call. Check `network.bound=none` after stopping. A route can
+remain if no later cleanup runs or the final check cannot clear it.
+Check `WIFI_JOINED`, `FIRST_VIDEO` and `NETWORK: default-route` separately, even
+after `RETRY_BOUND`. Discovery alone does not confirm projection.
+
 `无法读取完整热点身份，未绑定应用专属网络` means that the first identity check
 could not finish. Nearby Wi-Fi access alone on Android 13+ can leave the SSID masked.
 Use **Check location settings** to inspect the app's precise location permission or

@@ -6,12 +6,14 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.os.SystemClock
 import com.mcarplay.app.ActiveReceiverObservations
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.VerifiedWifiSelection
 import com.mcarplay.app.WifiNetworkToken
+import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession.CarPlayEndpoint
 import com.mcarplay.app.iap2.Iap2SenderSession.WifiConfiguration
@@ -47,7 +49,12 @@ class WifiSuggestionBindingTest {
     private val manager = application.getSystemService(ConnectivityManager::class.java)
     private val connectivity = shadowOf(manager) as WifiNetworkObservationTest.Connectivity
     private var onConnectorLog: () -> Unit = {}
-    private val connector = WifiCarPlayConnector(application, log = { onConnectorLog() })
+    private val bindLogs = mutableListOf<String>()
+    private val connector =
+        WifiCarPlayConnector(application) {
+            if ("network-bind" in it) bindLogs += it
+            onConnectorLog()
+        }
     private val observations = ActiveReceiverObservations()
     private val controller = SessionController::class.java
     private val previousConnector = ReflectionHelpers.getStaticField<WifiCarPlayConnector?>(controller, "wifiConnector")
@@ -649,6 +656,331 @@ class WifiSuggestionBindingTest {
     @Test
     fun lateLossBeforeWithdrawalDoesNotStartAPrivateRequestForTheStaleCandidate() {
         assertLossWhileWaitingForLock(149, late = true)
+    }
+
+    @Test
+    fun processRejectionDuringSuggestionDoesNotAnnounceOrReopenTheRequest() {
+        val wifi = configuration(149, "BMW")
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = {
+            attempts++
+            false
+        }
+        assertRetryable(wifi, start(wifi))
+        assertEquals(2, attempts)
+    }
+
+    @Test
+    fun suggestionLossDespiteReadableCapabilitiesStopsTheProcessRetry() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = { target ->
+            attempts++
+            loseSuggestionOnly(target)
+            false
+        }
+        assertRetryable(wifi, start(wifi))
+        assertEquals(1, attempts)
+        assertEquals("WiFi: network-bind path=verified result=RETRY_SKIPPED reason=SUGGESTION_CHANGED", bindLogs.last())
+    }
+
+    @Test
+    fun cancelledSuggestionCannotRetryARejectedProcessBind() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = {
+            attempts++
+            cancelled = true
+            false
+        }
+        assertEquals(EarlyWifiJoinResult.STOPPED, start(wifi).getNow(null))
+        assertEquals(1, attempts)
+        assertEquals(0, announcements)
+        assertEquals(0, prompts)
+        assertReleased()
+        assertEquals("WiFi: network-bind path=verified result=RETRY_SKIPPED reason=CANCELLED", bindLogs.last())
+    }
+
+    @Test
+    fun suggestionRetrySkippedDoesNotExposeCandidateIdentity() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        connectivity.acceptBind = {
+            connectivity.addWifi(102, "Other", trusted = false, frequency = 5745)
+            false
+        }
+        assertRetryable(wifi, start(wifi))
+        assertEquals(
+            listOf(
+                "WiFi: network-bind path=verified result=PROCESS_FALSE owner=current candidate=wifi",
+                "WiFi: network-bind path=verified result=RETRY_SKIPPED reason=IDENTITY_CHANGED",
+            ),
+            bindLogs,
+        )
+    }
+
+    @Test
+    fun suggestionLocalPassivePreparationRejectsAChangedRoute() = assertLocalPreparation(false, Preparation.ACTIVE)
+
+    @Test
+    fun suggestionLocalForcedRejoinRejectsAChangedRoute() = assertLocalPreparation(true, Preparation.ACTIVE)
+
+    @Test
+    fun suggestionLocalPassivePreparationDoesNotAddABindRetry() = assertLocalPreparation(false, Preparation.REFUSED)
+
+    @Test
+    fun suggestionLocalForcedRejoinDoesNotAddABindRetry() = assertLocalPreparation(true, Preparation.REFUSED)
+
+    @Test
+    fun suggestionLocalPassivePreparationAcceptsTheVerifiedHandle() = assertLocalPreparation(false, Preparation.ELIGIBLE)
+
+    @Test
+    fun suggestionLocalForcedRejoinAcceptsTheVerifiedHandle() = assertLocalPreparation(true, Preparation.ELIGIBLE)
+
+    private enum class Preparation { ACTIVE, REFUSED, ELIGIBLE }
+
+    private fun assertLocalPreparation(
+        forceRejoin: Boolean,
+        preparation: Preparation,
+    ) {
+        val wifi = configuration(149)
+        val previous = CompatibilityPrefs.credentialIdentityRuntime
+        val outcome = CompletableFuture<EarlyWifiJoinResult>()
+        var attempts = 0
+        try {
+            if (forceRejoin) CompatibilityPrefs.credentialIdentityRuntime = true
+            arrangeDelivery(wifi)
+            connectivity.acceptBind = { target ->
+                attempts++
+                if (preparation == Preparation.ACTIVE) connectivity.active = target
+                preparation != Preparation.REFUSED
+            }
+            joiner.autoJoinCarWifi(
+                wifi,
+                allowSpecifier = forceRejoin,
+                forceRejoin = forceRejoin,
+                earlyJoin = outcome,
+                canPrompt = { false },
+            )
+            assertEquals(1, attempts)
+            assertEquals(1, connectivity.activeRequests.size)
+            if (preparation == Preparation.ELIGIBLE) {
+                assertEquals(EarlyWifiJoinResult.JOINED, outcome.getNow(null))
+                assertEquals(1, announcements)
+                assertEquals(manager.boundNetworkForProcess, checkNotNull(connector.reusableNetwork))
+            } else {
+                assertEquals(EarlyWifiJoinResult.RETRYABLE_FAILURE, outcome.getNow(null))
+                assertEquals(0, announcements)
+                val reason = if (preparation == Preparation.ACTIVE) "BIND_INVALIDATED reason=ACTIVE" else "RETRY_SKIPPED reason=DISABLED"
+                assertEquals("WiFi: network-bind path=verified result=$reason", bindLogs.last())
+                assertReleased()
+            }
+        } finally {
+            CompatibilityPrefs.credentialIdentityRuntime = previous
+        }
+    }
+
+    @Test
+    fun suggestionFirstBindRejectsInternetDuringTheOnlySystemCall() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = { target ->
+            attempts++
+            shadowOf(checkNotNull(manager.getNetworkCapabilities(target))).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            true
+        }
+        assertRetryable(wifi, start(wifi))
+        assertEquals(1, attempts)
+        assertEquals(listOf("WiFi: network-bind path=verified result=BIND_INVALIDATED reason=INTERNET"), bindLogs)
+    }
+
+    @Test
+    fun suggestionFirstBindRejectsTrustBeforeListenerRegistration() {
+        val wifi = configuration(149, "BMW")
+        var registrations = 0
+        arrangeDelivery(wifi, duringRegistration = { registrations++ })
+        connectivity.acceptBind = {
+            connectivity.addWifi(102, wifi.ssid, trusted = true, frequency = 5745)
+            true
+        }
+        assertRetryable(wifi, start(wifi))
+        assertEquals(0, registrations)
+        assertEquals(listOf("WiFi: network-bind path=verified result=BIND_INVALIDATED reason=TRUSTED"), bindLogs)
+    }
+
+    @Test
+    fun suggestionFirstBindRejectsDefaultRouteDuringDeferredDelivery() {
+        val wifi = configuration(149, "ORA")
+        arrangeDelivery(wifi)
+        onAnnounce = { connectivity.active = checkNotNull(connector.currentNetwork) }
+        assertRetryable(wifi, start(wifi), expectedAnnouncements = 1)
+        assertTrue("WiFi: network-bind path=verified result=BIND_INVALIDATED reason=ACTIVE" in bindLogs)
+        assertFalse(bindLogs.any { "RETRY_" in it })
+    }
+
+    @Test
+    fun suggestionFirstBindChecksFinalPublicationAndProtectsTheNextOwner() {
+        val wifi = configuration(149)
+        val owner = CarWifiLink.SuggestionOwner(wifi.channel, wifi.securityType)
+        assertTrue(connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, true, owner))
+        val target = deliver(wifi, 102)
+        val candidate = connector.sampleSuggestion(owner, target, fromCallback = true)
+        assertTrue(candidate.register { connector.bindVerifiedNetwork(target, wifi.ssid) })
+        assertTrue(candidate.check(false))
+        connectivity.active = target
+        assertNull(connector.claimNetwork("stale"))
+        assertFalse(candidate.check(true))
+        assertTrue(connector.bindVerifiedNetwork(target, wifi.ssid))
+        assertEquals(target, connector.claimNetwork("next"))
+        candidate.rollback { error("The first owner cannot release the new listener") }
+        assertEquals(target, connector.networkFor("next"))
+        assertEquals(target, manager.boundNetworkForProcess)
+        connector.release()
+        assertReleased()
+    }
+
+    @Test
+    fun suggestionFirstBindKeepsTheMatchingCallbackWhenOnlyTheLiveNameIsMasked() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        connectivity.acceptBind = {
+            connectivity.addWifi(102, WifiManager.UNKNOWN_SSID, trusted = false, frequency = 5745)
+            true
+        }
+        assertEquals(EarlyWifiJoinResult.JOINED, start(wifi).getNow(null))
+        assertEquals(1, announcements)
+        assertEquals(manager.boundNetworkForProcess, checkNotNull(connector.reusableNetwork))
+    }
+
+    @Test
+    fun suggestionFirstBindKeepsAnEligibleClaimAndDoesNotRetry() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = { ++attempts == 1 }
+        afterBind = { target -> assertEquals(target, connector.claimNetwork("early")) }
+        assertEquals(EarlyWifiJoinResult.JOINED, start(wifi).getNow(null))
+        assertEquals(1, attempts)
+        assertEquals(1, announcements)
+        assertTrue(bindLogs.isEmpty())
+        val accepted = checkNotNull(connector.networkFor("early"))
+        assertEquals(accepted, connector.reusableNetwork)
+        assertEquals(accepted, manager.boundNetworkForProcess)
+    }
+
+    @Test
+    fun suggestionRetryCannotPublishIfTheNetworkBecomesTrustedDuringTheSecondCall() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = {
+            if (++attempts == 2) connectivity.addWifi(102, wifi.ssid, trusted = true, frequency = 5745)
+            attempts > 1
+        }
+        assertRetryable(wifi, start(wifi))
+        assertEquals(2, attempts)
+        assertInvalidatedRetry("TRUSTED")
+    }
+
+    @Test
+    fun suggestionRetryCannotPublishIfRegistrationLosesTheSuggestion() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi, duringRegistration = ::loseSuggestionOnly)
+        var attempts = 0
+        connectivity.acceptBind = { ++attempts == 2 }
+        assertRetryable(wifi, start(wifi))
+        assertEquals(2, attempts)
+        assertInvalidatedRetry("SUGGESTION_CHANGED")
+    }
+
+    @Test
+    fun suggestionRetryCannotAnnounceAnInternetCapableCandidateAfterRegistration() {
+        val wifi = configuration(149, "BMW")
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = { ++attempts == 2 }
+        afterBind = { target ->
+            shadowOf(checkNotNull(manager.getNetworkCapabilities(target))).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+        assertRetryable(wifi, start(wifi))
+        assertEquals(2, attempts)
+        assertInvalidatedRetry("INTERNET")
+    }
+
+    @Test
+    fun suggestionRetryRechecksTheDefaultRouteBeforeDeferredPublication() {
+        val wifi = configuration(149, "ORA")
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = { ++attempts == 2 }
+        onAnnounce = { connectivity.active = checkNotNull(connector.currentNetwork) }
+        assertRetryable(wifi, start(wifi), expectedAnnouncements = 1)
+        assertEquals(2, attempts)
+        assertInvalidatedRetry("ACTIVE")
+    }
+
+    @Test
+    fun suggestionRetryValidatesInsideTheFinalCommitAndKeepsANewerOwner() {
+        val wifi = configuration(149)
+        val owner = CarWifiLink.SuggestionOwner(wifi.channel, wifi.securityType)
+        assertTrue(connector.suggestCarPlayNetwork(wifi.ssid, wifi.passphrase, wifi.securityType, wifi.channel, true, owner))
+        val target = deliver(wifi, 102)
+        val candidate = connector.sampleSuggestion(owner, target, fromCallback = true)
+        var attempts = 0
+        connectivity.acceptBind = { ++attempts >= 2 }
+        assertTrue(candidate.register { connector.bindVerifiedNetwork(target, wifi.ssid) })
+        assertTrue(candidate.check(false))
+        assertNull(connector.claimNetwork("provisional"))
+        assertNull(connector.reusableNetwork)
+        assertEquals(target, manager.boundNetworkForProcess)
+        connectivity.active = target
+        assertFalse(candidate.check(true))
+        assertInvalidatedRetry("ACTIVE")
+        assertTrue(connector.bindVerifiedNetwork(target, wifi.ssid))
+        assertEquals(target, connector.claimNetwork("next"))
+        candidate.rollback { error("old candidate must not own cleanup") }
+        assertEquals(target, connector.networkFor("next"))
+        assertEquals(target, manager.boundNetworkForProcess)
+        connector.release()
+        assertReleased()
+    }
+
+    @Test
+    fun suggestionRetryCancelledDuringTheSecondCallRollsBackWithoutPublishing() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        var attempts = 0
+        connectivity.acceptBind = {
+            if (++attempts == 2) cancelled = true
+            attempts == 2
+        }
+        assertEquals(EarlyWifiJoinResult.STOPPED, start(wifi).getNow(null))
+        assertEquals(2, attempts)
+        assertEquals(0, announcements)
+        assertReleased()
+        assertInvalidatedRetry("CANCELLED")
+    }
+
+    @Test
+    fun suggestionRetrySkippedOnRevokedAccessUsesAFixedReason() {
+        val wifi = configuration(149)
+        arrangeDelivery(wifi)
+        connectivity.acceptBind = {
+            shadowOf(application).denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+            false
+        }
+        assertEquals(EarlyWifiJoinResult.STOPPED, start(wifi).getNow(null))
+        assertEquals("WiFi: network-bind path=verified result=RETRY_SKIPPED reason=ACCESS_REVOKED", bindLogs.last())
+        assertReleased()
+    }
+
+    private fun assertInvalidatedRetry(reason: String) {
+        assertFalse(bindLogs.toString(), bindLogs.any { "RETRY_BOUND" in it })
+        assertTrue(bindLogs.toString(), "WiFi: network-bind path=verified result=RETRY_INVALIDATED reason=$reason" in bindLogs)
     }
 
     private fun assertLossAfterGuard(
