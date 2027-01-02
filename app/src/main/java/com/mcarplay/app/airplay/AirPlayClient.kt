@@ -208,6 +208,11 @@ class AirPlayClient(
     internal var endpointCandidateRaceResultOverride: EndpointCandidateRaceResult? = null
     internal var endpointCandidateAdoptOutcomeOverride: AdoptOutcome? = null
 
+    /** 单测可替换的 SETUP `macAddress` 候选链来源（默认按本机网络接口解析）。 */
+    internal var wifiMacCandidatesForSetup: (InetAddress?) -> List<WifiMacResolver.Resolved> = {
+        WifiMacResolver.candidates(it)
+    }
+
     private val candidateRaceEnabled: Boolean
         get() = endpointCandidateRaceEnabledOverride ?: candidateRacePref
 
@@ -2100,17 +2105,26 @@ class AirPlayClient(
         }
         if (policy.authSetupBeforeSession) runAuthSetup(epoch, control)
         if (!current()) return null
-        val wifiMac =
+        // SETUP `macAddress`：CT5 A2LL（GM Cinemo）在 500 时按候选链自动换下一个地址重试，
+        // 只改 macAddress，sessionUUID 等字段保持不变；其他接收端维持单次 SETUP。
+        val isCt5A2ll = isCt5A2llReceiver()
+        val wifiMacCandidates =
             if (policy.reportWifiMacInSetup) {
-                WifiMacResolver.resolve(control.localAddress).also { resolved ->
-                    log(
-                        resolved?.let { "AIRPLAY: SETUP macAddress=本机 Wi-Fi 地址（来源：${it.source}）" }
-                            ?: "AIRPLAY: 未取得本机 Wi-Fi 地址——SETUP macAddress 仍用占位值",
-                    )
-                }
+                wifiMacCandidatesForSetup(control.localAddress)
             } else {
-                null
+                listOf(WifiMacResolver.Resolved(PLACEHOLDER_WIFI_MAC, WifiMacResolver.SOURCE_PLACEHOLDER))
             }
+        val setupAttempts = wifiMacCandidates.take(if (isCt5A2ll) wifiMacCandidates.size else 1)
+        if (policy.reportWifiMacInSetup) {
+            val first = setupAttempts.first()
+            log(
+                if (first.source == WifiMacResolver.SOURCE_PLACEHOLDER) {
+                    "AIRPLAY: 未取得本机 Wi-Fi 地址——SETUP macAddress 仍用占位值"
+                } else {
+                    "AIRPLAY: SETUP macAddress=本机 Wi-Fi 地址（来源：${first.source}）"
+                },
+            )
+        }
         // 线级最终门控：视频发送器当前只有 AVC/H.264。即便策略字段被旧配置、记忆或未来预设误置为
         // true，也不能把未实现的 HEVC 写进 SETUP；接收端按能力交集启用 HEVC 后会等待永不出现的流。
         val offerHevc = sessionSetupHevcFeatureEnabled(policy.offerHevc)
@@ -2118,15 +2132,17 @@ class AirPlayClient(
         // 本端当前只有 UDP type 100/102 实时音频（SENDER_IMPLEMENTS_BUFFERED_AUDIO=false），
         // 因此无论接收端策略如何，都不在初始 SETUP 声明一条永远发不出数据的通道。
         val offerMainBuffered = effectiveMainBufferedAudioOffer(policy)
-        val body =
-            buildSessionSetupBody(
-                deviceId,
-                timingServer.port,
-                encrypted = cipher != null,
-                macAddress = wifiMac?.mac ?: PLACEHOLDER_WIFI_MAC,
-                includeMainBuffered = offerMainBuffered,
-                includeHevc = offerHevc,
-            )
+        // 同一轮会话重试之间只允许更换 macAddress：两个 UUID 只生成一次。
+        val sessionUuid =
+            java.util.UUID
+                .randomUUID()
+                .toString()
+                .uppercase()
+        val sessionCorrelationUuid =
+            java.util.UUID
+                .randomUUID()
+                .toString()
+                .uppercase()
         if (!offerMainBuffered) {
             log(
                 "AIRPLAY: 不提议 mainBuffered（策略意图=${policy.offerMainBufferedAudio}，" +
@@ -2143,42 +2159,74 @@ class AirPlayClient(
                 },
             )
         }
-        log(
-            "AIRPLAY: 初始 SETUP body=${body.size}B timingPort=${timingServer.port} " +
-                "deviceID=$deviceId 加密=${if (cipher != null) "是" else "否（et=NONE）"}",
-        )
-        if (!current()) return null
-        val (statusLine, responseBody) =
-            try {
-                // 请求 URI 用相对路径 `/setup`（catplay AirPlayRtspClient::initial_setup 同款）：
-                // 部分老固件（210.81 时代）只认相对 URI，发绝对 `rtsp://host:port/` 会 404/400。
-                request(
-                    "SETUP",
-                    "/setup",
-                    body,
-                    contentType = "application/x-apple-binary-plist",
-                    expectedEpoch = epoch,
-                    expectedControl = control,
-                    onWritten = {
-                        synchronized(this) {
-                            if (current()) initialSetupWritten.set(true)
-                        }
-                        if (policy.keepNetworkSessionDuringSetupHandoffOnBluetoothLoss) {
-                            log("GS3: AirPlay SETUP 已发出，进入网络交接窗口——继续等待 RECORD")
-                        }
-                    },
+        var statusLine = ""
+        var responseBody = ByteArray(0)
+        for ((index, candidate) in setupAttempts.withIndex()) {
+            val attempt = index + 1
+            val body =
+                buildSessionSetupBody(
+                    deviceId,
+                    timingServer.port,
+                    encrypted = cipher != null,
+                    macAddress = candidate.mac,
+                    includeMainBuffered = offerMainBuffered,
+                    includeHevc = offerHevc,
+                    sessionUuid = sessionUuid,
+                    sessionCorrelationUuid = sessionCorrelationUuid,
                 )
-            } catch (error: IOException) {
-                synchronized(this) {
-                    if (control === socket && epoch == connectionEpoch) initialSetupWritten.set(false)
-                }
-                log("AIRPLAY: SETUP 失败 - ${error.message}")
-                return null
+            if (attempt == 1) {
+                log(
+                    "AIRPLAY: 初始 SETUP body=${body.size}B timingPort=${timingServer.port} " +
+                        "deviceID=$deviceId 加密=${if (cipher != null) "是" else "否（et=NONE）"}",
+                )
+            } else {
+                log(
+                    "AIRPLAY: SETUP 500 自动重试 候选 $attempt/${setupAttempts.size}：" +
+                        "仅改 macAddress → ${candidate.mac}（来源：${candidate.source}），其余字段与 sessionUUID 不变",
+                )
             }
-        if (!current()) return null
+            if (!current()) return null
+            val response =
+                try {
+                    // 请求 URI 用相对路径 `/setup`（catplay AirPlayRtspClient::initial_setup 同款）：
+                    // 部分老固件（210.81 时代）只认相对 URI，发绝对 `rtsp://host:port/` 会 404/400。
+                    request(
+                        "SETUP",
+                        "/setup",
+                        body,
+                        contentType = "application/x-apple-binary-plist",
+                        expectedEpoch = epoch,
+                        expectedControl = control,
+                        onWritten = {
+                            synchronized(this) {
+                                if (current()) initialSetupWritten.set(true)
+                            }
+                            if (policy.keepNetworkSessionDuringSetupHandoffOnBluetoothLoss) {
+                                log("GS3: AirPlay SETUP 已发出，进入网络交接窗口——继续等待 RECORD")
+                            }
+                        },
+                    )
+                } catch (error: IOException) {
+                    synchronized(this) {
+                        if (control === socket && epoch == connectionEpoch) initialSetupWritten.set(false)
+                    }
+                    log("AIRPLAY: SETUP 失败 - ${error.message}")
+                    return null
+                }
+            if (!current()) return null
+            statusLine = response.first
+            responseBody = response.second
+            if (statusLine.contains("200")) break
+            synchronized(this) {
+                if (control === socket && epoch == connectionEpoch) initialSetupWritten.set(false)
+            }
+            log(
+                "AIRPLAY: SETUP 应答 [$statusLine]（自报 deviceID=$deviceId，" +
+                    "macAddress=${candidate.mac} 来源=${candidate.source}）",
+            )
+            if (!(isCt5A2ll && statusLine.contains("500") && index + 1 < setupAttempts.size)) break
+        }
         if (!statusLine.contains("200")) {
-            initialSetupWritten.set(false)
-            log("AIRPLAY: SETUP 应答 [$statusLine]（自报 deviceID=$deviceId）")
             if (statusLine.contains("403")) {
                 // 403 的两类成因按可能性排序：设备过滤（WinPlay 等「只接受指定
                 // iPhone」）最常见，其次是接收端不接受的配对/信任状态。把本机
@@ -3375,6 +3423,9 @@ class AirPlayClient(
 
         /** SETUP `macAddress` 占位（catplay 同款）；只有已登记的车机才换成真实 Wi-Fi 地址。 */
         const val PLACEHOLDER_WIFI_MAC = "aa:bb:cc:dd:ee:ff"
+
+        /** GM A2LL 平台型号（凯迪拉克 CT5 33 英寸）；只匹配 0x1D01 自报的 model。 */
+        private val A2LL_MODEL = Regex("A2[A-Z0-9]{2}")
 
         /** 有序断开各步间隔：真 iPhone 0x4E0D→屏幕流 TEARDOWN 约 130 ms、→会话 TEARDOWN 约 220 ms。 */
         const val ORDERLY_STOP_STEP_MILLIS = 150L
@@ -5251,6 +5302,22 @@ class AirPlayClient(
             ?: DeviceIdentity.bluetoothMac(applicationContext)
     }
 
+    /** GM A2LL（凯迪拉克 CT5 33 英寸）：只认 0x1D01 自报身份，其他接收端一律走原路径。 */
+    private fun isCt5A2llReceiver(): Boolean {
+        val signals = endpoint.receiverSignals
+        val manufacturer =
+            signals.manufacturer
+                ?.trim()
+                ?.lowercase()
+                .orEmpty()
+        val model =
+            signals.model
+                ?.trim()
+                ?.uppercase()
+                .orEmpty()
+        return manufacturer == "general motors" && A2LL_MODEL.matches(model)
+    }
+
     /**
      * 线级 HEVC 门控的唯一实现：`runSetup` 与回放测试共用。
      *
@@ -5282,6 +5349,9 @@ class AirPlayClient(
         includeMainBuffered: Boolean = true,
         /** false = 不提议 `hevc`：本端只发送 H.264；默认关闭，避免能力声明与编码器不一致。 */
         includeHevc: Boolean = false,
+        /** 非 null = 复用同一次 SETUP 重试的会话标识；只允许 SETUP 500 重试更换 macAddress。 */
+        sessionUuid: String? = null,
+        sessionCorrelationUuid: String? = null,
     ): ByteArray {
         val features =
             CONTROLLER_FEATURES
@@ -5300,15 +5370,21 @@ class AirPlayClient(
                 "sourceVersion" to SENDER_SOURCE_VERSION,
                 "timingPort" to timingPort.toLong(),
                 "sessionUUID" to
-                    java.util.UUID
-                        .randomUUID()
-                        .toString()
-                        .uppercase(),
+                    (
+                        sessionUuid
+                            ?: java.util.UUID
+                                .randomUUID()
+                                .toString()
+                                .uppercase()
+                    ),
                 "sessionCorrelationUUID" to
-                    java.util.UUID
-                        .randomUUID()
-                        .toString()
-                        .uppercase(),
+                    (
+                        sessionCorrelationUuid
+                            ?: java.util.UUID
+                                .randomUUID()
+                                .toString()
+                                .uppercase()
+                    ),
                 "statsCollectionEnabled" to false,
                 "updateSessionRequest" to false,
                 "keepAliveLowPower" to true,

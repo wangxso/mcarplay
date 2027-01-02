@@ -724,6 +724,9 @@ object ReceiverCompatibility {
         val bmwMgu44 = normalizedManufacturer == "bmw group" && normalize(signals.model) == "mgu-44"
         // 大众车机型号自报 VWxxxx（ID7 VW4131、帕萨特 2025 VW4211），厂商字段并不统一（帕萨特报 Toppower）
         val normalizedModel = normalize(signals.model)
+        // 凯迪拉克 CT5 33 英寸（GM A2LL）：0x1D01 自报 "General Motors / A2LL"。
+        // 只认同平台自报身份，避免把 GM Cinemo 例外带到其它通用车机。
+        val gmCt5A2ll = normalizedManufacturer == "general motors" && A2LL_MODEL.matches(normalizedModel)
         val vwStreamingInvite = VW_MODEL.matches(normalizedModel)
         val legacyMfi20First =
             LEGACY_MFI_20_FIRST_MARKERS.any { it in normalizeIdentity(signals) } ||
@@ -744,6 +747,7 @@ object ReceiverCompatibility {
                 if (diPlay && !diPlayWire010) add("diplay.unverified-firmware")
                 if (cheryReleasesBluetooth) add("chery.disable-bluetooth")
                 if (chery) add("chery.real-wifi-mac")
+                if (gmCt5A2ll) add("gm.a2ll.ct5.real-wifi-mac")
                 if (chery) add("chery.no-iap-tunnel")
                 if (chery) add("chery.apple-client-headers")
                 if (chery) add("chery.iphone-auth-sequence")
@@ -777,7 +781,7 @@ object ReceiverCompatibility {
             memoryKey = memoryKey(signals, mediaCapabilities, receiverInstance),
             rules = rules,
             releaseBluetoothAfterSetup = cheryReleasesBluetooth,
-            reportWifiMacInSetup = chery,
+            reportWifiMacInSetup = chery || gmCt5A2ll,
             skipIapTunnel = chery || carLetter475,
             probeControlIapAfterScreenSetup = family == Family.CLASSIC_MIB3,
             skipScreenHidArming = myCadillac,
@@ -891,6 +895,9 @@ object ReceiverCompatibility {
     private val WINPLAY_HANDOFF_FIRMWARE = setOf("1.2.4", "1.2.5")
 
     private val VW_MODEL = Regex("\\bvw\\d{4}\\b")
+
+    /** GM A2LL 平台型号（凯迪拉克 CT5 33 英寸）；只匹配 0x1D01 自报的 model。 */
+    private val A2LL_MODEL = Regex("a2[a-z0-9]{2}")
 
     private val LEGACY_MFI_20_FIRST_MARKERS = listOf("audi", "delphi", "mib", "harman", "porsche")
 

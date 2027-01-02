@@ -34,4 +34,14 @@ class WifiMacResolverTest {
         assertNull(WifiMacResolver.macFromEui64(InetAddress.getByName("2001:db8::c011:22ff:fe33:4455")))
         assertNull(WifiMacResolver.macFromEui64(InetAddress.getByName("192.168.33.25")))
     }
+
+    /** 没有可用网络接口时，候选链仍以占位值收尾（供 SETUP 500 重试）；resolve 仍返回 null。 */
+    @Test
+    fun candidatesFallBackToPlaceholderAndResolveSkipsIt() {
+        assertEquals(
+            listOf(WifiMacResolver.Resolved(WifiMacResolver.PLACEHOLDER_MAC, WifiMacResolver.SOURCE_PLACEHOLDER)),
+            WifiMacResolver.candidates(null),
+        )
+        assertNull(WifiMacResolver.resolve(null))
+    }
 }
