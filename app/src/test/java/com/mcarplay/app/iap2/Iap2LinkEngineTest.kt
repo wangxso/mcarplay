@@ -420,6 +420,125 @@ class Iap2LinkEngineTest {
     }
 
     /**
+     * 已建立链路上对端连发 marker（NORMAL 态）：开启 [Iap2LinkEngine.renegotiateOnPeerMarker] 后
+     * 应回 marker + 新序号 SYN 请对端重开协商；单个 marker 不触发，marker 本身不改变链路代际。
+     */
+    @Test
+    fun normalPeerMarkerBurstRepliesMarkerAndSynWithoutCountingRestart() {
+        val handshake = normalHandshake()
+        val phone = handshake.phone
+        phone.renegotiateOnPeerMarker = true
+        val events = ArrayList<String>()
+        phone.onPeerRenegotiation = { events += it }
+        phone.takeOutput()
+
+        phone.feed(Iap2LinkEngine.MARKER, tick())
+        assertTrue("单个 marker 不足以触发重协商", phone.takeOutput().isEmpty())
+        assertTrue(events.isEmpty())
+        assertEquals(0, phone.peerRestarts)
+
+        phone.feed(Iap2LinkEngine.MARKER, tick() + 1_000)
+        val reply = phone.takeOutput()
+        assertArrayEquals(
+            "先原样回 marker",
+            Iap2LinkEngine.MARKER,
+            reply.copyOfRange(0, Iap2LinkEngine.MARKER.size),
+        )
+        val syn = parseFrames(reply.copyOfRange(Iap2LinkEngine.MARKER.size, reply.size)).single()
+        assertEquals(0x80, syn.control)
+        assertEquals(1, events.size)
+        assertEquals("marker 只触发重协商请求，代际要等对端新 SYN 确认", 0, phone.peerRestarts)
+        assertFalse(phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    /**
+     * NORMAL 态收到对端纯 SYN（新序号/新会话表）且开启重协商：不拆链，清掉旧代际在途帧，
+     * 采纳新会话表并用新序号回显 SYN|ACK；对端 ACK 回显后才递增 peerRestarts 并回调。
+     */
+    @Test
+    fun normalPeerNewSynAdoptsNewGenerationAndCountsRestartOnlyAfterEchoAck() {
+        val handshake = normalHandshake()
+        val phone = handshake.phone
+        val accessory = handshake.accessory
+        phone.renegotiateOnPeerMarker = true
+        phone.rebuildOnNewSyn = true
+        val restarts = ArrayList<Int>()
+        phone.onPeerLinkRestart = { restarts += it }
+
+        // 链路先承载一条真实控制消息：此后的新 SYN 不再可能只是协商期重试。
+        accessory.sendControl(Iap2Csm.encode(0x5003), tick())
+        phone.feed(accessory.takeOutput(), tick())
+        phone.takeOutput()
+        pollControls(phone)
+
+        // 旧代际的一条未确认控制帧。
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), tick()))
+        val oldFrame = parseFrames(phone.takeOutput()).single()
+        assertEquals(0x40, oldFrame.control)
+
+        phone.feed(rawSynFrame(peerSequence = 161, maxOutgoing = 8, maxLength = 4096), tick())
+
+        assertFalse("新 SYN 不能拆链", phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+        val echo = parseFrames(phone.takeOutput()).single { it.control == 0xC0 }
+        assertEquals("回显必须确认对端新 SYN 序号", 161, echo.ack)
+        assertEquals("回显必须分配新的发送序号", (oldFrame.sequence + 1) and 0xFF, echo.sequence)
+        assertEquals(4096, phone.peerSynchronization?.maxLength)
+        assertEquals(0, phone.peerRestarts)
+        assertTrue(restarts.isEmpty())
+
+        phone.feed(ackFrame(ack = echo.sequence), tick() + 10)
+
+        assertEquals(1, phone.peerRestarts)
+        assertEquals(listOf(1), restarts)
+        // 旧代际未确认帧不能在新代际重传，链路保持健康。
+        assertTrue(phone.takeOutput().isEmpty())
+        phone.advanceTime(tick() + 60_000)
+        assertFalse(phone.isDead)
+        assertTrue(phone.takeOutput().isEmpty())
+    }
+
+    /** 启用重协商后，NORMAL 态重放同一条已采纳 SYN 仍走幂等回显，不能被误判为链路重启。 */
+    @Test
+    fun sameAdoptedSynReplayWithRenegotiationEnabledDoesNotCountRestart() {
+        val handshake = normalHandshake()
+        val phone = handshake.phone
+        phone.renegotiateOnPeerMarker = true
+        phone.rebuildOnNewSyn = true
+        val restarts = ArrayList<Int>()
+        phone.onPeerLinkRestart = { restarts += it }
+
+        // 让链路先有真实流量，排除「协商期重试」分支的干扰。
+        assertTrue(phone.sendControl(Iap2Csm.encode(0x5001), tick()))
+        handshake.accessory.feed(phone.takeOutput(), tick())
+        phone.takeOutput()
+
+        phone.feed(handshake.accessorySyn, tick())
+
+        assertFalse(phone.isDead)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+        assertArrayEquals("同一 SYN 重放应原样重放旧回显", handshake.firstEcho, phone.takeOutput())
+        assertEquals(0, phone.peerRestarts)
+        assertTrue(restarts.isEmpty())
+    }
+
+    /** 默认关闭：NORMAL 态 marker 仍被静默丢弃，不产生任何回复。 */
+    @Test
+    fun peerMarkerInNormalIsIgnoredByDefault() {
+        val handshake = normalHandshake()
+        val phone = handshake.phone
+        phone.takeOutput()
+
+        phone.feed(Iap2LinkEngine.MARKER, tick())
+        phone.feed(Iap2LinkEngine.MARKER, tick() + 1_000)
+
+        assertTrue("未启用重协商时 NORMAL 态 marker 不得产生输出", phone.takeOutput().isEmpty())
+        assertEquals(0, phone.peerRestarts)
+        assertEquals(Iap2LinkEngine.State.NORMAL, phone.state)
+    }
+
+    /**
      * BMW 式重试：对端每次重发 SYN 都换新序号（会话表不变）。若这条重试与我方 SYN|ACK
      * 交叉、而双方此后都还没发过数据，链路上只发生过协商——必须按新序号回显，不能拆链。
      */

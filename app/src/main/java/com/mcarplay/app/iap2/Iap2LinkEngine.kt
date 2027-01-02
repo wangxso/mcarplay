@@ -166,6 +166,36 @@ class Iap2LinkEngine(
     var rebuildOnNewSyn: Boolean = false
 
     /**
+     * 已建立（NORMAL）链路上对端连续发 marker 或换新序号发 SYN 时，视为对端要求重协商链路：
+     * 连续 marker → 回 marker + 新序号 SYN；对端新 SYN → 采纳新会话表并回显 SYN|ACK，不拆链。
+     *
+     * 通用汽车 A2LL / 凯迪拉克 CT5 实测（2026-12-31）：首个 0x4300 后约 260ms 起对端以 1 Hz
+     * 连发 FF55 marker，不应答则车机不发 0x4301；随后车机用新 SYN 重开协商。未启用时维持
+     * 原有行为（NORMAL 态 marker 被帧头扫描丢弃，新 SYN 交给 [rebuildOnNewSyn] 判定）。
+     * 其他车机不会在 NORMAL 态连发 marker，启用后行为不变。
+     */
+    var renegotiateOnPeerMarker: Boolean = false
+
+    /**
+     * 对端在已建立链路上发起并确认的重建次数。仅 [renegotiateOnPeerMarker] 启用时递增：
+     * 采纳对端新 SYN 并回显 SYN|ACK 后，**等对端 ACK 了该回显**才计数，确保上层开始重识别时
+     * 新链路已经双向闭合，不把旧代际的请求写进未闭合的新代际。
+     */
+    @Volatile
+    var peerRestarts: Int = 0
+        private set
+
+    /** 诊断：对端在已建立链路上要求重建/重协商时回调（仅 [renegotiateOnPeerMarker] 启用时）。 */
+    var onPeerRenegotiation: ((String) -> Unit)? = null
+
+    /** 一等链路代际事件：对端 ACK 了重建回显，上层必须丢弃旧代际状态并重新识别认证。 */
+    var onPeerLinkRestart: ((Int) -> Unit)? = null
+
+    private val peerMarkerTimes = ArrayDeque<Long>()
+    private var renegotiateUntilMillis = 0L
+    private var restartEchoSequence: Int? = null
+
+    /**
      * 收到有序数据帧时是否推迟独立空 ACK，优先由本轮立即回复的出向数据帧捎带 ACK
      * （先交付上层、仅在无出向帧捎带时经 [flushPendingAck] 补发）。
      */
@@ -378,6 +408,10 @@ class Iap2LinkEngine(
 
     fun advanceTime(nowMillis: Long) {
         if (state == State.DEAD) return
+        if (renegotiateUntilMillis != 0L && nowMillis >= renegotiateUntilMillis) {
+            renegotiateUntilMillis = 0L
+            peerMarkerTimes.clear()
+        }
         if (markerDeadline != null && markerDeadline!! <= nowMillis) {
             markerDeadline = null
             if (state == State.NEGOTIATING && appendOutput(MARKER)) {
@@ -473,6 +507,19 @@ class Iap2LinkEngine(
         while (receive.size >= 2 &&
             !(receive[0] == 0xFF.toByte() && receive[1] == 0x5A.toByte())
         ) {
+            if (state == State.NORMAL &&
+                renegotiateOnPeerMarker &&
+                receive[0] == MARKER[0] &&
+                receive[1] == MARKER[1]
+            ) {
+                // 已建立链路上对端发 FF55 开头的 marker = 要求重建链路。实测 marker 字节数
+                // 与常量 MARKER 未必一致，RFCOMM 还可能分片；只消费 FF 55 两字节并计入
+                // 重协商，余下字节由扫描自然丢弃（紧跟的 FF5A 帧头会被保留给帧解析），
+                // 避免严格 6 字节匹配失败后逐字节丢弃，导致 0x4301 永不触发。
+                receive.discard(2)
+                recordPeerMarkerForRenegotiation(nowMillis)
+                continue
+            }
             if (state == State.NEGOTIATING &&
                 receive[0] == MARKER[0] &&
                 receive[1] == MARKER[1]
@@ -532,6 +579,68 @@ class Iap2LinkEngine(
         return true
     }
 
+    /**
+     * NORMAL 态连续收到对端 marker 只是「对端认为旧链路失效」的提示：
+     * 回 marker + 新序号 SYN 请它重开协商，但**不**递增 [peerRestarts]。
+     * 真正的链路代际切换须等它的新 SYN 到达、我方回显 SYN|ACK 并被它 ACK 之后确认。
+     */
+    private fun recordPeerMarkerForRenegotiation(nowMillis: Long) {
+        peerMarkerTimes.addLast(nowMillis)
+        while (peerMarkerTimes.firstOrNull()?.let { nowMillis - it > PEER_MARKER_WINDOW_MILLIS } == true) {
+            peerMarkerTimes.removeFirst()
+        }
+        if (peerMarkerTimes.size < 2 || nowMillis <= renegotiateUntilMillis) return
+        peerMarkerTimes.clear()
+        appendOutput(MARKER)
+        sentSequence = nextSequence(sentSequence)
+        sendSynchronization()
+        renegotiateUntilMillis = nowMillis + RENEGOTIATION_WINDOW_MILLIS
+        onPeerRenegotiation?.invoke("连续 marker -> 回 marker+SYN(seq=$sentSequence)，等待对端新 SYN")
+    }
+
+    /**
+     * 已建立（NORMAL）链路上收到对端纯 SYN：对端已丢弃旧链路并开启新代际。
+     * 不拆链、不 die——清空旧代际的在途/积压帧，采纳新会话表，用新序号回显 SYN|ACK。
+     * 等对端 ACK 了该回显（[restartEchoSequence] 命中）才递增 [peerRestarts] 并通知
+     * [onPeerLinkRestart]，让上层在新链路双向闭合后重新识别认证。
+     */
+    private fun adoptPeerRenegotiatedLink(
+        sync: SynchronizationPayload,
+        sequence: Int,
+    ) {
+        unacknowledged.clear()
+        sendBacklog.clear()
+        packetsInFlight = 0
+        retransmitDeadline = null
+        // 两代际的累计确认水位互不相干：不清零会拿旧代际水位校验新回显的 ACK。
+        lastSentAcknowledged = null
+        lastPeerAcknowledgement = null
+        pendingDataAck = false
+        peerSynchronization = sync
+        adoptedSynchronization = sync
+        sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.let {
+            adoptedPeerControlSessionId = it.id
+        }
+        adoptedPeerFileTransferSessionId = null
+        adoptedPeerFileTransferVersion = null
+        sync.sessions.firstOrNull { it.kind == FILE_TRANSFER_KIND }?.let {
+            adoptedPeerFileTransferSessionId = it.id
+            adoptedPeerFileTransferVersion = it.version
+        }
+        lastReceivedInOrder = sequence
+        // 强制 sendSynchronizationEcho 走「新回显」分支：分配新发送序号而不是重放旧帧。
+        lastEchoPeerSequence = null
+        lastEchoPeerSync = null
+        sendSynchronizationEcho(sync, sequence)
+        restartEchoSequence = lastEchoOwnSequence
+        renegotiateUntilMillis = 0L
+        peerMarkerTimes.clear()
+        val sessions = sync.sessions.joinToString(",") { "${it.id}/k${it.kind}/v${it.version}" }
+        onPeerRenegotiation?.invoke(
+            "对端新 SYN seq=$sequence sessions=$sessions -> 采纳新会话表并回显 SYN|ACK seq=$lastEchoOwnSequence",
+        )
+    }
+
     private fun processFrame(
         control: Int,
         sequence: Int,
@@ -557,7 +666,12 @@ class Iap2LinkEngine(
             // 发起方 SYN，属于「它已应答」的信号（见下方 ACK 分支），再回一条就会形成
             // 双方互回 SYN|ACK 的无限乒乓（单测暴露：两个引擎互相喂帧时协商永不收敛）。
             val isPureSyn = (control and CONTROL_ACKNOWLEDGEMENT) == 0
-            if (sync != null && isPureSyn && state == State.NORMAL && !echoFirst && rebuildOnNewSyn) {
+            if (sync != null &&
+                isPureSyn &&
+                state == State.NORMAL &&
+                !echoFirst &&
+                (rebuildOnNewSyn || renegotiateOnPeerMarker)
+            ) {
                 val sameAdoptedSyn =
                     sequence == lastEchoPeerSequence &&
                         sync == lastEchoPeerSync
@@ -578,6 +692,10 @@ class Iap2LinkEngine(
                 } else if (negotiationOnlyRetry) {
                     lastReceivedInOrder = sequence
                     sendSynchronizationEcho(sync, sequence)
+                } else if (renegotiateOnPeerMarker) {
+                    // 启用对端重协商时，已建立链路上的新 SYN 不再拆链，而是原地采纳新会话表
+                    // 并回显 SYN|ACK（对端确实丢弃了旧链路，需要新一代际继续通信）。
+                    adoptPeerRenegotiatedLink(sync, sequence)
                 } else {
                     // 序号或会话表变了，无法证明只是旧 SYN 重传。继续沿用旧认证/热点
                     // 状态发送请求会把两代协议混在一起；选择有界重建：终止本链路，
@@ -653,11 +771,11 @@ class Iap2LinkEngine(
         ) {
             return
         }
-        val acknowledgedSequence =
-            if (
-                control and CONTROL_ACKNOWLEDGEMENT != 0 &&
+        val ackHandled =
+            control and CONTROL_ACKNOWLEDGEMENT != 0 &&
                 handleAcknowledgement(ack, nowMillis, sentSequenceAtArrival)
-            ) {
+        val acknowledgedSequence =
+            if (ackHandled) {
                 // 同一次 feed 中可能因 ACK 产生新出站包，此时对端还没有收到这些包。
                 ack.takeIf {
                     outputHandoff.handedToWireSequence?.let { sent -> sequenceDistance(sent, ack) < 0x80 } == true
@@ -666,6 +784,12 @@ class Iap2LinkEngine(
                 null
             }
         if (acknowledgedSequence != null) lastPeerAcknowledgement = acknowledgedSequence
+        // 对端 ACK 了重建回显的 SYN|ACK 序号 → 新链路代际双向闭合；此刻起上层才可以安全重识别。
+        if (ackHandled && restartEchoSequence == ack) {
+            restartEchoSequence = null
+            peerRestarts++
+            onPeerLinkRestart?.invoke(peerRestarts)
+        }
         val isDataFrame =
             payload != null &&
                 (control and CONTROL_ACKNOWLEDGEMENT) != 0 &&
@@ -1133,6 +1257,12 @@ class Iap2LinkEngine(
         private const val INITIAL_SEQUENCE = 99
         private const val MARKER_RESEND_MILLIS = 1_000L
         private const val SYNC_RESEND_MILLIS = 500L
+
+        /** 判定「对端在 NORMAL 态连发 marker」的时间窗：窗内至少 2 个 marker 才回 marker+SYN。 */
+        private const val PEER_MARKER_WINDOW_MILLIS = 3_000L
+
+        /** 回 marker+SYN 后等待对端新 SYN 的冷却窗，避免一个 marker 序列反复触发 SYN。 */
+        private const val RENEGOTIATION_WINDOW_MILLIS = 8_000L
         private const val ACK_SLACK = 10
         private const val ACK_RETENTION_LIMIT = 0x7F
         private const val STOP_AND_WAIT_HOLD_MILLIS = 500L

@@ -17,6 +17,8 @@ class Iap2LinkChannel(
     private val role: Role = Role.INITIATOR,
     private val initialMaxOutgoing: Int = Iap2LinkEngine.DEFAULT_MAX_OUTGOING,
     private val waitForPeerMarker: Boolean = false,
+    /** 是否启用「已建立链路上对端发 marker / 新 SYN 时原地重协商」（见 [Iap2LinkEngine.renegotiateOnPeerMarker]）。 */
+    private val renegotiateOnPeerMarker: Boolean = false,
     private val log: (String) -> Unit = {},
 ) : Closeable {
     enum class Role {
@@ -78,6 +80,16 @@ class Iap2LinkChannel(
     init {
         log("LINK: local initial maxOutgoing=$initialMaxOutgoing waitForPeerMarker=$waitForPeerMarker")
         if (waitForPeerMarker) engine.onPeerMarkerReceived = { log("LINK probe rx: peer marker") }
+        if (renegotiateOnPeerMarker) {
+            engine.renegotiateOnPeerMarker = true
+            engine.onPeerRenegotiation = { detail ->
+                log("LINK: 对端要求重建 iAP2 链路（$detail）")
+            }
+            engine.onPeerLinkRestart = { generation ->
+                log("LINK: 对端重建 iAP2 链路代际 #$generation（回显 SYN|ACK 已获 ACK）")
+            }
+            log("LINK: 对端链路重协商已启用")
+        }
         engine.onPeerSynchronizationAdopted = { sync ->
             log(
                 "LINK: 采纳对端会话表 maxOutgoing=${sync.maxOutgoing} maxLen=${sync.maxLength} " +
@@ -136,6 +148,12 @@ class Iap2LinkChannel(
 
     /** 对端协商的最大控制载荷（已扣除帧头与校验和），协商前为 null。 */
     fun peerMaxControlPayload(): Int? = synchronized(lock) { engine.peerSynchronization?.maxLength?.minus(Iap2LinkEngine.HEADER_BYTES + 1) }
+
+    /**
+     * 对端在已建立链路上发起并确认的重协商次数（仅启用 [renegotiateOnPeerMarker] 时递增）。
+     * 上层观察到它变化后须丢弃旧代际状态并重新识别认证。
+     */
+    val peerRestarts: Int get() = engine.peerRestarts
 
     /** 排入一个完整控制载荷；链路已死返回 false。窗口满时内部积压，由 ACK 驱动发出。 */
     fun sendControl(
