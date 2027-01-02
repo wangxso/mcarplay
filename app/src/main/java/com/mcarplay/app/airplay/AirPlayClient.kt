@@ -3133,6 +3133,7 @@ class AirPlayClient(
                         sessionCancelled = { sessionStopping },
                         compatibility = ::stagedReceiverCompatibility,
                         deviceUuid = { DeviceIdentity.iap2DeviceUuid(setupDeviceId()) },
+                        suppressUndeclaredBurst = { isCt5A2llReceiver() },
                     ).also { created ->
                         created.pinnedMfiLength = stagedReceiverCompatibility().pinnedMfiChallengeLength
                         created.onMediaKey = { keyCode ->
@@ -3375,6 +3376,9 @@ class AirPlayClient(
 
         /** SETUP `macAddress` 占位（catplay 同款）；只有已登记的车机才换成真实 Wi-Fi 地址。 */
         const val PLACEHOLDER_WIFI_MAC = "aa:bb:cc:dd:ee:ff"
+
+        /** GM A2LL 平台型号（凯迪拉克 CT5 33 英寸）；只匹配 0x1D01 自报的 model。 */
+        private val A2LL_MODEL = Regex("A2[A-Z0-9]{2}")
 
         /** 有序断开各步间隔：真 iPhone 0x4E0D→屏幕流 TEARDOWN 约 130 ms、→会话 TEARDOWN 约 220 ms。 */
         const val ORDERLY_STOP_STEP_MILLIS = 150L
@@ -5249,6 +5253,22 @@ class AirPlayClient(
         // 缓存命中即返回（BT 阶段已解析）；缺失时才允许一次阻塞查询。
         return DeviceIdentity.cachedBluetoothMac()
             ?: DeviceIdentity.bluetoothMac(applicationContext)
+    }
+
+    /** GM A2LL（凯迪拉克 CT5 33 英寸）：只认 0x1D01 自报身份，其他接收端一律走原路径。 */
+    internal fun isCt5A2llReceiver(): Boolean {
+        val signals = endpoint.receiverSignals
+        val manufacturer =
+            signals.manufacturer
+                ?.trim()
+                ?.lowercase()
+                .orEmpty()
+        val model =
+            signals.model
+                ?.trim()
+                ?.uppercase()
+                .orEmpty()
+        return manufacturer == "general motors" && A2LL_MODEL.matches(model)
     }
 
     /**

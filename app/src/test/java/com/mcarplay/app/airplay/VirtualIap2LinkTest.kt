@@ -144,6 +144,7 @@ class VirtualIap2LinkTest {
         scopedMemory: Boolean = false,
         sessionCancelled: () -> Boolean = { false },
         syncCarWithPlayback: Boolean = false,
+        suppressUndeclaredBurst: Boolean = false,
     ) {
         var deviceUuid: String? = null
         var deliverControl: ((ByteArray) -> Unit)? = null
@@ -185,6 +186,7 @@ class VirtualIap2LinkTest {
                 memoryScopeOverride = scopedMemory,
                 sessionCancelled = sessionCancelled,
                 deviceUuid = { deviceUuid },
+                suppressUndeclaredBurst = { suppressUndeclaredBurst },
             )
         var clock = 0L
         var now = 1L
@@ -443,6 +445,36 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(0x4158), h.carSends(0x4157))
         assertEquals(listOf(0x4155), h.carSends(0x4154))
         assertEquals(listOf(0x4171), h.carSends(0x4170))
+    }
+
+    /**
+     * GM A2LL（凯迪拉克 CT5）在 0x1D01 未声明可收 0xA100/0xFFFA/0xFFF0：这三条初始突发会让
+     * Cinemo 在约 0.1 秒内重建链路（出画约 20 秒后断连）。抑制只对 A2LL 打开，其余突发照常发送。
+     */
+    @Test
+    fun ct5A2llSkipsUndeclaredBurstMessages() {
+        val h = Harness(suppressUndeclaredBurst = true)
+        h.link.setGeneration(ReceiverProfile.LinkGeneration.CLASSIC_MIB3)
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        assertEquals(
+            listOf(0x1D02, 0xAA00),
+            h.carSends(
+                0x1D01,
+                Iap2Csm.string(0, "General Motors A2LL") +
+                    Iap2Csm.param(6, byteArrayOf(0x57, 0x03)) +
+                    Iap2Csm.param(7, byteArrayOf(0x57, 0x02)),
+            ),
+        )
+        assertEquals(listOf(0xAA00), h.carSends(0xAA06, Iap2Csm.string(0, "serial")))
+        assertEquals(listOf(0xAA02), h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642))))
+        h.deviceUuid = DeviceIdentity.iap2DeviceUuid("02:00:00:00:00:02")
+        val burst = h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        assertEquals(listOf(0xAA05, 0x4E0C, 0x5702, 0x4E0A, 0x4E0B, 0x4E09), burst)
+        assertFalse(burst.contains(0xA100))
+        assertFalse(burst.contains(0xFFFA))
+        assertFalse(burst.contains(0xFFF0))
     }
 
     @Test

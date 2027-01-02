@@ -77,6 +77,12 @@ class VirtualIap2Link(
     private val memoryScopeOverride: Boolean? = null,
     /** 宿主主动停止/用户取消：与普通链路失败区分，避免把取消写入长度结论。 */
     private val sessionCancelled: () -> Boolean = { false },
+    /**
+     * GM A2LL（凯迪拉克 CT5 33 英寸 / Cinemo）：抑制车机未声明可收的 iAP2 初始突发
+     * （0xA100 / 0xFFFA / 0xFFF0）。车机收到其中一条后约 0.1 秒内会要求重建链路，
+     * 表现为出画约 20 秒后断连；其他接收端必须保持原突发不变。
+     */
+    private val suppressUndeclaredBurst: () -> Boolean = { false },
 ) {
     private val notifications = Iap2Notifications(notificationIdempotence)
     private val lock = Any()
@@ -1599,7 +1605,13 @@ class VirtualIap2Link(
         if (mib3WifiConfigurationSupported && compatibility().refreshWifiConfiguration) {
             sendCsmLocked(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
         }
-        sendCsmLocked(AUX_STATUS_NOTIFICATION, Iap2Csm.param(0x0006, ByteArray(0)))
+        val skipUndeclaredBurst = suppressUndeclaredBurst()
+        if (skipUndeclaredBurst) {
+            // GM A2LL（CT5）的 0x1D01 未声明可收 0xA100/0xFFFA/0xFFF0；发了会触发链路重建。
+            log("IAPLINK: CT5/A2LL 白名单——跳过未声明的 0xA100/0xFFFA/0xFFF0 初始突发")
+        } else {
+            sendCsmLocked(AUX_STATUS_NOTIFICATION, Iap2Csm.param(0x0006, ByteArray(0)))
+        }
         sendCsmLocked(
             DEVICE_LANGUAGE,
             Iap2Csm.param(0, "zh".toByteArray(Charsets.UTF_8)),
@@ -1609,8 +1621,10 @@ class VirtualIap2Link(
             DEVICE_INFORMATION_UPDATE,
             Iap2Csm.param(0, "iPhone".toByteArray(Charsets.UTF_8)),
         )
-        sendRawCsmLocked(MIB3_START_LOCATION_INFORMATION)
-        sendRawCsmLocked(MIB3_GPRMC_DATA_STATUS)
+        if (!skipUndeclaredBurst) {
+            sendRawCsmLocked(MIB3_START_LOCATION_INFORMATION)
+            sendRawCsmLocked(MIB3_GPRMC_DATA_STATUS)
+        }
         mib3Subscriptions.arm(nowMillis())
         log("IAPLINK: MIB3 突发已发（会话标识 $sessionId）——等待车机订阅")
         if (!mib3ControlSessionNotified) {
