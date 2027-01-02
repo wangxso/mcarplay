@@ -22,24 +22,46 @@ object WifiMacResolver {
         val source: String,
     )
 
+    /** catplay 沿用的占位值；不是任何手机的真实地址。 */
+    const val PLACEHOLDER_MAC = "aa:bb:cc:dd:ee:ff"
+    const val SOURCE_PLACEHOLDER = "占位值"
+
     private val MAC_REGEX = Regex("(?i)\\b([0-9a-f]{2}:){5}[0-9a-f]{2}\\b")
     private val INTERFACE_NAME = Regex("[A-Za-z0-9_.-]{1,32}")
 
     /** 与 [localAddress] 同一接口的 Wi-Fi MAC；须在后台线程调用（可能起 shell）。 */
-    fun resolve(localAddress: InetAddress?): Resolved? {
-        val nif = localAddress?.let { runCatching { NetworkInterface.getByInetAddress(it) }.getOrNull() } ?: return null
-        val name = nif.name
-        runCatching { nif.hardwareAddress }.getOrNull()?.let(::formatMac)?.let { return Resolved(it, "接口硬件地址") }
-        if (name != null && INTERFACE_NAME.matches(name)) {
-            runCatching { File("/sys/class/net/$name/address").readText() }.getOrNull()?.let(::parseMac)?.let {
-                return Resolved(it, "sysfs")
-            }
-            runCatching { Shell.exec("cat /sys/class/net/$name/address", timeoutMs = 2_000).output }.getOrNull()?.let(::parseMac)?.let {
-                return Resolved(it, "Shizuku 读 sysfs")
-            }
+    fun resolve(localAddress: InetAddress?): Resolved? = candidates(localAddress).firstOrNull { it.source != SOURCE_PLACEHOLDER }
+
+    /**
+     * SETUP `macAddress` 的完整候选顺序（按 MAC 去重）：接口硬件地址 → sysfs → Shizuku 读 sysfs →
+     * 链路本地 IPv6（EUI-64）→ 占位值。末位恒为占位值，供接收端 SETUP 返回 500 时按顺序
+     * 只改 `macAddress` 重试。须在后台线程调用（可能起 shell）。
+     */
+    fun candidates(localAddress: InetAddress?): List<Resolved> {
+        val out = ArrayList<Resolved>(5)
+
+        fun add(
+            mac: String?,
+            source: String,
+        ) {
+            if (mac != null && out.none { it.mac == mac }) out += Resolved(mac, source)
         }
-        val addresses = runCatching { nif.inetAddresses.toList() }.getOrDefault(emptyList())
-        return addresses.firstNotNullOfOrNull(::macFromEui64)?.let { Resolved(it, "链路本地 IPv6（EUI-64）") }
+        val nif = localAddress?.let { runCatching { NetworkInterface.getByInetAddress(it) }.getOrNull() }
+        if (nif != null) {
+            val name = nif.name
+            add(runCatching { nif.hardwareAddress }.getOrNull()?.let(::formatMac), "接口硬件地址")
+            if (name != null && INTERFACE_NAME.matches(name)) {
+                add(runCatching { File("/sys/class/net/$name/address").readText() }.getOrNull()?.let(::parseMac), "sysfs")
+                add(
+                    runCatching { Shell.exec("cat /sys/class/net/$name/address", timeoutMs = 2_000).output }.getOrNull()?.let(::parseMac),
+                    "Shizuku 读 sysfs",
+                )
+            }
+            val addresses = runCatching { nif.inetAddresses.toList() }.getOrDefault(emptyList())
+            add(addresses.firstNotNullOfOrNull(::macFromEui64), "链路本地 IPv6（EUI-64）")
+        }
+        if (out.none { it.mac == PLACEHOLDER_MAC }) out += Resolved(PLACEHOLDER_MAC, SOURCE_PLACEHOLDER)
+        return out
     }
 
     /** 文本里第一个可用的单播 MAC，输出小写冒号格式。 */
